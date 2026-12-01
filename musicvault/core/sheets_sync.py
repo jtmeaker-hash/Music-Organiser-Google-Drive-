@@ -595,6 +595,17 @@ def execute_approved_tracks_writes(
         pass
     db.save_rollback_manifest(manifest_id, "pre_write_ready", {**manifest_payload, "backup_file": str(backup_file)})
 
+    max_col_1_based = max(
+        [int(hw["col_index_0"]) + 1 for hw in header_writes]
+        + [int(cw["col_index_0"]) + 1 for it in row_updates for cw in it["cell_writes"]],
+        default=16,
+    )
+    prior_col_count = None
+    if hasattr(controlled_sheets, "ensure_tab_min_columns") and max_col_1_based > 16:
+        prior_col_count = controlled_sheets.ensure_tab_min_columns(spreadsheet_id, "Tracks", max_col_1_based)
+        if prior_col_count is not None:
+            manifest_payload["prior_column_count"] = prior_col_count
+
     controlled_sheets.batch_write_values_raw(spreadsheet_id, batch_data)
     db.save_rollback_manifest(manifest_id, "applied", {**manifest_payload, "backup_file": str(backup_file)})
 

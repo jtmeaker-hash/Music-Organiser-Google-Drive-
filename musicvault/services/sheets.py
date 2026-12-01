@@ -331,6 +331,31 @@ class ControlledSheetsService:
             },
         ).execute(num_retries=3)
 
+    def ensure_tab_min_columns(self, spreadsheet_id: str, tab_name: str, min_cols: int) -> Optional[int]:
+        """Expand `tab_name` column count via `appendDimension` if `min_cols` exceeds current `columnCount`."""
+        meta = self.get_spreadsheet_metadata(spreadsheet_id)
+        for s in meta.get("sheets", []):
+            props = s.get("properties", {})
+            if props.get("title") == tab_name:
+                cur_cols = int(props.get("gridProperties", {}).get("columnCount", 0))
+                if cur_cols < int(min_cols):
+                    self.service.spreadsheets().batchUpdate(
+                        spreadsheetId=spreadsheet_id,
+                        body={
+                            "requests": [
+                                {
+                                    "appendDimension": {
+                                        "sheetId": int(props["sheetId"]),
+                                        "dimension": "COLUMNS",
+                                        "length": int(min_cols) - cur_cols,
+                                    }
+                                }
+                            ]
+                        },
+                    ).execute(num_retries=3)
+                return cur_cols
+        return None
+
     def write_values_raw(self, spreadsheet_id: str, range_name: str, values: List[List[Any]]) -> Dict[str, Any]:
         return self.service.spreadsheets().values().update(
             spreadsheetId=spreadsheet_id,
