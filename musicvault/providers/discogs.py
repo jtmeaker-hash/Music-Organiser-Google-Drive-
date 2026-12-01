@@ -4,7 +4,8 @@ Discogs metadata provider client (https://api.discogs.com).
 import re
 from typing import Any, List, Optional, Tuple
 
-from ..core.matcher import match_track, seconds_from_val
+from ..core.genre import canonical_genre, canonical_subgenre
+from ..core.matcher import extract_version_tokens, match_track, seconds_from_val
 from ..models import Candidate
 from .base import BaseProvider, ProviderCallOutcome, ProviderStatus
 
@@ -121,6 +122,10 @@ class DiscogsProvider(BaseProvider):
                 t_dur = seconds_from_val(track_item.get("duration"))
 
                 if match_track(artist, title, t_title, artists):
+                    _, v_tokens, remixer = extract_version_tokens(t_title)
+                    norm_parents = list(dict.fromkeys(g for t in combined_genres if (g := canonical_genre(t))))
+                    norm_subs = list(dict.fromkeys(s for t in combined_genres if (s := canonical_subgenre(t))))
+                    rel_yr = rel_data.get("year")
                     candidates.append(
                         Candidate(
                             provider="Discogs release",
@@ -130,7 +135,21 @@ class DiscogsProvider(BaseProvider):
                             genre=combined_genres,
                             labels=labels,
                             url=rel_data.get("uri"),
+                            match_confidence="exact",
                             source_family="discogs",
+                            raw_source_genre=list(combined_genres),
+                            release_year=int(rel_yr) if isinstance(rel_yr, int) and 1950 <= rel_yr <= 2100 else None,
+                            genre_evidence_kind="recording_specific",
+                            source_metadata={
+                                "release_id": release_id,
+                                "evidence_origin": "discogs_release_tracklist",
+                                "raw_styles": styles,
+                                "raw_genres": genres,
+                                "normalized_parent_genres": norm_parents,
+                                "normalized_subgenres": norm_subs,
+                                "version_tokens": sorted(v_tokens),
+                                "remixer_norm": remixer or "",
+                            },
                         )
                     )
 

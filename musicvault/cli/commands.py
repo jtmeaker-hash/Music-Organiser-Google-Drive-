@@ -31,6 +31,7 @@ from ..core.sheets_sync import (
 from ..core.hydrator import hydrate_live_inventory
 from ..core.inventory import scan_root
 from ..core.organizer import evaluate_live_preview
+from ..core.replay import execute_offline_research_replay
 from ..core.researcher import execute_research_batch
 from ..db import Database, DatabaseMigrationError
 from ..fixtures.benchmarks import execute_isolated_benchmark
@@ -1180,3 +1181,163 @@ def run_sheets_sync(
             )
         print(f"[✓] Exported Tracks write-preview CSV to {export_csv}")
     return result_out
+
+
+def run_replay_research(
+    config: Config,
+    db: Database,
+    apply: bool = False,
+    offline: bool = True,
+    scope: str = "all",
+    limit: int = 0,
+    batch_size: int = 100,
+    file_ids: Optional[List[str]] = None,
+    resume: bool = False,
+    run_id: str = "",
+    create_backup: bool = False,
+    backup_file: Optional[Path] = None,
+    sheet_snapshot: Optional[Path] = None,
+    include_disabled_stored_comparison: bool = False,
+    verbose: bool = False,
+    export_json: Optional[Path] = None,
+    export_csv: Optional[Path] = None,
+    export_review_csv: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Offline cached research recovery & deterministic proposal/coverage replay (dry-run by default).
+    Zero outbound provider HTTP calls and zero audio downloads (`network_requests == 0`).
+    """
+    try:
+        payload = execute_offline_research_replay(
+            config=config,
+            db=db,
+            apply=apply,
+            offline=offline,
+            scope=scope,
+            limit=limit,
+            batch_size=batch_size,
+            file_ids=file_ids,
+            resume=resume,
+            run_id=run_id,
+            create_backup=create_backup,
+            verified_backup_path=backup_file,
+            sheet_snapshot=sheet_snapshot,
+            include_disabled_stored_comparison=include_disabled_stored_comparison,
+        )
+    except (DatabaseMigrationError, ValueError, RuntimeError) as exc:
+        err_clean = config.redact(exc)
+        print(f"\n[✗] Offline research replay aborted safely: {err_clean}\n")
+        return {"mode": "error", "error": err_clean}
+
+    rs = payload["replay_summary"]
+    st = rs.get("stats", {})
+    q_cnt = rs.get("review_queue_counts", {})
+    mode_lbl = "APPLIED TRANSACTIONALLY" if not rs["dry_run"] else "DRY-RUN PREVIEW (0 DB mutations)"
+
+    print(f"\n=== OFFLINE CACHED RESEARCH REPLAY — {mode_lbl} ===")
+    print(f"  Run ID:                 {rs['run_id']} [scope={rs['scope']}, offline={rs['offline']}]")
+    if rs.get("verified_backup"):
+        print(f"  Verified SQLite backup: {rs['verified_backup']}")
+    print(
+        f"  Network safety:         http_requests={rs['network_requests']} | "
+        f"audio_bytes_downloaded={rs['audio_bytes_downloaded']} | "
+        f"live_sheet_writes={rs['live_sheet_writes_performed']} | "
+        f"live_drive_ops={rs['live_drive_operations_performed']}"
+    )
+    print(
+        f"  Tracks evaluated:       {rs['selected_tracks']} "
+        f"(processed={st.get('tracks_processed', 0)}, resumed={rs['resumed_already_completed']}, "
+        f"isolated_errors={rs['isolated_failures_count']})"
+    )
+    print(
+        f"  Cached recovery gains:  hdrr_recovered={st.get('tracks_recovered_from_hdrr_cache', 0)} | "
+        f"mb_recovered={st.get('tracks_recovered_from_musicbrainz_cache', 0)} | "
+        f"wikidata_recovered={st.get('tracks_recovered_from_wikidata_cache', 0)} | "
+        f"cross_isrc={st.get('cross_candidate_isrc_confirmations', 0)}"
+    )
+    print(
+        f"  Candidate merges:       updated_tracks={st.get('tracks_candidates_updated', 0)} | "
+        f"already_up_to_date={st.get('tracks_already_up_to_date', 0)}"
+    )
+    print(
+        f"  Review queues:          ambiguous={q_cnt.get('ambiguous_matches', 0)} | "
+        f"insufficient={q_cnt.get('insufficient_evidence', 0)} | "
+        f"terms_holds={q_cnt.get('terms_holds', 0)} | "
+        f"artist_conflicts={q_cnt.get('artist_conflicts', 0)}"
+    )
+    if "proposed_sheets_write_preview" in payload:
+        sp = payload["proposed_sheets_write_preview"]
+        sm = sp["summary"]
+        print(
+            f"  Proposed Sheets diff:   eligible_rows={sm.get('eligible_row_updates', 0)} "
+            f"(fields={sm.get('eligible_field_updates', 0)}, cells={sm.get('eligible_cell_writes', 0)}, "
+            f"terms_held={sp.get('terms_held_candidates_count', 0)}, sha256={sp['preview_sha256'][:16]}...)"
+        )
+    print()
+
+    # Mask file IDs in exported queues unless --verbose is passed
+    def _mask_queues(queues_dict: Dict[str, List[Dict[str, Any]]]) -> Dict[str, List[Dict[str, Any]]]:
+        if verbose:
+            return queues_dict
+        return {
+            q_name: [{**item, "file_id": short_file_id(item["file_id"], verbose=False)} for item in items]
+            for q_name, items in queues_dict.items()
+        }
+
+    export_payload = {
+        **payload,
+        "review_queues": _mask_queues(payload["review_queues"]),
+    }
+    secrets = config.known_secrets()
+    if export_json:
+        export_safe_json(export_json, export_payload, secrets)
+        print(f"[✓] Exported offline replay JSON report to {export_json}")
+    if export_csv:
+        csv_rows = []
+        for field_name, delta in payload["field_by_field_comparison"].items():
+            b_bd = delta["before_breakdown"]
+            a_bd = delta["after_breakdown"]
+            csv_rows.append({
+                "field": field_name,
+                "before_existing_locked": b_bd.get("existing_locked", 0),
+                "after_existing_locked": a_bd.get("existing_locked", 0),
+                "before_existing_preserved": b_bd.get("existing_preserved", 0),
+                "after_existing_preserved": a_bd.get("existing_preserved", 0),
+                "before_newly_eligible_fills": b_bd.get("newly_eligible_fills", 0),
+                "after_newly_eligible_fills": a_bd.get("newly_eligible_fills", 0),
+                "before_newly_eligible_upgrades": b_bd.get("newly_eligible_upgrades", 0),
+                "after_newly_eligible_upgrades": a_bd.get("newly_eligible_upgrades", 0),
+                "before_terms_holds": b_bd.get("terms_holds", 0),
+                "after_terms_holds": a_bd.get("terms_holds", 0),
+                "before_mapping_holds": b_bd.get("mapping_holds", 0),
+                "after_mapping_holds": a_bd.get("mapping_holds", 0),
+                "before_conflicts": b_bd.get("conflicts", 0),
+                "after_conflicts": a_bd.get("conflicts", 0),
+                "before_candidate_only": b_bd.get("candidate_only", 0),
+                "after_candidate_only": a_bd.get("candidate_only", 0),
+                "before_missing": b_bd.get("missing", 0),
+                "after_missing": a_bd.get("missing", 0),
+            })
+        export_safe_csv(export_csv, list(csv_rows[0].keys()), csv_rows, secrets)
+        print(f"[✓] Exported before/after field comparison CSV to {export_csv}")
+    if export_review_csv:
+        q_rows = []
+        for q_name, items in export_payload["review_queues"].items():
+            for it in items:
+                q_rows.append({
+                    "queue": q_name,
+                    "file_id": it["file_id"],
+                    "name": it.get("name", ""),
+                    "detail": "; ".join(
+                        it.get("reasons")
+                        or it.get("conflict_reasons")
+                        or it.get("fields")
+                        or it.get("low_fields")
+                        or []
+                    ),
+                })
+        headers_q = ["queue", "file_id", "name", "detail"]
+        export_safe_csv(export_review_csv, headers_q, q_rows, secrets)
+        print(f"[✓] Exported offline replay review queues CSV to {export_review_csv}")
+
+    return export_payload

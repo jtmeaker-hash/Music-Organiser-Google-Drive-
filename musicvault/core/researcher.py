@@ -508,6 +508,26 @@ def execute_research_batch(
                         candidate.content_version = ver
                         if candidate.verification not in ("Identity mismatch", "Version conflict", "ISRC conflict", "Duration conflict"):
                             verified.append(candidate)
+                    # Cross-candidate ISRC identity confirmation: if local_isrc was absent on the audio file,
+                    # an exact version-compatible candidate whose ISRC matches a Duration-supported recording's
+                    # ISRC on the same track confirms recording identity ('ISRC supported') WITHOUT altering
+                    # candidate.genre_evidence_kind (e.g. HDRR remains 'artist_derived' for genre).
+                    if not (t.metadata.isrc or "").strip():
+                        confirmed_isrcs = {
+                            norm(c.isrc)
+                            for c in verified
+                            if c.verification in ("Duration supported", "ISRC supported") and c.isrc and norm(c.isrc)
+                        }
+                        if len(confirmed_isrcs) == 1:
+                            sole_isrc = next(iter(confirmed_isrcs))
+                            for c in verified:
+                                if (
+                                    c.verification == "Text only"
+                                    and c.isrc
+                                    and norm(c.isrc) == sole_isrc
+                                    and getattr(c, "match_confidence", "exact") in ("", "exact")
+                                ):
+                                    c.verification = "ISRC supported"
                     return verified
 
                 if policy is not None:
@@ -877,6 +897,9 @@ def execute_research_batch(
                                     content_version=ver,
                                     match_confidence="inferred_knowledge_graph",
                                     source_family="wikidata",
+                                    raw_source_genre=list(p_genres),
+                                    genre_evidence_kind="artist_derived",
+                                    source_metadata={"evidence_origin": "wikidata_knowledge_graph"},
                                 )
                             )
                             w_added += 1

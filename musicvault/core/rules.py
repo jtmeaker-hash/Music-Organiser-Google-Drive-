@@ -26,7 +26,16 @@ from .genre import (
     is_subgenre_placeholder,
     is_umbrella_club_genre,
 )
-from .matcher import format_display_bpm, is_valid_bpm, is_valid_camelot, norm, normalize_key_to_camelot
+from .matcher import (
+    extract_version_tokens,
+    format_display_bpm,
+    is_valid_bpm,
+    is_valid_camelot,
+    match_track,
+    norm,
+    normalize_key_to_camelot,
+    versions_compatible,
+)
 
 FIELDS = ["bpm", "key", "genre", "subgenre"]
 COL = {"bpm": 4, "key": 5, "genre": 2, "subgenre": 3}
@@ -46,7 +55,108 @@ _HOLD_STATES = ("REVIEW_HOLD",)
 _CONFLICT_STATES = ("CONFLICT", "LOW_CONFLICT", "REJECTED")
 _OPEN_FAMILIES = frozenset({"musicbrainz", "embedded", "manual", "hdrr"})
 _ARTIST_DERIVED_GENRE_FAMILIES = frozenset({"wikidata", "hdrr"})
+_CREDIBLE_RECORDING_GENRE_FAMILIES = frozenset({"musicbrainz", "discogs", "sonovault"})
 _SPOTIFY_CORRELATED_FAMILIES = frozenset({"sonovault", "audiometa", "hdrr"})
+_FUZZY_OR_UNVERIFIED_MATCH_KINDS = frozenset({
+    "fuzzy",
+    "fuzzy_conservative",
+    "title_only_unverified",
+    "inferred_knowledge_graph",
+})
+
+
+def is_fuzzy_or_unverified_match(candidate: Candidate) -> bool:
+    """Return True when candidate match confidence is fuzzy, title-only, or knowledge-graph inferred."""
+    mk = (getattr(candidate, "match_confidence", "") or "").strip().lower()
+    return bool(mk.startswith("fuzzy") or mk in _FUZZY_OR_UNVERIFIED_MATCH_KINDS)
+
+
+def classify_candidate_genre_provenance(candidate: Candidate) -> str:
+    """
+    Classify genre provenance of a candidate distinctly from recording identity confidence:
+    - `'artist_derived'`: HDRR automated artist radar, Wikidata knowledge graph, or explicit `'artist_derived'`.
+    - `'unknown_provenance'`: Explicit `'unknown_provenance'` or unrecognized source family without verified origin.
+    - `'recording_specific'`: Demonstrably recording/tracklist-assigned catalogue metadata (`MusicBrainz`, `Discogs`, `SonoVault`, or explicit `'recording_specific'`).
+    """
+    fam = candidate.source_family or canonical_provider_family(candidate.provider)
+    raw_kind = (getattr(candidate, "genre_evidence_kind", "") or "").strip().lower()
+    if raw_kind in ("artist_derived", "inferred_knowledge_graph") or fam == "wikidata":
+        return "artist_derived"
+    if fam == "hdrr" and raw_kind != "recording_specific":
+        return "artist_derived"
+    if raw_kind == "unknown_provenance":
+        return "unknown_provenance"
+    if raw_kind == "recording_specific":
+        return "recording_specific"
+    if fam in _CREDIBLE_RECORDING_GENRE_FAMILIES:
+        return "recording_specific"
+    return "unknown_provenance"
+
+
+def _candidate_version_compatible(query_meta: Optional[Dict[str, str]], candidate: Candidate) -> bool:
+    """Verify exact version/edition compatibility between track identity and candidate title."""
+    if not query_meta:
+        return True
+    q_title = str(query_meta.get("title") or "").strip()
+    q_artist = str(query_meta.get("artist") or "").strip()
+    c_title = str(candidate.title or "").strip()
+    if not q_title or not c_title:
+        return True
+    if q_artist and match_track(q_artist, q_title, c_title, candidate.artists or []):
+        return True
+    id_conf = str(query_meta.get("identity_confidence") or "")
+    id_orig = str(query_meta.get("identity_origin") or "")
+    if q_artist and (id_conf == "filename_ambiguous" or id_orig in ("filename fallback", "filename_hint")):
+        if match_track(q_title, q_artist, c_title, candidate.artists or []):
+            return True
+    return versions_compatible(q_title, c_title)
+
+
+def enrich_candidate_evidence_metadata(
+    candidate: Candidate,
+    query_meta: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """
+    Extract structured, JSON-serializable provenance and taxonomy metadata for a candidate,
+    preserving raw labels, normalized taxonomy, source URL, source family, version/remixer,
+    identity verification, genre provenance, and evidence origin distinctly.
+    """
+    fam = candidate.source_family or canonical_provider_family(candidate.provider)
+    raw_labels = list(dict.fromkeys(str(g).strip() for g in (candidate.raw_source_genre or candidate.genre or []) if str(g).strip()))
+    norm_parents = list(dict.fromkeys(cg for g in (candidate.genre or []) if isinstance(g, str) and (cg := canonical_genre(g))))
+    norm_subs = list(dict.fromkeys(cs for g in (candidate.genre or []) if isinstance(g, str) and (cs := canonical_subgenre(g))))
+    _, v_tokens, remixer = extract_version_tokens(candidate.title or "")
+    smeta = dict(candidate.source_metadata or {})
+    origin_defaults = {
+        "musicbrainz": "musicbrainz_recording",
+        "discogs": "discogs_release_tracklist",
+        "sonovault": "sonovault_track_catalogue",
+        "audiometa": "audiometa_audio_features",
+        "hdrr": "hdrr_automated_artist_radar",
+        "wikidata": "wikidata_knowledge_graph",
+    }
+    ev_origin = str(smeta.get("evidence_origin") or origin_defaults.get(fam, f"{fam}_catalogue"))
+    m_conf = (candidate.match_confidence or "").strip() or (
+        "exact" if (candidate.verification or "") in ("ISRC supported", "Duration supported") else "text_only"
+    )
+    return {
+        "provider": candidate.provider,
+        "source_family": fam,
+        "url": candidate.url or "",
+        "identity_verification": candidate.verification or "Text only",
+        "match_confidence": m_conf,
+        "version_compatible": _candidate_version_compatible(query_meta, candidate),
+        "version_tokens": sorted(v_tokens),
+        "remixer_norm": remixer or "",
+        "genre_provenance": classify_candidate_genre_provenance(candidate),
+        "raw_labels": raw_labels,
+        "normalized_taxonomy": {
+            "genres": norm_parents,
+            "subgenres": norm_subs,
+        },
+        "evidence_origin": ev_origin,
+        "isrc": candidate.isrc or "",
+    }
 
 
 def independent_genre_family_count(families: Set[str]) -> int:
@@ -194,10 +304,13 @@ def candidate_field_values(
     candidates: List[Candidate],
     field: str,
     parent_genre: str = "",
+    query_meta: Optional[Dict[str, str]] = None,
 ) -> List[Tuple[Any, str, str]]:
     """
-    Extract validated candidate values supported by ISRC or duration recording matching.
-    Excludes inferred knowledge-graph hints and unverified text-only hits.
+    Extract validated candidate values supported by exact version-compatible ISRC or duration recording matching.
+    - Separates recording identity confidence from genre provenance (`recording_specific` vs `artist_derived` / `unknown_provenance`).
+    - Excludes fuzzy matches, version-incompatible matches, inferred knowledge-graph hints, and text-only hits.
+    - Never infers BPM, key, or duration from HDRR where unavailable.
     Returns: list of (normalized_value, independent_source_family, verification_status)
     """
     out: List[Tuple[Any, str, str]] = []
@@ -207,6 +320,12 @@ def candidate_field_values(
             continue
         family = c.source_family or canonical_provider_family(c.provider)
         if family == "wikidata":
+            continue
+        if is_fuzzy_or_unverified_match(c):
+            continue
+        if not _candidate_version_compatible(query_meta, c):
+            continue
+        if family == "hdrr" and field in ("bpm", "key", "duration"):
             continue
 
         if field == "bpm":
@@ -225,7 +344,7 @@ def candidate_field_values(
                 continue
             out.append((norm_k, family, v_status))
         elif field == "genre":
-            if family in _ARTIST_DERIVED_GENRE_FAMILIES or getattr(c, "genre_evidence_kind", "") == "artist_derived":
+            if classify_candidate_genre_provenance(c) != "recording_specific":
                 continue
             cand_genres = {
                 canonical_genre(g)
@@ -235,7 +354,7 @@ def candidate_field_values(
             if len(cand_genres) == 1:
                 out.append((next(iter(cand_genres)), family, v_status))
         elif field == "subgenre":
-            if family in _ARTIST_DERIVED_GENRE_FAMILIES or getattr(c, "genre_evidence_kind", "") == "artist_derived":
+            if classify_candidate_genre_provenance(c) != "recording_specific":
                 continue
             cand_subs = {
                 sub
@@ -254,6 +373,7 @@ def cluster_bpm_candidates(
     meta: Optional[TrackMetadata] = None,
     parent_genre: str = "",
     subgenre: str = "",
+    query_meta: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """
     Cluster recording-verified BPM measurements and resolve half/double tempo ONLY when
@@ -268,7 +388,15 @@ def cluster_bpm_candidates(
     - Never auto-doubles uncorroborated slow tempos or non-DJ genres (Pop, Rock, Country, etc.);
       keeps genuine slow-tempo Hardstyle intact.
     """
-    matched = candidate_field_values(candidates, "bpm")
+    q_meta = query_meta
+    if q_meta is None and meta is not None:
+        q_meta = {
+            "artist": meta.artist,
+            "title": meta.title,
+            "identity_origin": meta.identity_origin,
+            "identity_confidence": meta.identity_confidence,
+        }
+    matched = candidate_field_values(candidates, "bpm", query_meta=q_meta)
     raw_measurements = [
         {"family": fam, "raw_bpm": v_num, "verification": v_st}
         for v_num, fam, v_st in matched
@@ -382,34 +510,78 @@ def build_track_proposal(
       classifications and NEVER lets HDRR or `Artist_Rules` preferences independently elevate to MEDIUM/HIGH.
     """
     active_rules = list(artist_rules) if artist_rules is not None else [DEFAULT_PEYGAN_RULE]
+    query_meta = {
+        "artist": meta.artist or "",
+        "title": meta.title or "",
+        "identity_origin": meta.identity_origin or "",
+        "identity_confidence": meta.identity_confidence or "",
+    }
 
-    # Exclude artist-derived HDRR candidates from weighted track-level genre promotion while retaining provenance
-    non_hdrr_cands = [
+    # Exclude artist-derived, unknown-provenance, fuzzy, and version-incompatible candidates from
+    # weighted track-level genre promotion while retaining full structured provenance & hints
+    recording_specific_cands = [
         c
         for c in candidates
-        if (c.source_family or canonical_provider_family(c.provider)) != "hdrr"
-        and getattr(c, "genre_evidence_kind", "") != "artist_derived"
+        if classify_candidate_genre_provenance(c) == "recording_specific"
+        and not is_fuzzy_or_unverified_match(c)
+        and _candidate_version_compatible(query_meta, c)
     ]
-    g_info = classify_track_genres(meta, non_hdrr_cands, enable_subgenres=True)
+    g_info = classify_track_genres(meta, recording_specific_cands, enable_subgenres=True)
     prop_genre = g_info["genre"]
 
     hdrr_raw_genres: List[str] = []
     hdrr_normalized: List[Dict[str, str]] = []
+    non_promotion_hints: List[Dict[str, Any]] = []
+    candidate_evidence_records: List[Dict[str, Any]] = []
+
     for c in candidates:
-        fam = c.source_family or canonical_provider_family(c.provider)
+        ev_rec = enrich_candidate_evidence_metadata(c, query_meta=query_meta)
+        candidate_evidence_records.append(ev_rec)
+        fam = ev_rec["source_family"]
+        g_prov = ev_rec["genre_provenance"]
+        cg = next((g for g in ev_rec["normalized_taxonomy"]["genres"] if g), "")
+        cs = next((s for s in ev_rec["normalized_taxonomy"]["subgenres"] if s), "")
         if fam == "hdrr":
             for rg in (c.raw_source_genre or []):
                 if rg and rg not in hdrr_raw_genres:
                     hdrr_raw_genres.append(rg)
-            cg = next((canonical_genre(g) for g in (c.genre or []) if canonical_genre(g)), "")
-            cs = next((canonical_subgenre(g) for g in (c.genre or []) if canonical_subgenre(g)), "")
             if cg or cs:
                 entry = {"genre": cg, "subgenre": cs, "raw": ", ".join(c.raw_source_genre or c.genre or [])}
                 if entry not in hdrr_normalized:
                     hdrr_normalized.append(entry)
+        if cg or cs:
+            if not ev_rec["version_compatible"]:
+                non_promotion_hints.append({
+                    "source_family": fam, "genre": cg, "subgenre": cs, "raw": ev_rec["raw_labels"],
+                    "reason": "version_mismatch_excluded",
+                })
+            elif is_fuzzy_or_unverified_match(c):
+                non_promotion_hints.append({
+                    "source_family": fam, "genre": cg, "subgenre": cs, "raw": ev_rec["raw_labels"],
+                    "reason": "fuzzy_or_unverified_match_hint_only",
+                })
+            elif g_prov == "artist_derived":
+                non_promotion_hints.append({
+                    "source_family": fam, "genre": cg, "subgenre": cs, "raw": ev_rec["raw_labels"],
+                    "reason": "artist_derived_provenance_hint_only",
+                })
+            elif g_prov == "unknown_provenance":
+                non_promotion_hints.append({
+                    "source_family": fam, "genre": cg, "subgenre": cs, "raw": ev_rec["raw_labels"],
+                    "reason": "unknown_genre_provenance_hint_only",
+                })
+            elif (c.verification or "") not in ("ISRC supported", "Duration supported"):
+                non_promotion_hints.append({
+                    "source_family": fam, "genre": cg, "subgenre": cs, "raw": ev_rec["raw_labels"],
+                    "reason": f"identity_unverified_{c.verification or 'text_only'}",
+                })
 
-    # Recording-verified subgenre resolution (artist/label/HDRR hints never populate verified/provisional subgenre)
-    matched_subs = candidate_field_values(candidates, "subgenre", parent_genre=prop_genre) if prop_genre else []
+    # Recording-verified subgenre resolution (artist/label/HDRR/unknown/fuzzy hints never populate verified/provisional subgenre)
+    matched_subs = (
+        candidate_field_values(candidates, "subgenre", parent_genre=prop_genre, query_meta=query_meta)
+        if prop_genre
+        else []
+    )
     sub_vals = {x[0] for x in matched_subs}
     sub_fams = {x[1] for x in matched_subs}
     if len(sub_vals) > 1:
@@ -426,6 +598,10 @@ def build_track_proposal(
         prop_sub = ""
         if hdrr_normalized:
             sub_conf = "HDRR artist-derived hint only (requires independent confirmation)"
+        elif any(h["reason"] == "unknown_genre_provenance_hint_only" and h["subgenre"] for h in non_promotion_hints):
+            sub_conf = "unknown-provenance subgenre hint only (requires verified recording source)"
+        elif any(h["reason"] == "fuzzy_or_unverified_match_hint_only" and h["subgenre"] for h in non_promotion_hints):
+            sub_conf = "fuzzy match subgenre hint only (requires exact recording verification)"
         elif g_info["subgenre"]:
             sub_conf = "artist/label hint only (unverified)"
         else:
@@ -442,7 +618,7 @@ def build_track_proposal(
 
     override_fields: Set[str] = set()
     rec_genre_fams = independent_genre_family_count(
-        {x[1] for x in candidate_field_values(candidates, "genre")}
+        {x[1] for x in candidate_field_values(candidates, "genre", query_meta=query_meta)}
     )
     if rule_eval["explicit_override_genre"]:
         ov_g = rule_eval["explicit_override_genre"]
@@ -456,7 +632,15 @@ def build_track_proposal(
             prop_genre = "CONFLICT"
 
     rec_sub_fams = independent_genre_family_count(
-        {x[1] for x in candidate_field_values(candidates, "subgenre", parent_genre=prop_genre if prop_genre != "CONFLICT" else "")}
+        {
+            x[1]
+            for x in candidate_field_values(
+                candidates,
+                "subgenre",
+                parent_genre=prop_genre if prop_genre != "CONFLICT" else "",
+                query_meta=query_meta,
+            )
+        }
     )
     if rule_eval["explicit_override_subgenre"]:
         ov_s = rule_eval["explicit_override_subgenre"]
@@ -483,7 +667,9 @@ def build_track_proposal(
             file_id=file_id,
         )
 
-    bpm_info = cluster_bpm_candidates(candidates, meta=meta, parent_genre=prop_genre, subgenre=prop_sub)
+    bpm_info = cluster_bpm_candidates(
+        candidates, meta=meta, parent_genre=prop_genre, subgenre=prop_sub, query_meta=query_meta
+    )
     if bpm_info["status"] == "conflict":
         prop_bpm: Any = "CONFLICT"
         bpm_conf = "contradictory recording-supported candidates"
@@ -508,7 +694,7 @@ def build_track_proposal(
                 pass
 
     # Key proposal
-    matched_keys = candidate_field_values(candidates, "key")
+    matched_keys = candidate_field_values(candidates, "key", query_meta=query_meta)
     if matched_keys:
         k_vals = {x[0] for x in matched_keys}
         k_fams = {x[1] for x in matched_keys}
@@ -542,17 +728,39 @@ def build_track_proposal(
         elif prop_genre == "Drum & Bass" and 75 <= prop_bpm <= 98:
             tempo_hint = f"Check half/double-time ({prop_bpm * 2:g} BPM)"
 
+    hint_genre = ""
+    if not prop_genre and not rule_eval["hdrr_rule_conflict"]:
+        hint_genre = next((h["genre"] for h in non_promotion_hints if h["genre"]), "")
     hint_sub = g_info["subgenre"] if not prop_sub else ""
-    if not hint_sub and not prop_sub and hdrr_normalized and not rule_eval["hdrr_rule_conflict"]:
-        hint_sub = hdrr_normalized[0].get("subgenre", "")
+    if not hint_sub and not prop_sub and not rule_eval["hdrr_rule_conflict"]:
+        if hdrr_normalized and hdrr_normalized[0].get("subgenre"):
+            hint_sub = hdrr_normalized[0]["subgenre"]
+        else:
+            hint_sub = next((h["subgenre"] for h in non_promotion_hints if h["subgenre"]), "")
 
-    return {
+    # Recording identity confidence evaluated separately from genre provenance
+    rec_verified_ev = [
+        ev for ev in candidate_evidence_records
+        if ev["identity_verification"] in ("ISRC supported", "Duration supported")
+        and ev["source_family"] != "wikidata"
+        and ev["version_compatible"]
+        and ev["match_confidence"] not in _FUZZY_OR_UNVERIFIED_MATCH_KINDS
+    ]
+    if any(ev["identity_verification"] == "ISRC supported" for ev in rec_verified_ev) or len({ev["source_family"] for ev in rec_verified_ev}) >= 2:
+        rec_id_conf = "HIGH"
+    elif len(rec_verified_ev) == 1 or (meta.artist and meta.title and meta.identity_origin == "embedded"):
+        rec_id_conf = "MEDIUM"
+    else:
+        rec_id_conf = "LOW"
+
+    proposal_out: Dict[str, Any] = {
         "bpm": prop_bpm,
         "bpm_display": format_display_bpm(prop_bpm),
         "bpm_raw_measurements": bpm_info["raw_measurements"],
         "bpm_octave_adjusted": bpm_info["octave_adjusted"],
         "key": prop_key,
         "genre": prop_genre,
+        "genre_hint": hint_genre,
         "subgenre": prop_sub,
         "subgenre_hint": hint_sub,
         "bpm_confidence": bpm_conf,
@@ -564,9 +772,60 @@ def build_track_proposal(
         "tempo_hint": tempo_hint,
         "hdrr_raw_genres": hdrr_raw_genres,
         "hdrr_normalized": hdrr_normalized,
+        "non_promotion_hints": non_promotion_hints,
+        "recording_identity_confidence": rec_id_conf,
+        "recording_identity_sources": sorted({ev["source_family"] for ev in rec_verified_ev}),
+        "candidate_evidence": candidate_evidence_records,
         "artist_rule_eval": rule_eval,
         "artist_rule_override_fields": sorted(override_fields),
+        "_query_meta": query_meta,
     }
+    proposal_out["field_evidence"] = {
+        f: {
+            "value": proposal_out.get(f, ""),
+            "confidence": field_decision(candidates, f, proposal_out)[0],
+            "decision_reason": field_decision(candidates, f, proposal_out)[1],
+            "hint": hint_genre if f == "genre" else (hint_sub if f == "subgenre" else ""),
+        }
+        for f in ("genre", "subgenre", "bpm", "key")
+    }
+    return proposal_out
+
+
+def _non_promoted_genre_reason(candidates: List[Candidate], query_meta: Optional[Dict[str, str]]) -> str:
+    """Explain why non-empty candidate genre/subgenre evidence remained LOW instead of promoting."""
+    has_hdrr = False
+    has_artist_derived = False
+    has_unknown_prov = False
+    has_fuzzy = False
+    has_version_mismatch = False
+    for c in candidates:
+        if not (c.genre or c.raw_source_genre):
+            continue
+        fam = c.source_family or canonical_provider_family(c.provider)
+        if not _candidate_version_compatible(query_meta, c):
+            has_version_mismatch = True
+            continue
+        if is_fuzzy_or_unverified_match(c) and fam != "wikidata":
+            has_fuzzy = True
+        g_prov = classify_candidate_genre_provenance(c)
+        if fam == "hdrr":
+            has_hdrr = True
+        elif g_prov == "artist_derived":
+            has_artist_derived = True
+        elif g_prov == "unknown_provenance":
+            has_unknown_prov = True
+    if has_hdrr:
+        return "HDRR artist-derived classification requires independent track-level confirmation"
+    if has_unknown_prov:
+        return "unknown-provenance genre evidence requires verified recording-specific source"
+    if has_fuzzy:
+        return "fuzzy recording match requires exact version-verified confirmation"
+    if has_version_mismatch:
+        return "version/edition mismatch excluded from genre promotion"
+    if has_artist_derived:
+        return "artist-derived classification requires independent recording-level confirmation"
+    return ""
 
 
 def field_decision(candidates: List[Candidate], field: str, proposed_value: Any) -> Tuple[str, str]:
@@ -578,18 +837,16 @@ def field_decision(candidates: List[Candidate], field: str, proposed_value: Any)
     val = proposed_value.get(field, "") if isinstance(proposed_value, dict) else proposed_value
     rule_eval = proposed_value.get("artist_rule_eval", {}) if isinstance(proposed_value, dict) else {}
     override_fields = set(proposed_value.get("artist_rule_override_fields", [])) if isinstance(proposed_value, dict) else set()
+    query_meta = proposed_value.get("_query_meta") if isinstance(proposed_value, dict) else None
 
     if field in ("genre", "subgenre") and rule_eval.get("hdrr_rule_conflict") and val in ("", "CONFLICT", None):
         return ("LOW", "; ".join(rule_eval.get("conflict_reasons") or ["HDRR artist-rule conflict; review required"]))
 
     if val in ("", "CONFLICT", None):
-        if field in ("genre", "subgenre"):
-            has_hdrr = any(
-                (c.source_family or canonical_provider_family(c.provider)) == "hdrr"
-                for c in candidates
-            )
-            if has_hdrr:
-                return ("LOW", "HDRR artist-derived classification requires independent track-level confirmation")
+        if field in ("genre", "subgenre") and val != "CONFLICT":
+            np_rsn = _non_promoted_genre_reason(candidates, query_meta)
+            if np_rsn:
+                return ("LOW", np_rsn)
         return ("LOW", "missing or conflicting")
 
     if field == "bpm":
@@ -600,6 +857,7 @@ def field_decision(candidates: List[Candidate], field: str, proposed_value: Any)
             meta=None,
             parent_genre=parent_g_bpm,
             subgenre=sub if sub != "CONFLICT" else "",
+            query_meta=query_meta,
         )
         if bpm_info["status"] == "missing":
             # Check if embedded-corroborated octave resolution occurred in build_track_proposal
@@ -625,7 +883,7 @@ def field_decision(candidates: List[Candidate], field: str, proposed_value: Any)
         return ("MEDIUM", "single matched provider: " + ", ".join(sorted(bpm_info["families"])))
 
     if field == "key":
-        matched = candidate_field_values(candidates, "key")
+        matched = candidate_field_values(candidates, "key", query_meta=query_meta)
         if not matched:
             return ("LOW", "no recording-supported evidence")
         norm_val = normalize_key_to_camelot(val)
@@ -643,14 +901,15 @@ def field_decision(candidates: List[Candidate], field: str, proposed_value: Any)
             return ("LOW", "unknown or novel unmapped genre; review required")
         if rule_eval.get("genre_blocked_conflict"):
             return ("LOW", "; ".join(rule_eval.get("conflict_reasons") or ["blocked by artist rule"]))
-        matched_genres = candidate_field_values(candidates, "genre")
+        matched_genres = candidate_field_values(candidates, "genre", query_meta=query_meta)
         if "genre" in override_fields and (not matched_genres or canon_val not in {x[0] for x in matched_genres}):
             return ("MEDIUM", "explicit approved artist rule / track exception")
         if not matched_genres:
             if rule_eval.get("hdrr_rule_conflict"):
                 return ("LOW", "; ".join(rule_eval["conflict_reasons"]))
-            if any((c.source_family or canonical_provider_family(c.provider)) == "hdrr" for c in candidates):
-                return ("LOW", "HDRR artist-derived classification requires independent track-level confirmation")
+            np_rsn = _non_promoted_genre_reason(candidates, query_meta)
+            if np_rsn:
+                return ("LOW", np_rsn)
             return ("LOW", "genre weighted inference; review required")
         vals = {x[0] for x in matched_genres}
         if len(vals) != 1 or canon_val not in vals:
@@ -666,13 +925,15 @@ def field_decision(candidates: List[Candidate], field: str, proposed_value: Any)
                 or "inferred" in v_low
                 or "title-only" in v_low
                 or fam == "wikidata"
+                or not _candidate_version_compatible(query_meta, c)
             ):
                 continue
-            # Artist-derived HDRR cannot veto >=2 independent recording-verified sources, nor veto when HDRR itself violates an Artist_Rule
-            if fam == "hdrr" or getattr(c, "genre_evidence_kind", "") == "artist_derived":
-                if indep_count >= 2 or rule_eval.get("hdrr_rule_conflict"):
+            g_prov = classify_candidate_genre_provenance(c)
+            # Artist-derived / unknown-provenance / fuzzy cannot veto >=2 independent recording-verified sources
+            if g_prov != "recording_specific" or is_fuzzy_or_unverified_match(c):
+                if indep_count >= 2 or rule_eval.get("hdrr_rule_conflict") or g_prov == "unknown_provenance":
                     continue
-                if (c.match_confidence or "") != "exact" and v_low not in ("isrc supported", "duration supported"):
+                if is_fuzzy_or_unverified_match(c) and v_low not in ("isrc supported", "duration supported"):
                     continue
             for g in (c.genre or []):
                 cg = canonical_genre(g)
@@ -703,14 +964,15 @@ def field_decision(candidates: List[Candidate], field: str, proposed_value: Any)
             g_lvl, _ = field_decision(candidates, "genre", proposed_value)
             if g_lvl == "LOW":
                 return ("LOW", "parent genre unresolved; subgenre held for review")
-        matched_subs = candidate_field_values(candidates, "subgenre", parent_genre=parent_g)
+        matched_subs = candidate_field_values(candidates, "subgenre", parent_genre=parent_g, query_meta=query_meta)
         if "subgenre" in override_fields and (not matched_subs or canon_sub not in {x[0] for x in matched_subs}):
             return ("MEDIUM", "explicit approved artist rule / track exception")
         if not matched_subs:
             if rule_eval.get("hdrr_rule_conflict"):
                 return ("LOW", "; ".join(rule_eval["conflict_reasons"]))
-            if any((c.source_family or canonical_provider_family(c.provider)) == "hdrr" for c in candidates):
-                return ("LOW", "HDRR artist-derived subgenre requires independent track-level confirmation")
+            np_rsn = _non_promoted_genre_reason(candidates, query_meta)
+            if np_rsn:
+                return ("LOW", np_rsn.replace("classification", "subgenre"))
             return ("LOW", "subgenre artist/label inference; review required")
         vals = {x[0] for x in matched_subs}
         if len(vals) != 1 or canon_sub not in vals:
@@ -721,9 +983,11 @@ def field_decision(candidates: List[Candidate], field: str, proposed_value: Any)
         for c in candidates:
             if (c.verification or "") not in ("ISRC supported", "Duration supported"):
                 continue
-            fam = c.source_family or canonical_provider_family(c.provider)
-            if fam in _ARTIST_DERIVED_GENRE_FAMILIES or getattr(c, "genre_evidence_kind", "") == "artist_derived":
-                if indep_count >= 2 or rule_eval.get("hdrr_rule_conflict"):
+            if not _candidate_version_compatible(query_meta, c):
+                continue
+            g_prov = classify_candidate_genre_provenance(c)
+            if g_prov != "recording_specific" or is_fuzzy_or_unverified_match(c):
+                if indep_count >= 2 or rule_eval.get("hdrr_rule_conflict") or g_prov == "unknown_provenance" or is_fuzzy_or_unverified_match(c):
                     continue
             for g in (c.genre or []):
                 cs = canonical_subgenre(g)
@@ -740,6 +1004,7 @@ def field_decision(candidates: List[Candidate], field: str, proposed_value: Any)
         )
         hdrr_corroborates = any(
             (c.source_family or canonical_provider_family(c.provider)) == "hdrr"
+            and _candidate_version_compatible(query_meta, c)
             and any(canonical_subgenre(g) == canon_sub for g in (c.genre or []))
             for c in candidates
         )
@@ -801,9 +1066,14 @@ def load_existing_states(row: List[Any]) -> Dict[str, Any]:
     return states
 
 
-def _is_open_provenance_only(candidates: List[Candidate], field: str, parent_genre: str = "") -> bool:
+def _is_open_provenance_only(
+    candidates: List[Candidate],
+    field: str,
+    parent_genre: str = "",
+    query_meta: Optional[Dict[str, str]] = None,
+) -> bool:
     """Return True when all recording-verified candidate families for `field` belong to open CC0 provenance."""
-    matched = candidate_field_values(candidates, field, parent_genre=parent_genre)
+    matched = candidate_field_values(candidates, field, parent_genre=parent_genre, query_meta=query_meta)
     if not matched:
         return False
     return {x[1] for x in matched} <= _OPEN_FAMILIES
@@ -958,7 +1228,12 @@ def planned_row(
                 manual_override
                 or is_rule_override
                 or implied_by_sub_override
-                or _is_open_provenance_only(candidates, field, parent_genre=parent_g)
+                or _is_open_provenance_only(
+                    candidates,
+                    field,
+                    parent_genre=parent_g,
+                    query_meta=effective_proposal.get("_query_meta"),
+                )
             )
             if not provider_terms_cleared and not open_only:
                 decisions[field] = "TERMS_HOLD"

@@ -12,10 +12,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..config import Config
+from ..core.artist_rules import DEFAULT_PEYGAN_RULE
 from ..core.organizer import build_move_plan
-from ..core.rules import build_track_proposal, planned_row
+from ..core.rules import build_track_proposal, field_decision, planned_row
 from ..db import Database
-from ..models import Track, TrackMetadata
+from ..models import Candidate, Track, TrackMetadata
 
 
 # Verified 10-track v1.3 control fixture (from 02_Latest_Test_Report_v1.3.txt & v07_local_checkpoint.json)
@@ -490,3 +491,198 @@ def execute_isolated_benchmark(
             res.notes = f"Exact fixture regression match ({res.passed_count}/{sample_size}; {res.eligible_count} eligible, {res.held_count} held, 0 authorized)."
 
         return res
+
+
+EVIDENCE_CLASSIFICATION_BENCHMARK_FIXTURES: List[Dict[str, Any]] = [
+    {
+        "id": "bm_hd_01_famous_peygan_hdrr_only",
+        "category": "artist_derived_negative_control",
+        "meta": TrackMetadata(artist="Peygan & Firelite", title="Famous", duration=168.0, isrc="BEB682600029", embedded_bpm="155"),
+        "candidates": [
+            Candidate("HDRR", "Famous", ["Firelite", "PEYGAN"], isrc="BEB682600029", genre=["Hardstyle", "Euphoric"],
+                      raw_source_genre=["Euphoric Hardstyle"], verification="ISRC supported", match_confidence="exact",
+                      source_family="hdrr", genre_evidence_kind="artist_derived"),
+        ],
+        "expected": {"genre": "", "genre_conf": "LOW", "subgenre": "", "subgenre_conf": "LOW", "accept_genre": False, "accept_subgenre": False},
+    },
+    {
+        "id": "bm_hd_02_living_fast_indep_high",
+        "category": "hard_dance_positive",
+        "meta": TrackMetadata(artist="Act of Rage", title="Living Fast", duration=240.0, isrc="NLFL72401034"),
+        "candidates": [
+            Candidate("MusicBrainz", "Living Fast", ["Act of Rage"], duration=240.0, isrc="NLFL72401034", genre=["Hardstyle", "Rawstyle"],
+                      verification="ISRC supported", match_confidence="exact", source_family="musicbrainz", genre_evidence_kind="recording_specific"),
+            Candidate("Discogs release", "Living Fast", ["Act of Rage"], duration=240.0, genre=["Hardstyle", "Rawstyle"],
+                      verification="Duration supported", match_confidence="exact", source_family="discogs", genre_evidence_kind="recording_specific"),
+        ],
+        "expected": {"genre": "Hardstyle", "genre_conf": "HIGH", "subgenre": "Rawstyle", "subgenre_conf": "HIGH", "accept_genre": True, "accept_subgenre": True},
+    },
+    {
+        "id": "bm_hd_03_sefa_single_rec_medium",
+        "category": "hard_dance_positive",
+        "meta": TrackMetadata(artist="Sefa", title="Lovely Day to Die", duration=210.0, isrc="NLS242300111"),
+        "candidates": [
+            Candidate("MusicBrainz", "Lovely Day to Die", ["Sefa"], duration=210.0, isrc="NLS242300111", genre=["Hardcore", "Frenchcore"],
+                      verification="ISRC supported", match_confidence="exact", source_family="musicbrainz", genre_evidence_kind="recording_specific"),
+        ],
+        "expected": {"genre": "Hardcore", "genre_conf": "MEDIUM", "subgenre": "Frenchcore", "subgenre_conf": "MEDIUM", "accept_genre": True, "accept_subgenre": True},
+    },
+    {
+        "id": "bm_hd_04_correlated_spotify_not_high",
+        "category": "correlation_control",
+        "meta": TrackMetadata(artist="Rooler", title="MOVE 2 DA BEAT", duration=190.0),
+        "candidates": [
+            Candidate("SonoVault", "MOVE 2 DA BEAT", ["Rooler"], duration=190.0, genre=["Hardstyle", "Rawstyle"],
+                      verification="Duration supported", match_confidence="exact", source_family="sonovault", genre_evidence_kind="recording_specific"),
+            Candidate("HDRR", "MOVE 2 DA BEAT", ["Rooler"], genre=["Hardstyle", "Rawstyle"],
+                      raw_source_genre=["Rawstyle"], verification="Text only", match_confidence="exact",
+                      source_family="hdrr", genre_evidence_kind="artist_derived"),
+        ],
+        "expected": {"genre": "Hardstyle", "genre_conf": "MEDIUM", "subgenre": "Rawstyle", "subgenre_conf": "MEDIUM", "accept_genre": True, "accept_subgenre": True},
+    },
+    {
+        "id": "bm_hd_05_fuzzy_match_low",
+        "category": "fuzzy_negative_control",
+        "meta": TrackMetadata(artist="Rebelion", title="The Loudest City", duration=292.65),
+        "candidates": [
+            Candidate("MusicBrainz", "The Loudest City (Anthem)", ["Rebelion"], duration=292.65, genre=["Hardstyle", "Rawstyle"],
+                      verification="Duration supported", match_confidence="fuzzy_conservative", source_family="musicbrainz", genre_evidence_kind="recording_specific"),
+        ],
+        "expected": {"genre": "Hardstyle", "genre_conf": "LOW", "subgenre": "", "subgenre_conf": "LOW", "accept_genre": False, "accept_subgenre": False},
+    },
+    {
+        "id": "bm_hd_06_unknown_provenance_low",
+        "category": "unknown_provenance_negative_control",
+        "meta": TrackMetadata(artist="Adjuzt", title="You're Not Original", duration=147.0),
+        "candidates": [
+            Candidate("ExternalScraper", "You're Not Original", ["Adjuzt"], duration=147.0, genre=["Hardstyle", "Xtra Raw"],
+                      verification="Duration supported", match_confidence="exact", source_family="unknown_blog", genre_evidence_kind="unknown_provenance"),
+        ],
+        "expected": {"genre": "Hardstyle", "genre_conf": "LOW", "subgenre": "", "subgenre_conf": "LOW", "accept_genre": False, "accept_subgenre": False},
+    },
+    {
+        "id": "bm_hd_07_version_mismatch_remix_vs_original",
+        "category": "version_negative_control",
+        "meta": TrackMetadata(artist="Headhunterz", title="Reignite (Original Mix)", duration=250.0),
+        "candidates": [
+            Candidate("MusicBrainz", "Reignite (D-Block & S-te-Fan Remix)", ["Headhunterz"], duration=250.0, genre=["Hardstyle", "Rawstyle"],
+                      verification="Duration supported", match_confidence="exact", source_family="musicbrainz", genre_evidence_kind="recording_specific"),
+        ],
+        "expected": {"genre": "Hardstyle", "genre_conf": "LOW", "subgenre": "", "subgenre_conf": "LOW", "accept_genre": False, "accept_subgenre": False},
+    },
+    {
+        "id": "bm_hd_08_slowtempo_preserved",
+        "category": "slowtempo_positive",
+        "meta": TrackMetadata(artist="Atmozfears", title="Slow Hardstyle Interlude", duration=180.0, embedded_bpm="105"),
+        "candidates": [
+            Candidate("MusicBrainz", "Slow Hardstyle Interlude", ["Atmozfears"], duration=180.0, bpm=105.0, genre=["Hardstyle", "Slowtempo"],
+                      verification="Duration supported", match_confidence="exact", source_family="musicbrainz", genre_evidence_kind="recording_specific"),
+            Candidate("Discogs release", "Slow Hardstyle Interlude", ["Atmozfears"], duration=180.0, bpm=105.0, genre=["Hardstyle", "Slowtempo"],
+                      verification="Duration supported", match_confidence="exact", source_family="discogs", genre_evidence_kind="recording_specific"),
+        ],
+        "expected": {"genre": "Hardstyle", "genre_conf": "HIGH", "subgenre": "Slowtempo", "subgenre_conf": "HIGH", "accept_genre": True, "accept_subgenre": True, "bpm": 105},
+    },
+    {
+        "id": "bm_neg_09_house_124bpm_not_hardstyle",
+        "category": "non_hard_dance_control",
+        "meta": TrackMetadata(artist="Wasback", title="Blank Space", duration=150.0, embedded_bpm="124"),
+        "candidates": [
+            Candidate("MusicBrainz", "Blank Space", ["Wasback"], duration=150.0, genre=["House", "Slap House"],
+                      verification="Duration supported", match_confidence="exact", source_family="musicbrainz", genre_evidence_kind="recording_specific"),
+        ],
+        "expected": {"genre": "House", "genre_conf": "MEDIUM", "subgenre": "Slap House", "subgenre_conf": "MEDIUM", "accept_genre": True, "accept_subgenre": True},
+    },
+    {
+        "id": "bm_neg_10_conflicting_subgenres_held",
+        "category": "conflict_negative_control",
+        "meta": TrackMetadata(artist="Sub Zero Project", title="Maze of Memories", duration=245.0),
+        "candidates": [
+            Candidate("MusicBrainz", "Maze of Memories", ["Sub Zero Project"], duration=245.0, genre=["Hardstyle", "Euphoric"],
+                      verification="Duration supported", match_confidence="exact", source_family="musicbrainz", genre_evidence_kind="recording_specific"),
+            Candidate("Discogs release", "Maze of Memories", ["Sub Zero Project"], duration=245.0, genre=["Hardstyle", "Rawstyle"],
+                      verification="Duration supported", match_confidence="exact", source_family="discogs", genre_evidence_kind="recording_specific"),
+        ],
+        "expected": {"genre": "Hardstyle", "genre_conf": "HIGH", "subgenre": "CONFLICT", "subgenre_conf": "LOW", "accept_genre": True, "accept_subgenre": False},
+    },
+]
+
+
+def evaluate_evidence_classification_benchmark(save_medium: bool = True) -> Dict[str, Any]:
+    """
+    Evaluate precision and coverage of the v2.0.5 field-specific evidence model across
+    representative hard-dance positive fixtures and negative/adversarial controls.
+    """
+    accepted_levels = {"HIGH", "MEDIUM"} if save_medium else {"HIGH"}
+    results: List[Dict[str, Any]] = []
+    genre_tp = genre_fp = genre_pos_total = 0
+    sub_tp = sub_fp = sub_pos_total = 0
+    exact_passes = 0
+
+    for item in EVIDENCE_CLASSIFICATION_BENCHMARK_FIXTURES:
+        cands = list(item["candidates"])
+        exp = item["expected"]
+        prop = build_track_proposal(item["meta"], cands, artist_rules=[DEFAULT_PEYGAN_RULE], file_id=item["id"])
+        g_lvl, g_rsn = field_decision(cands, "genre", prop)
+        s_lvl, s_rsn = field_decision(cands, "subgenre", prop)
+
+        g_acc = g_lvl in accepted_levels and prop["genre"] not in ("", "CONFLICT")
+        s_acc = s_lvl in accepted_levels and prop["subgenre"] not in ("", "CONFLICT")
+
+        if exp["accept_genre"]:
+            genre_pos_total += 1
+        if g_acc:
+            if exp["accept_genre"] and prop["genre"] == exp["genre"]:
+                genre_tp += 1
+            else:
+                genre_fp += 1
+
+        if exp["accept_subgenre"]:
+            sub_pos_total += 1
+        if s_acc:
+            if exp["accept_subgenre"] and prop["subgenre"] == exp["subgenre"]:
+                sub_tp += 1
+            else:
+                sub_fp += 1
+
+        bpm_ok = ("bpm" not in exp) or (prop["bpm"] == exp["bpm"])
+        passed = (
+            g_lvl == exp["genre_conf"]
+            and s_lvl == exp["subgenre_conf"]
+            and g_acc == exp["accept_genre"]
+            and s_acc == exp["accept_subgenre"]
+            and (not exp["accept_genre"] or prop["genre"] == exp["genre"])
+            and (not exp["accept_subgenre"] or prop["subgenre"] == exp["subgenre"])
+            and bpm_ok
+        )
+        if passed:
+            exact_passes += 1
+        results.append({
+            "id": item["id"],
+            "category": item["category"],
+            "passed": passed,
+            "genre": prop["genre"],
+            "genre_confidence": g_lvl,
+            "genre_reason": g_rsn,
+            "subgenre": prop["subgenre"],
+            "subgenre_confidence": s_lvl,
+            "subgenre_reason": s_rsn,
+            "bpm": prop["bpm"],
+        })
+
+    g_prec = genre_tp / (genre_tp + genre_fp) if (genre_tp + genre_fp) else 1.0
+    g_cov = genre_tp / genre_pos_total if genre_pos_total else 0.0
+    s_prec = sub_tp / (sub_tp + sub_fp) if (sub_tp + sub_fp) else 1.0
+    s_cov = sub_tp / sub_pos_total if sub_pos_total else 0.0
+
+    return {
+        "total_fixtures": len(EVIDENCE_CLASSIFICATION_BENCHMARK_FIXTURES),
+        "passed_count": exact_passes,
+        "failed_count": len(EVIDENCE_CLASSIFICATION_BENCHMARK_FIXTURES) - exact_passes,
+        "genre_precision": round(g_prec, 4),
+        "genre_coverage_on_eligible": round(g_cov, 4),
+        "genre_false_positives": genre_fp,
+        "subgenre_precision": round(s_prec, 4),
+        "subgenre_coverage_on_eligible": round(s_cov, 4),
+        "subgenre_false_positives": sub_fp,
+        "outcomes": results,
+    }

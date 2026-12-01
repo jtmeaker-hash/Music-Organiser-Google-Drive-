@@ -34,7 +34,7 @@ from .genre import (
     is_genre_placeholder,
     is_subgenre_placeholder,
 )
-from .matcher import extract_version_tokens, norm, parse_artists, parse_filename_identity
+from .matcher import artist_alias, extract_version_tokens, norm, parse_artists, parse_filename_identity, versions_compatible
 
 ARTIST_RULES_TAB_NAME = "Artist_Rules"
 
@@ -105,14 +105,31 @@ class ArtistRule:
     created_utc: str = ""
     updated_utc: str = ""
     audit_summary: str = ""
+    aliases: List[str] = field(default_factory=list)
+
+    @property
+    def primary_artist_display(self) -> str:
+        parts = [p.strip() for p in str(self.artist_name or "").split("|") if p.strip()]
+        return parts[0] if parts else str(self.artist_name or "").strip()
 
     @property
     def norm_artist(self) -> str:
-        return norm(self.artist_name)
+        return artist_alias(self.primary_artist_display)
+
+    @property
+    def norm_artists(self) -> Set[str]:
+        raw_parts = [p.strip() for p in str(self.artist_name or "").split("|") if p.strip()]
+        raw_parts.extend(str(a).strip() for a in (self.aliases or []) if str(a).strip())
+        out: Set[str] = set()
+        for p in raw_parts:
+            if norm(p):
+                out.add(norm(p))
+                out.add(artist_alias(p))
+        return out
 
     @property
     def is_active(self) -> bool:
-        return bool(self.enabled and self.approval_status == "approved" and self.norm_artist)
+        return bool(self.enabled and self.approval_status == "approved" and self.norm_artists)
 
 
 # Initial user-defined seed rule required by Section 5: Peygan
@@ -249,7 +266,7 @@ def format_year_range(year_min: Optional[int], year_max: Optional[int]) -> str:
 def parse_track_exceptions(raw: Any) -> List[Dict[str, str]]:
     """
     Parse track exceptions from JSON list or compact sheet string:
-    e.g. `'fid:1abc=Euphoric; isrc:BEB682600029=Rawphoric; Famous (Acoustic)=*'`
+    e.g. `'fid:1abc=Euphoric; isrc:BEB682600029=Rawphoric; version:Famous (Acoustic)=*; edition:vip=Xtra Raw'`
     """
     if isinstance(raw, list):
         out = []
@@ -274,10 +291,17 @@ def parse_track_exceptions(raw: Any) -> List[Dict[str, str]]:
         lhs, allowed = part.split("=", 1) if "=" in part else (part, "*")
         lhs = lhs.strip()
         allowed = allowed.strip() or "*"
-        if lhs.lower().startswith(("fid:", "file_id:")):
+        low_lhs = lhs.lower()
+        if low_lhs.startswith(("fid:", "file_id:")):
             m_type, m_val = "file_id", lhs.split(":", 1)[1].strip()
-        elif lhs.lower().startswith("isrc:"):
+        elif low_lhs.startswith("isrc:"):
             m_type, m_val = "isrc", lhs.split(":", 1)[1].strip()
+        elif low_lhs.startswith(("version:", "ver:")):
+            m_type, m_val = "version", lhs.split(":", 1)[1].strip()
+        elif low_lhs.startswith(("edition:", "ed:")):
+            m_type, m_val = "edition", lhs.split(":", 1)[1].strip()
+        elif low_lhs.startswith("title:"):
+            m_type, m_val = "title", lhs.split(":", 1)[1].strip()
         else:
             m_type, m_val = "title", lhs
         if m_val:
@@ -287,13 +311,19 @@ def parse_track_exceptions(raw: Any) -> List[Dict[str, str]]:
 
 def format_track_exceptions(specs: List[Dict[str, str]]) -> str:
     parts = []
+    prefix_map = {
+        "file_id": "fid:",
+        "isrc": "isrc:",
+        "version": "version:",
+        "edition": "edition:",
+    }
     for sp in specs or []:
         mt = sp.get("match_type", "title")
         mv = sp.get("match_value", "")
         al = sp.get("allowed", "*") or "*"
         if not mv:
             continue
-        prefix = "fid:" if mt == "file_id" else ("isrc:" if mt == "isrc" else "")
+        prefix = prefix_map.get(mt, "")
         parts.append(f"{prefix}{mv}={al}" if al != "*" else f"{prefix}{mv}")
     return "; ".join(parts)
 
@@ -661,6 +691,7 @@ def load_artist_rules(
                                 confidence_penalty=int(item.get("confidence_penalty", 1)),
                                 notes=str(item.get("notes") or ""),
                                 source_origin="env_config",
+                                aliases=_split_list(item.get("aliases", [])),
                             )
             except ValueError:
                 pass
@@ -694,10 +725,11 @@ def _find_matching_exception(
         return None
     isrcs = {norm(meta.isrc)} if meta.isrc else set()
     for c in candidates:
-        if c.isrc:
+        if c.isrc and (c.verification or "") not in ("ISRC conflict", "Duration conflict", "Version conflict", "Identity mismatch"):
             isrcs.add(norm(c.isrc))
-    t_norm = norm(meta.title)
-    t_base, _, _ = extract_version_tokens(meta.title or "")
+    raw_title = meta.title or ""
+    t_norm = norm(raw_title)
+    t_base, t_vers, t_rem = extract_version_tokens(raw_title)
     for sp in rule.track_exceptions:
         mt = (sp.get("match_type") or "title").lower()
         mv = (sp.get("match_value") or "").strip()
@@ -707,8 +739,42 @@ def _find_matching_exception(
             return sp
         if mt == "isrc" and norm(mv) in isrcs:
             return sp
-        if mt == "title" and (norm(mv) == t_norm or (t_base and norm(mv) == t_base and "(" not in mv)):
-            return sp
+        if mt in ("edition", "ed"):
+            _, mv_vers, mv_rem = extract_version_tokens(f"Track ({mv})")
+            mv_tok = norm(mv)
+            if mv_rem and mv_rem == t_rem:
+                return sp
+            if mv_vers and mv_vers <= t_vers:
+                return sp
+            if mv_tok in t_vers or (mv_tok == "original" and (not t_vers or t_vers == {"originalmix"})):
+                return sp
+            continue
+        if mt in ("version", "ver"):
+            mv_base, mv_vers, mv_rem = extract_version_tokens(mv)
+            _, pure_vers, pure_rem = extract_version_tokens(f"Track ({mv})")
+            if mv_base and t_base and mv_base == t_base and versions_compatible(mv, raw_title):
+                if (mv_vers or mv_rem) and mv_vers == t_vers and mv_rem == t_rem:
+                    return sp
+                if not mv_vers and not mv_rem and (not t_vers or t_vers <= {"originalmix", "extendedmix", "radioedit"}):
+                    return sp
+            elif not mv_base or (pure_vers or pure_rem):
+                if pure_rem and pure_rem == t_rem and (not pure_vers or pure_vers <= t_vers):
+                    return sp
+                if pure_vers and not pure_rem and pure_vers <= t_vers:
+                    return sp
+            continue
+        if mt == "title":
+            mv_base, mv_vers, mv_rem = extract_version_tokens(mv)
+            if not versions_compatible(mv, raw_title):
+                continue
+            if norm(mv) == t_norm:
+                return sp
+            if mv_base and t_base and mv_base == t_base:
+                if (mv_vers or mv_rem):
+                    if mv_vers == t_vers and mv_rem == t_rem:
+                        return sp
+                elif "(" not in mv and "[" not in mv:
+                    return sp
     return None
 
 
@@ -765,11 +831,12 @@ def evaluate_artist_rules(
     is_collab = len(primary_norms) >= 2
     rel_year = _infer_track_release_year(meta, candidates)
 
-    # Index active rules by normalized artist and filter by release-year range
+    # Index active rules by normalized artist/alias and filter by release-year range
+    seen_rule_roles: Set[Tuple[str, str]] = set()
     applicable: List[Tuple[ArtistRule, str]] = []  # (rule, role: 'remixer' | 'primary' | 'collaborator')
     for idx, p_norm in enumerate(primary_norms):
         for r in active_rules:
-            if r.norm_artist != p_norm:
+            if p_norm not in r.norm_artists:
                 continue
             if rel_year is not None:
                 if r.year_min is not None and rel_year < r.year_min:
@@ -777,24 +844,28 @@ def evaluate_artist_rules(
                 if r.year_max is not None and rel_year > r.year_max:
                     continue
             role = "primary" if idx == 0 else "collaborator"
-            applicable.append((r, role))
+            if (r.rule_id, role) not in seen_rule_roles:
+                seen_rule_roles.add((r.rule_id, role))
+                applicable.append((r, role))
 
     if is_remix and remixer_norm:
         for r in active_rules:
-            if r.norm_artist != remixer_norm:
+            if remixer_norm not in r.norm_artists:
                 continue
             if rel_year is not None:
                 if r.year_min is not None and rel_year < r.year_min:
                     continue
                 if r.year_max is not None and rel_year > r.year_max:
                     continue
-            applicable.append((r, "remixer"))
+            if (r.rule_id, "remixer") not in seen_rule_roles:
+                seen_rule_roles.add((r.rule_id, "remixer"))
+                applicable.append((r, "remixer"))
 
     # Apply remix_priority filtering: if track is a remix by ANOTHER artist (remixer != rule artist),
     # a primary artist rule with `remix_priority == 'remixer_first'` yields stylistic control to the remixer!
     filtered_applicable: List[Tuple[ArtistRule, str]] = []
     for r, role in applicable:
-        if is_remix and remixer_norm and role != "remixer" and r.norm_artist != remixer_norm:
+        if is_remix and remixer_norm and role != "remixer" and remixer_norm not in r.norm_artists:
             if r.remix_priority == "remixer_first":
                 continue
         if is_collab and role == "collaborator" and r.collab_policy == "primary_artist_only":

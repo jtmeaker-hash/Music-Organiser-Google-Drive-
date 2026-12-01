@@ -99,7 +99,10 @@ def _field_provenance_sources(
         return ["artist_rule"]
     parent_g = str(proposal.get("genre", "") or "")
     matched = candidate_field_values(
-        candidates, field, parent_genre=parent_g if field == "subgenre" else ""
+        candidates,
+        field,
+        parent_genre=parent_g if field == "subgenre" else "",
+        query_meta=proposal.get("_query_meta"),
     )
     fams = sorted({x[1] for x in matched if x[1]})
     if fams:

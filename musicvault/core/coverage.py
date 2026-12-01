@@ -32,15 +32,17 @@ from .organizer import _vault_parent_folder_key
 from .provider_policy import MAX_ENRICHMENT_ATTEMPTS, _families, provider_report
 from .rules import (
     COL,
+    _candidate_version_compatible,
     build_track_proposal,
     candidate_field_values,
     field_decision,
     inspect_sheet_row_semantics,
+    is_fuzzy_or_unverified_match,
     parse_lock_states,
 )
 
 FIELDS = ("artist", "title", "edition", "duration", "bpm", "key", "genre", "subgenre", "label", "isrc")
-ATTRIBUTED = ("identity", "bpm", "key", "genre", "subgenre")
+ATTRIBUTED = ("identity", "artist", "title", "edition", "duration", "bpm", "key", "genre", "subgenre", "label", "isrc")
 MANUAL_STATES = {"USER_LOCKED", "HIGH_LOCKED", "ACCEPTED", "VERIFIED"}
 RECORDING_STATES = {"Duration supported", "ISRC supported"}
 OPEN_PROVENANCE = {"musicbrainz", "embedded", "manual", "hdrr"}
@@ -93,6 +95,8 @@ def _group_recording_values(verified_candidates, field):
         clusters = []
         for item in verified_candidates:
             fam = _family(item)
+            if fam == "hdrr":
+                continue
             for val in _candidate_values(item, field):
                 if not val or float(val) <= 0:
                     continue
@@ -134,10 +138,41 @@ def _group_recording_values(verified_candidates, field):
     return {k: (v[0], v[1]) for k, v in grouped.items()}
 
 
-def decisions(track, candidates, manual, artist_rules=None):
+def _resolve_col_provenance(candidates, field, proposal, parent_g, q_meta):
+    override_fields = set(proposal.get("artist_rule_override_fields") or [])
+    if field in override_fields:
+        return ["artist_rule"]
+    matched_fams = sorted({
+        item[1]
+        for item in candidate_field_values(
+            candidates,
+            field,
+            parent_genre=parent_g if field == "subgenre" else "",
+            query_meta=q_meta,
+        )
+    })
+    if matched_fams:
+        return matched_fams
+    if field == "bpm" and proposal.get("bpm_raw_measurements"):
+        return sorted({
+            m["family"] for m in proposal["bpm_raw_measurements"]
+            if isinstance(m, dict) and m.get("family") and m["family"] != "embedded"
+        })
+    return []
+
+
+def decisions(track, candidates, manual, artist_rules=None, save_medium=True):
     """Return a field view from a materialized track and permitted candidates."""
     proposal = build_track_proposal(track.metadata, candidates, artist_rules=artist_rules, file_id=track.file_id)
-    verified = [c for c in candidates if c.verification in RECORDING_STATES and _family(c) != "wikidata"]
+    q_meta = proposal.get("_query_meta")
+    verified = [
+        c
+        for c in candidates
+        if c.verification in RECORDING_STATES
+        and _family(c) != "wikidata"
+        and not is_fuzzy_or_unverified_match(c)
+        and _candidate_version_compatible(q_meta, c)
+    ]
     meta = track.metadata
     local = {
         "artist": meta.artist,
@@ -154,11 +189,14 @@ def decisions(track, candidates, manual, artist_rules=None):
     for field in FIELDS:
         hits = {}
         for item in candidates:
+            if _family(item) == "hdrr" and field in ("bpm", "key", "duration"):
+                continue
             for value in _candidate_values(item, field):
                 if value:
                     hits.setdefault(str(value), set()).add(_family(item))
         evidence = {value: sorted(sources) for value, sources in hits.items()}
         state, value, confidence, sources, reason = "missing", "", "LOW", [], "No evidence"
+        corroborating = []
         if hits or local.get(field):
             state, reason = "candidate_only", "Evidence requires verification"
         if field in COL:
@@ -170,15 +208,20 @@ def decisions(track, candidates, manual, artist_rules=None):
                 value = ""
             elif confidence == "HIGH" and value:
                 state = "verified"
-                sources = sorted({
-                    item[1]
-                    for item in candidate_field_values(
-                        candidates, field, parent_genre=parent_g if field == "subgenre" else ""
-                    )
-                })
+                sources = _resolve_col_provenance(candidates, field, proposal, parent_g, q_meta)
+            elif confidence == "MEDIUM" and value:
+                sources = _resolve_col_provenance(candidates, field, proposal, parent_g, q_meta)
+            if field == "subgenre" and value and confidence in ("HIGH", "MEDIUM"):
+                if any(
+                    _family(c) == "hdrr"
+                    and _candidate_version_compatible(q_meta, c)
+                    and any(canonical_subgenre(g) == value for g in (c.genre or []))
+                    for c in candidates
+                ):
+                    corroborating.append("hdrr")
         else:
             matched = _group_recording_values(verified, field)
-            embedded = local.get(field) and meta.identity_origin == "embedded"
+            embedded = bool(local.get(field) and meta.identity_origin == "embedded")
             if len(matched) > 1 and field == "edition":
                 state, reason = "conflicting", "Recording-level values disagree"
             elif len(matched) > 1 and field == "isrc" and not embedded:
@@ -187,29 +230,48 @@ def decisions(track, candidates, manual, artist_rules=None):
                 not versions_compatible(meta.title, item.title) for item in verified
             ):
                 state, reason = "conflicting", "Recording editions disagree"
-            elif embedded:
-                state, value, confidence, sources, reason = (
-                    "accepted",
-                    local[field],
-                    "MEDIUM",
-                    ["embedded"],
-                    "Local embedded value",
+            else:
+                best_val, families = ("", set())
+                if matched:
+                    _k, (best_val, families) = max(
+                        matched.items(), key=lambda entry: (len(entry[1][1]), entry[1][0])
+                    )
+                is_high_rec = bool(
+                    matched
+                    and (
+                        len(families) >= 2
+                        or (
+                            field in {"artist", "title", "edition", "isrc"}
+                            and any(
+                                c.verification == "ISRC supported" and any(_candidate_values(c, field))
+                                for c in verified
+                            )
+                        )
+                    )
                 )
-            elif matched:
-                _k, (best_val, families) = max(
-                    matched.items(), key=lambda entry: (len(entry[1][1]), entry[1][0])
-                )
-                value = best_val
-                if len(families) >= 2 or (
-                    field in {"artist", "title", "edition", "isrc"}
-                    and any(c.verification == "ISRC supported" for c in verified)
-                ):
-                    state, confidence, sources, reason = (
+                if is_high_rec:
+                    state, value, confidence, sources, reason = (
                         "verified",
+                        str(local[field]) if (embedded and local.get(field)) else best_val,
                         "HIGH",
                         sorted(families),
                         "Recording-level evidence",
                     )
+                elif embedded:
+                    state, value, confidence, sources, reason = (
+                        "accepted",
+                        local[field],
+                        "MEDIUM",
+                        ["embedded"],
+                        "Local embedded value",
+                    )
+                    if families:
+                        corroborating.extend(sorted(families))
+                elif matched:
+                    value = best_val
+                    confidence = "MEDIUM"
+                    sources = sorted(families)
+                    reason = "Single recording-supported provider"
         disputed = state == "conflicting"
         if field in manual and manual[field][0] and manual[field][1] in MANUAL_STATES:
             m_val, lock = manual[field]
@@ -217,6 +279,9 @@ def decisions(track, candidates, manual, artist_rules=None):
                 m_val = format_display_bpm(m_val)
             elif field == "key":
                 m_val = normalize_key_to_camelot(m_val) or m_val
+            for s_prior in sources:
+                if s_prior not in ("manual", "embedded", "artist_rule") and s_prior not in corroborating:
+                    corroborating.append(s_prior)
             state, value, confidence, sources, reason = (
                 "verified" if lock in {"VERIFIED", "HIGH_LOCKED"} else "accepted",
                 m_val,
@@ -224,11 +289,26 @@ def decisions(track, candidates, manual, artist_rules=None):
                 ["manual"],
                 "Preserved accepted value",
             )
+        prov_fams = [s for s in sources if s not in ("manual", "embedded", "artist_rule")]
+        if "manual" in sources:
+            acc_origin = "manual_locked"
+        elif sources == ["embedded"]:
+            acc_origin = "local_embedded"
+        elif "artist_rule" in sources:
+            acc_origin = "artist_rule_override"
+        elif not disputed and value and state == "verified" and prov_fams:
+            acc_origin = "provider_verified"
+        elif not disputed and value and confidence == "MEDIUM" and save_medium and prov_fams:
+            acc_origin = "provider_medium_proposal"
+        else:
+            acc_origin = ""
         entry_out = {
             "state": state,
             "value": str(value or ""),
             "confidence": confidence,
             "provenance": sources,
+            "corroborating_providers": sorted(dict.fromkeys(corroborating)),
+            "accepted_origin": acc_origin,
             "reason": reason,
             "candidates": evidence,
             "conflict": disputed,
@@ -239,6 +319,10 @@ def decisions(track, candidates, manual, artist_rules=None):
         elif field in ("genre", "subgenre"):
             if proposal.get("hdrr_raw_genres"):
                 entry_out["hdrr_raw_source_genres"] = proposal["hdrr_raw_genres"]
+            if field == "genre" and proposal.get("genre_hint"):
+                entry_out["hint"] = proposal["genre_hint"]
+            if field == "subgenre" and proposal.get("subgenre_hint"):
+                entry_out["hint"] = proposal["subgenre_hint"]
             r_ev = proposal.get("artist_rule_eval") or {}
             if r_ev.get("matched_rules"):
                 entry_out["artist_rules_matched"] = r_ev["matched_rules"]
@@ -252,15 +336,25 @@ def decisions(track, candidates, manual, artist_rules=None):
     return results, proposal.get("tempo_hint", "")
 
 
-def _signature(result, field):
+def _is_accepted_proposal_entry(entry, save_medium=True):
+    if entry.get("conflict") or not entry.get("value"):
+        return False
+    if entry.get("state") in {"accepted", "verified"}:
+        return True
+    if save_medium and entry.get("confidence") in {"HIGH", "MEDIUM"} and entry.get("provenance"):
+        return any(s not in {"embedded", "manual"} for s in entry["provenance"])
+    return False
+
+
+def _signature(result, field, save_medium=True):
     if field == "identity":
-        return tuple(_signature(result, item) for item in ("artist", "title"))
-    value = result[field]
-    return (value["state"], value["value"]) if value["state"] in {"accepted", "verified"} else ()
+        return tuple(_signature(result, item, save_medium=save_medium) for item in ("artist", "title"))
+    entry = result[field]
+    return (entry["state"], entry["confidence"], entry["value"]) if _is_accepted_proposal_entry(entry, save_medium=save_medium) else ()
 
 
-def attribution(track, candidates, manual, baseline, artist_rules=None):
-    """Counterfactual attribution. This function has no access to provider clients."""
+def attribution(track, candidates, manual, baseline, artist_rules=None, save_medium=True):
+    """Counterfactual attribution across accepted HIGH/MEDIUM provider proposals (zero provider client calls)."""
     result = {}
     families = {_family(item) for item in candidates}
     for family in families:
@@ -269,21 +363,25 @@ def attribution(track, candidates, manual, baseline, artist_rules=None):
             [item for item in candidates if _family(item) != family],
             manual,
             artist_rules=artist_rules,
+            save_medium=save_medium,
         )
-        accepted = [
-            field
-            for field in ATTRIBUTED
-            if family
-            in (
-                baseline["artist"]["provenance"] + baseline["title"]["provenance"]
-                if field == "identity"
-                else baseline[field]["provenance"]
-            )
-        ]
+        accepted = []
+        for field in ATTRIBUTED:
+            if field == "identity":
+                if not (_is_accepted_proposal_entry(baseline["artist"], save_medium) and _is_accepted_proposal_entry(baseline["title"], save_medium)):
+                    continue
+                provs = baseline["artist"]["provenance"] + baseline["title"]["provenance"]
+            else:
+                if not _is_accepted_proposal_entry(baseline[field], save_medium):
+                    continue
+                provs = baseline[field]["provenance"]
+            if family in provs:
+                accepted.append(field)
         unique = [
             field
             for field in ATTRIBUTED
-            if _signature(baseline, field) and _signature(baseline, field) != _signature(reduced, field)
+            if _signature(baseline, field, save_medium=save_medium)
+            and _signature(baseline, field, save_medium=save_medium) != _signature(reduced, field, save_medium=save_medium)
         ]
         result[family] = accepted, unique
     return result
@@ -372,7 +470,10 @@ def _track_report(conn, db, row, config, sheet_info, folders, location_verified,
         if old and lock in MANUAL_STATES and old[col].strip():
             manual.setdefault(field, (old[col].strip(), lock))
 
-    field_data, tempo_hint = decisions(track, candidates, manual, artist_rules=artist_rules)
+    save_medium = config.save_medium
+    field_data, tempo_hint = decisions(
+        track, candidates, manual, artist_rules=artist_rules, save_medium=save_medium
+    )
     parent_g = canonical_genre(field_data["genre"]["value"])
     double_check_flags = list(sem["row_flags"])
     if tempo_hint:
@@ -688,7 +789,9 @@ def _track_report(conn, db, row, config, sheet_info, folders, location_verified,
         "executable": False,
         "sheet_row": sheet_rows[0][0] if len(sheet_rows) == 1 else None,
     }
-    return detail, attribution(track, candidates, manual, field_data, artist_rules=artist_rules)
+    return detail, attribution(
+        track, candidates, manual, field_data, artist_rules=artist_rules, save_medium=save_medium
+    )
 
 
 def library_report(conn, db, config, args, sheets, drive):
@@ -725,7 +828,12 @@ def library_report(conn, db, config, args, sheets, drive):
     )
     totals = {scope: Counter() for scope in ("source", "destination", "unique")}
     field_counts = {scope: {field: Counter() for field in FIELDS} for scope in totals}
-    accepted, unique = {}, {}
+    field_breakdown = {scope: {field: Counter() for field in FIELDS} for scope in totals}
+    accepted_origins = {scope: {field: Counter() for field in FIELDS} for scope in totals}
+    seen_md5_by_scope = {scope: set() for scope in totals}
+    dup_md5_by_scope = {scope: 0 for scope in totals}
+    overlap_root_count = 0
+    accepted, unique, corroborating = {}, {}, {}
     columns = (
         "file_id",
         "name",
@@ -791,6 +899,12 @@ def library_report(conn, db, config, args, sheets, drive):
                 for family, (fields, unique_fields) in providers.items():
                     accepted.setdefault(family, Counter()).update(fields)
                     unique.setdefault(family, Counter()).update(unique_fields)
+                for field in FIELDS:
+                    for c_fam in detail["fields"][field].get("corroborating_providers", []):
+                        corroborating.setdefault(c_fam, Counter())[field] += 1
+                if row["source_member"] and row["destination_member"]:
+                    overlap_root_count += 1
+                md5_val = str(row["md5"] or "").strip()
                 scopes = ["unique"]
                 if row["source_member"]:
                     scopes.append("source")
@@ -798,16 +912,55 @@ def library_report(conn, db, config, args, sheets, drive):
                     scopes.append("destination")
                 for scope in scopes:
                     totals[scope]["denominator"] += 1
+                    if md5_val:
+                        if md5_val in seen_md5_by_scope[scope]:
+                            dup_md5_by_scope[scope] += 1
+                        else:
+                            seen_md5_by_scope[scope].add(md5_val)
                     totals[scope].update(key for key, value in detail["states"].items() if value)
                     for field in FIELDS:
                         item = detail["fields"][field]
                         field_counts[scope][field][item["state"]] += 1
                         if item.get("terms_hold"):
                             field_counts[scope][field]["terms_hold"] += 1
-                        if item.get("proposal_action"):
-                            field_counts[scope][field][f"action:{item['proposal_action']}"] += 1
+                        act = item.get("proposal_action", "")
+                        if act:
+                            field_counts[scope][field][f"action:{act}"] += 1
                         if item["conflict"] and item["state"] != "conflicting":
                             field_counts[scope][field]["conflict_with_preserved_value"] += 1
+                        acc_orig = item.get("accepted_origin", "")
+                        if acc_orig:
+                            accepted_origins[scope][field][acc_orig] += 1
+                        # Mutually exclusive primary status bucket (sums strictly to denominator; zero double counting)
+                        if act == "locked_preserved":
+                            bucket = "existing_locked"
+                        elif act == "existing_preserved":
+                            bucket = "existing_preserved"
+                        elif act == "fill_blank" and not item.get("terms_hold"):
+                            bucket = "newly_eligible_fills"
+                        elif act in ("placeholder_upgrade", "umbrella_upgrade") and not item.get("terms_hold"):
+                            bucket = "newly_eligible_upgrades"
+                        elif item.get("terms_hold") or act in ("terms_hold", "terms_hold_upgrade"):
+                            bucket = "terms_holds"
+                        elif act in ("sheet_mapping_hold", "lock_error_hold"):
+                            bucket = "mapping_holds"
+                        elif (
+                            item["conflict"]
+                            or item["state"] == "conflicting"
+                            or act in (
+                                "conflict_hold",
+                                "preserved_existing_conflict_flagged",
+                                "preserved_existing_artist_rule_conflict",
+                                "human_review_hold",
+                                "slowtempo_octave_blocked",
+                            )
+                        ):
+                            bucket = "conflicts"
+                        elif item["state"] == "candidate_only" or item.get("candidates") or item.get("value"):
+                            bucket = "candidate_only"
+                        else:
+                            bucket = "missing"
+                        field_breakdown[scope][field][bucket] += 1
                 if args.file_id and row["file_id"] not in args.file_id:
                     continue
                 if csv_writer:
@@ -830,8 +983,27 @@ def library_report(conn, db, config, args, sheets, drive):
                 values.update(
                     accepted_contribution=dict(accepted.get(family, {})),
                     unique_contribution=dict(unique.get(family, {})),
+                    corroborating_contribution=dict(corroborating.get(family, {})),
                 )
-            summary = {"tracks": totals, "fields": field_counts, "providers": telemetry, "sheets": sheet_info}
+            denominators = {
+                scope: {
+                    "file_id_denominator": totals[scope]["denominator"],
+                    "distinct_content_md5": len(seen_md5_by_scope[scope]),
+                    "duplicate_content_md5_files": dup_md5_by_scope[scope],
+                }
+                for scope in totals
+            }
+            denominators["overlapping_source_and_destination_ids"] = overlap_root_count
+            sheet_info_out = {**sheet_info, "live_writes_performed": 0}
+            summary = {
+                "tracks": totals,
+                "denominators": denominators,
+                "fields": field_counts,
+                "field_breakdown": field_breakdown,
+                "accepted_origins": accepted_origins,
+                "providers": telemetry,
+                "sheets": sheet_info_out,
+            }
             if json_stream:
                 json_stream.write('],"coverage":' + json.dumps(summary) + "}\n")
         for _, path, stream in outputs:

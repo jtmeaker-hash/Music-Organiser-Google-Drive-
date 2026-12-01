@@ -65,6 +65,12 @@ class ConfidenceLevel(str, Enum):
     LOW = "LOW"
 
 
+class GenreEvidenceKind(str, Enum):
+    RECORDING_SPECIFIC = "recording_specific"
+    ARTIST_DERIVED = "artist_derived"
+    UNKNOWN_PROVENANCE = "unknown_provenance"
+
+
 class RoutingConfidence(str, Enum):
     VERIFIED_NESTED = "VERIFIED_NESTED"
     VERIFIED_BROAD = "VERIFIED_BROAD"

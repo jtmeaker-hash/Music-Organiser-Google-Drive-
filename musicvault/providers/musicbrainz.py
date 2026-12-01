@@ -5,7 +5,8 @@ Adheres strictly to MusicBrainz 1 req/sec rate etiquette and descriptive User-Ag
 import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
 
-from ..core.matcher import match_track, norm, seconds_from_val
+from ..core.genre import canonical_genre, canonical_subgenre
+from ..core.matcher import extract_version_tokens, match_track, norm, seconds_from_val
 from ..models import Candidate
 from .base import BaseProvider, ProviderCallOutcome, ProviderStatus
 
@@ -116,17 +117,33 @@ class MusicBrainzProvider(BaseProvider):
                         if lbl_name and lbl_name.lower() != "[no label]":
                             labels.append(lbl_name)
 
+            rec_title_str = str(rec.get("title") or "")
+            _, v_tokens, remixer = extract_version_tokens(rec_title_str)
+            dedup_tags = list(dict.fromkeys(tags))
+            norm_parents = list(dict.fromkeys(g for t in dedup_tags if (g := canonical_genre(t))))
+            norm_subs = list(dict.fromkeys(s for t in dedup_tags if (s := canonical_subgenre(t))))
             candidates.append(
                 Candidate(
                     provider="MusicBrainz",
-                    title=str(rec.get("title") or ""),
+                    title=rec_title_str,
                     artists=artists,
                     duration=seconds_from_val(detail.get("length") or rec.get("length")),
                     isrc=matched_isrc,
-                    genre=tags,
+                    genre=dedup_tags,
                     labels=list(dict.fromkeys(labels)),
                     url=f"https://musicbrainz.org/recording/{rec_id}",
+                    match_confidence="exact",
                     source_family="musicbrainz",
+                    raw_source_genre=dedup_tags,
+                    genre_evidence_kind="recording_specific",
+                    source_metadata={
+                        "recording_id": rec_id,
+                        "evidence_origin": "musicbrainz_recording",
+                        "normalized_parent_genres": norm_parents,
+                        "normalized_subgenres": norm_subs,
+                        "version_tokens": sorted(v_tokens),
+                        "remixer_norm": remixer or "",
+                    },
                 )
             )
             if incomplete_out is not None:

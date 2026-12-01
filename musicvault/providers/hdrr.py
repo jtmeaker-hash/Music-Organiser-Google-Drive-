@@ -914,7 +914,10 @@ class HDRRProvider(BaseProvider):
                 "spotify_url": item.get("spotify_url") or "",
                 "is_collaboration": len(artists_list) >= 2,
                 "is_remix": bool(remixer or "remix" in v_tokens),
+                "version_tokens": sorted(v_tokens),
                 "remixer_norm": remixer or "",
+                "evidence_origin": "hdrr_automated_artist_radar",
+                "genre_provenance_status": "artist_derived_unverifiable_per_recording",
                 "retrieval_method": "permitted_ssr_html",
             },
         )

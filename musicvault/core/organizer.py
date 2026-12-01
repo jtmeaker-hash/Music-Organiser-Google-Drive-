@@ -13,8 +13,12 @@ from ..providers.base import canonical_provider_family
 from .genre import GENERIC_TAGS, SUBGENRE_PARENT, canonical_genre, classify_track_genres, decide_genre
 from .matcher import norm
 from .rules import (
+    _candidate_version_compatible,
     build_track_proposal,
+    classify_candidate_genre_provenance,
+    independent_genre_family_count,
     inspect_sheet_row_semantics,
+    is_fuzzy_or_unverified_match,
     load_existing_states,
     parse_lock_states,
     planned_row,
@@ -375,12 +379,17 @@ def evaluate_live_preview(
         known_cat_genres: List[str] = []
         novel_by_tag: Dict[str, Set[str]] = {}
         is_umbrella_row = (norm(existing_vals["genre"]) in ("danceclub", "danceandclub"))
+        q_meta = proposal.get("_query_meta")
         for c in cands:
             v_low = (c.verification or "").lower()
             if "conflict" in v_low or "mismatch" in v_low or "inferred" in v_low or "title-only" in v_low:
                 continue
             fam = c.source_family or canonical_provider_family(c.provider)
-            if fam in ("wikidata", "hdrr") or getattr(c, "genre_evidence_kind", "") == "artist_derived":
+            if (
+                classify_candidate_genre_provenance(c) != "recording_specific"
+                or is_fuzzy_or_unverified_match(c)
+                or not _candidate_version_compatible(q_meta, c)
+            ):
                 continue
             is_rec_verified = c.verification in ("ISRC supported", "Duration supported")
             for raw_tag in (c.genre or []):
@@ -442,7 +451,11 @@ def evaluate_live_preview(
 
         # Check novel genre proposal (requires >= 2 independent recording-supported catalogue sources; never auto-creates folder!)
         if not decided_parent:
-            credible_novels = {tag: fams for tag, fams in novel_by_tag.items() if len(fams) >= 2}
+            credible_novels = {
+                tag: fams
+                for tag, fams in novel_by_tag.items()
+                if independent_genre_family_count(fams) >= 2
+            }
             if len(credible_novels) == 1:
                 novel_name = next(iter(credible_novels))
                 summary.rows.append(

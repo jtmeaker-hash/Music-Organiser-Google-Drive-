@@ -4,7 +4,7 @@ AudioMeta provider client for acoustic features, BPM, and musical key (https://a
 import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
 
-from ..core.matcher import camelot_key, match_track, normalize_key_to_camelot, seconds_from_val
+from ..core.matcher import camelot_key, extract_version_tokens, match_track, normalize_key_to_camelot, seconds_from_val
 from ..models import Candidate
 from .base import BaseProvider, ProviderCallOutcome, ProviderStatus
 
@@ -155,6 +155,7 @@ class AudioMetaProvider(BaseProvider):
                 ext_ids = track_data.get("external_ids") if isinstance(track_data.get("external_ids"), dict) else {}
                 isrc_val = track_data.get("isrc") or ext_ids.get("isrc")
 
+                _, v_tokens, remixer = extract_version_tokens(t_name)
                 candidates.append(
                     Candidate(
                         provider="Audiometa",
@@ -165,7 +166,17 @@ class AudioMetaProvider(BaseProvider):
                         bpm=bpm_val,
                         key=key_val,
                         url=track_data.get("href") or track_data.get("url"),
+                        match_confidence="exact",
                         source_family="audiometa",
+                        source_metadata={
+                            "track_id": track_id,
+                            "evidence_origin": "audiometa_audio_features",
+                            "raw_bpm": bpm_val,
+                            "raw_key": k_raw,
+                            "raw_mode": m_raw,
+                            "version_tokens": sorted(v_tokens),
+                            "remixer_norm": remixer or "",
+                        },
                     )
                 )
 

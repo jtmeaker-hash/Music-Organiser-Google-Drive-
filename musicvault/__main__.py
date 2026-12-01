@@ -15,6 +15,7 @@ from .cli.commands import (
     run_hydrate,
     run_preview,
     run_recover_research,
+    run_replay_research,
     run_research,
     run_scan,
     run_sheets_sync,
@@ -38,7 +39,7 @@ from .db_lock import database_lock
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="musicvault",
-        description="Music Vault Manager v2.0.4: Read-Only Audio Library Metadata & Organisation Preview Tool",
+        description=f"Music Vault Manager v{__version__}: Read-Only Audio Library Metadata & Organisation Preview Tool",
     )
     parser.add_argument("--version", action="version", version=f"musicvault {__version__}")
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
@@ -118,6 +119,28 @@ def build_parser() -> argparse.ArgumentParser:
     rc_p.add_argument("--verbose", action="store_true", help="Show full Drive file IDs")
     rc_p.add_argument("--export-json", type=str, default="", help="Export recovery audit report to UTF-8 JSON")
     rc_p.add_argument("--export-csv", type=str, default="", help="Export recovery audit rows to formula-safe UTF-8 CSV")
+
+    # replay-research (dry-run default, explicit offline mode, zero provider/Drive/Sheets HTTP calls)
+    rp_p = subparsers.add_parser(
+        "replay-research",
+        help="Offline cached research recovery & deterministic proposal/coverage replay (dry-run default)",
+    )
+    rp_p.add_argument("--offline", action="store_true", default=True, help="Enforce strict offline mode (0 HTTP calls; default: True)")
+    rp_p.add_argument("--apply", action="store_true", help="Persist recovered candidates & replay checkpoints transactionally (requires backup)")
+    rp_p.add_argument("--create-backup", action="store_true", help="Create and verify a fresh SQLite backup before --apply")
+    rp_p.add_argument("--backup-file", type=str, default="", help="Path to an existing verified SQLite backup file for --apply")
+    rp_p.add_argument("--scope", choices=("source", "destination", "all"), default="all", help="Inventory scope to replay (default: all)")
+    rp_p.add_argument("--limit", type=int, default=0, help="Maximum tracks to replay (0 for all; default: 0)")
+    rp_p.add_argument("--batch-size", type=int, default=100, help="Batch size per transactional checkpoint (default: 100)")
+    rp_p.add_argument("--file-id", action="append", default=[], help="Restrict replay to specific Drive file ID(s)")
+    rp_p.add_argument("--resume", action="store_true", help="Resume an interrupted replay run from saved replay_work checkpoints")
+    rp_p.add_argument("--run-id", type=str, default="", help="Explicit replay run ID for checkpointing / --resume")
+    rp_p.add_argument("--sheet-snapshot", type=str, default="", help="Optional local read-only Tracks JSON snapshot for offline sheet reconciliation")
+    rp_p.add_argument("--compare-disabled-stored", action="store_true", help="Also report counterfactual stored-candidate coverage for disabled providers")
+    rp_p.add_argument("--verbose", action="store_true", help="Show full Drive file IDs in exports")
+    rp_p.add_argument("--export-json", type=str, default="", help="Export full replay & coverage report to UTF-8 JSON")
+    rp_p.add_argument("--export-csv", type=str, default="", help="Export before/after 10-field comparison to safe UTF-8 CSV")
+    rp_p.add_argument("--export-review-csv", type=str, default="", help="Export 4 structured review queues to safe UTF-8 CSV")
 
     # preview
     pv_p = subparsers.add_parser("preview", help="Run read-only live Google Sheets & Drive organisation preview")
@@ -203,7 +226,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 return 0
             if not version or args.command == "migrate":
                 db = Database(config.db_path)
-            elif version == SCHEMA_VERSION and args.command not in {"status", "backup"}:
+            elif (
+                version == SCHEMA_VERSION
+                and args.command not in {"status", "backup"}
+                and not (args.command == "replay-research" and not args.apply)
+            ):
                 db._ensure_additive_v3_extensions()
             if args.command == "migrate":
                 print(f"Local schema version {db.get_schema_version()}")
@@ -318,6 +345,28 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 export_csv=Path(args.export_csv) if args.export_csv else None,
             )
             return 1 if rec_res.get("mode") == "error" else 0
+        elif args.command == "replay-research":
+            rep_res = run_replay_research(
+                config,
+                db,
+                apply=args.apply,
+                offline=args.offline,
+                scope=args.scope,
+                limit=args.limit,
+                batch_size=args.batch_size,
+                file_ids=args.file_id or None,
+                resume=args.resume,
+                run_id=args.run_id,
+                create_backup=args.create_backup,
+                backup_file=Path(args.backup_file) if args.backup_file else None,
+                sheet_snapshot=Path(args.sheet_snapshot) if args.sheet_snapshot else None,
+                include_disabled_stored_comparison=args.compare_disabled_stored,
+                verbose=args.verbose,
+                export_json=Path(args.export_json) if args.export_json else None,
+                export_csv=Path(args.export_csv) if args.export_csv else None,
+                export_review_csv=Path(args.export_review_csv) if args.export_review_csv else None,
+            )
+            return 1 if rep_res.get("mode") == "error" else 0
         elif args.command == "preview":
             run_preview(
                 config,

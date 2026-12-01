@@ -4,7 +4,8 @@ SonoVault metadata provider client (https://api.sonovault.now/v1/tracks/search).
 import urllib.parse
 from typing import Any, List, Optional, Tuple
 
-from ..core.matcher import match_track, norm, normalize_key_to_camelot, seconds_from_val
+from ..core.genre import canonical_genre, canonical_subgenre
+from ..core.matcher import extract_version_tokens, match_track, norm, normalize_key_to_camelot, seconds_from_val
 from ..models import Candidate
 from .base import BaseProvider, ProviderCallOutcome, ProviderStatus
 
@@ -78,6 +79,11 @@ class SonoVaultProvider(BaseProvider):
             except (ValueError, TypeError):
                 bpm_val = None
 
+        _, v_tokens, remixer = extract_version_tokens(t_name)
+        dedup_genres = list(dict.fromkeys(genres))
+        norm_parents = list(dict.fromkeys(g for t in dedup_genres if (g := canonical_genre(t))))
+        norm_subs = list(dict.fromkeys(s for t in dedup_genres if (s := canonical_subgenre(t))))
+
         return Candidate(
             provider="SonoVault",
             title=t_name,
@@ -86,10 +92,22 @@ class SonoVaultProvider(BaseProvider):
             isrc=item.get("isrc"),
             bpm=bpm_val,
             key=key_cam,
-            genre=genres,
+            genre=dedup_genres,
             labels=labels,
             url=item.get("url"),
+            match_confidence="exact",
             source_family="sonovault",
+            raw_source_genre=list(dedup_genres),
+            genre_evidence_kind="recording_specific",
+            source_metadata={
+                "evidence_origin": "sonovault_track_catalogue",
+                "raw_bpm": bpm_val,
+                "raw_key": str(raw_key or ""),
+                "normalized_parent_genres": norm_parents,
+                "normalized_subgenres": norm_subs,
+                "version_tokens": sorted(v_tokens),
+                "remixer_norm": remixer or "",
+            },
         )
 
     def verify_connectivity(self) -> ProviderCallOutcome:

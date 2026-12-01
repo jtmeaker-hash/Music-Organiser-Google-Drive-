@@ -7,7 +7,13 @@ from ..db import _utc_iso
 from ..providers.base import canonical_provider_family
 from .artist_rules import load_artist_rules
 from .genre import SUBGENRE_PARENT, canonical_subgenre
-from .rules import build_track_proposal, field_decision
+from .rules import (
+    build_track_proposal,
+    classify_candidate_genre_provenance,
+    field_decision,
+    independent_genre_family_count,
+    is_fuzzy_or_unverified_match,
+)
 
 CAPABILITIES = {
     "musicbrainz": {"identity", "genre", "duration", "edition", "isrc", "label"},
@@ -185,10 +191,11 @@ class ProviderPolicy:
             for c in candidates
             if c.verification in {"ISRC supported", "Duration supported"}
             and canonical_provider_family(c.source_family or c.provider) != "wikidata"
+            and not is_fuzzy_or_unverified_match(c)
         ]
         if not verified:
             missing.add("identity")
-        if not (track.metadata.duration or any(c.duration for c in verified)):
+        if not (track.metadata.duration or any(c.duration for c in verified if canonical_provider_family(c.source_family or c.provider) != "hdrr")):
             missing.add("duration")
         if not (track.metadata.isrc or any(c.isrc for c in verified)):
             missing.add("isrc")
@@ -199,13 +206,13 @@ class ProviderPolicy:
         styles = {}
         for candidate in verified:
             family = canonical_provider_family(candidate.source_family or candidate.provider)
-            if family in {"wikidata", "hdrr"} or getattr(candidate, "genre_evidence_kind", "") == "artist_derived":
+            if classify_candidate_genre_provenance(candidate) != "recording_specific":
                 continue
             for raw_style in candidate.genre:
                 canon_sub = canonical_subgenre(raw_style)
                 if canon_sub and SUBGENRE_PARENT.get(canon_sub) == proposed["genre"] and proposed["genre"]:
                     styles.setdefault(canon_sub, set()).add(family)
-        if len(styles) == 1 and len(next(iter(styles.values()))) >= 2:
+        if len(styles) == 1 and independent_genre_family_count(next(iter(styles.values()))) >= 2:
             missing.discard("subgenre")
         manual = self._manual_locked_fields(track.file_id)
         missing -= manual
@@ -570,7 +577,65 @@ def provider_report(conn, config=None):
     for family, deadline in conn.execute("SELECT provider,until_utc FROM provider_server_deadlines"):
         if deadline > now and family in result and result[family]["availability"] != "DISABLED":
             result[family]["server_retry_until_utc"] = deadline
-    for stats in result.values():
+
+    existing_tables = {
+        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    cache_rows_by_fam = {}
+    if "provider_cache" in existing_tables:
+        for p_raw, cnt in conn.execute("SELECT provider, COUNT(*) FROM provider_cache GROUP BY provider"):
+            fam_c = canonical_provider_family(p_raw)
+            cache_rows_by_fam[fam_c] = cache_rows_by_fam.get(fam_c, 0) + int(cnt or 0)
+    if "hdrr_tracks" in existing_tables:
+        hdrr_cached = conn.execute("SELECT COUNT(*) FROM hdrr_tracks").fetchone()[0]
+        cache_rows_by_fam["hdrr"] = cache_rows_by_fam.get("hdrr", 0) + int(hdrr_cached or 0)
+
+    cand_breakdown = {
+        fam: {
+            "stored_candidates": 0,
+            "matched_recording_candidates": 0,
+            "text_or_fuzzy_candidates": 0,
+            "rejected_candidates": 0,
+            "rejection_reasons": {},
+        }
+        for fam in families
+    }
+    if "candidates" in existing_tables:
+        for p_raw, sf_raw, verif, cnt in conn.execute(
+            """
+            SELECT provider, COALESCE(source_family, ''), COALESCE(verification, ''), COUNT(*)
+            FROM candidates WHERE COALESCE(is_stale, 0) = 0
+            GROUP BY provider, COALESCE(source_family, ''), COALESCE(verification, '')
+            """
+        ):
+            fam_k = canonical_provider_family(sf_raw or p_raw)
+            if fam_k not in cand_breakdown:
+                continue
+            c_int = int(cnt or 0)
+            bd = cand_breakdown[fam_k]
+            bd["stored_candidates"] += c_int
+            if verif in ("ISRC supported", "Duration supported"):
+                bd["matched_recording_candidates"] += c_int
+                if fam_k == "hdrr":
+                    bd["rejection_reasons"]["artist_derived_genre_hint_only"] = (
+                        bd["rejection_reasons"].get("artist_derived_genre_hint_only", 0) + c_int
+                    )
+            elif verif in ("Duration conflict", "ISRC conflict", "Version conflict", "Identity mismatch"):
+                bd["rejected_candidates"] += c_int
+                bd["rejection_reasons"][verif] = bd["rejection_reasons"].get(verif, 0) + c_int
+            else:
+                bd["text_or_fuzzy_candidates"] += c_int
+                rsn_key = "inferred_knowledge_graph" if fam_k == "wikidata" else (
+                    "artist_derived_text_only_hint" if fam_k == "hdrr" else f"unverified_{verif or 'text_only'}"
+                )
+                bd["rejection_reasons"][rsn_key] = bd["rejection_reasons"].get(rsn_key, 0) + c_int
+        for dis_fam in disabled:
+            if dis_fam in cand_breakdown and cand_breakdown[dis_fam]["stored_candidates"] > 0:
+                cand_breakdown[dis_fam]["rejection_reasons"]["disabled_by_policy"] = (
+                    cand_breakdown[dis_fam]["stored_candidates"]
+                )
+
+    for fam_name, stats in result.items():
         attempts = stats.get("http_attempts", 0)
         clean = stats.get("successful_responses", 0) + stats.get("expected_empty_responses", 0)
         stats["failure_rate"] = (attempts - clean) / attempts if attempts else None
@@ -578,4 +643,16 @@ def provider_report(conn, config=None):
         if deadline and deadline > now:
             stats["deadline_source"] = "server" if stats.get("server_retry_until_utc") == deadline else "local_hold"
         stats["average_request_latency"] = stats.get("latency_seconds", 0) / attempts if attempts else None
+        stats["persistent_cache_entries"] = cache_rows_by_fam.get(fam_name, 0)
+        cb = cand_breakdown.get(fam_name, {})
+        stats["stored_candidates"] = cb.get("stored_candidates", 0)
+        stats["matched_recording_candidates"] = cb.get("matched_recording_candidates", 0)
+        stats["text_or_fuzzy_candidates"] = cb.get("text_or_fuzzy_candidates", 0)
+        stats["rejected_candidates"] = cb.get("rejected_candidates", 0)
+        stats["rejection_reasons"] = cb.get("rejection_reasons", {})
+        if not attempts and stats["stored_candidates"] > 0:
+            stats["unavailable_metrics"] = ["http_attempts", "successful_responses", "latency_seconds"]
+            stats["metrics_note"] = "Stored candidates predated RequestMonitor HTTP telemetry"
+        else:
+            stats["unavailable_metrics"] = []
     return result

@@ -123,7 +123,24 @@ If any unexpected discrepancy occurs after upgrading:
 
 ---
 
-## 5. Residual Cloud Write Limitations (Disabled in v2.0.1)
+## 5. Offline Cached Research Replay (`v2.0.5`)
+
+`v2.0.5` adds `musicvault replay-research` to recover unmaterialized cached candidates (`hdrr_tracks` / `provider_cache`), backfill structured candidate provenance, and rebuild proposals, field-by-field coverage, and review queues **100% offline** (`network_requests == 0`, `audio_bytes_downloaded == 0`):
+
+1. **Dry-run preview (default — executes on a disposable temporary SQLite snapshot with 0 mutations)**:
+   ```bash
+   musicvault replay-research --offline --export-json replay_preview.json --export-csv replay_fields.csv --export-review-csv replay_queues.csv
+   ```
+2. **Apply transactionally after creating/verifying a SQLite backup (resumable & idempotent)**:
+   ```bash
+   musicvault replay-research --offline --apply --create-backup --batch-size 100 --run-id v205_replay
+   # Resume an interrupted batch run without redoing completed tracks:
+   musicvault replay-research --offline --apply --backup-file ~/.config/musicvault/musicvault.db.pre_v205_replay_<TS>.sqlite --resume --run-id v205_replay
+   ```
+
+---
+
+## 6. Residual Cloud Write Limitations (Disabled in v2.0.1)
 
 `v2.0.1` is strictly a **read-only cloud corrective build**:
 - `DriveService.move_file`, `DriveService.ensure_folder`, and `SheetsService.apply_batch_updates` are **not wired** into the live CLI or interactive menu.

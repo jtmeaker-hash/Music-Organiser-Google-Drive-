@@ -471,6 +471,29 @@ class Database:
                 genre_evidence_kind TEXT NOT NULL DEFAULT '',
                 source_metadata_json TEXT NOT NULL DEFAULT '{}'
             )""",
+            """CREATE TABLE IF NOT EXISTS replay_runs (
+                run_id TEXT PRIMARY KEY,
+                mode TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                offline INTEGER NOT NULL DEFAULT 1,
+                dry_run INTEGER NOT NULL DEFAULT 1,
+                status TEXT NOT NULL,
+                total_selected INTEGER NOT NULL DEFAULT 0,
+                processed_count INTEGER NOT NULL DEFAULT 0,
+                network_requests INTEGER NOT NULL DEFAULT 0,
+                started_utc TEXT NOT NULL,
+                updated_utc TEXT NOT NULL,
+                summary_json TEXT NOT NULL DEFAULT '{}'
+            )""",
+            """CREATE TABLE IF NOT EXISTS replay_work (
+                run_id TEXT NOT NULL,
+                file_id TEXT NOT NULL,
+                version TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL,
+                error_text TEXT NOT NULL DEFAULT '',
+                updated_utc TEXT NOT NULL,
+                PRIMARY KEY(run_id, file_id)
+            )""",
         ):
             conn.execute(statement)
         ew_cols = {r["name"] for r in conn.execute("PRAGMA table_info(enrichment_work)").fetchall()}
@@ -550,6 +573,8 @@ class Database:
                     "artist_rule_suggestions",
                     "artist_rules_audit",
                     "candidate_provenance",
+                    "replay_runs",
+                    "replay_work",
                 } <= tables
                 if needed:
                     with conn:
