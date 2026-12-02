@@ -40,7 +40,14 @@ from ..providers.research import ResearchProvider
 from ..services.sheets import validate_and_index_tracks_sheet
 from .artist_rules import ArtistRule, ensure_default_artist_rules, load_artist_rules, parse_artist_rules_sheet
 from .coverage import FIELDS as COVERAGE_FIELDS, decisions as coverage_decisions, library_report
-from .matcher import norm, parse_filename_identity, verify_candidate, verify_recording_candidate
+from .matcher import (
+    extract_version_tokens,
+    norm,
+    parse_filename_identity,
+    verify_candidate,
+    verify_recording_candidate,
+    versions_compatible,
+)
 from .licensing import resolve_cleared_families
 from .process import snapshot_database
 from .rules import (
@@ -448,7 +455,9 @@ def _verify_and_backfill_candidate(
             )
             if vc in ("ISRC conflict", "Duration conflict"):
                 v_state = vc
-            elif vc == "ISRC supported":
+            elif vc == "ISRC supported" and versions_compatible(title, cand.title):
+                # Guard against a provider reusing one ISRC across different editions: ISRC identity
+                # only confirms the recording when the edition agrees. Edition conflicts are preserved.
                 v_state = "ISRC supported"
             else:
                 v_state = "Text only"
@@ -827,6 +836,10 @@ def execute_offline_research_replay(
                                             and c.isrc
                                             and norm(c.isrc) == sole_isrc
                                             and (c.match_confidence or "exact") in ("", "exact")
+                                            # Never reuse a shared/unrelated ISRC: the base title must agree and
+                                            # the edition must be compatible (a remix sharing an ISRC stays held).
+                                            and extract_version_tokens(c.title)[0] == extract_version_tokens(title)[0]
+                                            and versions_compatible(title, c.title)
                                         ):
                                             c.verification = "ISRC supported"
                                             replay_stats["cross_candidate_isrc_confirmations"] += 1

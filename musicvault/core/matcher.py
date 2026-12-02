@@ -633,14 +633,21 @@ def verify_recording_candidate(
         local_isrc=local_isrc,
         local_duration=local_duration,
     )
-    if result == "Duration conflict":
-        # When the local title carries an explicit length edition marker (Extended Mix / Radio Edit)
-        # that the candidate does not repeat, a runtime divergence is an edition difference rather
-        # than a duration verification failure. Both states remain non-accepted; this only separates
-        # "wrong edition" from "wrong recording" so diagnostics are not misleading.
-        _, q_vers, _ = extract_version_tokens(query_title)
-        _, c_vers, _ = extract_version_tokens(candidate_title)
-        length_markers = q_vers & {"extendedmix", "radioedit"}
-        if length_markers and not (c_vers & length_markers):
-            return "Version conflict"
+    _, q_vers, _ = extract_version_tokens(query_title)
+    _, c_vers, _ = extract_version_tokens(candidate_title)
+    length_set = {"extendedmix", "radioedit"}
+    length_markers = q_vers & length_set
+
+    if result == "ISRC supported" and (q_vers & length_set) != (c_vers & length_set):
+        # Providers can reuse one ISRC across an original and an extended/radio edition. An exactly
+        # equal ISRC therefore must not merge editions that are explicitly labelled differently;
+        # the conflict is preserved so it surfaces in review instead of silently accepting it.
+        return "Version conflict"
+
+    if result == "Duration conflict" and length_markers and not (c_vers & length_markers):
+        # When the local title carries an explicit length edition marker that the candidate does not
+        # repeat, a runtime divergence is an edition difference rather than a duration verification
+        # failure. Both states remain non-accepted; this only separates "wrong edition" from
+        # "wrong recording" so diagnostics are not misleading.
+        return "Version conflict"
     return result

@@ -26,7 +26,7 @@ from ..providers.musicbrainz import MusicBrainzProvider
 from ..providers.research import ResearchProvider
 from ..providers.sonovault import SonoVaultProvider
 from .genre import GENERIC_TAGS, canonical_genre
-from .matcher import norm, parse_filename_identity, verify_recording_candidate
+from .matcher import extract_version_tokens, norm, parse_filename_identity, verify_recording_candidate, versions_compatible
 
 
 _REAL_TRANSIENT_HTTP_FAILURE_STATUSES = {
@@ -500,7 +500,9 @@ def execute_research_batch(
                             )
                             if vc in ("ISRC conflict", "Duration conflict"):
                                 v_state = vc
-                            elif vc == "ISRC supported":
+                            elif vc == "ISRC supported" and versions_compatible(title, candidate.title):
+                                # Guard against a provider reusing one ISRC across different editions:
+                                # ISRC identity only confirms the recording when the edition agrees.
                                 v_state = "ISRC supported"
                             else:
                                 v_state = "Text only"
@@ -526,6 +528,10 @@ def execute_research_batch(
                                     and c.isrc
                                     and norm(c.isrc) == sole_isrc
                                     and getattr(c, "match_confidence", "exact") in ("", "exact")
+                                    # Never reuse a shared/unrelated ISRC: the base title must agree and
+                                    # the edition must be compatible (a remix sharing an ISRC stays held).
+                                    and extract_version_tokens(c.title)[0] == extract_version_tokens(title)[0]
+                                    and versions_compatible(title, c.title)
                                 ):
                                     c.verification = "ISRC supported"
                     return verified

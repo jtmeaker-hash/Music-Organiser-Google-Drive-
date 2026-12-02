@@ -1,5 +1,5 @@
 """
-First-party local acoustic BPM and Camelot musical key analyzer (`v2.0.6.3`).
+First-party local acoustic BPM and Camelot musical key analyzer (`v2.0.6.4`).
 
 Features:
 - Zero third-party API calls and zero `TERMS_HOLD` restrictions (`source_family = "local_acoustic"`).
@@ -11,8 +11,10 @@ Features:
   tempos (`0.5x`, `2.0x`, `0.75x`, `1.333x`) as explicit hypotheses rather than automatic genre-based
   corrections, preserving legitimate high-tempo tracks and holding ambiguous results for review.
 - Harmonic-percussive-filtered 12-bin pitch-class chroma (`2.69 Hz` bin resolution, `C2..B6`) scored
-  against Krumhansl-Kessler and EDM/Sha'ath tonal profiles (`1A..12B` Camelot) with strict corroboration
-  gating so standalone/uncertain estimates remain `LOW` internal hints rather than polluting `Tracks`.
+  against Krumhansl-Kessler and EDM/Sha'ath tonal profiles (`1A..12B` Camelot) with calibrated standalone
+  certainty tiers, so an independently reliable key can be promoted without catalogue corroboration while
+  weak, contradictory or genuinely ambiguous estimates remain `LOW` internal hints.
+- Genre-aware tempo fold correction for the hardstyle family (>=150 BPM unless genuine `Slowtempo`).
 """
 from __future__ import annotations
 
@@ -94,7 +96,36 @@ _SUBGENRE_TEMPO_BANDS: Dict[str, Tuple[float, float]] = {
 }
 
 
-ACOUSTIC_ANALYZER_VERSION = "2.0.6.3"
+ACOUSTIC_ANALYZER_VERSION = "2.0.6.4"
+
+# Minimum 2x autocorrelation support required before a hardstyle-family fold correction is applied.
+# Measured on synthetic kick patterns at 75-80 BPM: the genuine double-time harmonic peak scores
+# 0.44-0.46 of the fundamental, while an unsupported alternate sits far below. The genre tempo band
+# additionally constrains the outcome, so this is lower than the 0.45 catalogue-corroboration gate
+# but still requires a substantial harmonic peak rather than a blanket multiplication.
+_HARDSTYLE_FOLD_MIN_SCORE_RATIO = 0.40
+
+# Hardstyle-family subgenres (parent genre `Hardstyle`) whose tempos are normally >=150 BPM.
+# `Slowtempo` is deliberately listed separately because it is the one legitimate slow member.
+_HARDSTYLE_FAMILY_SUBGENRES = frozenset(
+    {
+        "Euphoric",
+        "Rawstyle",
+        "Rawphoric",
+        "Xtra Raw",
+        "Reverse Bass",
+        "Uptempo",
+        "Frenchcore",
+        "Hard Techno",
+    }
+)
+
+
+def _is_hardstyle_family(parent_genre: str, subgenre: str) -> bool:
+    """True when the track belongs to the hardstyle family and is therefore normally >=150 BPM."""
+    if (parent_genre or "").strip().casefold() == "hardstyle":
+        return True
+    return (subgenre or "").strip() in _HARDSTYLE_FAMILY_SUBGENRES
 
 
 @dataclass
@@ -177,12 +208,13 @@ class AcousticAnalysisResult:
     def to_candidate(self, track: Track) -> Optional[Candidate]:
         """
         Convert validated acoustic measurements into a first-party Candidate:
-        - BPM: `HIGH` and `MEDIUM` validated results are promoted; `LOW`/conflicting results stay internal.
-        - Musical Key: ONLY corroborated `HIGH` confidence results are promoted to Candidate/`Tracks`;
-          standalone, uncorroborated acoustic keys remain retained in `acoustic_analyses` for future corroboration.
+        - BPM: `HIGH` and `MEDIUM` validated results are promoted as integer BPM; `LOW`/conflicting results stay internal.
+        - Musical Key: `HIGH` and standalone-`MEDIUM` confidence results are promoted to Candidate/`Tracks`.
+          Catalogue corroboration is no longer a precondition for promotion, but standalone promotion requires a
+          calibrated certainty gate (multi-window agreement plus correlation/margin), never an embedded tag alone.
         """
-        use_bpm = float(self.bpm) if (self.bpm is not None and self.bpm_confidence in ("HIGH", "MEDIUM")) else None
-        use_key = self.key if (self.key and self.key_confidence == "HIGH") else None
+        use_bpm = float(int(self.bpm)) if (self.bpm is not None and self.bpm_confidence in ("HIGH", "MEDIUM")) else None
+        use_key = self.key if (self.key and self.key_confidence in ("HIGH", "MEDIUM")) else None
         if use_bpm is None and use_key is None:
             return None
         ver = self.content_version or track.metadata.version or track.md5 or track.modified_time or ""
@@ -1463,6 +1495,31 @@ def _resolve_tempo_and_octave(
             octave_corrected = True
             octave_note = "half-time Slowtempo preserved"
 
+    # 0b. Genre-aware fold-down correction (v2.0.6.4): hardstyle-family material is normally >=150 BPM,
+    # so a sub-150 reading is usually a half-time fold of the real tempo. Correct it ONLY when the 2x
+    # hypothesis lands inside the genre/subgenre tempo band with real autocorrelation support, and never
+    # for genuine Slowtempo. This is a bounded inversion of an observed fold, not a blanket multiplier.
+    if (
+        not octave_corrected
+        and subgenre != "Slowtempo"
+        and chosen_bpm < 150.0
+        and _is_hardstyle_family(parent_genre, subgenre)
+    ):
+        dbl_b, dbl_sc = _score_near(chosen_bpm * 2.0)
+        band = _SUBGENRE_TEMPO_BANDS.get(subgenre) or _GENRE_TEMPO_BANDS.get("Hardstyle", (142.0, 166.0))
+        if (
+            band[0] <= dbl_b <= band[1]
+            and dbl_b >= 150.0
+            and is_valid_bpm(dbl_b)
+            and dbl_sc >= combined_scores[chosen_bpm] * _HARDSTYLE_FOLD_MIN_SCORE_RATIO
+        ):
+            chosen_bpm = dbl_b
+            octave_corrected = True
+            octave_note = (
+                f"genre-aware 2x fold correction ({parent_genre or subgenre}: "
+                f"{dbl_b:.1f} BPM, score_ratio={dbl_sc / max(combined_scores[raw_peak], 1e-9):.2f})"
+            )
+
     # 1. Check independent reliable catalogue BPMs (`corroborating_bpms`) for octave, exact match, or conflict
     corroborated = False
     valid_refs = [float(r) for r in (corroborating_bpms or []) if is_valid_bpm(r)]
@@ -1805,27 +1862,67 @@ def _score_chroma_to_camelot(
             False,
         )
 
-    if emb_cam and emb_cam == best_cam:
+    # --- Standalone (uncorroborated) certainty tiers (v2.0.6.4) -------------------------------
+    # Calibrated against synthesised reference triads in tests/test_v2064_acoustic_key_and_tempo.py:
+    #   clean / kick-overlaid material   r ~0.85-0.91, margin ~0.27-0.32
+    #   noise-degraded, correct key      r ~0.66-0.77, margin ~0.10-0.19
+    #   genuinely ambiguous material     r ~0.41-0.49 or margin ~0.01-0.08
+    # HIGH therefore sits far above the degraded band, and MEDIUM admits only material that still
+    # reproduces the correct key. A single window can never reach HIGH (no cross-window agreement),
+    # and an embedded tag that merely agrees never promotes a weak standalone estimate.
+    standalone_windows = len(valid_chromas)
+    if (
+        standalone_windows >= 2
+        and windows_agree
+        and best_corr >= 0.80
+        and direct_margin >= 0.04
+        and margin >= 0.22
+    ):
+        emb_suffix = f"; agrees with embedded tag {emb_cam}" if emb_cam == best_cam else ""
         return (
             best_musical,
             best_cam,
-            "LOW",
-            f"agrees with unverified embedded key tag ({emb_cam}; r={best_corr:.2f}, margin={margin:.2f}), retained in acoustic_analyses awaiting independent reliable corroboration",
+            "HIGH",
+            f"standalone local acoustic key meets high-certainty gate (r={best_corr:.2f}, margin={margin:.2f}, windows={standalone_windows}){emb_suffix}",
             best_corr,
             margin,
             False,
         )
 
-    if best_corr >= 0.65 and direct_margin >= 0.025 and margin >= 0.12 and windows_agree:
+    medium_gate = (
+        standalone_windows >= 2
+        and windows_agree
+        and best_corr >= 0.66
+        and direct_margin >= 0.02
+        and margin >= 0.10
+    ) or (
+        standalone_windows == 1
+        and best_corr >= 0.80
+        and direct_margin >= 0.04
+        and margin >= 0.22
+    )
+    if medium_gate:
         return (
             best_musical,
             best_cam,
-            "LOW",
-            f"standalone uncorroborated acoustic key retained in acoustic_analyses awaiting corroboration (r={best_corr:.2f}, margin={margin:.2f})",
+            "MEDIUM",
+            f"standalone local acoustic key meets medium-certainty gate (r={best_corr:.2f}, margin={margin:.2f}, windows={standalone_windows})",
             best_corr,
             margin,
             False,
         )
+
+    if emb_cam and emb_cam == best_cam:
+        return (
+            best_musical,
+            best_cam,
+            "LOW",
+            f"agrees with unverified embedded key tag ({emb_cam}; r={best_corr:.2f}, margin={margin:.2f}) but standalone evidence is below the medium certainty gate; retained for review",
+            best_corr,
+            margin,
+            False,
+        )
+
     return (
         best_musical,
         best_cam,

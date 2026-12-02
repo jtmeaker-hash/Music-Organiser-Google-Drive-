@@ -439,6 +439,27 @@ def _disabled_families(config):
     return set(_families(raw.split(","), allow_wikidata=True)) if raw else set()
 
 
+def _genre_routing_eligible(field_item):
+    """
+    Decide whether the parent genre may drive a destination routing preview.
+
+    v2.0.6.4: a recording-level MEDIUM proposal now qualifies alongside a HIGH verification, so an
+    appropriately validated classification can reach a *preview*. This never weakens the safeguards:
+    a conflicting, terms-restricted, sheet-mapping-held, lock-held or human-held field stays
+    ineligible regardless of confidence, and LOW evidence never qualifies.
+    """
+    if not field_item.get("value"):
+        return False
+    if field_item.get("conflict"):
+        return False
+    state = field_item.get("state")
+    if state == "conflicting":
+        return False
+    if state == "verified" and field_item.get("confidence") == "HIGH":
+        return True
+    return state == "candidate_only" and field_item.get("confidence") == "MEDIUM"
+
+
 def _track_report(conn, db, row, config, sheet_info, folders, location_verified, disabled, artist_rules=None, cleared_fams=None):
     track = db._row_to_track(row)
     terms = config.provider_terms_cleared
@@ -750,7 +771,7 @@ def _track_report(conn, db, row, config, sheet_info, folders, location_verified,
         or pending
         or not research_complete
         or not identity_ready
-        or genre["state"] != "verified"
+        or not _genre_routing_eligible(genre)
     ):
         route = "review_or_incomplete"
     elif len(targets) != 1 or targets[0] == config.source_folder_id:

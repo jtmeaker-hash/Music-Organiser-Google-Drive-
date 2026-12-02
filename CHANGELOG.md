@@ -2,8 +2,8 @@
 
 ## 2.0.6.4
 
-Offline verification, routing diagnostics and resume reporting. No algorithm, threshold or
-provider-policy changes, and no production DB, Drive or Sheets mutation.
+Offline verification, routing diagnostics, resume reporting, and the approved classification,
+acoustic and provider-pacing changes. No production DB, Drive or Sheets mutation is performed.
 
 - Fixed `verify_candidate` (`musicvault/core/matcher.py`) evaluating duration before ISRC equality,
   which rejected an exact-ISRC identity match as `Duration conflict` whenever the local runtime
@@ -28,6 +28,48 @@ provider-policy changes, and no production DB, Drive or Sheets mutation.
   unchanged duration tolerance, edition-vs-duration labelling, routing route/blocker counts,
   blocker-bucket integrity, and all four pause states.
 
+
+### Approved classification, acoustic and pacing changes
+
+- HDRR provenance is now split. `HDRRProvider._build_candidate` marks an item's own per-track
+  catalogue genre as `genre_evidence_kind="recording_specific"` with
+  `genre_provenance_status="track_level_catalogue_genre"` only when the item is an **exact**
+  recording match. A fuzzy match records `track_level_fuzzy_match_hold`, and a genre known only from
+  the artist profile records `artist_level_genre_only`; both stay `artist_derived` and LOW.
+- `classify_track_genres` admits exact track-level HDRR genre as a weighted
+  `catalogue_track_level` vote (30) - above artist-profile hints (20), below a recording-verified
+  MusicBrainz track (40). `candidate_field_values` admits track-level HDRR genre/subgenre for
+  genre fields only, and never for BPM, key or duration.
+- `field_decision` now proposes a track-level catalogue genre at MEDIUM even when an artist rule
+  discourages it, instead of holding it at LOW. An explicit `blocked` rule still forces LOW, and an
+  explicit artist override is still only applied when no recording evidence exists, so track-level
+  evidence takes precedence while human review is preserved.
+- Standalone acoustic musical key promotion. `_score_chroma_to_camelot` gains calibrated standalone
+  certainty tiers: HIGH requires >=2 agreeing windows, high template correlation and a large margin
+  over non-adjacent keys; MEDIUM covers solid single-window evidence. The catalogue-corroborated
+  path keeps its original thresholds, a contradicting embedded tag still forces LOW, and an agreeing
+  embedded tag never promotes on its own. `to_candidate` promotes HIGH and MEDIUM keys.
+- Genre-aware BPM octave correction for hardstyle. A hardstyle-family reading below 150 BPM is
+  corrected to 2x when that hypothesis is supported by autocorrelation and lands inside the
+  genre/subgenre band, so most hardstyle resolves to >=150 BPM. `Slowtempo` is exempt and genuine
+  slow readings are preserved. Promoted BPM is always an integer.
+- Provider pacing, cooldown and resumability. `providers/base.py` now enforces a per-provider
+  minimum request interval floor that a caller cannot lower, applies exponential backoff with jitter
+  to transient transport/5xx failures only (429/503 server waits are never shortened or jittered),
+  and exposes `provider_usability()`, `pacing_telemetry()` and `next_allowed_request_utc()` so a
+  resumed run can report provider work as deferred with a concrete retry instant.
+  `provider_policy.provider_report` now surfaces cooldown remaining seconds, last request/status and
+  rate-limit state per provider.
+- Offline reconciliation now re-evaluates previously rejected `Duration conflict` candidates through
+  the corrected verifier. An exactly equal ISRC no longer merges editions that are explicitly
+  labelled differently (`Extended Mix` / `Radio Edit`), preserving edition conflicts; and
+  cross-candidate ISRC confirmation now requires an agreeing base title **and** a compatible edition,
+  so a provider's reused or shared ISRC cannot promote a different recording.
+- Added `tests/test_v2064_acoustic_key_and_tempo.py`, `tests/test_v2064_provider_pacing.py` and
+  `tests/test_v2064_genre_routing_reconciliation.py`. Updated three assertions that encoded the
+  superseded policies (HDRR is always artist-derived; a standalone key can never be HIGH).
+- CI now installs `ffmpeg`, so the compressed-stream acoustic decode tests run in CI instead of
+  being skipped by a missing binary. Full suite: 189 passed.
 
 ## 2.0.6
 

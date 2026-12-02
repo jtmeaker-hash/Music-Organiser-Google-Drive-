@@ -388,6 +388,15 @@ def classify_track_genres(
             cat, w = 'release', 25
         elif 'isrc supported' in v or 'duration supported' in v:
             cat, w = ('track', 40) if p == 'MusicBrainz' else ('catalogue', 10)
+        elif (
+            (c.source_family or "").lower() == "hdrr"
+            and (c.source_metadata or {}).get("genre_provenance_status") == "track_level_catalogue_genre"
+            and (c.match_confidence or "") == "exact"
+        ):
+            # HDRR's own per-track catalogue genre (not its artist profile): genuine track-level
+            # evidence, weighted below a recording-verified MusicBrainz track but above the
+            # artist-profile hints that score 20.
+            cat, w = 'catalogue_track_level', 30
         else:
             continue
 

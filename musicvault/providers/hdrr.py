@@ -886,6 +886,21 @@ class HDRRProvider(BaseProvider):
         artists_list = list(item.get("artists") or [])
         artist_genres = json.loads(artist_row["genres_json"]) if (artist_row and artist_row.get("genres_json")) else []
 
+        # HDRR publishes a genre on each catalogue track item, which is genuine track-level evidence
+        # and is distinct from the artist-profile genres used for radar discovery. It only counts as
+        # track-level evidence when this item is an exact recording match: a fuzzy match, or a genre
+        # known only from the artist profile, remains artist-derived inference and stays LOW.
+        track_level_genre = bool(raw_label or raw_slug)
+        if track_level_genre and match_kind == "exact":
+            genre_kind = "recording_specific"
+            provenance_status = "track_level_catalogue_genre"
+        elif track_level_genre:
+            genre_kind = "artist_derived"
+            provenance_status = "track_level_fuzzy_match_hold"
+        else:
+            genre_kind = "artist_derived"
+            provenance_status = "artist_level_genre_only"
+
         return Candidate(
             provider="HDRR",
             title=item["title"],
@@ -900,7 +915,7 @@ class HDRRProvider(BaseProvider):
             source_family="hdrr",
             raw_source_genre=raw_sources,
             release_year=item.get("release_year"),
-            genre_evidence_kind="artist_derived",
+            genre_evidence_kind=genre_kind,
             source_metadata={
                 "track_slug": item["track_slug"],
                 "artist_slugs": list(item.get("artist_slugs") or []),
@@ -917,7 +932,7 @@ class HDRRProvider(BaseProvider):
                 "version_tokens": sorted(v_tokens),
                 "remixer_norm": remixer or "",
                 "evidence_origin": "hdrr_automated_artist_radar",
-                "genre_provenance_status": "artist_derived_unverifiable_per_recording",
+                "genre_provenance_status": provenance_status,
                 "retrieval_method": "permitted_ssr_html",
             },
         )

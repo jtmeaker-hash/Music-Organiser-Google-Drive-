@@ -317,9 +317,19 @@ def candidate_field_values(
     out: List[Tuple[Any, str, str]] = []
     for c in candidates:
         v_status = c.verification or ""
-        if v_status not in ("ISRC supported", "Duration supported"):
-            continue
         family = c.source_family or canonical_provider_family(c.provider)
+        # HDRR publishes a per-track catalogue genre. Where that item is an exact recording match it
+        # is genuine track-level evidence even though HDRR never supplies duration or ISRC, so it is
+        # admissible for genre/subgenre only. Artist-profile genres stay artist_derived and excluded.
+        track_level_hdrr_genre = (
+            family == "hdrr"
+            and field in ("genre", "subgenre")
+            and classify_candidate_genre_provenance(c) == "recording_specific"
+            and (c.source_metadata or {}).get("genre_provenance_status") == "track_level_catalogue_genre"
+            and (c.match_confidence or "") == "exact"
+        )
+        if v_status not in ("ISRC supported", "Duration supported") and not track_level_hdrr_genre:
+            continue
         if family == "wikidata":
             continue
         if is_fuzzy_or_unverified_match(c):
@@ -838,6 +848,7 @@ def build_track_proposal(
 def _non_promoted_genre_reason(candidates: List[Candidate], query_meta: Optional[Dict[str, str]]) -> str:
     """Explain why non-empty candidate genre/subgenre evidence remained LOW instead of promoting."""
     has_hdrr = False
+    has_track_level_fuzzy = False
     has_artist_derived = False
     has_unknown_prov = False
     has_fuzzy = False
@@ -853,11 +864,16 @@ def _non_promoted_genre_reason(candidates: List[Candidate], query_meta: Optional
             has_fuzzy = True
         g_prov = classify_candidate_genre_provenance(c)
         if fam == "hdrr":
-            has_hdrr = True
+            if (c.source_metadata or {}).get("genre_provenance_status") == "track_level_fuzzy_match_hold":
+                has_track_level_fuzzy = True
+            else:
+                has_hdrr = True
         elif g_prov == "artist_derived":
             has_artist_derived = True
         elif g_prov == "unknown_provenance":
             has_unknown_prov = True
+    if has_track_level_fuzzy:
+        return "HDRR track-level genre requires an exact recording match before promotion"
     if has_hdrr:
         return "HDRR artist-derived classification requires independent track-level confirmation"
     if has_unknown_prov:
@@ -935,15 +951,19 @@ def field_decision(candidates: List[Candidate], field: str, proposed_value: Any)
             return ("LOW", "contradictory candidate values")
         families = {x[1] for x in matched}
         if families == {"local_acoustic"}:
-            # Check whether the local_acoustic candidate itself was already corroborated by an independent catalogue source
-            ac_high = any(
-                (c.source_family or canonical_provider_family(c.provider)) == "local_acoustic"
-                and normalize_key_to_camelot(c.key or "") == norm_val
-                and (c.source_metadata or {}).get("key_confidence") == "HIGH"
+            # Confidence recorded by the acoustic analyzer for the matching candidate itself.
+            ac_confs = {
+                str((c.source_metadata or {}).get("key_confidence") or "")
                 for c in candidates
-            )
-            if ac_high:
+                if (c.source_family or canonical_provider_family(c.provider)) == "local_acoustic"
+                and normalize_key_to_camelot(c.key or "") == norm_val
+            }
+            if "HIGH" in ac_confs:
                 return ("HIGH", "local acoustic key corroborated by independent reliable metadata")
+            if "MEDIUM" in ac_confs:
+                # v2.0.6.4: a standalone acoustic key above the calibrated certainty gate may be
+                # proposed at MEDIUM for review. Without catalogue corroboration it is never HIGH.
+                return ("MEDIUM", "standalone local acoustic key above standalone certainty gate (no catalogue corroboration)")
             return ("LOW", "standalone or embedded-only acoustic key held awaiting independent reliable corroboration")
         if len(families) >= 2 and all(x[2] in ("ISRC supported", "Duration supported") for x in matched):
             return ("HIGH", "independent recording-supported agreement: " + ", ".join(sorted(families)))
@@ -996,6 +1016,11 @@ def field_decision(candidates: List[Candidate], field: str, proposed_value: Any)
         if rule_eval.get("genre_discouraged_conflict"):
             if indep_count >= 2 and int(rule_eval.get("confidence_delta", -1)) >= -1:
                 return ("MEDIUM", "catalogue genre conflicts with discouraged artist rule; double-check: " + ", ".join(sorted(families)))
+            if matched_genres:
+                # Track-level recording evidence outranks an artist-level preference (for example a
+                # Peygan default of Rawstyle against a track-level Euphoric classification). It is
+                # proposed at MEDIUM for review rather than held at LOW, but never raised to HIGH.
+                return ("MEDIUM", "track-level catalogue genre overrides discouraged artist hint; double-check: " + ", ".join(sorted(families)))
             return ("LOW", "; ".join(rule_eval.get("conflict_reasons") or ["discouraged by artist rule; review required"]))
         if indep_count >= 2:
             return ("HIGH", "independent recording-supported genre agreement: " + ", ".join(sorted(families)))

@@ -584,6 +584,26 @@ def provider_report(conn, config=None):
             next_retry_utc=deadline or "",
             reason=row["error_kind"],
         )
+        # Machine-readable pacing/cooldown telemetry so a resumed run can report provider work as
+        # deferred (with a concrete retry instant) instead of sleeping or appearing stalled.
+        remaining = 0.0
+        if deadline and deadline > now:
+            try:
+                from datetime import datetime as _dt
+
+                remaining = max(0.0, (_dt.fromisoformat(deadline) - _dt.fromisoformat(now)).total_seconds())
+            except (TypeError, ValueError):
+                remaining = 0.0
+        row_d = dict(row)
+        result.setdefault(name, {}).setdefault("pacing", {}).update(
+            cooldown_until_utc=deadline or "",
+            cooldown_remaining_seconds=round(remaining, 1),
+            last_request_utc=row_d.get("last_request_utc") or "",
+            last_status=status or "",
+            last_http_status=row_d.get("last_http_status"),
+            error_kind=row_d.get("error_kind") or "",
+            rate_limited_recent=bool(status == "rate_limited"),
+        )
     for family, deadline in conn.execute("SELECT provider,until_utc FROM provider_server_deadlines"):
         if deadline > now and family in result and result[family]["availability"] != "DISABLED":
             result[family]["server_retry_until_utc"] = deadline

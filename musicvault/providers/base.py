@@ -8,6 +8,7 @@ import email.utils
 import hashlib
 import json
 import logging
+import random
 import re
 import time
 from dataclasses import dataclass
@@ -43,6 +44,11 @@ _DOCUMENTED_QUOTA_MSG_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+
+# Proportional jitter applied ONLY to client-side transient-failure backoff (5xx, timeouts,
+# connection errors). Server-mandated waits (Retry-After / RateLimit-Reset) are authoritative and
+# are never jittered, shortened or overridden by this value.
+_TRANSIENT_BACKOFF_JITTER = 0.15
 
 
 class ProviderStatus(str, Enum):
@@ -668,9 +674,136 @@ class BaseProvider:
         self.retry_sleep_used += delay
         return True
 
+    @property
+    def pacing_floor_seconds(self) -> float:
+        """Published per-provider minimum interval; configuration can never pace faster than this."""
+        return max(0.0, float(getattr(self, "MIN_REQUIRED_DELAY_SECONDS", 0.0) or 0.0))
+
     def _effective_pacing_delay(self) -> float:
-        min_req = float(getattr(self, "MIN_REQUIRED_DELAY_SECONDS", 0.0) or 0.0)
-        return max(0.0, float(self.default_delay), min_req)
+        """
+        Effective inter-request interval: the larger of the configured delay and the provider's
+        published floor. A caller may ask for a faster pace, but can never configure the client
+        below the provider floor (e.g. MusicBrainz ~1 request/second).
+        """
+        return max(0.0, float(self.default_delay), self.pacing_floor_seconds)
+
+    def _transient_backoff(self, base_seconds: float, attempt: int) -> float:
+        """
+        Client-side exponential backoff with proportional jitter for TRANSIENT failures only
+        (HTTP 5xx, request timeout, connection/network error).
+
+        Jitter keeps concurrent workers from retrying in lockstep while preserving monotonic growth.
+        Rate-limit paths (HTTP 429 / MusicBrainz 503) deliberately do NOT use this: their wait comes
+        from the server's Retry-After / RateLimit-Reset and must never be shortened or randomised.
+        """
+        growth = float(base_seconds) * (2.0 ** max(0, int(attempt)))
+        spread = _TRANSIENT_BACKOFF_JITTER
+        return max(0.0, growth * random.uniform(1.0 - spread, 1.0 + spread))
+
+    def next_allowed_request_utc(self) -> str:
+        """Earliest UTC instant at which this client may issue another request (no network access)."""
+        self._expire_timed_quota()
+        if self.hard_blocked and not self._quota_reset_utc:
+            return ""
+        now_utc = self._now_utc_normalized()
+        now_mono = self._clock_mono()
+        pacing_wait = max(0.0, self._next_pacing_mono - now_mono)
+        wait = max(self.remaining_cooldown_seconds(), pacing_wait)
+        if wait <= 0.0:
+            return now_utc.isoformat()
+        return (now_utc + timedelta(seconds=wait)).isoformat()
+
+    def provider_usability(self) -> Dict[str, Any]:
+        """
+        Answer "is this provider usable now, and if not when?" without making any network request.
+
+        Lets a resumed run report a persisted cooldown as deferred work instead of sleeping or
+        blocking blindly. `usable` is False only for a hard auth/quota block, an active cooldown,
+        or an exhausted per-run request cap. `ready_now` additionally reflects the pacing interval.
+        """
+        self._expire_timed_quota()
+        rem_cd = self.remaining_cooldown_seconds()
+        pace_wait = max(0.0, self._next_pacing_mono - self._clock_mono())
+        verdict: Dict[str, Any] = {
+            "provider": self.name,
+            "source_family": self.source_family,
+            "usable": True,
+            "ready_now": True,
+            "reason": "",
+            "kind": "",
+            "retry_after_seconds": 0.0,
+            "retry_until_utc": "",
+            "pacing_wait_seconds": round(pace_wait, 3),
+            "next_allowed_request_utc": self.next_allowed_request_utc(),
+        }
+        if self.request_count >= self.max_requests:
+            verdict.update(
+                usable=False,
+                ready_now=False,
+                reason=f"run request cap reached ({self.request_count}/{self.max_requests})",
+                kind="request_cap_exhausted",
+            )
+            return verdict
+        if self.hard_blocked:
+            verdict.update(
+                usable=False,
+                ready_now=False,
+                reason=self._redact(self.hard_block_reason or "provider hard-blocked"),
+                kind=self.hard_block_kind or self.hard_block_status.value,
+                retry_after_seconds=round(rem_cd, 3),
+                retry_until_utc=self.cooldown_until_utc,
+            )
+            return verdict
+        if rem_cd > 0.0:
+            verdict.update(
+                usable=False,
+                ready_now=False,
+                reason=self._redact(self._cooldown_reason or "provider cooling down"),
+                kind=self._cooldown_kind or "provider_cooldown",
+                retry_after_seconds=round(rem_cd, 3),
+                retry_until_utc=self.cooldown_until_utc,
+            )
+            return verdict
+        verdict["ready_now"] = pace_wait <= 0.05
+        return verdict
+
+    def pacing_telemetry(self) -> Dict[str, Any]:
+        """
+        Machine-readable pacing/cooldown diagnostics for this client.
+
+        `provider_policy.provider_report` persists DB-level telemetry; callers that surface provider
+        activity should merge this dict in per active client so pacing decisions are observable.
+        """
+        rem_cd = self.remaining_cooldown_seconds()
+        return {
+            "provider": self.name,
+            "source_family": self.source_family,
+            "pacing_floor_seconds": round(self.pacing_floor_seconds, 3),
+            "configured_delay_seconds": round(float(self.default_delay), 3),
+            "effective_pacing_seconds": round(self._effective_pacing_delay(), 3),
+            "requests_made": int(self.request_count),
+            "max_requests": int(self.max_requests),
+            "cache_hits": int(self.stats.get("cache_hits", 0)),
+            "skipped_cooldown": int(self.stats.get("skipped_cooldown", 0)),
+            "skipped_blocked": int(self.stats.get("skipped_blocked", 0)),
+            "skipped_budget": int(self.stats.get("skipped_budget", 0)),
+            "rate_limited": int(self.stats.get("rate_limited", 0)),
+            "mb_503_rate_limited": int(self.stats.get("mb_503_rate_limited", 0)),
+            "server_errors": int(self.stats.get("server_errors", 0)),
+            "timeouts": int(self.stats.get("timeouts", 0)),
+            "network_errors": int(self.stats.get("network_errors", 0)),
+            "retry_sleep_used_seconds": round(float(self.retry_sleep_used), 3),
+            "retry_sleep_budget_seconds": round(float(self.max_retry_sleep_seconds), 3),
+            "cooldown_active": rem_cd > 0.0,
+            "cooldown_until_utc": self.cooldown_until_utc,
+            "cooldown_seconds_remaining": round(rem_cd, 3),
+            "cooldown_reason": self._redact(self._cooldown_reason) if rem_cd > 0.0 else "",
+            "cooldown_kind": self._cooldown_kind if rem_cd > 0.0 else "",
+            "hard_blocked": bool(self.hard_blocked),
+            "hard_block_kind": self.hard_block_kind if self.hard_blocked else "",
+            "hard_block_reason": self._redact(self.hard_block_reason) if self.hard_blocked else "",
+            "next_allowed_request_utc": self.next_allowed_request_utc(),
+        }
 
     def _enforce_pacing_before_request(self) -> None:
         eff_delay = self._effective_pacing_delay()
@@ -965,7 +1098,8 @@ class BaseProvider:
 
                 if 500 <= code < 600:
                     self.stats["server_errors"] += 1
-                    backoff = max(server_wait or 0.0, 2.0 * (2 ** attempt))
+                    # Server Retry-After (if any) always wins; jitter applies only to our own backoff.
+                    backoff = max(server_wait or 0.0, self._transient_backoff(2.0, attempt))
                     if not breaker_wait and attempt < 2 and self.request_count < self.max_requests and self._sleep_bounded(backoff):
                         continue
 
@@ -1083,7 +1217,7 @@ class BaseProvider:
                 breaker_wait = self.request_monitor.observe(
                     "temporary_failures", self._clock_mono() - started, self._now_utc_normalized(),
                 ) if self.request_monitor else 0.0
-                backoff = 1.5 * (2 ** attempt)
+                backoff = self._transient_backoff(1.5, attempt)
                 if not breaker_wait and attempt < 2 and self.request_count < self.max_requests and self._sleep_bounded(backoff):
                     continue
                 reason = f"Request timeout ({self._redact(exc)})"
@@ -1110,7 +1244,7 @@ class BaseProvider:
                 breaker_wait = self.request_monitor.observe(
                     "temporary_failures", self._clock_mono() - started, self._now_utc_normalized(),
                 ) if self.request_monitor else 0.0
-                backoff = 1.5 * (2 ** attempt)
+                backoff = self._transient_backoff(1.5, attempt)
                 if not breaker_wait and attempt < 2 and self.request_count < self.max_requests and self._sleep_bounded(backoff):
                     continue
                 reason = f"Network error ({self._redact(exc)})"

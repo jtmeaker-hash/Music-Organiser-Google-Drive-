@@ -721,18 +721,21 @@ def test_v206_combined_hydration_key_policy_disagreements_and_versioned_reanalys
     assert run1["hydrated_tracks"] == 2
     assert db.get_acoustic_analysis("f_outside") is None  # Strictly 0 mutations outside hs_folder!
 
-    # Verify `f_agree`: hydrated artist/title/key normalized ("A minor" -> "8A"), BPM=150 MEDIUM,
-    # AND key stays LOW (NOT auto-elevated to HIGH_LOCKED by unverified embedded key tag!)
+    # Verify `f_agree`: hydrated artist/title/key normalized ("A minor" -> "8A"), BPM=150 MEDIUM.
+    # v2.0.6.4: a genuine Am-Dm-E-Am progression clears the calibrated STANDALONE certainty gate,
+    # so it is HIGH without catalogue corroboration (the agreed embedded tag never promotes on its
+    # own - the disagreeing `f_disagree` case below must still stay LOW).
     t_agree = db.get_track("f_agree")
     assert t_agree.hydration_status == "success"
     assert t_agree.metadata.artist == "DJ Test"
     assert t_agree.metadata.embedded_key == "8A"
     aa_agree = db.get_acoustic_analysis("f_agree")
     assert aa_agree["bpm"] == 150 and aa_agree["bpm_confidence"] == "MEDIUM"
-    assert aa_agree["key"] == "8A" and aa_agree["key_confidence"] == "LOW"
+    assert aa_agree["key"] == "8A" and aa_agree["key_confidence"] == "HIGH"
+    assert aa_agree["key_disagreement"] == 0
     assert aa_agree["embedded_key_ref"] == "8A"
     cands_agree = [c for c in db.get_candidates("f_agree") if c.source_family == "local_acoustic"]
-    assert len(cands_agree) == 1 and cands_agree[0].bpm == 150.0 and cands_agree[0].key is None
+    assert len(cands_agree) == 1 and cands_agree[0].bpm == 150.0 and cands_agree[0].key == "8A"
 
     # Verify `f_disagree`: disagreeing embedded BPM (126 vs 150) & Key (3B vs 8A) flagged & held LOW!
     aa_dis = db.get_acoustic_analysis("f_disagree")

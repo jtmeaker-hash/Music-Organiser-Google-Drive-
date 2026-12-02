@@ -228,7 +228,10 @@ def test_hdrr_robots_compliance_anti_bot_halt_and_sqlite_artist_catalogue_cache(
     assert cands_1[0].isrc == "BEB682600029"
     assert cands_1[0].raw_source_genre == ["Euphoric Hardstyle"]
     assert cands_1[0].genre == ["Hardstyle", "Euphoric"]
-    assert cands_1[0].genre_evidence_kind == "artist_derived"
+    # v2.0.6.4: an exact recording match carrying HDRR's own per-track genre is track-level
+    # evidence, not artist-derived inference.
+    assert cands_1[0].genre_evidence_kind == "recording_specific"
+    assert cands_1[0].source_metadata["genre_provenance_status"] == "track_level_catalogue_genre"
     assert cands_1[0].release_year == 2026
     assert len(requested_urls) == 2  # 1 for /artists/peygan + 1 for /tracks/famous-9 ISRC detail
 
