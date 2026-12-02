@@ -35,6 +35,7 @@ PROVIDER_LICENSING_REGISTRY: Dict[str, Dict[str, Any]] = {
         "allows_raw_cache": True,
         "allows_permanent_sheet_write": True,
         "requires_explicit_clearance": False,
+        "permitted_sheet_fields": ("genre", "subgenre", "bpm", "key"),
         "summary": "MetaBrainz core factual recording/release/tag metadata is CC0 public domain.",
     },
     "local_acoustic": {
@@ -43,6 +44,7 @@ PROVIDER_LICENSING_REGISTRY: Dict[str, Dict[str, Any]] = {
         "allows_raw_cache": True,
         "allows_permanent_sheet_write": True,
         "requires_explicit_clearance": False,
+        "permitted_sheet_fields": ("bpm", "key"),
         "summary": "Computed locally by MusicVault DSP from the user's own audio files; zero third-party terms.",
     },
     "hdrr": {
@@ -51,6 +53,7 @@ PROVIDER_LICENSING_REGISTRY: Dict[str, Dict[str, Any]] = {
         "allows_raw_cache": True,
         "allows_permanent_sheet_write": True,
         "requires_explicit_clearance": False,
+        "permitted_sheet_fields": ("subgenre",),
         "summary": "Track identity/ISRC & subgenre corroboration permitted; standalone artist-derived genre held LOW.",
     },
     "discogs": {
@@ -59,6 +62,7 @@ PROVIDER_LICENSING_REGISTRY: Dict[str, Dict[str, Any]] = {
         "allows_raw_cache": False,
         "allows_permanent_sheet_write": True,
         "requires_explicit_clearance": True,
+        "permitted_sheet_fields": ("genre", "subgenre"),
         "summary": (
             "Core factual release metadata (artists, titles, tracklists, durations, labels, genres, styles) "
             "is dedicated under CC0 1.0, provided raw API payloads are not bulk-cached in provider_cache "
@@ -71,6 +75,7 @@ PROVIDER_LICENSING_REGISTRY: Dict[str, Dict[str, Any]] = {
         "allows_raw_cache": False,
         "allows_permanent_sheet_write": False,
         "requires_explicit_clearance": True,
+        "permitted_sheet_fields": ("bpm", "key"),
         "summary": (
             "Aggregates cross-platform audio_features without an open-data license; blocked from automatic "
             "TERMS_HOLD release unless ALLOW_UNVERIFIED_TERMS_OVERRIDE=True is explicitly asserted."
@@ -82,6 +87,7 @@ PROVIDER_LICENSING_REGISTRY: Dict[str, Dict[str, Any]] = {
         "allows_raw_cache": False,
         "allows_permanent_sheet_write": False,
         "requires_explicit_clearance": True,
+        "permitted_sheet_fields": ("bpm", "key", "genre", "subgenre"),
         "summary": (
             "Free Tier restricts API data to a 30-day rolling transient internal cache and prohibits permanent "
             "external dataset export. Paid Tier permits ongoing personal retention while subscription is active."
@@ -93,9 +99,21 @@ PROVIDER_LICENSING_REGISTRY: Dict[str, Dict[str, Any]] = {
         "allows_raw_cache": True,
         "allows_permanent_sheet_write": False,
         "requires_explicit_clearance": False,
+        "permitted_sheet_fields": (),
         "summary": "CC0 knowledge graph data; treated strictly as artist-derived LOW review hints.",
     },
 }
+
+
+def is_provider_field_permitted(family: str, field: str) -> bool:
+    """Return True only if `field` is an explicitly permitted factual metadata field for `family`."""
+    fam = canonical_provider_family(family)
+    if fam in ("embedded", "manual", "artist_rule"):
+        return True
+    reg = PROVIDER_LICENSING_REGISTRY.get(fam)
+    if reg is None:
+        return False
+    return field in set(reg.get("permitted_sheet_fields") or ())
 
 
 def _parse_provider_list(raw: Optional[str]) -> List[str]:

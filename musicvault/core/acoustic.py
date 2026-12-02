@@ -148,12 +148,13 @@ class AcousticAnalysisResult:
 
     def to_candidate(self, track: Track) -> Optional[Candidate]:
         """
-        Convert validated HIGH/MEDIUM acoustic measurements into a first-party Candidate.
-        LOW confidence fields are intentionally omitted from the Candidate so they never
-        reach `Tracks`, while remaining preserved in `acoustic_analyses` for review.
+        Convert validated acoustic measurements into a first-party Candidate:
+        - BPM: `HIGH` and `MEDIUM` validated results are promoted; `LOW`/conflicting results stay internal.
+        - Musical Key: ONLY corroborated `HIGH` confidence results are promoted to Candidate/`Tracks`;
+          standalone, uncorroborated acoustic keys remain retained in `acoustic_analyses` for future corroboration.
         """
         use_bpm = float(self.bpm) if (self.bpm is not None and self.bpm_confidence in ("HIGH", "MEDIUM")) else None
-        use_key = self.key if (self.key and self.key_confidence in ("HIGH", "MEDIUM")) else None
+        use_key = self.key if (self.key and self.key_confidence == "HIGH") else None
         if use_bpm is None and use_key is None:
             return None
         ver = self.content_version or track.metadata.version or track.md5 or track.modified_time or ""
@@ -715,22 +716,30 @@ def _resolve_tempo_and_octave(
                 octave_corrected = True
                 octave_note = f"0.5x octave-corrected into {subgenre or parent_genre} tempo band"
 
-    # 2. Check independent corroborating BPMs (embedded DJ tag or catalogue BPM) for octave or exact match
+    # 2. Check independent corroborating BPMs (embedded DJ tag or catalogue BPM) for octave, exact match, or conflict
     corroborated = False
-    for ref_b in (corroborating_bpms or []):
-        if not is_valid_bpm(ref_b):
-            continue
-        if abs(chosen_bpm - ref_b) <= 1.0:
+    valid_refs = [float(r) for r in (corroborating_bpms or []) if is_valid_bpm(r)]
+    ref_octave_compatible = False
+    for ref_b in valid_refs:
+        if abs(chosen_bpm - ref_b) <= 1.2:
             corroborated = True
+            ref_octave_compatible = True
             break
-        if subgenre != "Slowtempo" and not octave_corrected and abs(chosen_bpm * 2.0 - ref_b) <= 1.2 and 118.0 <= ref_b <= 215.0:
+        if subgenre != "Slowtempo" and not octave_corrected and abs(chosen_bpm * 2.0 - ref_b) <= 1.5 and 118.0 <= ref_b <= 215.0:
             dbl_b, dbl_sc = _score_near(chosen_bpm * 2.0)
             if dbl_sc >= combined_scores[chosen_bpm] * 0.45:
                 chosen_bpm = dbl_b
                 octave_corrected = True
                 corroborated = True
+                ref_octave_compatible = True
                 octave_note = "2x octave-corroborated by independent reference BPM"
                 break
+        if subgenre != "Slowtempo" and abs(chosen_bpm * 0.5 - ref_b) <= 1.2 and 118.0 <= chosen_bpm <= 215.0:
+            ref_octave_compatible = True
+            octave_corrected = True
+            if not octave_note:
+                octave_note = f"2x full-time tempo vs half-time reference ({ref_b:g} BPM)"
+            break
 
     # 3. Unassisted electronic pulse-density check when genre is unknown and raw peak is 70..96 BPM
     if not octave_corrected and not band and subgenre != "Slowtempo" and 70.0 <= chosen_bpm <= 96.0:
@@ -739,10 +748,27 @@ def _resolve_tempo_and_octave(
             chosen_bpm = dbl_b
             octave_corrected = True
             octave_note = "2x pulse-subdivision prominence"
+            for ref_b in valid_refs:
+                if abs(chosen_bpm - ref_b) <= 1.2:
+                    corroborated = True
+                    ref_octave_compatible = True
+                    break
 
     final_int = int(round(chosen_bpm))
     if not is_valid_bpm(final_int):
         return round(raw_peak, 2), None, octave_corrected, "LOW", "out-of-bounds tempo", prom, win_spread
+
+    # Flag non-octave conflicts against independent reference BPMs for human review
+    if valid_refs and not ref_octave_compatible:
+        return (
+            round(raw_peak, 2),
+            final_int,
+            octave_corrected,
+            "LOW",
+            f"conflicts with independent reference BPM ({valid_refs[0]:g}); flagged for review",
+            prom,
+            win_spread,
+        )
 
     oct_suffix = f" ({octave_note}; raw={raw_peak:.1f})" if octave_corrected else ""
     if corroborated and prom >= 2.1:
@@ -903,7 +929,7 @@ def _score_chroma_to_camelot(
             windows_agree = False
 
     norm_refs = {normalize_key_to_camelot(k) for k in (corroborating_keys or []) if is_valid_camelot(normalize_key_to_camelot(k))}
-    if best_cam in norm_refs and best_corr >= 0.50:
+    if best_cam in norm_refs and best_corr >= 0.58 and direct_margin >= 0.02 and margin >= 0.08:
         return (
             best_musical,
             best_cam,
@@ -912,12 +938,21 @@ def _score_chroma_to_camelot(
             best_corr,
             margin,
         )
+    if norm_refs and best_cam not in norm_refs:
+        return (
+            best_musical,
+            best_cam,
+            "LOW",
+            f"conflicts with independent reference key ({','.join(sorted(norm_refs))}); retained in acoustic_analyses for review",
+            best_corr,
+            margin,
+        )
     if best_corr >= 0.65 and direct_margin >= 0.025 and margin >= 0.12 and windows_agree:
         return (
             best_musical,
             best_cam,
-            "MEDIUM",
-            f"first-party local acoustic harmonic chroma verified across windows (r={best_corr:.2f}, margin={margin:.2f})",
+            "LOW",
+            f"standalone uncorroborated acoustic key retained in acoustic_analyses awaiting corroboration (r={best_corr:.2f}, margin={margin:.2f})",
             best_corr,
             margin,
         )

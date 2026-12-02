@@ -931,6 +931,10 @@ def field_decision(candidates: List[Candidate], field: str, proposed_value: Any)
         if len(vals) != 1 or norm_val not in vals:
             return ("LOW", "contradictory candidate values")
         families = {x[1] for x in matched}
+        if families == {"local_acoustic"}:
+            if isinstance(proposed_value, dict) and proposed_value.get("key_acoustic_embedded_corroborated"):
+                return ("HIGH", "local acoustic DSP corroborated by embedded DJ tag")
+            return ("LOW", "standalone uncorroborated acoustic key held awaiting independent corroboration")
         if len(families) >= 2 and all(x[2] in ("ISRC supported", "Duration supported") for x in matched):
             return ("HIGH", "independent recording-supported agreement: " + ", ".join(sorted(families)))
         if isinstance(proposed_value, dict) and proposed_value.get("key_acoustic_embedded_corroborated") and "local_acoustic" in families:
@@ -1150,7 +1154,13 @@ def evaluate_cleared_field_sufficiency(
     if provider_terms_cleared:
         return True, full_level, full_why
 
-    allowed = set(cleared_families) if cleared_families is not None else set(_OPEN_FAMILIES)
+    from .licensing import is_provider_field_permitted
+
+    allowed = {
+        fam
+        for fam in (set(cleared_families) if cleared_families is not None else set(_OPEN_FAMILIES))
+        if is_provider_field_permitted(fam, field)
+    }
     parent_g = canonical_genre(str(effective_proposal.get("genre", "")))
     q_meta = effective_proposal.get("_query_meta")
     if _is_open_provenance_only(
@@ -1158,7 +1168,7 @@ def evaluate_cleared_field_sufficiency(
     ):
         return True, full_level, full_why
 
-    # Independent CC0 / first-party sufficiency check over cleared candidates alone
+    # Independent CC0 / first-party sufficiency check over cleared & field-permitted candidates alone
     cleared_cands = [
         c
         for c in candidates

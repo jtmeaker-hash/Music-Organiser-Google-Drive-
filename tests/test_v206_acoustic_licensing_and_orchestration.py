@@ -74,15 +74,35 @@ def test_v206_local_acoustic_bpm_key_octave_and_noise_rejection(tmp_path: Path):
     res_150 = analyze_local_audio_file(wav_150, file_id="f150")
     assert res_150.bpm == 150
     assert res_150.bpm_confidence == "MEDIUM"
+    # Standalone uncorroborated acoustic key is retained in `acoustic_analyses`, NOT promoted to Candidate/Tracks!
     assert res_150.key == "8A"
-    assert res_150.key_confidence == "MEDIUM"
+    assert res_150.key_confidence == "LOW"
+    from musicvault.models import Track
+    cand_uncorr = res_150.to_candidate(Track(file_id="f150", name="hardstyle_150_8a.wav"))
+    assert cand_uncorr is not None
+    assert cand_uncorr.bpm == 150.0
+    assert cand_uncorr.key is None
 
-    # Corroborated by embedded tags -> promotes to HIGH!
+    # Corroborated by independent metadata -> promotes BOTH BPM and Key to HIGH!
     res_150_high = analyze_local_audio_file(
         wav_150, file_id="f150h", corroborating_bpms=[150.0], corroborating_keys=["8A"]
     )
     assert res_150_high.bpm_confidence == "HIGH"
     assert res_150_high.key_confidence == "HIGH"
+    cand_corr = res_150_high.to_candidate(Track(file_id="f150h", name="hardstyle_150_8a.wav"))
+    assert cand_corr is not None
+    assert cand_corr.bpm == 150.0
+    assert cand_corr.key == "8A"
+
+    # Conflicting reference BPM/Key -> downgraded to LOW and flagged for review!
+    res_conflict = analyze_local_audio_file(
+        wav_150, file_id="f150c", corroborating_bpms=[125.0], corroborating_keys=["3B"]
+    )
+    assert res_conflict.bpm_confidence == "LOW"
+    assert "conflicts" in res_conflict.bpm_reason
+    assert res_conflict.key_confidence == "LOW"
+    assert "conflicts" in res_conflict.key_reason
+    assert res_conflict.to_candidate(Track(file_id="f150c", name="hardstyle_150_8a.wav")) is None
 
     # 2. Half-time 77.5 BPM kick under Hardstyle -> corrected to 155 BPM; under Slowtempo -> preserved!
     wav_ht = _write_synth_wav(
