@@ -835,6 +835,11 @@ def library_report(conn, db, config, args, sheets, drive):
     totals = {scope: Counter() for scope in ("source", "destination", "unique")}
     field_counts = {scope: {field: Counter() for field in FIELDS} for scope in totals}
     field_breakdown = {scope: {field: Counter() for field in FIELDS} for scope in totals}
+    # Routing readiness is counted per scope so a track that is only a source member and one that is
+    # only a destination member are never conflated in the same denominator.
+    route_counts = {scope: Counter() for scope in totals}
+    routing_blockers = {scope: {} for scope in totals}
+    folders_available = bool(folders)
     accepted_origins = {scope: {field: Counter() for field in FIELDS} for scope in totals}
     seen_md5_by_scope = {scope: set() for scope in totals}
     dup_md5_by_scope = {scope: 0 for scope in totals}
@@ -926,6 +931,28 @@ def library_report(conn, db, config, args, sheets, drive):
                         else:
                             seen_md5_by_scope[scope].add(md5_val)
                     totals[scope].update(key for key, value in detail["states"].items() if value)
+                    route_name = detail["routing"]
+                    route_counts[scope][route_name] += 1
+                    if route_name not in ("preview_ready", "already_correctly_located"):
+                        # Explain *why* the track is not routing-ready, by field, without touching
+                        # any decision: this is a read-only projection of the materialized field view.
+                        route_block = routing_blockers[scope].setdefault(
+                            route_name, {"tracks": 0, "fields": {}}
+                        )
+                        route_block["tracks"] += 1
+                        for field in FIELDS:
+                            item = detail["fields"][field]
+                            if item["state"] == "verified":
+                                continue
+                            if item.get("terms_hold"):
+                                bucket = "terms_hold"
+                            elif item["conflict"] or item["state"] == "conflicting":
+                                bucket = "conflict"
+                            elif item["state"] == "missing":
+                                bucket = "missing_evidence"
+                            else:
+                                bucket = "candidate_only"
+                            route_block["fields"].setdefault(field, Counter())[bucket] += 1
                     for field in FIELDS:
                         item = detail["fields"][field]
                         field_counts[scope][field][item["state"]] += 1
@@ -1008,6 +1035,29 @@ def library_report(conn, db, config, args, sheets, drive):
                 "denominators": denominators,
                 "fields": field_counts,
                 "field_breakdown": field_breakdown,
+                "routing": {
+                    scope: {
+                        # Without a Drive folder inventory the destination-side routes cannot be
+                        # resolved, so the scope is labelled instead of silently under-reporting.
+                        "authority": (
+                            "full_folder_inventory"
+                            if folders_available
+                            else "degraded_no_folder_inventory"
+                        ),
+                        "routes": dict(route_counts[scope]),
+                        "blockers": {
+                            route: {
+                                "tracks": block["tracks"],
+                                "fields": {
+                                    field: dict(buckets)
+                                    for field, buckets in block["fields"].items()
+                                },
+                            }
+                            for route, block in routing_blockers[scope].items()
+                        },
+                    }
+                    for scope in totals
+                },
                 "accepted_origins": accepted_origins,
                 "providers": telemetry,
                 "sheets": sheet_info_out,

@@ -1,5 +1,34 @@
 # Changelog
 
+## 2.0.6.4
+
+Offline verification, routing diagnostics and resume reporting. No algorithm, threshold or
+provider-policy changes, and no production DB, Drive or Sheets mutation.
+
+- Fixed `verify_candidate` (`musicvault/core/matcher.py`) evaluating duration before ISRC equality,
+  which rejected an exact-ISRC identity match as `Duration conflict` whenever the local runtime
+  diverged by more than 3s / 2%. Exact ISRC equality now returns `ISRC supported`; a differing
+  ISRC still returns `ISRC conflict`; the 3s / 2% `Duration supported` / `Duration conflict` rule is
+  unchanged when no ISRC is available, so no acceptance threshold was lowered.
+- Added edition-aware conflict labelling in `verify_recording_candidate`: a local `Extended Mix` /
+  `Radio Edit` marker against a candidate that does not repeat it, combined with a runtime
+  divergence, now reports `Version conflict` instead of `Duration conflict`. Both states remain
+  non-accepted, so this separates "wrong edition" from "wrong recording" for diagnostics only.
+- Added a `routing` section to the coverage summary (`musicvault/core/coverage.py`) with per-scope
+  route counts and, for every non-ready route, the blocking field breakdown bucketed as
+  `missing_evidence`, `conflict`, `candidate_only` or `terms_hold`. Each scope is labelled
+  `full_folder_inventory` or `degraded_no_folder_inventory` so an offline run without Drive folder
+  inventory cannot be misread as a real destination-side blocker count.
+- Replaced the single generic pause reason in `musicvault/core/process.py` with
+  `classify_pause_state`, and added `progress_breakdown` to the process summary. A `paused` run now
+  states whether it stopped for immediately eligible hydration/research, for a provider-deferred
+  enrichment backlog (with next due time), or for an all-provider outage, instead of reporting
+  `paused` alongside `work_remaining=False` without explanation.
+- Added `tests/test_v2064_verification_routing_reporting.py` (12 tests) covering ISRC precedence,
+  unchanged duration tolerance, edition-vs-duration labelling, routing route/blocker counts,
+  blocker-bucket integrity, and all four pause states.
+
+
 ## 2.0.6
 
 - Added first-party local acoustic BPM and Camelot musical key analyzer (`musicvault/core/acoustic.py`, `musicvault analyze-acoustic`, and `process --acoustic`) using bounded HTTP 206 Range WAV PCM seeking and `ffmpeg` compressed stream decoding, dual-window stability validation, genre/Slowtempo-aware half-time/double-time correction, and tonal certainty gating (`LOW` results retained internally in `acoustic_analyses`, `MEDIUM`/`HIGH` promoted as `local_acoustic`).

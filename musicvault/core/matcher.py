@@ -566,21 +566,23 @@ def verify_candidate(
     l_isrc = norm(local_isrc) if local_isrc else ""
     c_isrc = norm(candidate_isrc) if candidate_isrc else ""
 
+    # Exact ISRC equality is definitive recording identity and outranks a duration divergence.
+    # A differing runtime for the same ISRC reflects a tag/encoding/trim difference, not a different
+    # recording, so it must not reject an otherwise strong identity match.
+    if l_isrc and c_isrc and l_isrc == c_isrc:
+        return "ISRC supported"
+
     if l_isrc and c_isrc and l_isrc != c_isrc:
         return "ISRC conflict"
 
     l_dur = float(local_duration or 0.0)
     c_dur = float(candidate_duration or 0.0)
 
+    # Without ISRC, duration stays authoritative at the unchanged 3s / 2% tolerance.
     if l_dur > 0 and c_dur > 0:
         max_allowed_delta = max(3.0, l_dur * 0.02)
         if abs(c_dur - l_dur) > max_allowed_delta:
             return "Duration conflict"
-
-    if l_isrc and c_isrc and l_isrc == c_isrc:
-        return "ISRC supported"
-
-    if l_dur > 0 and c_dur > 0:
         return "Duration supported"
 
     return "Text only"
@@ -625,9 +627,20 @@ def verify_recording_candidate(
             return "Version conflict"
         return "Identity mismatch"
 
-    return verify_candidate(
+    result = verify_candidate(
         candidate_isrc=candidate_isrc,
         candidate_duration=candidate_duration,
         local_isrc=local_isrc,
         local_duration=local_duration,
     )
+    if result == "Duration conflict":
+        # When the local title carries an explicit length edition marker (Extended Mix / Radio Edit)
+        # that the candidate does not repeat, a runtime divergence is an edition difference rather
+        # than a duration verification failure. Both states remain non-accepted; this only separates
+        # "wrong edition" from "wrong recording" so diagnostics are not misleading.
+        _, q_vers, _ = extract_version_tokens(query_title)
+        _, c_vers, _ = extract_version_tokens(candidate_title)
+        length_markers = q_vers & {"extendedmix", "radioedit"}
+        if length_markers and not (c_vers & length_markers):
+            return "Version conflict"
+    return result

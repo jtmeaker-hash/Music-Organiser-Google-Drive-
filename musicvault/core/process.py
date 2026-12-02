@@ -4,6 +4,7 @@ import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from typing import Any, Dict
 
 from ..db import _utc_iso
 from .hydrator import hydrate_live_inventory
@@ -417,11 +418,72 @@ def run_process(
         ).fetchone()
         result["enrichment_pending"] = backlog[0]
         result["next_retry_utc"] = min(filter(None, (result.get("next_retry_utc"), backlog[1])), default="")
+        pause = classify_pause_state(
+            eligible_hydration=eligible_hydration,
+            eligible_research=eligible_research,
+            deferred_enrichment=backlog[0],
+            deferred_next_due_utc=backlog[1] or "",
+            all_providers_unavailable=bool(last and last.paused_all_providers_unavailable),
+        )
+        result["progress_breakdown"] = pause["breakdown"]
         if result["work_remaining"] or backlog[0] or (last and last.paused_all_providers_unavailable):
             result["status"] = "paused"
-            result["reason"] = "Provider work deferred or invocation limit reached."
+            result["reason"] = pause["reason"]
         _save(conn, run_id, "paused" if result["status"] == "paused" else "complete", state)
         return result
+
+
+def classify_pause_state(
+    eligible_hydration: int,
+    eligible_research: int,
+    deferred_enrichment: int,
+    deferred_next_due_utc: str = "",
+    all_providers_unavailable: bool = False,
+) -> Dict[str, Any]:
+    """
+    Explain why an invocation stopped, without conflating three distinct causes.
+
+    A `paused` run is not evidence of unfinished immediate work: it can also mean enrichment rows are
+    in provider cooldown/quota deferral, or every provider is unavailable. Only when none of those
+    apply is the run genuinely complete. The returned breakdown always reports every counter so the
+    summary can be reconciled against the totals a caller already holds.
+    """
+    hydration = int(eligible_hydration or 0)
+    research = int(eligible_research or 0)
+    deferred = int(deferred_enrichment or 0)
+    breakdown = {
+        "immediate_eligible_hydration": hydration,
+        "immediate_eligible_research": research,
+        "deferred_enrichment_pending": deferred,
+        "deferred_next_due_utc": deferred_next_due_utc or "",
+        "all_providers_unavailable": bool(all_providers_unavailable),
+    }
+    if hydration or research:
+        return {
+            "status": "paused",
+            "reason": (
+                "Immediate eligible work remains: hydration=%d, research=%d "
+                "(invocation limit reached before completion)." % (hydration, research)
+            ),
+            "breakdown": breakdown,
+        }
+    if deferred:
+        due = " (next due %s)" % deferred_next_due_utc if deferred_next_due_utc else ""
+        return {
+            "status": "paused",
+            "reason": (
+                "%d enrichment item(s) deferred by provider cooldown/quota%s; none are due now."
+                % (deferred, due)
+            ),
+            "breakdown": breakdown,
+        }
+    if all_providers_unavailable:
+        return {
+            "status": "paused",
+            "reason": "Paused while all research providers were unavailable or cooling down.",
+            "breakdown": breakdown,
+        }
+    return {"status": "complete", "reason": "", "breakdown": breakdown}
 
 
 def snapshot_database(source, target):
