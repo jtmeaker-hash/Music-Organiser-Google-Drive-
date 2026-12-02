@@ -36,6 +36,7 @@ from ..services.sheets import (
     _col_letter,
 )
 from .artist_rules import ArtistRule, artist_rule_to_sheet_row, load_artist_rules
+from .licensing import resolve_cleared_families
 from .provider_policy import _families
 from .rules import (
     COL,
@@ -44,6 +45,7 @@ from .rules import (
     STATE_COL,
     build_track_proposal,
     candidate_field_values,
+    evaluate_cleared_field_sufficiency,
     field_decision,
     parse_lock_states,
     planned_row,
@@ -144,6 +146,8 @@ def build_tracks_write_preview(
     disabled = _disabled_provider_families(config)
     save_medium = config.save_medium
     terms_cleared = config.provider_terms_cleared
+    with db._get_connection() as _lic_conn:
+        cleared_fams, licensing_audit = resolve_cleared_families(config, conn=_lic_conn)
 
     if not sheet_index.schema_valid:
         return {
@@ -230,6 +234,7 @@ def build_tracks_write_preview(
             save_medium=save_medium,
             provider_terms_cleared=terms_cleared,
             artist_rules=active_rules,
+            cleared_families=cleared_fams,
         )
 
         # Also inspect what WOULD qualify if provider retention terms were cleared (for transparent reporting)
@@ -303,7 +308,31 @@ def build_tracks_write_preview(
         raw_orig = (raw_rows_by_num or {}).get(row_num)
 
         for f_name in changed_fields:
-            lvl_f, rsn_f = field_decision(cands, f_name, proposal)
+            ov_set_f = set(proposal.get("artist_rule_override_fields") or [])
+            if f_name in ov_set_f:
+                lvl_f, rsn_f = field_decision(cands, f_name, proposal)
+                prov_f = ["artist_rule"]
+            else:
+                ok_f, lvl_f, rsn_f = evaluate_cleared_field_sufficiency(
+                    cands,
+                    f_name,
+                    proposal,
+                    save_medium=save_medium,
+                    provider_terms_cleared=terms_cleared,
+                    cleared_families=cleared_fams,
+                )
+                if not ok_f:
+                    continue
+                cleared_cands_f = (
+                    cands
+                    if terms_cleared
+                    else [
+                        c
+                        for c in cands
+                        if canonical_provider_family(c.source_family or c.provider) in cleared_fams
+                    ]
+                )
+                prov_f = _field_provenance_sources(tr, cleared_cands_f, f_name, proposal)
             if lvl_f not in ("HIGH", "MEDIUM"):
                 continue
             if lvl_f == "MEDIUM" and not save_medium:
@@ -317,7 +346,6 @@ def build_tracks_write_preview(
             after_val = sanitize_csv_cell(new_canon_row[COL[f_name]])
             if before_val == after_val:
                 continue
-            prov_f = _field_provenance_sources(tr, cands, f_name, proposal)
             verified_field_changes.append({
                 "field": f_name,
                 "column": col_a1,
@@ -398,6 +426,8 @@ def build_tracks_write_preview(
         "spreadsheet_id": config.sheet_id,
         "generated_utc": _utc_iso(),
         "provider_terms_cleared": terms_cleared,
+        "cleared_providers": sorted(cleared_fams),
+        "licensing_audit": licensing_audit,
         "save_medium": save_medium,
         "forced_drive_dry_run": True,
         "tracks_live_write_requires_approval": True,

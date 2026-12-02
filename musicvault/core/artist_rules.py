@@ -196,10 +196,17 @@ def _split_list(raw: Any) -> List[str]:
 
 
 def normalize_classification_token(token: str) -> Tuple[str, str]:
-    """Normalize a rule classification token (e.g. 'Euphoric Hardstyle', 'Xtra Raw', 'Hardcore') -> `(parent, subgenre)`."""
+    """Normalize a rule classification token (e.g. 'Euphoric Hardstyle', 'Hardcore>Uptempo', 'Hardcore') -> `(parent, subgenre)`."""
     raw = (token or "").strip()
     if not raw:
         return "", ""
+    for sep in (">", "/"):
+        if sep in raw:
+            parts = [p.strip() for p in raw.split(sep, 1)]
+            p_cand = canonical_genre(parts[0])
+            s_cand = canonical_subgenre(parts[1])
+            if p_cand or s_cand:
+                return p_cand or SUBGENRE_PARENT.get(s_cand, ""), s_cand
     sub = canonical_subgenre(raw)
     if sub:
         return SUBGENRE_PARENT.get(sub, ""), sub
@@ -815,6 +822,8 @@ def evaluate_artist_rules(
             "investigation_cues": [],
             "explicit_override_genre": "",
             "explicit_override_subgenre": "",
+            "override_genre_scope": "",
+            "override_subgenre_scope": "",
             "confidence_delta": 0,
         }
 
@@ -889,6 +898,8 @@ def evaluate_artist_rules(
     exception_info: Optional[Dict[str, str]] = None
     override_g = ""
     override_s = ""
+    override_g_scope = ""
+    override_s_scope = ""
 
     # Gather all HDRR candidate classifications on this track to cross-reference against rules
     hdrr_pairs: List[Tuple[str, str, str]] = []  # (norm_g, norm_sub, raw_label)
@@ -909,8 +920,10 @@ def evaluate_artist_rules(
             p_exc, s_exc = normalize_classification_token(allowed_tok)
             if p_exc and not override_g:
                 override_g = p_exc
+                override_g_scope = "track_exception"
             if s_exc and not override_s:
                 override_s = s_exc
+                override_s_scope = "track_exception"
             prop_matches_exc = (
                 (not proposed_genre or not p_exc or canonical_genre(proposed_genre) == p_exc)
                 and (not proposed_subgenre or not s_exc or canonical_subgenre(proposed_subgenre) == s_exc)
@@ -969,7 +982,7 @@ def evaluate_artist_rules(
                 if msg not in conflict_reasons:
                     conflict_reasons.append(msg)
 
-        # 3. Explicit override (only when non-collab or strict_all, user_verified, and no clash)
+        # 3. Artist-level explicit override (never overrides a track_exception; yields to track-specific catalogue evidence in rules.py)
         if (
             r.verification_status == "user_verified"
             and (r.explicit_override_genre or r.explicit_override_subgenre)
@@ -977,8 +990,10 @@ def evaluate_artist_rules(
         ):
             if r.explicit_override_genre and not override_g:
                 override_g = r.explicit_override_genre
+                override_g_scope = "artist_rule"
             if r.explicit_override_subgenre and not override_s:
                 override_s = r.explicit_override_subgenre
+                override_s_scope = "artist_rule"
 
     # 4. Enforce `hold_on_conflict` when >=2 collaborators' active rules clash on preferred vs discouraged/blocked
     if is_collab and len(filtered_applicable) >= 2 and any(r.collab_policy == "hold_on_conflict" for r, _ in filtered_applicable):
@@ -1012,6 +1027,8 @@ def evaluate_artist_rules(
         "investigation_cues": investigation_cues,
         "explicit_override_genre": override_g,
         "explicit_override_subgenre": override_s,
+        "override_genre_scope": override_g_scope if override_g else "",
+        "override_subgenre_scope": override_s_scope if override_s else "",
         "confidence_delta": net_delta,
     }
 

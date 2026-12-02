@@ -1341,3 +1341,156 @@ def run_replay_research(
         print(f"[✓] Exported offline replay review queues CSV to {export_review_csv}")
 
     return export_payload
+
+
+def run_analyze_acoustic(
+    config: Config,
+    db: Database,
+    *,
+    scope: str = "source",
+    folder_id: str = "",
+    file_ids: Optional[List[str]] = None,
+    limit: int = 10,
+    max_mib: float = 64.0,
+    max_file_mib: float = 8.0,
+    force: bool = False,
+    dry_run: bool = False,
+    plan_only: bool = False,
+    verbose: bool = False,
+    export_json: Optional[Path] = None,
+    export_csv: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Run bounded, resumable first-party local acoustic BPM + Camelot key analysis or stage readiness plan."""
+    from tempfile import TemporaryDirectory
+    from ..core.process import snapshot_database
+    from ..core.scan_orchestrator import build_resumable_scan_plan, execute_acoustic_batch
+
+    if plan_only:
+        plan = build_resumable_scan_plan(db, config, scope=scope, folder_id=folder_id, file_ids=file_ids)
+        print("\n=== RESUMABLE SCAN & ENRICHMENT STAGE PLAN (0 Network Requests) ===")
+        print(f"  Scope: {plan['scope']} | Folder ID: {plan['folder_id'] or '(all)'} | Selected tracks: {plan['total_selected']}")
+        for st in plan["stages"]:
+            extra = f" (bpm_promoted={st['bpm_promoted']}, key_promoted={st['key_promoted']})" if "bpm_promoted" in st else ""
+            print(f"    - {st['stage']:12s}: completed={st['completed']:4d} | pending={st['pending']:4d}{extra}")
+        print()
+        if export_json:
+            export_safe_json(export_json, plan, config.known_secrets())
+        return plan
+
+    creds = GoogleAuthManager(config).get_credentials(
+        allow_interactive=not dry_run, persist_refresh=not dry_run
+    )
+    if not creds:
+        print("[✗] Google authentication is required to stream bounded audio ranges from Google Drive.")
+        return {"mode": "error", "error": "missing_google_credentials"}
+    drive = DriveService(creds)
+
+    def _exec(work_db: Database) -> Dict[str, Any]:
+        return execute_acoustic_batch(
+            config,
+            work_db,
+            drive,
+            scope=scope,
+            folder_id=folder_id,
+            file_ids=file_ids,
+            limit=limit,
+            max_mib=max_mib,
+            max_file_mib=max_file_mib,
+            force=force,
+        )
+
+    if dry_run:
+        with TemporaryDirectory(prefix="musicvault-acoustic-dry-") as td:
+            snap_p = Path(td) / "acoustic_dry.sqlite"
+            snapshot_database(db.db_path, snap_p)
+            summary = _exec(Database(snap_p))
+            summary["mode"] = "dry_run_disposable_db"
+    else:
+        summary = _exec(db)
+        summary["mode"] = "applied_checkpointed"
+
+    b_c = summary["bpm_confidence_counts"]
+    k_c = summary["key_confidence_counts"]
+    mib_used = summary["bytes_transferred"] / (1024.0 * 1024.0)
+    print(f"\n=== FIRST-PARTY LOCAL ACOUSTIC ANALYSIS ({summary['mode'].upper()}) ===")
+    print(f"  Tracks attempted:     {summary['attempted']} / {summary['selected_count']} (promoted={summary['candidates_promoted']})")
+    print(f"  BPM confidence:       HIGH={b_c['HIGH']} | MEDIUM={b_c['MEDIUM']} | LOW={b_c['LOW']} (octave_corrected={summary['octave_corrected_count']})")
+    print(f"  Key confidence:       HIGH={k_c['HIGH']} | MEDIUM={k_c['MEDIUM']} | LOW={k_c['LOW']}")
+    print(f"  Bandwidth & timing:   {mib_used:.2f} MiB / {max_mib:.1f} MiB cap | {summary['elapsed_seconds']:.2f}s ({summary['avg_ms_per_track']:.0f} ms/track) | 0 external provider calls\n")
+
+    if not verbose:
+        summary = {
+            **summary,
+            "results": [
+                {**r, "file_id": short_file_id(r["file_id"], verbose=False)}
+                for r in summary.get("results", [])
+            ],
+        }
+    secrets = config.known_secrets()
+    if export_json:
+        export_safe_json(export_json, summary, secrets)
+        print(f"[✓] Exported acoustic analysis JSON to {export_json}")
+    if export_csv and summary.get("results"):
+        cols = [
+            "file_id", "name", "status", "raw_bpm", "bpm_display", "bpm_confidence",
+            "octave_corrected", "raw_key", "key", "key_confidence",
+            "seconds_analyzed", "bytes_transferred", "analysis_ms", "decode_method",
+        ]
+        export_safe_csv(export_csv, cols, summary["results"], secrets)
+        print(f"[✓] Exported acoustic analysis CSV to {export_csv}")
+    return summary
+
+
+def run_sonovault_cleanup(
+    config: Config,
+    db: Database,
+    *,
+    apply: bool = False,
+    create_backup: bool = False,
+    backup_file: Optional[Path] = None,
+    purge_all_free_tier: bool = False,
+    sheet_snapshot: Optional[Path] = None,
+    export_json: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Audit SonoVault Section 7 cache TTL & derived provenance, optionally purging expired records."""
+    from ..core.licensing import audit_and_cleanup_sonovault
+
+    try:
+        report = audit_and_cleanup_sonovault(
+            db,
+            config,
+            apply=apply,
+            create_backup=create_backup,
+            verified_backup_path=backup_file,
+            purge_all_free_tier=purge_all_free_tier,
+            sheet_snapshot=sheet_snapshot,
+        )
+    except DatabaseMigrationError as exc:
+        err_clean = config.redact(exc)
+        print(f"\n[✗] SonoVault compliance cleanup aborted safely: {err_clean}\n")
+        return {"mode": "error", "error": err_clean}
+
+    ca = report["candidates_audit"]
+    da = report["derived_metadata_audit"]
+    ac = report["cleanup_actions"]
+    print(f"\n=== SONOVAULT SECTION 7 CACHE TTL & PROVENANCE AUDIT ({report['mode'].upper()}) ===")
+    print(f"  Plan tier / TTL:      {report['plan_tier']} ({report['ttl_days']}d rolling TTL; cutoff={report['cutoff_utc'][:10]})")
+    print(
+        f"  Stored candidates:    total={ca['total_sonovault_candidates']} | within_ttl={ca['within_ttl_count']} | "
+        f"expiring_7d={ca['expiring_within_7_days_count']} | expired={ca['expired_past_ttl_count']}"
+    )
+    if ca["earliest_rolling_expiry_utc"]:
+        print(f"  Earliest TTL expiry:  {ca['earliest_rolling_expiry_utc']}")
+    print(
+        f"  Derived audit:        field_decisions={da['field_decisions_sonovault_rows']} | "
+        f"sheet_locks={da['tracks_sheet_sonovault_locked_rows']} | compliant={da['compliant_zero_permanent_free_tier_exports']}"
+    )
+    print(
+        f"  Cleanup actions:      eligible_to_purge={ac['eligible_candidates_to_purge']} | "
+        f"purged_candidates={ac['purged_candidates']} | purged_cache={ac['purged_provider_cache']}\n"
+    )
+    if export_json:
+        export_safe_json(export_json, report, config.known_secrets())
+        print(f"[✓] Exported SonoVault compliance audit JSON to {export_json}")
+    return report
+

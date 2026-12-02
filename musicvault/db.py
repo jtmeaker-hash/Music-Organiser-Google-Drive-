@@ -494,11 +494,39 @@ class Database:
                 updated_utc TEXT NOT NULL,
                 PRIMARY KEY(run_id, file_id)
             )""",
+            """CREATE TABLE IF NOT EXISTS acoustic_analyses (
+                file_id TEXT PRIMARY KEY,
+                content_version TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'completed',
+                raw_bpm REAL,
+                bpm INTEGER,
+                bpm_confidence TEXT NOT NULL DEFAULT 'LOW',
+                bpm_reason TEXT NOT NULL DEFAULT '',
+                octave_corrected INTEGER NOT NULL DEFAULT 0,
+                bpm_prominence REAL NOT NULL DEFAULT 0.0,
+                bpm_window_spread REAL,
+                raw_key TEXT NOT NULL DEFAULT '',
+                key TEXT NOT NULL DEFAULT '',
+                key_confidence TEXT NOT NULL DEFAULT 'LOW',
+                key_reason TEXT NOT NULL DEFAULT '',
+                key_correlation REAL NOT NULL DEFAULT 0.0,
+                key_margin REAL NOT NULL DEFAULT 0.0,
+                seconds_analyzed REAL NOT NULL DEFAULT 0.0,
+                windows_analyzed INTEGER NOT NULL DEFAULT 0,
+                bytes_transferred INTEGER NOT NULL DEFAULT 0,
+                analysis_ms REAL NOT NULL DEFAULT 0.0,
+                decode_method TEXT NOT NULL DEFAULT '',
+                error_text TEXT NOT NULL DEFAULT '',
+                analyzed_utc TEXT NOT NULL DEFAULT ''
+            )""",
         ):
             conn.execute(statement)
         ew_cols = {r["name"] for r in conn.execute("PRAGMA table_info(enrichment_work)").fetchall()}
         if ew_cols and "attempts" not in ew_cols:
             conn.execute("ALTER TABLE enrichment_work ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+        pw_cols = {r["name"] for r in conn.execute("PRAGMA table_info(process_work)").fetchall()}
+        if pw_cols and "acoustic_done" not in pw_cols:
+            conn.execute("ALTER TABLE process_work ADD COLUMN acoustic_done INTEGER NOT NULL DEFAULT 0")
 
     def _seed_source_membership(self, conn: sqlite3.Connection) -> None:
         conn.execute("""
@@ -575,7 +603,11 @@ class Database:
                     "candidate_provenance",
                     "replay_runs",
                     "replay_work",
+                    "acoustic_analyses",
                 } <= tables
+                if not needed and "process_work" in tables:
+                    pw_c = {r["name"] for r in conn.execute("PRAGMA table_info(process_work)").fetchall()}
+                    needed = "acoustic_done" not in pw_c
                 if needed:
                     with conn:
                         self._ensure_v3_tables(conn)
@@ -3501,3 +3533,74 @@ class Database:
                 "SELECT manifest_id, status, created_utc FROM rollback_manifests ORDER BY created_utc DESC"
             ).fetchall()
             return [(r["manifest_id"], r["status"], r["created_utc"]) for r in rows]
+
+    # --- First-Party Local Acoustic Analyses ---
+
+    def save_acoustic_analysis(self, res: Dict[str, Any]) -> None:
+        now = _utc_iso()
+        with self._get_connection() as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO acoustic_analyses (
+                    file_id, content_version, status, raw_bpm, bpm, bpm_confidence, bpm_reason,
+                    octave_corrected, bpm_prominence, bpm_window_spread,
+                    raw_key, key, key_confidence, key_reason, key_correlation, key_margin,
+                    seconds_analyzed, windows_analyzed, bytes_transferred, analysis_ms,
+                    decode_method, error_text, analyzed_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(file_id) DO UPDATE SET
+                    content_version=excluded.content_version,
+                    status=excluded.status,
+                    raw_bpm=excluded.raw_bpm,
+                    bpm=excluded.bpm,
+                    bpm_confidence=excluded.bpm_confidence,
+                    bpm_reason=excluded.bpm_reason,
+                    octave_corrected=excluded.octave_corrected,
+                    bpm_prominence=excluded.bpm_prominence,
+                    bpm_window_spread=excluded.bpm_window_spread,
+                    raw_key=excluded.raw_key,
+                    key=excluded.key,
+                    key_confidence=excluded.key_confidence,
+                    key_reason=excluded.key_reason,
+                    key_correlation=excluded.key_correlation,
+                    key_margin=excluded.key_margin,
+                    seconds_analyzed=excluded.seconds_analyzed,
+                    windows_analyzed=excluded.windows_analyzed,
+                    bytes_transferred=excluded.bytes_transferred,
+                    analysis_ms=excluded.analysis_ms,
+                    decode_method=excluded.decode_method,
+                    error_text=excluded.error_text,
+                    analyzed_utc=excluded.analyzed_utc
+                """,
+                (
+                    str(res["file_id"]),
+                    str(res.get("content_version") or ""),
+                    str(res.get("status") or "completed"),
+                    res.get("raw_bpm"),
+                    res.get("bpm"),
+                    str(res.get("bpm_confidence") or "LOW"),
+                    str(res.get("bpm_reason") or ""),
+                    int(bool(res.get("octave_corrected"))),
+                    float(res.get("bpm_prominence") or 0.0),
+                    res.get("bpm_window_spread"),
+                    str(res.get("raw_key") or ""),
+                    str(res.get("key") or ""),
+                    str(res.get("key_confidence") or "LOW"),
+                    str(res.get("key_reason") or ""),
+                    float(res.get("key_correlation") or 0.0),
+                    float(res.get("key_margin") or 0.0),
+                    float(res.get("seconds_analyzed") or 0.0),
+                    int(res.get("windows_analyzed") or 0),
+                    int(res.get("bytes_transferred") or 0),
+                    float(res.get("analysis_ms") or 0.0),
+                    str(res.get("decode_method") or ""),
+                    str(res.get("error_text") or ""),
+                    now,
+                ),
+            )
+
+    def get_acoustic_analysis(self, file_id: str) -> Optional[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            row = conn.execute("SELECT * FROM acoustic_analyses WHERE file_id = ?", (file_id,)).fetchone()
+            return dict(row) if row else None
+

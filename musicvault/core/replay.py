@@ -41,12 +41,14 @@ from ..services.sheets import validate_and_index_tracks_sheet
 from .artist_rules import ArtistRule, ensure_default_artist_rules, load_artist_rules, parse_artist_rules_sheet
 from .coverage import FIELDS as COVERAGE_FIELDS, decisions as coverage_decisions, library_report
 from .matcher import norm, parse_filename_identity, verify_candidate, verify_recording_candidate
+from .licensing import resolve_cleared_families
 from .process import snapshot_database
 from .rules import (
     COL,
     build_track_proposal,
     classify_candidate_genre_provenance,
     enrich_candidate_evidence_metadata,
+    evaluate_cleared_field_sufficiency,
     field_decision,
 )
 from .sheets_sync import build_tracks_write_preview
@@ -990,6 +992,7 @@ def execute_offline_research_replay(
                                 })
 
                             if not config.provider_terms_cleared:
+                                cleared_fams_r, _ = resolve_cleared_families(config, conn=conn)
                                 held_f: List[str] = []
                                 for f in ("genre", "subgenre", "bpm", "key"):
                                     old_cell = sheet_row[COL[f]].strip() if len(sheet_row) > COL[f] else ""
@@ -999,10 +1002,19 @@ def execute_offline_research_replay(
                                         and not f_decs[f]["conflict"]
                                         and f_decs[f]["confidence"] in ({"HIGH", "MEDIUM"} if config.save_medium else {"HIGH"})
                                         and provs
-                                        and not (provs <= {"musicbrainz", "embedded", "manual", "hdrr", "artist_rule"})
+                                        and "artist_rule" not in provs
                                         and (not old_cell or f in ("genre", "subgenre"))
                                     ):
-                                        held_f.append(f)
+                                        ok_s, _, _ = evaluate_cleared_field_sufficiency(
+                                            permitted_cands,
+                                            f,
+                                            proposal,
+                                            save_medium=config.save_medium,
+                                            provider_terms_cleared=False,
+                                            cleared_families=cleared_fams_r,
+                                        )
+                                        if not ok_s:
+                                            held_f.append(f)
                                 if held_f:
                                     review_queues["terms_holds"].append({
                                         "file_id": fid,

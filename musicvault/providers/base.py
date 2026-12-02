@@ -314,6 +314,8 @@ def canonical_provider_family(provider_name: str) -> str:
         return "hdrr"
     if "wikidata" in p or "onlineresearch" in p:
         return "wikidata"
+    if "local_acoustic" in p or "local acoustic" in p or p == "acoustic":
+        return "local_acoustic"
     return p or "unknown"
 
 

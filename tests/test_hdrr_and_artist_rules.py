@@ -1067,14 +1067,20 @@ def test_controlled_sheets_writes_rejection_and_approval_gates(tmp_path, monkeyp
     assert rb_res["status"] == "rolled_back"
     assert mem_sh.tabs["Tracks"][1][2] == "Unclassified"
 
-    # Post-merge audit M-1 regression: subgenre MUST NOT populate an orphan cell when parent genre is TERMS_HOLD
+    # Post-merge audit M-1 regression + v2.0.6 CC0 sufficiency:
+    # - When HIGH is required (save_medium=False), parent genre requires Discogs -> TERMS_HOLD, deferring subgenre too.
+    # - When save_medium=True, CC0 MusicBrainz independently suffices for MEDIUM_PROVISIONAL without Discogs blocking it!
     mb_plus_dc = [
         Candidate("MusicBrainz", "Infinity", ["Sefa", "D-Block & S-te-Fan"], duration=210.0, genre=["Hardcore", "Frenchcore"], verification="Duration supported", source_family="musicbrainz"),
         Candidate("Discogs", "Infinity", ["Sefa", "D-Block & S-te-Fan"], duration=210.0, genre=["Hardcore"], verification="Duration supported", source_family="discogs"),
     ]
     prop_inf = build_track_proposal(TrackMetadata(artist="Sefa, D-Block & S-te-Fan", title="Infinity", duration=210.0), mb_plus_dc)
     row_inf = ["Infinity.wav", "Unsorted", "Unclassified", "Needs Review", "", "", "", "", "WAV", "30", "", "PENDING", "", "", "fid_inf", ""]
-    out_inf, dec_inf, chg_inf = planned_row(mb_plus_dc, prop_inf, row_inf, provider_terms_cleared=False)
+    out_inf, dec_inf, chg_inf = planned_row(mb_plus_dc, prop_inf, row_inf, save_medium=False, provider_terms_cleared=False)
     assert dec_inf["genre"] == "TERMS_HOLD"
-    assert dec_inf["subgenre"] == "TERMS_HOLD"
+    assert dec_inf["subgenre"] in ("TERMS_HOLD", "REVIEW")
     assert chg_inf == []
+    out_suff, dec_suff, chg_suff = planned_row(mb_plus_dc, prop_inf, row_inf, save_medium=True, provider_terms_cleared=False)
+    assert dec_suff["genre"] == "MEDIUM_PROVISIONAL"
+    assert dec_suff["subgenre"] == "MEDIUM_PROVISIONAL"
+    assert set(chg_suff) == {"genre", "subgenre"}

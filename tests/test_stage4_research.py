@@ -181,12 +181,17 @@ def test_independent_source_provenance_wikidata_schema_and_decision_pipeline(mon
     assert field_decision(indep_src, "bpm", prop)[0] == "HIGH"
     assert field_decision(indep_src, "genre", prop)[0] == "HIGH"
 
-    # With PROVIDER_TERMS_CLEARED=False (default), planned_row holds writes under TERMS_HOLD
+    # With PROVIDER_TERMS_CLEARED=False:
+    # - Under save_medium=False (HIGH required), SonoVault is needed for 2-family HIGH -> held under TERMS_HOLD.
+    # - Under save_medium=True, CC0 MusicBrainz independently suffices at MEDIUM_PROVISIONAL!
     old_blank = [""] * 27
-    new_r, dec_r, chg_r = planned_row(indep_src, prop, old_blank, provider_terms_cleared=False)
+    new_r, dec_r, chg_r = planned_row(indep_src, prop, old_blank, save_medium=False, provider_terms_cleared=False)
     assert dec_r["bpm"] == "TERMS_HOLD"
     assert dec_r["genre"] == "TERMS_HOLD"
     assert chg_r == []
+    new_m, dec_m, chg_m = planned_row(indep_src, prop, old_blank, save_medium=True, provider_terms_cleared=False)
+    assert dec_m["genre"] == "MEDIUM_PROVISIONAL"
+    assert "genre" in chg_m
 
     # Wikidata schema check: ignores non-music 'House of Representatives' and returns clean parent strings
     wiki = ResearchProvider(default_delay=0.0)

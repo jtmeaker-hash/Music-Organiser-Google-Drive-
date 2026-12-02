@@ -160,11 +160,21 @@ def test_v204_placeholders_blank_rows_terms_hold_and_idempotence():
     assert field_decision(cands_hs, "genre", prop_lf)[0] == "HIGH"
     assert field_decision(cands_hs, "subgenre", prop_lf)[0] == "HIGH"
 
-    # Under PROVIDER_TERMS_CLEARED=False, restricted Discogs provenance holds write under TERMS_HOLD while keeping 'Unclassified' intact:
-    out_hold, dec_hold, chg_hold = planned_row(cands_hs, prop_lf, row_unres, provider_terms_cleared=False)
-    assert dec_hold["genre"] == "TERMS_HOLD"
-    assert out_hold[2] == "Unclassified"
-    assert chg_hold == []
+    # Under PROVIDER_TERMS_CLEARED=False:
+    # - When save_medium=False (HIGH required), Discogs is required for HIGH -> TERMS_HOLD keeps 'Unclassified' intact.
+    # - When save_medium=True, CC0 MusicBrainz independently suffices for genre/subgenre (MEDIUM_PROVISIONAL),
+    #   while Discogs-only bpm/key remain strictly held under TERMS_HOLD!
+    out_hold_hi, dec_hold_hi, chg_hold_hi = planned_row(cands_hs, prop_lf, row_unres, save_medium=False, provider_terms_cleared=False)
+    assert dec_hold_hi["genre"] == "TERMS_HOLD"
+    assert out_hold_hi[2] == "Unclassified"
+    assert chg_hold_hi == []
+
+    out_hold, dec_hold, chg_hold = planned_row(cands_hs, prop_lf, row_unres, save_medium=True, provider_terms_cleared=False)
+    assert dec_hold["genre"] == "MEDIUM_PROVISIONAL"
+    assert dec_hold["subgenre"] == "MEDIUM_PROVISIONAL"
+    assert dec_hold["bpm"] == "TERMS_HOLD"
+    assert dec_hold["key"] == "TERMS_HOLD"
+    assert set(chg_hold) == {"genre", "subgenre"}
 
     # Under PROVIDER_TERMS_CLEARED=True, upgrades placeholders cleanly AND is strictly idempotent on second pass!
     out_1, dec_1, chg_1 = planned_row(cands_hs, prop_lf, row_unres, provider_terms_cleared=True)

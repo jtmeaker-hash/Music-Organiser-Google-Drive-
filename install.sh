@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Music Vault Manager v2.0.5 — Automated Dependency & Installation Script
+# Music Vault Manager v2.0.6 — Automated Dependency & Installation Script
 # Supports: Debian/Ubuntu (including Termux PRoot) and Native Termux on Android
 # ==============================================================================
 set -euo pipefail
@@ -251,7 +251,7 @@ for mod in ('mutagen', 'requests', 'googleapiclient', 'google.auth', 'google_aut
 fi
 
 echo "=========================================================="
-echo " [✓] Music Vault Manager v2.0.5 setup verified!"
+echo " [✓] Music Vault Manager v2.0.6 setup verified!"
 if [ "$SYSTEM_EDITABLE" -eq 1 ]; then
     echo "     Run status check:   musicvault status"
     echo "     Launch menu:        musicvault"

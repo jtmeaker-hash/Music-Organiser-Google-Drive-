@@ -9,6 +9,7 @@ from typing import List, Optional
 
 from . import __version__
 from .cli.commands import (
+    run_analyze_acoustic,
     run_artist_rules,
     run_backup,
     run_benchmark,
@@ -19,6 +20,7 @@ from .cli.commands import (
     run_research,
     run_scan,
     run_sheets_sync,
+    run_sonovault_cleanup,
     run_status,
 )
 from .cli.menu import main_menu
@@ -80,6 +82,9 @@ def build_parser() -> argparse.ArgumentParser:
     process.add_argument("--inventory-only", action="store_true")
     process.add_argument("--dry-run", action="store_true")
     process.add_argument("--file-id", action="append", default=[])
+    process.add_argument("--folder-id", default="", help="Restrict pipeline work to a single Drive folder ID")
+    process.add_argument("--acoustic", action="store_true", help="Include bounded first-party local acoustic BPM/key stage")
+    process.add_argument("--max-acoustic-mib", type=float, default=64.0, help="Byte budget in MiB for --acoustic stage (default: 64)")
     process.add_argument("--provider", default="", help="Resume enrichment for one provider family")
     process.add_argument("--verbose", action="store_true", help="Include full file IDs in local exports")
     process.add_argument("--export-json", default="")
@@ -185,6 +190,36 @@ def build_parser() -> argparse.ArgumentParser:
     ss_p.add_argument("--rollback-manifest", type=str, default="", help="Restore pre-write Google Sheets cells from a saved rollback manifest ID")
     ss_p.add_argument("--verbose", action="store_true", help="Show unmasked Drive IDs in console/exports")
 
+    # analyze-acoustic (bounded ranged first-party local BPM & Camelot key analysis + stage plan)
+    aa_p = subparsers.add_parser(
+        "analyze-acoustic",
+        help="Run bounded ranged first-party local acoustic BPM/key analysis or view resumable scan stage plan",
+    )
+    aa_p.add_argument("--scope", choices=("source", "destination", "all"), default="source")
+    aa_p.add_argument("--folder-id", type=str, default="", help="Restrict analysis to a single Drive folder ID")
+    aa_p.add_argument("--file-id", action="append", default=[], help="Restrict analysis to specific Drive file ID(s)")
+    aa_p.add_argument("--limit", type=int, default=10, help="Maximum pending tracks to analyze (default: 10)")
+    aa_p.add_argument("--max-mib", type=float, default=64.0, help="Total HTTP Range MiB budget (default: 64)")
+    aa_p.add_argument("--max-file-mib", type=float, default=10.0, help="Per-track HTTP Range MiB cap (default: 10)")
+    aa_p.add_argument("--force", action="store_true", help="Re-analyze tracks already present in acoustic_analyses")
+    aa_p.add_argument("--dry-run", action="store_true", help="Execute on a disposable temporary DB snapshot (0 mutations)")
+    aa_p.add_argument("--plan-only", action="store_true", help="Inspect resumable multi-stage readiness with 0 network calls")
+    aa_p.add_argument("--verbose", action="store_true", help="Show full Drive file IDs in exports")
+    aa_p.add_argument("--export-json", type=str, default="", help="Export acoustic summary & track results to UTF-8 JSON")
+    aa_p.add_argument("--export-csv", type=str, default="", help="Export acoustic track results to safe UTF-8 CSV")
+
+    # sonovault-cleanup (SonoVault ToS Section 7 rolling TTL & derived provenance compliance)
+    sv_p = subparsers.add_parser(
+        "sonovault-cleanup",
+        help="Audit SonoVault Section 7 cache expiration & derived provenance, optionally purging expired records",
+    )
+    sv_p.add_argument("--apply", action="store_true", help="Transactionally purge expired SonoVault records (requires backup)")
+    sv_p.add_argument("--create-backup", action="store_true", help="Create and verify a fresh SQLite backup before --apply")
+    sv_p.add_argument("--backup-file", type=str, default="", help="Path to an existing verified SQLite backup file for --apply")
+    sv_p.add_argument("--purge-all-free-tier", action="store_true", help="Purge all free-tier transient SonoVault candidates immediately")
+    sv_p.add_argument("--sheet-snapshot", type=str, default="", help="Optional read-only Tracks JSON snapshot for derived-lock audit")
+    sv_p.add_argument("--export-json", type=str, default="", help="Export SonoVault compliance report to UTF-8 JSON")
+
     # setup
     subparsers.add_parser("setup", help="Run credential & Google OAuth setup wizard")
 
@@ -230,6 +265,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 version == SCHEMA_VERSION
                 and args.command not in {"status", "backup"}
                 and not (args.command == "replay-research" and not args.apply)
+                and not (args.command == "analyze-acoustic" and args.dry_run)
+                and not (args.command == "sonovault-cleanup" and not args.apply)
             ):
                 db._ensure_additive_v3_extensions()
             if args.command == "migrate":
@@ -414,6 +451,36 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 rollback_manifest_id=args.rollback_manifest,
                 verbose=args.verbose,
             )
+        elif args.command == "analyze-acoustic":
+            ac_res = run_analyze_acoustic(
+                config,
+                db,
+                scope=args.scope,
+                folder_id=args.folder_id,
+                file_ids=args.file_id or None,
+                limit=args.limit,
+                max_mib=args.max_mib,
+                max_file_mib=args.max_file_mib,
+                force=args.force,
+                dry_run=args.dry_run,
+                plan_only=args.plan_only,
+                verbose=args.verbose,
+                export_json=Path(args.export_json) if args.export_json else None,
+                export_csv=Path(args.export_csv) if args.export_csv else None,
+            )
+            return 1 if ac_res.get("mode") == "error" else 0
+        elif args.command == "sonovault-cleanup":
+            sv_res = run_sonovault_cleanup(
+                config,
+                db,
+                apply=args.apply,
+                create_backup=args.create_backup,
+                backup_file=Path(args.backup_file) if args.backup_file else None,
+                purge_all_free_tier=args.purge_all_free_tier,
+                sheet_snapshot=Path(args.sheet_snapshot) if args.sheet_snapshot else None,
+                export_json=Path(args.export_json) if args.export_json else None,
+            )
+            return 1 if sv_res.get("mode") == "error" else 0
     except KeyboardInterrupt:
         print("\n[i] Interrupted cleanly (Ctrl+C). Saved checkpoints preserved.")
         return 130

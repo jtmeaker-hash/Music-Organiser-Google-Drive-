@@ -245,5 +245,14 @@ class Config:
         return self.get_bool("PROVIDER_TERMS_CLEARED", False)
 
     @property
+    def terms_cleared_providers(self) -> List[str]:
+        raw = (self.get("TERMS_CLEARED_PROVIDERS", "") or "").strip()
+        return [tok.strip().lower() for tok in raw.split(",") if tok.strip()]
+
+    @property
+    def sonovault_plan_tier(self) -> str:
+        return (self.get("SONOVAULT_PLAN_TIER", "free") or "free").strip().lower()
+
+    @property
     def save_medium(self) -> bool:
         return self.get_bool("SAVE_MEDIUM", True)

@@ -7,6 +7,7 @@ on:
       - feature/v2.0.3
       - feature/v2.0.4
       - feature/v2.0.5
+      - feature/v2.0.6
       - "feature/**"
       - "fix/**"
   pull_request:
@@ -51,3 +52,5 @@ jobs:
           HOME="$TMP_CI_HOME" MUSICVAULT_CONFIG_DIR="$TMP_CI_HOME/.config/musicvault" musicvault status
           HOME="$TMP_CI_HOME" MUSICVAULT_CONFIG_DIR="$TMP_CI_HOME/.config/musicvault" musicvault process --help
           HOME="$TMP_CI_HOME" MUSICVAULT_CONFIG_DIR="$TMP_CI_HOME/.config/musicvault" musicvault replay-research --help
+          HOME="$TMP_CI_HOME" MUSICVAULT_CONFIG_DIR="$TMP_CI_HOME/.config/musicvault" musicvault analyze-acoustic --help
+          HOME="$TMP_CI_HOME" MUSICVAULT_CONFIG_DIR="$TMP_CI_HOME/.config/musicvault" musicvault sonovault-cleanup --help

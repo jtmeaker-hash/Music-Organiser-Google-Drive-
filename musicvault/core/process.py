@@ -42,11 +42,13 @@ def _save(conn, run_id, phase, state):
 
 
 def _open_run(conn, roots, args):
+    folder_id = getattr(args, "folder_id", "") or ""
     selection = json.dumps(
         {
             "roots": roots,
             "file_ids": sorted(set(args.file_id)),
             "inventory_only": args.inventory_only,
+            **({"folder_id": folder_id} if folder_id else {}),
         },
         sort_keys=True,
     )
@@ -76,29 +78,31 @@ def _open_run(conn, roots, args):
         return row.lastrowid, state
 
 
-def _populate_work(conn, run_id, roots, file_ids):
+def _populate_work(conn, run_id, roots, file_ids, folder_id=""):
     root_terms = " OR ".join("(m.role=? AND m.root_id=?)" for _ in roots)
     params = [value for pair in roots.items() for value in pair]
     id_filter = f"AND t.file_id IN ({','.join('?' for _ in file_ids)})" if file_ids else ""
+    folder_filter = "AND m.parent_id = ?" if folder_id else ""
+    extra_params = [*file_ids, *([folder_id] if folder_id else [])]
     conn.execute(
         f"""
         DELETE FROM process_work WHERE run_id=? AND NOT EXISTS (
-            SELECT 1 FROM root_membership m WHERE m.file_id=process_work.file_id AND ({root_terms})
+            SELECT 1 FROM root_membership m WHERE m.file_id=process_work.file_id AND ({root_terms}) {folder_filter}
         )
         """,
-        (run_id, *params),
+        (run_id, *params, *([folder_id] if folder_id else [])),
     )
     conn.execute(
         f"""
         INSERT INTO process_work(run_id,file_id,version)
         SELECT DISTINCT ?, t.file_id, t.version
         FROM tracks t JOIN root_membership m ON m.file_id=t.file_id
-        WHERE ({root_terms}) {id_filter}
+        WHERE ({root_terms}) {id_filter} {folder_filter}
         ON CONFLICT(run_id,file_id) DO UPDATE SET
             version=excluded.version,hydrated=0,researched=0
         WHERE process_work.version!=excluded.version
         """,
-        (run_id, *params, *file_ids),
+        (run_id, *params, *extra_params),
     )
 
 
@@ -226,7 +230,7 @@ def run_process(
 
         run = (run_id, state["epoch"])
         with conn:
-            _populate_work(conn, run_id, roots, args.file_id)
+            _populate_work(conn, run_id, roots, args.file_id, getattr(args, "folder_id", "") or "")
         if args.dry_run:
             result["eligible_hydration"] = db.get_live_tracks_for_hydration(1, process_run=run, count_only=True)
             result["eligible_research"] = db.get_live_tracks_for_research(1, process_run=run, count_only=True)
@@ -277,6 +281,35 @@ def run_process(
                 break
             if args.cooldown and len(tracks) == amount:
                 time.sleep(args.cooldown)
+
+        acoustic_attempted = 0
+        if getattr(args, "acoustic", False) and not args.provider:
+            from .scan_orchestrator import execute_acoustic_batch
+
+            _save(conn, run_id, "acoustic", state)
+            pending_ac_ids = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT file_id FROM process_work WHERE run_id=? AND COALESCE(acoustic_done, 0) < ?",
+                    (run_id, run[1]),
+                ).fetchall()
+            ]
+            if pending_ac_ids:
+                ac_res = execute_acoustic_batch(
+                    config,
+                    db,
+                    drive,
+                    scope=args.scope,
+                    folder_id=getattr(args, "folder_id", "") or "",
+                    file_ids=pending_ac_ids,
+                    limit=args.limit or len(pending_ac_ids),
+                    max_mib=float(getattr(args, "max_acoustic_mib", 64.0) or 64.0),
+                    progress_callback=lambda _i, _n, tr, _r: _checkpoint_track(conn, run, "acoustic_done", tr),
+                )
+                acoustic_attempted = ac_res["attempted"]
+                result["acoustic_summary"] = {
+                    k: v for k, v in ac_res.items() if k != "results"
+                }
 
         _save(conn, run_id, "research", state)
         researched = 0

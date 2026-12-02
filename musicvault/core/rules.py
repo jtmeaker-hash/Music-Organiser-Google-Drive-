@@ -53,7 +53,7 @@ EXTRA_HEADERS = [
 _IMMUTABLE_STATES = ("HIGH_LOCKED", "USER_LOCKED")
 _HOLD_STATES = ("REVIEW_HOLD",)
 _CONFLICT_STATES = ("CONFLICT", "LOW_CONFLICT", "REJECTED")
-_OPEN_FAMILIES = frozenset({"musicbrainz", "embedded", "manual", "hdrr"})
+_OPEN_FAMILIES = frozenset({"musicbrainz", "local_acoustic", "embedded", "manual", "artist_rule", "hdrr"})
 _ARTIST_DERIVED_GENRE_FAMILIES = frozenset({"wikidata", "hdrr"})
 _CREDIBLE_RECORDING_GENRE_FAMILIES = frozenset({"musicbrainz", "discogs", "sonovault"})
 _SPOTIFY_CORRELATED_FAMILIES = frozenset({"sonovault", "audiometa", "hdrr"})
@@ -134,6 +134,7 @@ def enrich_candidate_evidence_metadata(
         "audiometa": "audiometa_audio_features",
         "hdrr": "hdrr_automated_artist_radar",
         "wikidata": "wikidata_knowledge_graph",
+        "local_acoustic": "first_party_local_acoustic_dsp",
     }
     ev_origin = str(smeta.get("evidence_origin") or origin_defaults.get(fam, f"{fam}_catalogue"))
     m_conf = (candidate.match_confidence or "").strip() or (
@@ -622,14 +623,17 @@ def build_track_proposal(
     )
     if rule_eval["explicit_override_genre"]:
         ov_g = rule_eval["explicit_override_genre"]
+        g_scope = rule_eval.get("override_genre_scope") or "artist_rule"
         if not prop_genre:
             prop_genre = ov_g
             override_fields.add("genre")
-        elif prop_genre != ov_g and rec_genre_fams < 2:
+        elif prop_genre != ov_g and g_scope == "track_exception" and rec_genre_fams < 2:
+            # Explicit track-specific exception overrides a single catalogue match
             prop_genre = ov_g
             override_fields.add("genre")
-        elif prop_genre != ov_g:
+        elif prop_genre != ov_g and g_scope == "track_exception":
             prop_genre = "CONFLICT"
+        # When g_scope == 'artist_rule' and rec_genre_fams >= 1, track-specific recording evidence takes precedence!
 
     rec_sub_fams = independent_genre_family_count(
         {
@@ -645,17 +649,27 @@ def build_track_proposal(
     if rule_eval["explicit_override_subgenre"]:
         ov_s = rule_eval["explicit_override_subgenre"]
         ov_p = SUBGENRE_PARENT.get(ov_s, "")
+        s_scope = rule_eval.get("override_subgenre_scope") or "artist_rule"
         if not prop_genre and ov_p:
             prop_genre = ov_p
             override_fields.add("genre")
         if prop_genre == ov_p:
-            if prop_sub in ("", "CONFLICT") or (prop_sub != ov_s and rec_sub_fams < 2):
+            if prop_sub == "" or (prop_sub == "CONFLICT" and s_scope == "track_exception"):
                 prop_sub = ov_s
-                sub_conf = "explicit approved artist rule / track exception"
+                sub_conf = (
+                    "explicit track exception"
+                    if s_scope == "track_exception"
+                    else "explicit approved artist rule default"
+                )
                 override_fields.add("subgenre")
-            elif prop_sub != ov_s:
+            elif prop_sub != ov_s and s_scope == "track_exception" and rec_sub_fams < 2:
+                prop_sub = ov_s
+                sub_conf = "explicit track exception"
+                override_fields.add("subgenre")
+            elif prop_sub != ov_s and s_scope == "track_exception":
                 prop_sub = "CONFLICT"
-                sub_conf = "explicit artist rule conflicts with >=2 independent recording-verified sources"
+                sub_conf = "explicit track exception conflicts with >=2 independent recording-verified sources"
+            # When s_scope == 'artist_rule' and rec_sub_fams >= 1, track-specific subgenre evidence takes precedence!
 
     if override_fields:
         rule_eval = evaluate_artist_rules(
@@ -753,12 +767,36 @@ def build_track_proposal(
     else:
         rec_id_conf = "LOW"
 
+    acoustic_emb_bpm_corroborated = False
+    if (
+        isinstance(prop_bpm, (int, float))
+        and "local_acoustic" in bpm_info.get("direct_families", set())
+        and meta.embedded_bpm
+    ):
+        try:
+            if abs(float(prop_bpm) - float(meta.embedded_bpm)) <= 1.0:
+                acoustic_emb_bpm_corroborated = True
+        except ValueError:
+            pass
+
+    acoustic_emb_key_corroborated = False
+    if (
+        prop_key
+        and prop_key != "CONFLICT"
+        and meta.embedded_key
+        and normalize_key_to_camelot(meta.embedded_key) == prop_key
+        and any(x[1] == "local_acoustic" for x in candidate_field_values(candidates, "key", query_meta=query_meta))
+    ):
+        acoustic_emb_key_corroborated = True
+
     proposal_out: Dict[str, Any] = {
         "bpm": prop_bpm,
         "bpm_display": format_display_bpm(prop_bpm),
         "bpm_raw_measurements": bpm_info["raw_measurements"],
         "bpm_octave_adjusted": bpm_info["octave_adjusted"],
+        "bpm_acoustic_embedded_corroborated": acoustic_emb_bpm_corroborated,
         "key": prop_key,
+        "key_acoustic_embedded_corroborated": acoustic_emb_key_corroborated,
         "genre": prop_genre,
         "genre_hint": hint_genre,
         "subgenre": prop_sub,
@@ -880,6 +918,8 @@ def field_decision(candidates: List[Candidate], field: str, proposed_value: Any)
             return ("MEDIUM", "corroborated 2x full-time tempo: " + ", ".join(sorted(bpm_info["families"])))
         if len(bpm_info["direct_families"]) >= 2:
             return ("HIGH", "independent recording-supported agreement: " + ", ".join(sorted(bpm_info["direct_families"])))
+        if isinstance(proposed_value, dict) and proposed_value.get("bpm_acoustic_embedded_corroborated") and "local_acoustic" in bpm_info["direct_families"]:
+            return ("HIGH", "local acoustic DSP corroborated by embedded DJ tag")
         return ("MEDIUM", "single matched provider: " + ", ".join(sorted(bpm_info["families"])))
 
     if field == "key":
@@ -893,6 +933,8 @@ def field_decision(candidates: List[Candidate], field: str, proposed_value: Any)
         families = {x[1] for x in matched}
         if len(families) >= 2 and all(x[2] in ("ISRC supported", "Duration supported") for x in matched):
             return ("HIGH", "independent recording-supported agreement: " + ", ".join(sorted(families)))
+        if isinstance(proposed_value, dict) and proposed_value.get("key_acoustic_embedded_corroborated") and "local_acoustic" in families:
+            return ("HIGH", "local acoustic DSP corroborated by embedded DJ tag")
         return ("MEDIUM", "single matched provider: " + ", ".join(sorted(families)))
 
     if field == "genre":
@@ -1071,12 +1113,64 @@ def _is_open_provenance_only(
     field: str,
     parent_genre: str = "",
     query_meta: Optional[Dict[str, str]] = None,
+    cleared_families: Optional[Set[str]] = None,
 ) -> bool:
-    """Return True when all recording-verified candidate families for `field` belong to open CC0 provenance."""
+    """Return True when all recording-verified candidate families for `field` belong to cleared/open provenance."""
+    allowed = set(cleared_families) if cleared_families is not None else set(_OPEN_FAMILIES)
     matched = candidate_field_values(candidates, field, parent_genre=parent_genre, query_meta=query_meta)
     if not matched:
         return False
-    return {x[1] for x in matched} <= _OPEN_FAMILIES
+    return {x[1] for x in matched} <= allowed
+
+
+def evaluate_cleared_field_sufficiency(
+    candidates: List[Candidate],
+    field: str,
+    effective_proposal: Dict[str, Any],
+    *,
+    save_medium: bool = True,
+    provider_terms_cleared: bool = False,
+    cleared_families: Optional[Set[str]] = None,
+) -> Tuple[bool, str, str]:
+    """
+    Determine whether `field` can legitimately be written under per-provider licensing &
+    independent CC0/first-party evidence sufficiency:
+    - If all contributing providers are cleared (`provider_terms_cleared=True` or subset of `cleared_families`),
+      returns `(True, full_level, full_why)`.
+    - Otherwise, evaluates `field_decision` strictly over `cleared_cands`: if cleared/CC0/first-party
+      sources independently achieve `HIGH` (or `MEDIUM` when `save_medium=True`) for the same value while
+      the full candidate set has zero cross-source conflict, returns `(True, cleared_level, cleared_why)`
+      citing ONLY the cleared provenance!
+    """
+    full_level, full_why = field_decision(candidates, field, effective_proposal)
+    if full_level not in ("HIGH", "MEDIUM"):
+        return False, full_level, full_why
+    if full_level == "MEDIUM" and not save_medium:
+        return False, full_level, full_why
+    if provider_terms_cleared:
+        return True, full_level, full_why
+
+    allowed = set(cleared_families) if cleared_families is not None else set(_OPEN_FAMILIES)
+    parent_g = canonical_genre(str(effective_proposal.get("genre", "")))
+    q_meta = effective_proposal.get("_query_meta")
+    if _is_open_provenance_only(
+        candidates, field, parent_genre=parent_g, query_meta=q_meta, cleared_families=allowed
+    ):
+        return True, full_level, full_why
+
+    # Independent CC0 / first-party sufficiency check over cleared candidates alone
+    cleared_cands = [
+        c
+        for c in candidates
+        if (c.source_family or canonical_provider_family(c.provider)) in allowed
+    ]
+    if not cleared_cands:
+        return False, full_level, full_why
+
+    c_level, c_why = field_decision(cleared_cands, field, effective_proposal)
+    if c_level == "HIGH" or (c_level == "MEDIUM" and save_medium):
+        return True, c_level, c_why
+    return False, full_level, full_why
 
 
 def planned_row(
@@ -1087,6 +1181,7 @@ def planned_row(
     provider_terms_cleared: bool = False,
     overrides: Optional[Dict[str, str]] = None,
     artist_rules: Optional[List[ArtistRule]] = None,
+    cleared_families: Optional[Set[str]] = None,
 ) -> Tuple[List[str], Dict[str, str], List[str]]:
     """
     Compute proposed row updates while strictly preserving human locks (L/M/P & Q:AA),
@@ -1224,18 +1319,20 @@ def planned_row(
                 and "subgenre" in ov_set
                 and SUBGENRE_PARENT.get(str(effective_proposal.get("subgenre", ""))) == str(val)
             )
-            open_only = (
-                manual_override
-                or is_rule_override
-                or implied_by_sub_override
-                or _is_open_provenance_only(
+            write_level = level
+            write_why = why
+            if manual_override or is_rule_override or implied_by_sub_override:
+                terms_ok_field = True
+            else:
+                terms_ok_field, write_level, write_why = evaluate_cleared_field_sufficiency(
                     candidates,
                     field,
-                    parent_genre=parent_g,
-                    query_meta=effective_proposal.get("_query_meta"),
+                    effective_proposal,
+                    save_medium=save_medium,
+                    provider_terms_cleared=provider_terms_cleared,
+                    cleared_families=cleared_families,
                 )
-            )
-            if not provider_terms_cleared and not open_only:
+            if not terms_ok_field:
                 decisions[field] = "TERMS_HOLD"
                 reasons.append(f"{field}: provider retention not cleared")
                 continue
@@ -1251,28 +1348,38 @@ def planned_row(
             display_val = format_display_bpm(val) if field == "bpm" else str(val)
             if not display_val:
                 decisions[field] = "REVIEW"
-                reasons.append(f"{field}: {why}")
+                reasons.append(f"{field}: {write_why}")
                 continue
 
             if out[COL[field]] != display_val:
                 out[COL[field]] = display_val
                 changes.append(field)
             octave_adj = bool(field == "bpm" and effective_proposal.get("bpm_octave_adjusted"))
-            state = "HIGH_LOCKED" if (level == "HIGH" and not is_umbrella_upgrade and not octave_adj) else "MEDIUM_PROVISIONAL"
-            if level == "HIGH" and is_umbrella_upgrade:
+            state = "HIGH_LOCKED" if (write_level == "HIGH" and not is_umbrella_upgrade and not octave_adj) else "MEDIUM_PROVISIONAL"
+            if write_level == "HIGH" and is_umbrella_upgrade:
                 state = "HIGH_LOCKED"
                 reasons.append("genre: upgraded Dance/Club -> Hardstyle (HIGH recording agreement)")
             elif is_umbrella_upgrade:
                 reasons.append("genre: provisional Dance/Club -> Hardstyle upgrade; double-check")
             elif octave_adj:
-                reasons.append(f"bpm: {why}; double-check octave adjustment")
-            elif level == "MEDIUM":
+                reasons.append(f"bpm: {write_why}; double-check octave adjustment")
+            elif write_level == "MEDIUM":
                 reasons.append(f"{field}: provisional")
 
+            is_acoustic_only = (
+                not manual_override
+                and not is_rule_override
+                and "local_acoustic" in write_why
+                and all(p not in write_why for p in ("musicbrainz", "discogs", "audiometa", "sonovault"))
+            )
             states[field] = {
                 "state": state,
-                "reason": why,
-                "source": "manual" if manual_override else ("artist_rule" if is_rule_override else "catalogue"),
+                "reason": write_why,
+                "source": (
+                    "manual"
+                    if manual_override
+                    else ("artist_rule" if is_rule_override else ("local_acoustic" if is_acoustic_only else "catalogue"))
+                ),
                 "reviewed_utc": now_iso,
             }
             decisions[field] = state

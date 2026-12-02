@@ -11,6 +11,7 @@ from ..cli.formatting import _redact_json_tree, sanitize_csv_cell, short_file_id
 from ..providers.base import canonical_provider_family
 from ..services.sheets import _DRIVE_ID_TOKEN_RE, normalize_tracks_row, resolve_tracks_headers
 from .artist_rules import DEFAULT_PEYGAN_RULE, _classification_matches_list, load_artist_rules
+from .licensing import resolve_cleared_families
 from .genre import (
     SUBGENRE_PARENT,
     canonical_genre,
@@ -35,6 +36,7 @@ from .rules import (
     _candidate_version_compatible,
     build_track_proposal,
     candidate_field_values,
+    evaluate_cleared_field_sufficiency,
     field_decision,
     inspect_sheet_row_semantics,
     is_fuzzy_or_unverified_match,
@@ -45,7 +47,7 @@ FIELDS = ("artist", "title", "edition", "duration", "bpm", "key", "genre", "subg
 ATTRIBUTED = ("identity", "artist", "title", "edition", "duration", "bpm", "key", "genre", "subgenre", "label", "isrc")
 MANUAL_STATES = {"USER_LOCKED", "HIGH_LOCKED", "ACCEPTED", "VERIFIED"}
 RECORDING_STATES = {"Duration supported", "ISRC supported"}
-OPEN_PROVENANCE = {"musicbrainz", "embedded", "manual", "hdrr"}
+OPEN_PROVENANCE = {"musicbrainz", "local_acoustic", "embedded", "manual", "artist_rule", "hdrr"}
 
 
 def _family(candidate):
@@ -437,9 +439,10 @@ def _disabled_families(config):
     return set(_families(raw.split(","), allow_wikidata=True)) if raw else set()
 
 
-def _track_report(conn, db, row, config, sheet_info, folders, location_verified, disabled, artist_rules=None):
+def _track_report(conn, db, row, config, sheet_info, folders, location_verified, disabled, artist_rules=None, cleared_fams=None):
     track = db._row_to_track(row)
     terms = config.provider_terms_cleared
+    effective_cleared = set(cleared_fams) if cleared_fams is not None else resolve_cleared_families(config, conn=conn)[0]
     candidates = [
         c
         for c in db.get_candidates(track.file_id)
@@ -643,18 +646,21 @@ def _track_report(conn, db, row, config, sheet_info, folders, location_verified,
             and not detail["conflict"]
             and (detail["state"] in {"accepted", "verified"} or (field in COL and detail["confidence"] in {"HIGH", "MEDIUM"}))
         ):
-            cand_fams = set(detail["provenance"]) or {
-                x[1]
-                for x in candidate_field_values(
-                    candidates, field, parent_genre=parent_g if field == "subgenre" else ""
+            if field in COL and not terms and "artist_rule" not in set(detail["provenance"]):
+                full_prop = build_track_proposal(
+                    track.metadata, candidates, artist_rules=artist_rules, file_id=track.file_id
                 )
-            }
-            restricted_prov = bool(
-                field in COL
-                and not terms
-                and cand_fams
-                and not (cand_fams <= OPEN_PROVENANCE)
-            )
+                ok_suff, _, _ = evaluate_cleared_field_sufficiency(
+                    candidates,
+                    field,
+                    full_prop,
+                    save_medium=save_medium,
+                    provider_terms_cleared=terms,
+                    cleared_families=effective_cleared,
+                )
+                restricted_prov = not ok_suff
+            else:
+                restricted_prov = False
             detail["would_propose"] = detail["value"]
             if is_umbrella_upgrade:
                 double_check_flags.append(f"umbrella_dance_club_to_hardstyle_{detail['confidence'].lower()}")
@@ -864,6 +870,7 @@ def library_report(conn, db, config, args, sheets, drive):
         """,
         (config.source_folder_id, config.vault_folder_id),
     )
+    cleared_fams_lib, licensing_audit = resolve_cleared_families(config, conn=conn)
     outputs = []
     secrets = config.known_secrets()
     try:
@@ -893,6 +900,7 @@ def library_report(conn, db, config, args, sheets, drive):
                 detail, providers = _track_report(
                     conn, db, row, config, sheet_info, folders, location_verified, disabled,
                     artist_rules=active_artist_rules,
+                    cleared_fams=cleared_fams_lib,
                 )
                 if args.verbose:
                     detail["file_id"] = row["file_id"]

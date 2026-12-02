@@ -523,7 +523,17 @@ class RequestMonitor:
 
 
 def provider_report(conn, config=None):
-    families = {**CAPABILITIES, "wikidata": set()}
+    existing_tables_early = {
+        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    has_acoustic = False
+    if "acoustic_analyses" in existing_tables_early:
+        has_acoustic = bool(conn.execute("SELECT COUNT(*) FROM acoustic_analyses").fetchone()[0])
+    if not has_acoustic and "candidates" in existing_tables_early:
+        has_acoustic = bool(
+            conn.execute("SELECT COUNT(*) FROM candidates WHERE COALESCE(source_family,'')='local_acoustic'").fetchone()[0]
+        )
+    families = {**CAPABILITIES, "wikidata": set(), **({"local_acoustic": {"bpm", "key"}} if has_acoustic else {})}
     rows = conn.execute("SELECT provider,metric,value FROM provider_metrics")
     disabled = set()
     if config is not None:
@@ -650,7 +660,11 @@ def provider_report(conn, config=None):
         stats["text_or_fuzzy_candidates"] = cb.get("text_or_fuzzy_candidates", 0)
         stats["rejected_candidates"] = cb.get("rejected_candidates", 0)
         stats["rejection_reasons"] = cb.get("rejection_reasons", {})
-        if not attempts and stats["stored_candidates"] > 0:
+        if fam_name == "local_acoustic":
+            stats["availability"] = "LOCAL_FIRST_PARTY"
+            stats["unavailable_metrics"] = []
+            stats["metrics_note"] = "First-party local DSP over user audio (0 HTTP requests)"
+        elif not attempts and stats["stored_candidates"] > 0:
             stats["unavailable_metrics"] = ["http_attempts", "successful_responses", "latency_seconds"]
             stats["metrics_note"] = "Stored candidates predated RequestMonitor HTTP telemetry"
         else:

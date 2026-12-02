@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.0.6
+
+- Added first-party local acoustic BPM and Camelot musical key analyzer (`musicvault/core/acoustic.py`, `musicvault analyze-acoustic`, and `process --acoustic`) using bounded HTTP 206 Range WAV PCM seeking and `ffmpeg` compressed stream decoding, dual-window stability validation, genre/Slowtempo-aware half-time/double-time correction, and tonal certainty gating (`LOW` results retained internally in `acoustic_analyses`, `MEDIUM`/`HIGH` promoted as `local_acoustic`).
+- Replaced global-only provider clearance with per-provider licensing verification (`TERMS_CLEARED_PROVIDERS` and `PROVIDER_LICENSING_REGISTRY` in `musicvault/core/licensing.py`), verifying Discogs zero-raw-cache CC0 compliance, blocking unverified aggregators (`AudioMeta`), and gating `SonoVault` by plan tier.
+- Added independent CC0 / first-party evidence sufficiency (`evaluate_cleared_field_sufficiency`) so restricted corroborating sources (`Discogs`, `AudioMeta`) never block fields independently supported by open CC0 (`MusicBrainz`) or first-party (`local_acoustic`) evidence.
+- Added `musicvault sonovault-cleanup` auditing and transactional cleanup for SonoVault API ToS Section 7 rolling 30-day free-tier cache expiration and derived metadata provenance.
+- Expanded `SUBGENRE_PARENT` and `_SUBGENRE_ALIASES` (`Drift Phonk`, `Melodic Dubstep`, `Peak Time Techno`, `Electro House`, `Deep House`, `Euro House`, `Big Room`, `Tribal House`, `Psytrance`, `Hard Trance`, `Uplifting Trance`, `Tech Trance`, `Progressive Trance`, `Dance Pop`, `Alt Pop`, `Indie Rock`, `Metalcore`, `Hardcore Hip-Hop`, `East Coast Hip-Hop`, `Pop Rap`, `Riddim`, `Brostep`) without inflating confidence, and enforced strict precedence of track-specific recording-verified evidence over artist-level rule defaults.
+- Added single-folder (`--folder-id`) pipeline scoping and resumable multi-stage readiness planning (`inventory -> hydrate -> acoustic -> research -> preview`).
+
 ## 2.0.5
 
 - Added field-specific evidence provenance model separating recording identity confidence (`ISRC supported`, `Duration supported`, cross-candidate ISRC verification) from genre provenance (`recording_specific`, `artist_derived`, `unknown_provenance`) and field confidence (`HIGH`, `MEDIUM`, `LOW`).
