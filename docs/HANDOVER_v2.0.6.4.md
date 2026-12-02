@@ -349,3 +349,123 @@ there and want the pre-apply state back, restore the verified backup that `--cre
    guard; watch the 140–149 BPM boundary).
 4. Routing volume after MEDIUM admission — confirm the move preview stays sane before authorising any
    apply, which remains gated behind `--approved-preview` + `--confirm-sha256`.
+
+---
+
+## 7. Audit follow-up patch (post-2fc08c4)
+
+Four defects from the independent review of `2fc08c4` are fixed in one focused patch on
+`freebuff/v2064-dev`. No engine redesign, no database reset, no cache invalidation, no library scan,
+and no Drive or Sheets mutation.
+
+### 7.1 What changed
+
+| Area | Defect | Fix |
+| --- | --- | --- |
+| Acoustic key | `Cmaj7 (C E G B)` scored as `9A` E minor, first MEDIUM and then HIGH as windows agreed. The margin gate cannot see it because the rival sits closer than the runner-up. | `_score_chroma_to_camelot` now tests which triads the observed pitch-class set actually contains. Sparse harmony fitting >1 complete triad, or none, stays `LOW` for review. |
+| Tempo fold | Hardstyle band starts at 142 but the fold guard required `>= 150`, so a folded 74 BPM reading stayed 74 at MEDIUM. | 140–149 doubling now requires independent tempo evidence (catalogue BPM or embedded tag); otherwise the reading is retained and held for review. |
+| Routing | A single-source MEDIUM genre produced the same `preview_ready` label as corroborated evidence. | New `preview_ready_provisional` route plus machine-readable evidence fields; move authority unchanged (`False`). |
+| Pacing | `_load_persisted_operational_state` replayed `last_request_utc` against `default_delay`, ignoring the provider floor. | Uses `_effective_pacing_delay()`. |
+
+### 7.2 Measured behaviour (regression fixtures, not production audio)
+
+| Fixture | Before | After |
+| --- | --- | --- |
+| Cmaj7 / Cmaj9 / Fmaj7 (3 windows) | `9A`, `9A`, `8A` at MEDIUM–HIGH | `LOW`, reason names both interpretations |
+| C major I–IV–V–I progression | `8B` | `8B` HIGH (unchanged) |
+| Am7 / Emin7 / C6 | HIGH | HIGH, same Camelot number (relative pair) |
+| Power chord C5 | LOW by margin | LOW, `mode undetermined` |
+| 74 BPM Hardstyle, no reference | 74 MEDIUM | 74 **LOW, held for review** |
+| 74 BPM + catalogue 148 / tag 148 | 74 MEDIUM | 148 HIGH / 148 MEDIUM, `octave_corrected=True` |
+| 74 BPM + catalogue 74 | 74 HIGH | 74 HIGH (unchanged) |
+| 75 / 78 BPM Hardstyle | 150 / 156 | unchanged |
+| 150 / 160 / 170 / 174 / 180 / 190 BPM | unchanged | unchanged |
+| Single-source MEDIUM genre | `preview_ready` | `preview_ready_provisional`, destination still shown |
+| Restart with configured 0.4s, floor 2.0s | 0s restored pacing | 1.5s remaining of 2.0s |
+
+Caveat: these are synthetic DSP fixtures. They demonstrate the guard behaves as specified; they do
+not establish real-world key accuracy.
+
+### 7.3 Tests
+
+```
+TMP_CI_HOME=$(mktemp -d); HOME=$TMP_CI_HOME MUSICVAULT_CONFIG_DIR=$TMP_CI_HOME/.config/musicvault \
+  PATH="$PWD/.venv/bin:$PATH" .venv/bin/python -m pytest tests/ -q -p no:cacheprovider
+```
+
+Result: **226 passed, 0 failed** (was 189). New coverage:
+
+* `tests/test_v2064_acoustic_key_and_tempo.py` — 28 added: Cmaj7 and six transpositions, inversion,
+  relative-pair seventh chords, multi-chord progression, power chord, noise, LOW-never-promoted, the
+  corroborated path still winning, the 140–149 tier, 75→150, 150–170 unchanged, hardcore/uptempo/DnB
+  controls, out-of-window control, raw-vs-resolved auditability.
+* `tests/test_v2064_provider_pacing.py` — 3 added: floor-vs-configuration restart, legacy saved row,
+  restored cooldown with a floor.
+* `tests/test_v2064_genre_routing_reconciliation.py` — 7 added: single-source provisional,
+  two-family corroborated, HIGH, syndicated families, artist-rule-only, manual/embedded, unknown.
+* `tests/test_v2064_verification_routing_reporting.py` — 1 added: report-level provisional route with
+  all move-safety flags and summary counters.
+
+Not run: no live Sheets write test, no live Drive move test, no production audio benchmark, no
+provider network call. Those require the pilot authorisation below.
+
+### 7.4 Compatibility and migration
+
+* No schema change, no migration, no cache invalidation.
+* Existing scan evidence is reusable: genre/BPM/key values are unchanged in storage; only confidence
+  and the routing label are recomputed at report time.
+* Consumers: route keys are additive. `routing_ready` remains corroborated-only, so existing counters
+  do not silently inflate; `routing.<scope>.ready_by_confidence` and `provisional_tracks` are new.
+  CSV export has a fixed column list and was extended in the same change.
+* `organizer.routing_choice` reads the Sheet row, not the coverage route, and is untouched.
+* Ambiguous keys that were previously stored as MEDIUM/HIGH acoustic candidates keep their stored
+  status until re-analysis. **Recommended targeted action:** re-run `analyze-acoustic` with
+  `--reanalyze-outdated` on the affected subset only (see 7.5). Full-library re-analysis is not
+  required and is not authorised here.
+
+### 7.5 Targeted re-analysis (optional, bounded, no Sheets writes)
+
+```bash
+# Only tracks whose stored key was acoustic and whose confidence was HIGH/MEDIUM need a second look.
+sqlite3 ~/mv_isolated/musicvault.db "
+  SELECT COUNT(*) FROM acoustic_analyses WHERE key_confidence IN ('HIGH','MEDIUM');"
+
+# --reanalyze-outdated requires explicit folder/file scoping (scan_orchestrator enforces this).
+musicvault analyze-acoustic --scope destination --folder-id "<VAULT_TOP_LEVEL_FOLDER_ID>" \
+  --reanalyze-outdated --limit 25 --max-mib 32 --export-json ~/mv_isolated/acoustic_after.json
+```
+
+Compare before/after `key_confidence` counts; only re-run the rest if the LOW share is material.
+
+### 7.6 Release gates
+
+* **Read-only preview deployment: GO.** The full suite passes, the changes are additive to the
+  report schema, and no write path was touched. Deploy to Termux with:
+  ```bash
+  cd ~/Music-Organiser-Google-Drive-   # or wherever the clone lives
+  git fetch origin && git checkout freebuff/v2064-dev && git pull --ff-only
+  pip install -r requirements.txt
+
+  # Zero-network read-only coverage report (re-uses stored evidence; no scan, no writes)
+  musicvault replay-research --offline --scope all --export-json ~/coverage_audit_fix.json
+
+  # The live read-only Sheets/Drive preview is a separate, optional live read
+  musicvault preview --limit 25 --export-json ~/preview_audit_fix.json
+  ```
+  Then confirm in the JSON: `routing.<scope>.ready_by_confidence`,
+  `routing.<scope>.provisional_tracks`, `routing.<scope>.move_authorized == 0`,
+  `routing.<scope>.executable == 0`, and per-row `move_authorized == False`,
+  `executable == False`. Note that `replay-research --scope all` is validated only against an
+  isolated clone (section 5); run it there first.
+* **Live Sheets writes: NO-GO.** Not attempted and not authorised by this patch. Prerequisite is an
+  explicit signed-off preview (`--approved-preview` + `--confirm-sha256`) over a reviewed subset.
+* **Live Drive moves: NO-GO.** `move_authorized` and `executable` are hard-coded `False`; a
+  separately authorised execution workflow must be built before any move, and a single uncorroborated
+  provisional preview must never be carried into it without track-specific review.
+
+### 7.7 Production state
+
+No production Google Sheet was written, no Drive file was moved, renamed or deleted, and no
+production database or cache was modified during this work. All figures above come from synthetic
+fixtures and the repository's own test database; the production snapshot was not reachable from this
+environment, so no production before/after counts are claimed.

@@ -504,15 +504,22 @@ class BaseProvider:
             self.hard_block_kind = str(st.get("error_kind") or last_st)
             self.hard_block_reason = str(st.get("reason") or last_st)
 
+        # Replay the persisted inter-request deadline against the SAME interval the live client uses.
+        # The configured `default_delay` may sit below the published provider floor (and a subclass
+        # constructor need not clamp it), so pacing after a restart must respect the effective
+        # interval rather than the raw configuration - otherwise a restart can pace faster than the
+        # provider permits. Rows written by older versions carry only `last_request_utc`, which this
+        # path already tolerates.
+        effective_delay = self._effective_pacing_delay()
         last_req_raw = str(st.get("last_request_utc") or "").strip()
-        if last_req_raw and self.default_delay > 0.0:
+        if last_req_raw and effective_delay > 0.0:
             try:
                 lr_dt = datetime.fromisoformat(last_req_raw.replace("Z", "+00:00"))
                 if lr_dt.tzinfo is None:
                     lr_dt = lr_dt.replace(tzinfo=timezone.utc)
                 elapsed = (now_utc - lr_dt).total_seconds()
-                if 0.0 <= elapsed < self.default_delay:
-                    self._next_pacing_mono = max(self._next_pacing_mono, now_mono + (self.default_delay - elapsed))
+                if 0.0 <= elapsed < effective_delay:
+                    self._next_pacing_mono = max(self._next_pacing_mono, now_mono + (effective_delay - elapsed))
             except ValueError:
                 pass
 

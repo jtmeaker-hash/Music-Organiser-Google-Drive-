@@ -224,3 +224,78 @@ def test_equal_isrc_with_matching_edition_is_accepted():
 
 def test_different_isrc_still_conflicts_before_edition_logic():
     assert _verify("The Project", "The Project", "GB1111111111", "GB2222222222") == "ISRC conflict"
+
+
+# --- Routing confidence: corroborated vs provisional (never move-enabled) ----------------------
+
+from musicvault.core.coverage import _genre_routing_evidence  # noqa: E402
+
+
+def _genre_item(**overrides):
+    base = {
+        "state": "candidate_only",
+        "value": "Hardstyle",
+        "confidence": "MEDIUM",
+        "conflict": False,
+        "provenance": ["hdrr"],
+        "genre_evidence_kind": "recording_specific",
+    }
+    base.update(overrides)
+    return base
+
+
+def test_single_source_hdrr_medium_is_provisional_not_corroborated():
+    ev = _genre_routing_evidence(_genre_item())
+    assert ev["routing_confidence"] == "provisional"
+    assert ev["genre_corroborated"] is False
+    assert ev["genre_confidence"] == "MEDIUM"
+    assert ev["genre_provenance"] == "track_level_catalogue"
+    assert ev["genre_source_families"] == ["hdrr"]
+    assert ev["genre_independent_family_count"] == 1
+
+
+def test_two_independent_families_make_a_medium_genre_corroborated():
+    ev = _genre_routing_evidence(
+        _genre_item(provenance=["hdrr", "musicbrainz"], genre_evidence_kind="recording_specific")
+    )
+    assert ev["routing_confidence"] == "corroborated"
+    assert ev["genre_corroborated"] is True
+    assert ev["genre_independent_family_count"] == 2
+    assert ev["genre_provenance"] == "track_level_catalogue"
+
+
+def test_high_classification_is_always_corroborated():
+    ev = _genre_routing_evidence(_genre_item(confidence="HIGH", state="verified"))
+    assert ev["routing_confidence"] == "corroborated"
+    assert ev["genre_corroborated"] is True
+
+
+def test_syndicated_spotify_ecosystem_sources_do_not_count_as_independent():
+    # HDRR / SonoVault / AudioMeta derive from the same upstream catalogue: agreement between them
+    # is duplication, not corroboration.
+    ev = _genre_routing_evidence(_genre_item(provenance=["hdrr", "sonovault", "audiometa"]))
+    assert ev["genre_independent_family_count"] == 1
+    assert ev["routing_confidence"] == "provisional"
+
+
+def test_artist_rule_only_classification_is_provisional_artist_inference():
+    ev = _genre_routing_evidence(
+        _genre_item(provenance=["artist_rule"], genre_evidence_kind="artist_derived")
+    )
+    assert ev["genre_source_families"] == []
+    assert ev["genre_independent_family_count"] == 0
+    assert ev["genre_provenance"] == "artist_derived"
+    assert ev["routing_confidence"] == "provisional"
+
+
+def test_manual_or_embedded_provenance_is_not_catalogue_corroboration():
+    for fam in ("manual", "embedded"):
+        ev = _genre_routing_evidence(_genre_item(provenance=[fam]))
+        assert ev["genre_source_families"] == [], fam
+        assert ev["routing_confidence"] == "provisional", fam
+
+
+def test_unknown_provenance_is_labelled_conservatively():
+    ev = _genre_routing_evidence(_genre_item(provenance=[], genre_evidence_kind="unknown_provenance"))
+    assert ev["genre_provenance"] == "unknown_provenance"
+    assert ev["routing_confidence"] == "provisional"

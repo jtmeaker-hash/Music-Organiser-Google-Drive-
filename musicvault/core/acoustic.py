@@ -14,7 +14,8 @@ Features:
   against Krumhansl-Kessler and EDM/Sha'ath tonal profiles (`1A..12B` Camelot) with calibrated standalone
   certainty tiers, so an independently reliable key can be promoted without catalogue corroboration while
   weak, contradictory or genuinely ambiguous estimates remain `LOW` internal hints.
-- Genre-aware tempo fold correction for the hardstyle family (>=150 BPM unless genuine `Slowtempo`).
+- Genre-aware tempo fold correction for the hardstyle family (>=150 BPM unless genuine `Slowtempo`),
+  with the 140-149 BPM overlap held for review unless independent tempo evidence supports doubling.
 """
 from __future__ import annotations
 
@@ -27,7 +28,7 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, BinaryIO, Dict, List, Optional, Sequence, Tuple
+from typing import Any, BinaryIO, Dict, List, Optional, Sequence, Set, Tuple
 
 from ..models import Candidate, Track
 from .matcher import format_display_bpm, is_valid_bpm, is_valid_camelot, normalize_key_to_camelot
@@ -104,6 +105,14 @@ ACOUSTIC_ANALYZER_VERSION = "2.0.6.4"
 # additionally constrains the outcome, so this is lower than the 0.45 catalogue-corroboration gate
 # but still requires a substantial harmonic peak rather than a blanket multiplication.
 _HARDSTYLE_FOLD_MIN_SCORE_RATIO = 0.40
+
+# Above this doubled tempo the fold is applied on autocorrelation + band support alone. Below it
+# (140-149 BPM) a genuine 70-74.5 BPM track and a folded hardstyle track are indistinguishable from
+# the onset envelope, so independent tempo evidence is additionally required.
+_HARDSTYLE_FOLD_AUTOMATIC_MIN_BPM = 150.0
+
+# Whole plausible full-time window for the hardstyle family, wider than any single subgenre band.
+_HARDSTYLE_FOLD_PLAUSIBLE_BAND = (140.0, 166.0)
 
 # Hardstyle-family subgenres (parent genre `Hardstyle`) whose tempos are normally >=150 BPM.
 # `Slowtempo` is deliberately listed separately because it is the one legitimate slow member.
@@ -1450,6 +1459,10 @@ def _resolve_tempo_and_octave(
     alternate_tempos: List[Dict[str, Any]] = []
     pk_sc = max(combined_scores[raw_peak], 1e-9)
 
+    # Independent tempo references are consulted by the genre-fold guard above and by the octave /
+    # conflict logic below, so they are resolved once here.
+    valid_refs = [float(r) for r in (corroborating_bpms or []) if is_valid_bpm(r)]
+
     # Record explicit alternate tempo hypotheses (0.5x, 2.0x, 0.75x, 1.333x) without automatic genre halving
     def _mean_c1(b_val: float) -> float:
         if not consensus_envs:
@@ -1496,9 +1509,14 @@ def _resolve_tempo_and_octave(
             octave_note = "half-time Slowtempo preserved"
 
     # 0b. Genre-aware fold-down correction (v2.0.6.4): hardstyle-family material is normally >=150 BPM,
-    # so a sub-150 reading is usually a half-time fold of the real tempo. Correct it ONLY when the 2x
-    # hypothesis lands inside the genre/subgenre tempo band with real autocorrelation support, and never
-    # for genuine Slowtempo. This is a bounded inversion of an observed fold, not a blanket multiplier.
+    # so a sub-150 reading is usually a half-time fold of the real tempo. Never for genuine Slowtempo.
+    # This is a bounded inversion of an observed fold, not a blanket multiplier, and it is split by
+    # destination tempo because the documented band (142..166) is wider than the automatic guard:
+    #   * 150+ : autocorrelation support inside the genre/subgenre band is sufficient;
+    #   * 140-149 : a genuine 70-74.5 BPM track produces the same 2x harmonic peak (measured 0.41-0.45),
+    #     so doubling additionally requires INDEPENDENT tempo evidence (corroborating catalogue BPM or
+    #     embedded tag). Without it the raw tempo is retained and held for review, never forced.
+    pending_low_band_fold: Optional[Tuple[float, float, float]] = None
     if (
         not octave_corrected
         and subgenre != "Slowtempo"
@@ -1507,22 +1525,33 @@ def _resolve_tempo_and_octave(
     ):
         dbl_b, dbl_sc = _score_near(chosen_bpm * 2.0)
         band = _SUBGENRE_TEMPO_BANDS.get(subgenre) or _GENRE_TEMPO_BANDS.get("Hardstyle", (142.0, 166.0))
-        if (
-            band[0] <= dbl_b <= band[1]
-            and dbl_b >= 150.0
-            and is_valid_bpm(dbl_b)
-            and dbl_sc >= combined_scores[chosen_bpm] * _HARDSTYLE_FOLD_MIN_SCORE_RATIO
-        ):
-            chosen_bpm = dbl_b
-            octave_corrected = True
-            octave_note = (
-                f"genre-aware 2x fold correction ({parent_genre or subgenre}: "
-                f"{dbl_b:.1f} BPM, score_ratio={dbl_sc / max(combined_scores[raw_peak], 1e-9):.2f})"
+        fold_ratio = dbl_sc / max(combined_scores[chosen_bpm], 1e-9)
+        # Plausibility uses the whole documented hardstyle window (140..166) rather than the
+        # subgenre band: a 74 BPM Rawstyle reading is just as ambiguous as a 74 BPM Euphoric one,
+        # even though Rawstyle's own band starts at 150.
+        plausible = _HARDSTYLE_FOLD_PLAUSIBLE_BAND[0] <= dbl_b <= max(
+            _HARDSTYLE_FOLD_PLAUSIBLE_BAND[1], band[1]
+        )
+        if plausible and is_valid_bpm(dbl_b) and fold_ratio >= _HARDSTYLE_FOLD_MIN_SCORE_RATIO:
+            independent_support = any(abs(dbl_b - ref_b) <= 1.5 for ref_b in valid_refs) or (
+                embedded_bpm_hint is not None
+                and is_valid_bpm(embedded_bpm_hint)
+                and abs(dbl_b - float(embedded_bpm_hint)) <= 1.5
             )
+            in_supported_band = band[0] <= dbl_b <= band[1]
+            if (dbl_b >= _HARDSTYLE_FOLD_AUTOMATIC_MIN_BPM and in_supported_band) or independent_support:
+                chosen_bpm = dbl_b
+                octave_corrected = True
+                octave_note = (
+                    f"genre-aware 2x fold correction ({parent_genre or subgenre}: "
+                    f"{dbl_b:.1f} BPM, score_ratio={fold_ratio:.2f}"
+                    f"{', independent tempo evidence' if independent_support else ''})"
+                )
+            else:
+                pending_low_band_fold = (chosen_bpm, dbl_b, fold_ratio)
 
     # 1. Check independent reliable catalogue BPMs (`corroborating_bpms`) for octave, exact match, or conflict
     corroborated = False
-    valid_refs = [float(r) for r in (corroborating_bpms or []) if is_valid_bpm(r)]
     ref_octave_compatible = False
     for ref_b in valid_refs:
         if abs(chosen_bpm - ref_b) <= 1.2:
@@ -1615,6 +1644,31 @@ def _resolve_tempo_and_octave(
                 prom,
                 win_spread,
                 True,
+                alternate_tempos,
+            )
+
+    # 3b. A low-band fold that could not be resolved must not be presented as a confident tempo.
+    # Independent evidence for the retained slow reading clears the ambiguity (it is then an ordinary
+    # corroborated slow tempo), otherwise the value is kept for audit and held for review.
+    if pending_low_band_fold is not None and not octave_corrected:
+        low_b = pending_low_band_fold[0]
+        slow_supported = any(abs(low_b - ref_b) <= 1.2 for ref_b in valid_refs) or (
+            embedded_bpm_hint is not None
+            and is_valid_bpm(embedded_bpm_hint)
+            and abs(low_b - float(embedded_bpm_hint)) <= 1.2
+        )
+        if not slow_supported:
+            _low_b, dbl_b, fold_ratio = pending_low_band_fold
+            return (
+                round(raw_peak, 2),
+                final_int,
+                octave_corrected,
+                "LOW",
+                f"possible 2x hardstyle fold unresolved ({low_b:.1f} vs {dbl_b:.1f} BPM, "
+                f"score_ratio={fold_ratio:.2f}, no independent tempo evidence); retained {final_int} for review",
+                prom,
+                win_spread,
+                False,
                 alternate_tempos,
             )
 
@@ -1761,6 +1815,69 @@ def _window_harmonic_chroma(samples: array.array) -> Optional[List[float]]:
     return chroma_acc
 
 
+# ---------------------------------------------------------------------------
+# Competing harmonic interpretations (v2.0.6.4)
+# ---------------------------------------------------------------------------
+# A single chord voicing cannot establish a track key. Extended harmony is the dangerous case:
+# Cmaj7 (C E G B) literally contains the E-minor triad (E G B), and C6 (C E G A) is an Am7 inversion.
+# Template correlation prefers the contained triad because those three pitch classes are the strongest
+# observed bins, and the margin test cannot catch it - the runner-up sits further away on the Camelot
+# wheel than the contained triad does. The helpers below therefore reason about which triads the
+# observed pitch-class set actually contains, instead of which template happens to score best.
+_TRIAD_TONE_MIN_RELATIVE = 0.25   # "strong" pitch class: enough energy to be a chord tone
+_TRIAD_COMPLETE_MIN_RELATIVE = 0.10  # "present" pitch class: enough to say a triad exists at all
+_TRIAD_CONTEXT_MAX_PCS = 5        # more strong pitch classes than this is a track, not one voicing
+_TRIAD_COMPETITOR_MIN_SCORE_RATIO = 0.55  # the rival reading must still explain this share of the best
+
+
+def _salient_pitch_classes(norm_c: Sequence[float], min_relative: float = _TRIAD_TONE_MIN_RELATIVE) -> Set[int]:
+    peak = max(norm_c) if norm_c else 0.0
+    if peak <= 0.0:
+        return set()
+    return {pc for pc in range(12) if norm_c[pc] >= min_relative * peak}
+
+
+def _camelot_root(cam: str) -> int:
+    return _CAMELOT_MAJOR.index(cam) if cam.endswith("B") else _CAMELOT_MINOR.index(cam)
+
+
+def _triad_pitch_classes(cam: str) -> Set[int]:
+    root = _camelot_root(cam)
+    third = 4 if cam.endswith("B") else 3
+    return {root, (root + third) % 12, (root + 7) % 12}
+
+
+def _has_complete_triad(norm_c: Sequence[float], cam: str) -> bool:
+    """True when all three tonic-triad pitch classes of `cam` are actually present."""
+    return _triad_pitch_classes(cam) <= _salient_pitch_classes(
+        norm_c, _TRIAD_COMPLETE_MIN_RELATIVE
+    )
+
+
+def _competing_triad_keys(
+    norm_c: Sequence[float], cam_scores: Dict[str, Tuple[float, str]]
+) -> List[str]:
+    """
+    Return the Camelot keys whose tonic triad is fully present in a sparse, chord-like observation
+    when more than one such key exists and the rival still explains a meaningful share of the
+    harmony. A relative major/minor pair shares a Camelot number (the same wheel position), so it is
+    one interpretation rather than an ambiguity.
+    """
+    salient = _salient_pitch_classes(norm_c)
+    if not (3 <= len(salient) <= _TRIAD_CONTEXT_MAX_PCS):
+        return []
+    best_corr = max((corr for corr, _ in cam_scores.values()), default=0.0)
+    if best_corr <= 0.0:
+        return []
+    contained: Dict[int, str] = {}
+    for cam, (corr, _musical) in cam_scores.items():
+        if corr < best_corr * _TRIAD_COMPETITOR_MIN_SCORE_RATIO:
+            continue
+        if _triad_pitch_classes(cam) <= salient:
+            contained.setdefault(int(cam[:-1]), cam)
+    return sorted(contained.values()) if len(contained) > 1 else []
+
+
 def _score_chroma_to_camelot(
     win_chromas: List[List[float]],
     corroborating_keys: Optional[Sequence[str]] = None,
@@ -1857,6 +1974,34 @@ def _score_chroma_to_camelot(
             best_cam,
             "HIGH",
             f"local acoustic key corroborated by independent reliable metadata (r={best_corr:.2f}, margin={margin:.2f}){emb_suffix}",
+            best_corr,
+            margin,
+            False,
+        )
+
+    # --- Competing harmonic interpretations (v2.0.6.4) ------------------------------------------
+    # Reached only without independent corroboration. Sparse harmony that fits more than one complete
+    # triad, or that fits none, cannot establish a track key: it is held at LOW for review instead of
+    # being promoted, and it is never silently rewritten to the "obvious" root.
+    if not _has_complete_triad(norm_c, best_cam):
+        return (
+            best_musical,
+            best_cam,
+            "LOW",
+            f"mode undetermined: observed harmony has no complete triad for {best_cam} "
+            f"(r={best_corr:.2f}, margin={margin:.2f}); retained for review",
+            best_corr,
+            margin,
+            False,
+        )
+    competing = _competing_triad_keys(norm_c, cam_scores)
+    if competing:
+        return (
+            best_musical,
+            best_cam,
+            "LOW",
+            f"ambiguous harmony fits multiple keys ({', '.join(competing)}; best={best_cam}, "
+            f"r={best_corr:.2f}, win_agree={windows_agree}); no track key asserted, retained for review",
             best_corr,
             margin,
             False,

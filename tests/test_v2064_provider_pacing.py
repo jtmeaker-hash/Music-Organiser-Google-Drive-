@@ -282,3 +282,92 @@ def test_telemetry_reports_cache_hits_and_counts(monkeypatch):
     assert telemetry["requests_made"] == 1
     assert telemetry["skipped_cooldown"] == 0
     assert telemetry["next_allowed_request_utc"]
+
+
+# --- Restart pacing must respect the provider floor --------------------------------------------
+
+
+def test_restart_pacing_uses_the_effective_interval_not_the_raw_configuration(tmp_path):
+    """
+    Regression: `_load_persisted_operational_state` replayed `last_request_utc` against
+    `default_delay`, so a client configured below the provider floor could pace faster than the
+    provider allows after a restart. The restored deadline must use the effective interval.
+    """
+    db = Database(tmp_path / "library.db")
+
+    class Floored(BaseProvider):
+        MIN_REQUIRED_DELAY_SECONDS = 2.0
+        # Deliberately no constructor clamp: the guarantee belongs to the pacing layer.
+
+    clock = FakeClock(start=500.0)
+    db.set_provider_operational_state(
+        "MusicBrainz",
+        last_request_utc=(clock.now_utc() - timedelta(seconds=0.5)).isoformat(),
+        last_status=ProviderStatus.OK.value,
+    )
+    restarted = Floored(
+        "MusicBrainz",
+        db=db,
+        default_delay=0.4,
+        clock_mono=clock.mono,
+        clock_utc=clock.now_utc,
+        sleep_fn=clock.sleep,
+    )
+    # The constructor itself does not clamp the configured delay ...
+    assert restarted.default_delay == pytest.approx(0.4)
+    # ... but the restored pacing deadline must still be measured against the published floor.
+    assert restarted._effective_pacing_delay() == pytest.approx(2.0)
+    verdict = restarted.provider_usability()
+    assert verdict["ready_now"] is False
+    assert verdict["pacing_wait_seconds"] == pytest.approx(1.5, abs=0.05)
+
+
+def test_legacy_saved_state_without_status_still_restores_floor_pacing(tmp_path):
+    """Older operational rows carry only `last_request_utc`; they must still restore pacing."""
+    db = Database(tmp_path / "library.db")
+
+    class Floored(BaseProvider):
+        MIN_REQUIRED_DELAY_SECONDS = 1.2
+
+    clock = FakeClock(start=900.0)
+    db.set_provider_operational_state(
+        "Discogs",
+        last_request_utc=(clock.now_utc() - timedelta(seconds=1.0)).isoformat(),
+    )
+    restarted = Floored(
+        "Discogs",
+        db=db,
+        default_delay=0.1,
+        clock_mono=clock.mono,
+        clock_utc=clock.now_utc,
+        sleep_fn=clock.sleep,
+    )
+    # `can_request` covers availability only; pacing is reported by the usability helper.
+    assert restarted.can_request() is True
+    assert restarted.provider_usability()["ready_now"] is False
+    assert restarted.provider_usability()["pacing_wait_seconds"] == pytest.approx(0.2, abs=0.05)
+
+
+def test_restored_cooldown_still_dominates_pacing_after_restart(tmp_path):
+    db = Database(tmp_path / "library.db")
+    clock = FakeClock()
+    future = clock.now_utc() + timedelta(seconds=90)
+    db.set_provider_operational_state(
+        "MusicBrainz",
+        cooldown_until_utc=future.isoformat(),
+        last_status=ProviderStatus.RATE_LIMITED.value,
+        reason="rate limited",
+    )
+    restarted = BaseProvider(
+        "MusicBrainz",
+        db=db,
+        default_delay=0.1,
+        clock_mono=clock.mono,
+        clock_utc=clock.now_utc,
+        sleep_fn=clock.sleep,
+    )
+    assert restarted.can_request() is False
+    verdict = restarted.provider_usability()
+    assert verdict["usable"] is False
+    assert verdict["retry_after_seconds"] == pytest.approx(90.0, abs=2.0)
+    assert verdict["pacing_wait_seconds"] == 0.0

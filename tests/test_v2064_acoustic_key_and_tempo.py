@@ -130,7 +130,14 @@ def tempo_scores_for(bpm: float):
     return combined, peaks, proms
 
 
-def resolve(bpm: float, *, parent_genre: str = "", subgenre: str = ""):
+def resolve(
+    bpm: float,
+    *,
+    parent_genre: str = "",
+    subgenre: str = "",
+    corroborating_bpms=None,
+    embedded_bpm_hint=None,
+):
     combined, peaks, proms = tempo_scores_for(bpm)
     return _resolve_tempo_and_octave(
         combined,
@@ -138,10 +145,55 @@ def resolve(bpm: float, *, parent_genre: str = "", subgenre: str = ""):
         proms,
         parent_genre=parent_genre,
         subgenre=subgenre,
+        corroborating_bpms=corroborating_bpms,
+        embedded_bpm_hint=embedded_bpm_hint,
         total_windows=3,
         agreeing_windows=3,
         consensus_spread=0.0,
     )
+
+
+def synth_pcs(pitch_classes, seconds: float = 6.6, phase: float = 0.0, bass_octave: bool = True) -> array.array:
+    """Synthesise one chord voicing from an arbitrary pitch-class set (not just root/third/fifth)."""
+    notes = [48 + pc for pc in pitch_classes]
+    if bass_octave:
+        notes.append(48 + pitch_classes[0] - 12)
+    n = int(seconds * TARGET_SR)
+    out = array.array("f", [0.0]) * n
+    for k, note in enumerate(notes):
+        freq = _midi_freq(note)
+        if freq >= TARGET_SR / 2:
+            continue
+        omega = 2.0 * math.pi * freq / TARGET_SR
+        amp = 0.28 / (1.0 + 0.35 * k)
+        for i in range(n):
+            out[i] += amp * (math.sin(omega * i + phase) + 0.18 * math.sin(2.0 * omega * i + phase))
+    return out
+
+
+def chromas_for_pcs(pitch_classes, windows: int = 3, bass_octave: bool = True):
+    result = []
+    for idx in range(windows):
+        chroma = _window_harmonic_chroma(
+            synth_pcs(pitch_classes, phase=0.7 * idx, bass_octave=bass_octave)
+        )
+        if chroma is not None:
+            result.append(chroma)
+    return result
+
+
+def progression_chromas(chords, windows: int = 3):
+    """Synthesise a chord progression (list of pitch-class sets) as one continuous reading."""
+    segment = 6.6 / len(chords)
+    result = []
+    for idx in range(windows):
+        joined = array.array("f")
+        for c_idx, pcs in enumerate(chords):
+            joined.extend(synth_pcs(pcs, seconds=segment, phase=0.7 * idx + 0.3 * c_idx))
+        chroma = _window_harmonic_chroma(joined)
+        if chroma is not None:
+            result.append(chroma)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -381,3 +433,191 @@ def test_end_to_end_hardstyle_fold_correction_from_audio():
     assert isinstance(result.bpm, int)
     assert result.bpm >= 150, result.bpm_reason
     assert result.octave_corrected is True
+
+
+# ---------------------------------------------------------------------------
+# 4. Competing harmonic interpretations (audit fix: extended chords)
+# ---------------------------------------------------------------------------
+
+CMAJ7 = [0, 4, 7, 11]
+CMAJ9 = [0, 4, 7, 11, 2]
+FMAJ7 = [5, 9, 0, 4]
+G7 = [7, 11, 2, 5]
+C6_AM7 = [0, 4, 7, 9]
+EMIN7 = [4, 7, 11, 2]
+
+
+def test_cmaj7_is_not_asserted_as_a_track_key():
+    """Cmaj7 (C E G B) contains the E-minor triad; that must not become a confident 9A reading."""
+    chromas = chromas_for_pcs(CMAJ7)
+    assert chromas, "Cmaj7 produced no tonal chroma"
+    musical, cam, conf, reason, _r, _margin, _dis = _score_chroma_to_camelot(chromas, corroborating_keys=[])
+    assert conf == "LOW", f"ambiguous seventh chord was promoted to {conf}: {reason}"
+    assert "ambiguous" in reason
+    # Both contained interpretations are named, and no track key is asserted.
+    assert "8B" in reason and "9A" in reason
+    assert "no track key asserted" in reason
+
+
+@pytest.mark.parametrize("root", [0, 2, 5, 7, 9, 10])
+def test_major_seventh_transpositions_all_held_for_review(root):
+    pcs = [root % 12, (root + 4) % 12, (root + 7) % 12, (root + 11) % 12]
+    chromas = chromas_for_pcs(pcs)
+    assert chromas
+    _m, _cam, conf, reason, *_ = _score_chroma_to_camelot(chromas, corroborating_keys=[])
+    assert conf == "LOW", f"maj7 root pc{root} promoted: {reason}"
+
+
+def test_extended_chord_inversion_is_held_for_review():
+    """Same pitch classes with the third in the bass: inversion must not change the verdict."""
+    chromas = chromas_for_pcs(CMAJ7, bass_octave=False)
+    assert chromas
+    _m, _cam, conf, reason, *_ = _score_chroma_to_camelot(chromas, corroborating_keys=[])
+    assert conf == "LOW", f"inverted Cmaj7 promoted: {reason}"
+
+
+def test_relative_major_minor_seventh_never_claims_a_second_camelot_number():
+    """
+    C6 and Am7 are the same pitch set, so the relative pair cannot be separated from harmony alone.
+    It must stay within one Camelot number (8A/8B) rather than asserting a different key entirely.
+    """
+    for pcs in (C6_AM7, EMIN7):
+        chromas = chromas_for_pcs(pcs)
+        assert chromas
+        _m, cam, conf, reason, *_ = _score_chroma_to_camelot(chromas, corroborating_keys=[])
+        assert int(cam[:-1]) in (8, 9)
+        assert conf in ("HIGH", "MEDIUM"), reason
+
+
+def test_multi_chord_material_still_resolves_to_its_key():
+    """A real progression (I-IV-V-I in C) must not be mistaken for ambiguous single-chord harmony."""
+    chromas = progression_chromas([[0, 4, 7], [5, 9, 0], [7, 11, 2], [0, 4, 7]])
+    assert len(chromas) >= 2
+    _m, cam, conf, reason, r, _margin, _dis = _score_chroma_to_camelot(chromas, corroborating_keys=[])
+    assert cam == "8B", reason
+    assert conf in ("HIGH", "MEDIUM"), reason
+    assert r >= 0.80
+
+
+def test_power_chord_without_a_third_is_not_promoted():
+    chromas = chromas_for_pcs([0, 7])
+    assert chromas
+    _m, _cam, conf, reason, *_ = _score_chroma_to_camelot(chromas, corroborating_keys=[])
+    assert conf == "LOW"
+    assert "mode undetermined" in reason or "no complete triad" in reason
+
+
+def test_percussive_noise_never_yields_an_accepted_key():
+    rnd = random.Random(29)
+    noise = array.array("f", [rnd.uniform(-0.4, 0.4) for _ in range(int(6.6 * TARGET_SR))])
+    chroma = _window_harmonic_chroma(noise)
+    if chroma is None:
+        return
+    _m, _cam, conf, reason, *_ = _score_chroma_to_camelot([chroma, list(chroma)], corroborating_keys=[])
+    assert conf == "LOW", f"noise promoted: {reason}"
+
+
+def test_held_ambiguous_key_never_reaches_the_track_field():
+    """LOW key evidence stays internal: only MEDIUM/HIGH accepted fields may be written later."""
+    cand = _result(bpm=150, bpm_confidence="MEDIUM", key="9A", key_confidence="LOW").to_candidate(_track())
+    assert cand is not None
+    assert cand.key is None
+    assert cand.source_metadata["key_confidence"] == "LOW"
+
+
+def test_corroborated_catalogue_key_still_beats_the_ambiguity_guard():
+    """Independent metadata agreeing with the acoustic reading remains the strongest path."""
+    chromas = chromas_for_pcs(CMAJ7)
+    _m, cam, conf, reason, *_ = _score_chroma_to_camelot(chromas, corroborating_keys=["9A"])
+    assert cam == "9A"
+    assert conf == "HIGH", reason
+
+
+# ---------------------------------------------------------------------------
+# 5. Hardstyle 140-149 BPM overlap (audit fix: >=150 guard vs documented band)
+# ---------------------------------------------------------------------------
+
+
+def test_slow_hardstyle_without_independent_evidence_is_held_for_review():
+    raw, final, corrected, conf, reason, *_ = resolve(74, parent_genre="Hardstyle")
+    assert final == 74, "a genuinely slow reading must not be forced to 148"
+    assert corrected is False
+    assert conf == "LOW", reason
+    assert "fold unresolved" in reason and "148" in reason
+
+
+def test_slow_rawstyle_without_independent_evidence_is_also_held():
+    # Rawstyle's own band starts at 150, but 148 is still a plausible full-time reading.
+    _raw, final, corrected, conf, reason, *_ = resolve(74, subgenre="Rawstyle")
+    assert final == 74 and corrected is False
+    assert conf == "LOW", reason
+
+
+def test_slow_hardstyle_with_corroborating_bpm_folds_to_full_time():
+    _raw, final, corrected, conf, reason, *_ = resolve(
+        74, parent_genre="Hardstyle", corroborating_bpms=[148.0]
+    )
+    assert final == 148
+    assert corrected is True
+    assert conf == "HIGH", reason
+    assert "independent tempo evidence" in reason
+
+
+def test_slow_hardstyle_with_embedded_tag_folds_without_inflating_to_high():
+    _raw, final, corrected, conf, reason, *_ = resolve(
+        74, parent_genre="Hardstyle", embedded_bpm_hint=148.0
+    )
+    assert final == 148
+    assert corrected is True
+    assert conf == "MEDIUM", reason
+
+
+def test_independent_evidence_for_the_slow_reading_keeps_it():
+    _raw, final, corrected, conf, reason, *_ = resolve(
+        74, parent_genre="Hardstyle", corroborating_bpms=[74.0]
+    )
+    assert final == 74
+    assert corrected is False
+    assert conf == "HIGH", reason
+
+
+def test_seventy_five_still_folds_to_the_full_time_boundary():
+    _raw, final, corrected, _conf, reason, *_ = resolve(75, parent_genre="Hardstyle")
+    assert final == 150, reason
+    assert corrected is True
+
+
+@pytest.mark.parametrize("bpm", [150, 160, 170])
+def test_common_full_tempo_hardstyle_is_never_doubled(bpm):
+    _raw, final, corrected, _conf, reason, *_ = resolve(bpm, parent_genre="Hardstyle")
+    assert final == bpm, reason
+    assert corrected is False
+
+
+def test_faster_hardcore_uptempo_and_dnb_are_unchanged():
+    for bpm, kwargs in (
+        (180, {"parent_genre": "Hardcore"}),
+        (190, {"subgenre": "Uptempo"}),
+        (174, {"parent_genre": "Drum & Bass"}),
+    ):
+        _raw, final, corrected, _conf, reason, *_ = resolve(bpm, **kwargs)
+        assert final == bpm, reason
+        assert corrected is False
+
+
+def test_out_of_band_slow_hardstyle_is_not_flagged_as_a_fold():
+    # 100 BPM doubles to 200, outside the hardstyle window: it is not a plausible fold at all.
+    _raw, final, corrected, _conf, reason, *_ = resolve(100, parent_genre="Hardstyle")
+    assert final == 100
+    assert corrected is False
+    assert "fold unresolved" not in reason
+
+
+def test_raw_and_resolved_tempo_stay_auditable():
+    raw, final, corrected, _conf, _reason, *_ = resolve(
+        74, parent_genre="Hardstyle", corroborating_bpms=[148.0]
+    )
+    assert raw == pytest.approx(74.0, abs=0.5)
+    assert final == 148
+    assert corrected is True
+    assert float(final).is_integer()

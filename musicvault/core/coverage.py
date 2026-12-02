@@ -6,6 +6,7 @@ from collections import Counter
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import Any, Dict, List
 
 from ..cli.formatting import _redact_json_tree, sanitize_csv_cell, short_file_id
 from ..providers.base import canonical_provider_family
@@ -36,8 +37,10 @@ from .rules import (
     _candidate_version_compatible,
     build_track_proposal,
     candidate_field_values,
+    classify_candidate_genre_provenance,
     evaluate_cleared_field_sufficiency,
     field_decision,
+    independent_genre_family_count,
     inspect_sheet_row_semantics,
     is_fuzzy_or_unverified_match,
     parse_lock_states,
@@ -319,6 +322,7 @@ def decisions(track, candidates, manual, artist_rules=None, save_medium=True):
             entry_out["raw_measurements"] = proposal.get("bpm_raw_measurements", [])
             entry_out["octave_adjusted"] = bool(proposal.get("bpm_octave_adjusted", False))
         elif field in ("genre", "subgenre"):
+            entry_out["genre_evidence_kind"] = _field_genre_evidence_kind(candidates, field, value)
             if proposal.get("hdrr_raw_genres"):
                 entry_out["hdrr_raw_source_genres"] = proposal["hdrr_raw_genres"]
             if field == "genre" and proposal.get("genre_hint"):
@@ -458,6 +462,71 @@ def _genre_routing_eligible(field_item):
     if state == "verified" and field_item.get("confidence") == "HIGH":
         return True
     return state == "candidate_only" and field_item.get("confidence") == "MEDIUM"
+
+
+# Provenance families that are not independent evidence about THIS recording: a preserved human
+# value, a local embedded tag, or an artist-level rule. They are excluded before independence is
+# counted so an artist preference can never masquerade as catalogue corroboration.
+_ROUTING_NON_EVIDENCE_FAMILIES = frozenset({"embedded", "manual", "artist_rule"})
+
+
+def _genre_routing_evidence(field_item: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Machine-readable routing evidence for a parent-genre proposal.
+
+    Routing confidence is deliberately kept separate from metadata write confidence and from move
+    authorization:
+      * ``corroborated`` - a HIGH classification, or a MEDIUM one already backed by two genuinely
+        independent (non-syndicated) source families;
+      * ``provisional``  - a single-source MEDIUM classification (one exact track-level HDRR catalogue
+        genre, or an approved artist rule). This is a useful read-only destination preview, but it is
+        never move-eligible on its own.
+    """
+    families = sorted(
+        {str(f) for f in (field_item.get("provenance") or []) if f} - _ROUTING_NON_EVIDENCE_FAMILIES
+    )
+    independent = independent_genre_family_count(set(families))
+    confidence = str(field_item.get("confidence") or "LOW")
+    evidence_kind = str(field_item.get("genre_evidence_kind") or "unknown_provenance")
+    if evidence_kind == "recording_specific" and "hdrr" in families:
+        provenance = "track_level_catalogue"
+    elif evidence_kind == "recording_specific":
+        provenance = "recording_verified"
+    elif evidence_kind == "artist_derived":
+        provenance = "artist_derived"
+    else:
+        provenance = "unknown_provenance"
+    corroborated = confidence == "HIGH" or independent >= 2
+    return {
+        "genre_confidence": confidence,
+        "genre_provenance": provenance,
+        "genre_evidence_kind": evidence_kind,
+        "genre_source_families": families,
+        "genre_independent_family_count": independent,
+        "genre_corroborated": corroborated,
+        "routing_confidence": "corroborated" if corroborated else "provisional",
+    }
+
+
+def _field_genre_evidence_kind(candidates, field: str, value: Any) -> str:
+    """Distinct provenance for the proposed genre/subgenre value, per candidate."""
+    if field == "genre":
+        target = canonical_genre(str(value or ""))
+        project = canonical_genre
+    else:
+        target = canonical_subgenre(str(value or ""))
+        project = canonical_subgenre
+    if not target:
+        return "unknown_provenance"
+    kinds = set()
+    for candidate in candidates:
+        if target in {project(g) for g in (candidate.genre or []) if isinstance(g, str)}:
+            kinds.add(classify_candidate_genre_provenance(candidate))
+    if "recording_specific" in kinds:
+        return "recording_specific"
+    if "artist_derived" in kinds:
+        return "artist_derived"
+    return "unknown_provenance"
 
 
 def _track_report(conn, db, row, config, sheet_info, folders, location_verified, disabled, artist_rules=None, cleared_fams=None):
@@ -728,6 +797,22 @@ def _track_report(conn, db, row, config, sheet_info, folders, location_verified,
     )
     genre = field_data["genre"]
     canon_g = canonical_genre(genre["value"])
+    routing_evidence = _genre_routing_evidence(genre)
+    # Independent verification of the recording identity itself, kept separate from genre evidence:
+    # a text-only HDRR title/artist match is not recording verification.
+    if track.metadata.isrc or any((c.verification or "") == "ISRC supported" for c in candidates):
+        identity_verification = "isrc_supported"
+    elif any((c.verification or "") == "Duration supported" for c in candidates):
+        identity_verification = "duration_supported"
+    else:
+        identity_verification = "text_only"
+    conflict_reasons: List[str] = []
+    if genre["conflict"] or genre["state"] == "conflicting":
+        conflict_reasons.append("conflicting_evidence")
+    if field_data["edition"]["state"] == "conflicting":
+        conflict_reasons.append("release_version_ambiguity")
+    if genre.get("artist_rule_conflicts"):
+        conflict_reasons.append("artist_rule_conflict")
     genre_key = _vault_parent_folder_key(canon_g) if canon_g else ""
     targets = folders.get(genre_key, []) if genre_key else []
     try:
@@ -777,7 +862,9 @@ def _track_report(conn, db, row, config, sheet_info, folders, location_verified,
     elif len(targets) != 1 or targets[0] == config.source_folder_id:
         route = "unknown_or_ambiguous_destination"
     else:
-        route = "preview_ready"
+        # A single-source MEDIUM classification previews its destination but stays ‘provisional’;
+        # only independently corroborated evidence is presented as fully routing-ready.
+        route = "preview_ready" if routing_evidence["genre_corroborated"] else "preview_ready_provisional"
 
     states = {
         "inventory_discovered": True,
@@ -801,6 +888,8 @@ def _track_report(conn, db, row, config, sheet_info, folders, location_verified,
         "workflow_complete": research_complete
         or (review and not pending and (track.research_status == "unresolved" or exhausted_enrichment)),
         "routing_ready": route == "preview_ready",
+        "routing_preview_ready": route in ("preview_ready", "preview_ready_provisional"),
+        "routing_provisional": route == "preview_ready_provisional",
         "provider_complete": research_complete,
     }
     detail = {
@@ -811,7 +900,16 @@ def _track_report(conn, db, row, config, sheet_info, folders, location_verified,
         "tempo_hint": tempo_hint,
         "double_check_flags": list(dict.fromkeys(double_check_flags)),
         "routing": route,
-        "destination": canon_g if route == "preview_ready" else "",
+        "routing_confidence": routing_evidence["routing_confidence"],
+        "routing_provisional": route == "preview_ready_provisional",
+        "destination": canon_g if route in ("preview_ready", "preview_ready_provisional") else "",
+        "proposed_destination": canon_g if route in ("preview_ready", "preview_ready_provisional") else "",
+        "genre_confidence": routing_evidence["genre_confidence"],
+        "genre_provenance": routing_evidence["genre_provenance"],
+        "genre_source_families": routing_evidence["genre_source_families"],
+        "genre_corroborated": routing_evidence["genre_corroborated"],
+        "identity_verification": identity_verification,
+        "conflict_reasons": conflict_reasons,
         "move_authorized": False,
         "executable": False,
         "sheet_row": sheet_rows[0][0] if len(sheet_rows) == 1 else None,
@@ -874,7 +972,16 @@ def library_report(conn, db, config, args, sheets, drive):
         "tempo_hint",
         "double_check_flags",
         "routing",
+        "routing_confidence",
+        "routing_provisional",
         "destination",
+        "proposed_destination",
+        "genre_confidence",
+        "genre_provenance",
+        "genre_source_families",
+        "genre_corroborated",
+        "identity_verification",
+        "conflict_reasons",
         "move_authorized",
         "executable",
         "sheet_row",
@@ -954,7 +1061,11 @@ def library_report(conn, db, config, args, sheets, drive):
                     totals[scope].update(key for key, value in detail["states"].items() if value)
                     route_name = detail["routing"]
                     route_counts[scope][route_name] += 1
-                    if route_name not in ("preview_ready", "already_correctly_located"):
+                    if route_name not in (
+                        "preview_ready",
+                        "preview_ready_provisional",
+                        "already_correctly_located",
+                    ):
                         # Explain *why* the track is not routing-ready, by field, without touching
                         # any decision: this is a read-only projection of the materialized field view.
                         route_block = routing_blockers[scope].setdefault(
@@ -1066,6 +1177,17 @@ def library_report(conn, db, config, args, sheets, drive):
                             else "degraded_no_folder_inventory"
                         ),
                         "routes": dict(route_counts[scope]),
+                        "ready_by_confidence": {
+                            "preview_ready": route_counts[scope].get("preview_ready", 0),
+                            "preview_ready_provisional": route_counts[scope].get(
+                                "preview_ready_provisional", 0
+                            ),
+                        },
+                        "provisional_tracks": route_counts[scope].get(
+                            "preview_ready_provisional", 0
+                        ),
+                        "move_authorized": 0,
+                        "executable": 0,
                         "blockers": {
                             route: {
                                 "tracks": block["tracks"],

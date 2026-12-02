@@ -71,6 +71,45 @@ acoustic and provider-pacing changes. No production DB, Drive or Sheets mutation
 - CI now installs `ffmpeg`, so the compressed-stream acoustic decode tests run in CI instead of
   being skipped by a missing binary. Full suite: 189 passed.
 
+### Audit follow-up fixes
+
+Four defects found in independent review of the 2fc08c4 build. No engine redesign; no production
+DB, Drive or Sheets mutation.
+
+- **Extended-chord keys are no longer asserted with false confidence.** A single voicing cannot
+  establish a track key, and seventh/sixth harmony is the dangerous case: Cmaj7 (C E G B) contains
+  the E-minor triad, so template correlation promoted `9A` at MEDIUM (and, once a second window
+  agreed, at HIGH) with a large margin that the margin gate could not see. `_score_chroma_to_camelot`
+  now reconstructs which triads the observed pitch-class set actually contains: sparse harmony that
+  fits more than one complete triad, or none, stays `LOW` for review instead of being promoted, and
+  is never silently rewritten to a root. Relative major/minor pairs (C6/Am7, Cmaj7 vs its relative)
+  still collapse to one Camelot number, so genuine triads and multi-chord material keep their
+  accepted output. Power chords without a third report `mode undetermined`. Ambiguous `LOW` keys
+  remain internal and can never reach `Tracks`.
+- **The hardstyle fold now covers the documented 140-149 BPM overlap.** The genre band starts at 142
+  while the fold guard required a doubled tempo >= 150, so a 74 BPM reading that should be 148 was
+  left at 74 with MEDIUM confidence. Doubling into 140-149 now additionally requires independent
+  tempo evidence (a corroborating catalogue BPM or an embedded tag); otherwise the raw tempo is
+  retained and explicitly held for review instead of being forced. Slowtempo stays exempt,
+  `75 -> 150`, `78 -> 156` and 150-170 BPM material are unchanged, and out-of-window readings (for
+  example 100 BPM) are not treated as folds.
+- **Routing distinguishes provisional from corroborated previews.** `preview_ready_provisional` is a
+  new route for a single-source MEDIUM parent genre (one exact track-level HDRR label, or an
+  approved artist rule). It still reports its proposed destination so it is useful as a read-only
+  preview, but it is machine-readable (`routing_confidence`, `routing_provisional`,
+  `genre_confidence`, `genre_provenance`, `genre_source_families`, `genre_corroborated`,
+  `identity_verification`, `conflict_reasons`) and counted separately
+  (`routing.<scope>.ready_by_confidence`, `provisional_tracks`). `move_authorized` and `executable`
+  stay `False` everywhere; `routing_ready` remains the corroborated-only counter and
+  `routing_preview_ready` covers both. Syndicated Spotify-ecosystem families count as one
+  corroboration bucket, not several.
+- **Restart pacing respects the provider floor.** `_load_persisted_operational_state` replayed
+  `last_request_utc` against the raw configured delay, so a client configured below the provider
+  floor could pace faster than the provider allows after a restart. It now uses
+  `_effective_pacing_delay()`. Older saved rows (only `last_request_utc`) remain compatible.
+
+Test suite: **226 passed, 0 failed** (37 new regression tests across the four areas).
+
 ## 2.0.6
 
 - Added first-party local acoustic BPM and Camelot musical key analyzer (`musicvault/core/acoustic.py`, `musicvault analyze-acoustic`, and `process --acoustic`) using bounded HTTP 206 Range WAV PCM seeking and `ffmpeg` compressed stream decoding, dual-window stability validation, genre/Slowtempo-aware half-time/double-time correction, and tonal certainty gating (`LOW` results retained internally in `acoustic_analyses`, `MEDIUM`/`HIGH` promoted as `local_acoustic`).

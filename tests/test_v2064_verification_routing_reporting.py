@@ -193,3 +193,128 @@ def test_pause_state_is_complete_only_when_every_counter_is_empty():
         for key, value in done["breakdown"].items()
         if key != "all_providers_unavailable"
     )
+
+
+# --- Provisional routing previews (single-source MEDIUM genre) ---------------------------------
+
+
+def test_single_source_medium_genre_previews_provisionally_with_no_move_authority(tmp_path, monkeypatch):
+    """
+    A single uncorroborated catalogue genre may preview its destination, but it is labelled
+    provisional, machine-readably distinguished from a corroborated route, and still carries
+    move_authorized=False / executable=False.
+    """
+    import json
+    from contextlib import closing
+
+    from musicvault.models import Candidate, TrackMetadata
+
+    monkeypatch.setenv("PROVIDER_TERMS_CLEARED", "true")
+    config = Config(tmp_path)
+    db = Database(config.db_path)
+
+    class Drive:
+        def scan_inventory(self, root):
+            if root == config.source_folder_id:
+                yield {
+                    "id": "prov_fid_1",
+                    "name": "Artist - Track.flac",
+                    "parents": [root],
+                    "scanned_parent": root,
+                    "md5Checksum": "v1",
+                }
+
+        def get_children_folders(self, root):
+            return {"Hardstyle": ["VAULT_HS"]}
+
+    class Sheet:
+        def fetch_header_row(self, *args):
+            return ["Title", "Artist", "Genre", "Subgenre", "BPM", "Key"] + [""] * 8 + ["Drive ID"]
+
+        def iter_tracks_rows(self, *args):
+            yield 2, ["Track", "Artist", "", "", "", ""] + [""] * 8 + ["prov_fid_1"]
+
+    drive = Drive()
+    scan_root(db, drive, config.source_folder_id, "source")
+    scan_root(db, drive, config.vault_folder_id, "destination")
+    db.update_hydration_result(
+        "prov_fid_1",
+        "success",
+        "v1",
+        method="filename_hint",
+        metadata=TrackMetadata(
+            version="v1",
+            artist="Artist",
+            title="Track",
+            duration=0.0,
+            identity_origin="filename_hint",
+            identity_confidence="filename_ambiguous",
+        ),
+    )
+    db.update_research_result(
+        "prov_fid_1",
+        status="success",
+        version="v1",
+        candidates=[
+            # Only MusicBrainz carries a genre: one independent family, so MEDIUM not HIGH.
+            Candidate(
+                "MusicBrainz",
+                "Track",
+                ["Artist"],
+                duration=180.13,
+                genre=["hardstyle"],
+                verification="Duration supported",
+                source_family="musicbrainz",
+            ),
+            # Second family verifies the recording identity but says nothing about genre.
+            Candidate(
+                "Discogs release",
+                "Track",
+                ["Artist"],
+                duration=180.0,
+                genre=[],
+                verification="Duration supported",
+                source_family="discogs",
+            ),
+        ],
+        provider_calls={"_meta": {"lookup_complete": True}, "MusicBrainz": {"request_made": True}},
+        research_incomplete=False,
+    )
+    export = tmp_path / "prov_cov.json"
+    with closing(db._get_connection()) as conn:
+        report = library_report(
+            conn,
+            db,
+            config,
+            arguments(export_json=str(export), export_csv="", verbose=True),
+            Sheet(),
+            drive,
+        )
+    row = json.loads(export.read_text())["rows"][0]
+
+    assert row["routing"] == "preview_ready_provisional"
+    assert row["routing_confidence"] == "provisional"
+    assert row["routing_provisional"] is True
+    # The destination is still shown: this is a useful read-only preview.
+    assert row["destination"] == "Hardstyle"
+    assert row["proposed_destination"] == "Hardstyle"
+    # Confidence, provenance and identity are exposed separately.
+    assert row["genre_confidence"] == "MEDIUM"
+    assert row["genre_source_families"] == ["musicbrainz"]
+    assert row["genre_corroborated"] is False
+    assert row["identity_verification"] == "duration_supported"
+    assert row["conflict_reasons"] == []
+    # Move safety is untouched by the preview label.
+    assert row["move_authorized"] is False
+    assert row["executable"] is False
+
+    routing = report["routing"]["source"]
+    assert routing["routes"] == {"preview_ready_provisional": 1}
+    assert routing["ready_by_confidence"] == {
+        "preview_ready": 0,
+        "preview_ready_provisional": 1,
+    }
+    assert routing["provisional_tracks"] == 1
+    assert routing["move_authorized"] == 0
+    assert routing["executable"] == 0
+    assert "preview_ready_provisional" not in routing["blockers"]
