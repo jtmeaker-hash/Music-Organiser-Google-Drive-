@@ -717,11 +717,16 @@ def build_track_proposal(
             key_conf = "contradictory recording-supported candidates"
         else:
             prop_key = next(iter(k_vals))
-            key_conf = (
-                "independent recording-supported agreement"
-                if len(k_fams) >= 2
-                else "single recording-supported candidate"
-            )
+            emb_cam_chk = normalize_key_to_camelot(meta.embedded_key) if meta.embedded_key else ""
+            if is_valid_camelot(emb_cam_chk) and emb_cam_chk != prop_key and len(k_fams) < 2:
+                prop_key = "CONFLICT"
+                key_conf = f"disagrees with embedded key tag ({emb_cam_chk} vs {next(iter(k_vals))})"
+            else:
+                key_conf = (
+                    "independent recording-supported agreement"
+                    if len(k_fams) >= 2
+                    else "single recording-supported candidate"
+                )
     else:
         prop_key = ""
         key_conf = "missing"
@@ -918,8 +923,6 @@ def field_decision(candidates: List[Candidate], field: str, proposed_value: Any)
             return ("MEDIUM", "corroborated 2x full-time tempo: " + ", ".join(sorted(bpm_info["families"])))
         if len(bpm_info["direct_families"]) >= 2:
             return ("HIGH", "independent recording-supported agreement: " + ", ".join(sorted(bpm_info["direct_families"])))
-        if isinstance(proposed_value, dict) and proposed_value.get("bpm_acoustic_embedded_corroborated") and "local_acoustic" in bpm_info["direct_families"]:
-            return ("HIGH", "local acoustic DSP corroborated by embedded DJ tag")
         return ("MEDIUM", "single matched provider: " + ", ".join(sorted(bpm_info["families"])))
 
     if field == "key":
@@ -932,13 +935,18 @@ def field_decision(candidates: List[Candidate], field: str, proposed_value: Any)
             return ("LOW", "contradictory candidate values")
         families = {x[1] for x in matched}
         if families == {"local_acoustic"}:
-            if isinstance(proposed_value, dict) and proposed_value.get("key_acoustic_embedded_corroborated"):
-                return ("HIGH", "local acoustic DSP corroborated by embedded DJ tag")
-            return ("LOW", "standalone uncorroborated acoustic key held awaiting independent corroboration")
+            # Check whether the local_acoustic candidate itself was already corroborated by an independent catalogue source
+            ac_high = any(
+                (c.source_family or canonical_provider_family(c.provider)) == "local_acoustic"
+                and normalize_key_to_camelot(c.key or "") == norm_val
+                and (c.source_metadata or {}).get("key_confidence") == "HIGH"
+                for c in candidates
+            )
+            if ac_high:
+                return ("HIGH", "local acoustic key corroborated by independent reliable metadata")
+            return ("LOW", "standalone or embedded-only acoustic key held awaiting independent reliable corroboration")
         if len(families) >= 2 and all(x[2] in ("ISRC supported", "Duration supported") for x in matched):
             return ("HIGH", "independent recording-supported agreement: " + ", ".join(sorted(families)))
-        if isinstance(proposed_value, dict) and proposed_value.get("key_acoustic_embedded_corroborated") and "local_acoustic" in families:
-            return ("HIGH", "local acoustic DSP corroborated by embedded DJ tag")
         return ("MEDIUM", "single matched provider: " + ", ".join(sorted(families)))
 
     if field == "genre":

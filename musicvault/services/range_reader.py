@@ -194,12 +194,17 @@ class DriveRangeReader(io.RawIOBase):
         self._pos = 0
         self._blocks: Dict[int, bytes] = {}
         self._bytes_transferred = 0
+        self._range_requests = 0
         self._observed_etag: Optional[str] = None
         self._observed_generation: Optional[str] = None
 
     @property
     def bytes_transferred(self) -> int:
         return self._bytes_transferred
+
+    @property
+    def range_requests(self) -> int:
+        return self._range_requests
 
     @property
     def size(self) -> Optional[int]:
@@ -301,6 +306,7 @@ class DriveRangeReader(io.RawIOBase):
         last_err: Optional[Exception] = None
         for attempt in range(self._max_retries + 1):
             try:
+                self._range_requests += 1
                 res = self._fetcher(start, end, remaining_file_cap)
                 self._bytes_transferred += res.bytes_transferred
 
@@ -365,6 +371,106 @@ class DriveRangeReader(io.RawIOBase):
                 break
 
         raise HydrationTransportError(f"Ranged read failed at offset {start}: {last_err}") from last_err
+
+    def read_contiguous_range(self, offset: int, length: int) -> bytes:
+        """
+        Fetch an arbitrary bounded `[offset, offset + length - 1]` window in a SINGLE HTTP 206 request
+        (with full ETag/generation/MD5 verification, HTTP 206 enforcement, and byte-budget/per-file caps).
+        """
+        if self.closed:
+            raise ValueError("I/O operation on closed DriveRangeReader")
+        start = int(offset)
+        req_len = int(length)
+        if start < 0:
+            raise OSError("Negative offset is invalid")
+        if req_len <= 0:
+            return b""
+        if self._size is not None and start >= self._size:
+            return b""
+
+        end = start + req_len - 1
+        if self._size is not None:
+            end = min(end, self._size - 1)
+        expected_len = (end - start) + 1 if self._size is not None else None
+
+        remaining_file_cap = self._max_file_bytes - self._bytes_transferred
+        if remaining_file_cap <= 0:
+            raise PerFileRangeCapError(
+                f"Per-file ranged read cap reached ({self._bytes_transferred} / {self._max_file_bytes} bytes)"
+            )
+        if (end - start + 1) > remaining_file_cap:
+            end = start + remaining_file_cap - 1
+            if end < start:
+                return b""
+            expected_len = (end - start) + 1 if self._size is not None else None
+
+        last_err: Optional[Exception] = None
+        for attempt in range(self._max_retries + 1):
+            try:
+                self._range_requests += 1
+                res = self._fetcher(start, end, remaining_file_cap)
+                self._bytes_transferred += res.bytes_transferred
+
+                if res.status_code == 416:
+                    parsed_416 = parse_content_range(res.headers.get("content-range", ""))
+                    if parsed_416 and parsed_416[2] is not None:
+                        self._size = parsed_416[2]
+                        if start >= self._size:
+                            return b""
+                    raise RangeUnsatisfiableError(f"HTTP 416 Range Not Satisfiable at offset {start}")
+
+                if res.status_code != 206:
+                    raise RangeIgnoredError(f"Expected HTTP 206, got {res.status_code}")
+
+                self._verify_version_headers(res.headers)
+
+                cr = parse_content_range(res.headers.get("content-range", ""))
+                if cr is None or cr[0] != start or cr[1] is None or cr[1] < start:
+                    raise RangeIgnoredError(
+                        f"Missing or invalid Content-Range header: {res.headers.get('content-range', '')!r}"
+                    )
+
+                cr_start, cr_end, cr_total = cr
+                if cr_total is not None:
+                    if self._size is not None and self._size != cr_total:
+                        raise RemoteVersionChangedError(
+                            f"Remote file size changed during read ({self._size} -> {cr_total})"
+                        )
+                    self._size = cr_total
+                    expected_len = min(end, self._size - 1) - start + 1
+
+                expected_chunk_len = (cr_end - cr_start) + 1
+                if len(res.data) != expected_chunk_len or (
+                    expected_len is not None and len(res.data) < expected_len
+                ):
+                    raise HydrationTransportError(
+                        f"Short ranged read at offset {start}: got {len(res.data)} bytes, expected {expected_len or expected_chunk_len}"
+                    )
+
+                self._pos = start + len(res.data)
+                return res.data
+
+            except (
+                RangeIgnoredError,
+                RemoteVersionChangedError,
+                BudgetExceededError,
+                PerFileRangeCapError,
+            ):
+                raise
+            except (HydrationTransportError, requests.RequestException, OSError) as exc:
+                last_err = exc
+                remaining_file_cap = self._max_file_bytes - self._bytes_transferred
+                if remaining_file_cap <= 0:
+                    raise PerFileRangeCapError(
+                        f"Per-file ranged read cap reached after retry ({self._bytes_transferred} bytes)"
+                    ) from exc
+                if attempt < self._max_retries:
+                    if self._retry_delay > 0:
+                        time.sleep(self._retry_delay * (2 ** attempt))
+                    continue
+                break
+
+        raise HydrationTransportError(f"Contiguous ranged read failed at offset {start}: {last_err}") from last_err
 
     def read(self, size: int = -1) -> bytes:
         if self.closed:

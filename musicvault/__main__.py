@@ -201,7 +201,23 @@ def build_parser() -> argparse.ArgumentParser:
     aa_p.add_argument("--limit", type=int, default=10, help="Maximum pending tracks to analyze (default: 10)")
     aa_p.add_argument("--max-mib", type=float, default=64.0, help="Total HTTP Range MiB budget (default: 64)")
     aa_p.add_argument("--max-file-mib", type=float, default=10.0, help="Per-track HTTP Range MiB cap (default: 10)")
-    aa_p.add_argument("--force", action="store_true", help="Re-analyze tracks already present in acoustic_analyses")
+    aa_p.add_argument("--force", action="store_true", help="Re-analyze tracks unconditionally")
+    aa_p.add_argument(
+        "--reanalyze-outdated",
+        action="store_true",
+        help="Re-analyze only tracks in the scoped folder/files with an older analyzer_version",
+    )
+    aa_p.add_argument(
+        "--no-hydrate-headers",
+        action="store_true",
+        help="Disable paired 64-128 KiB header tag hydration during acoustic analysis",
+    )
+    aa_p.add_argument(
+        "--header-cap-kib",
+        type=int,
+        default=128,
+        help="Per-track header hydration byte cap in KiB (default: 128)",
+    )
     aa_p.add_argument("--dry-run", action="store_true", help="Execute on a disposable temporary DB snapshot (0 mutations)")
     aa_p.add_argument("--plan-only", action="store_true", help="Inspect resumable multi-stage readiness with 0 network calls")
     aa_p.add_argument("--verbose", action="store_true", help="Show full Drive file IDs in exports")
@@ -462,6 +478,9 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 max_mib=args.max_mib,
                 max_file_mib=args.max_file_mib,
                 force=args.force,
+                reanalyze_outdated=args.reanalyze_outdated,
+                hydrate_headers=not args.no_hydrate_headers,
+                header_cap_kib=args.header_cap_kib,
                 dry_run=args.dry_run,
                 plan_only=args.plan_only,
                 verbose=args.verbose,

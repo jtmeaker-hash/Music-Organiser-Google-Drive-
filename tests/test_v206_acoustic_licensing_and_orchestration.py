@@ -407,3 +407,408 @@ def test_v206_single_folder_resumable_orchestration_and_idempotent_acoustic_batc
     ac_stage_a = next(s for s in plan_after["stages"] if s["stage"] == "acoustic")
     assert ac_stage_a["completed"] == 2
     assert ac_stage_a["pending"] == 0
+
+
+def _encode_wav_to_flac_with_tags(
+    wav_path: Path,
+    flac_path: Path,
+    tags: dict[str, str] | None = None,
+    inject_picture_bytes: int = 0,
+    build_seektable: bool = True,
+) -> Path:
+    import shutil
+    import subprocess
+    from musicvault.core.acoustic import _parse_flac_utf8_uint, inspect_flac_stream_metadata, validate_flac_frame_header
+
+    ff = shutil.which("ffmpeg") or "/usr/local/bin/ffmpeg"
+    cmd = [ff, "-y", "-v", "error", "-i", str(wav_path)]
+    for k, v in (tags or {}).items():
+        cmd.extend(["-metadata", f"{k}={v}"])
+    cmd.append(str(flac_path))
+    subprocess.run(cmd, check=True, timeout=30)
+
+    raw = flac_path.read_bytes()
+    meta = inspect_flac_stream_metadata(io.BytesIO(raw), known_size=len(raw))
+    assert meta is not None
+    si = meta["streaminfo"]
+    audio_off = meta["audio_data_offset"]
+    audio_body = raw[audio_off:]
+
+    extra_blocks: list[tuple[int, bytes]] = []
+    if build_seektable and not meta["seekpoints"]:
+        # Scan real encoded FLAC frames to construct an exact RFC 9639 SEEKTABLE (btype=3)
+        st_buf = bytearray()
+        min_bs = int(si["min_blocksize"])
+        step_bytes = max(8192, len(audio_body) // 16)
+        probe = 0
+        last_s = -1
+        while probe + 16 < len(audio_body):
+            idx = audio_body.find(b"\xff", probe)
+            if idx < 0 or idx + 16 >= len(audio_body):
+                break
+            if (audio_body[idx + 1] & 0xFC) == 0xF8 and validate_flac_frame_header(audio_body, idx, si):
+                u_res = _parse_flac_utf8_uint(audio_body, idx + 4)
+                if u_res is not None:
+                    num_val = u_res[0]
+                    samp_num = num_val if (audio_body[idx + 1] & 0x01) else num_val * min_bs
+                    if samp_num > last_s:
+                        st_buf.extend(struct.pack(">QQH", samp_num, idx, min_bs))
+                        last_s = samp_num
+                        probe = idx + step_bytes
+                        continue
+            probe = idx + 1
+        if st_buf:
+            extra_blocks.append((3, bytes(st_buf)))
+
+    if inject_picture_bytes > 0:
+        extra_blocks.append((6, b"\xaa" * inject_picture_bytes))
+
+    if extra_blocks:
+        # Parse existing metadata blocks and append SEEKTABLE / PICTURE before audio_body
+        pos = 4
+        orig_blocks: list[tuple[int, bytes]] = []
+        while pos < audio_off:
+            bh = raw[pos : pos + 4]
+            is_last = bool(bh[0] & 0x80)
+            bt = bh[0] & 0x7F
+            bl = (bh[1] << 16) | (bh[2] << 8) | bh[3]
+            orig_blocks.append((bt, raw[pos + 4 : pos + 4 + bl]))
+            pos += 4 + bl
+            if is_last:
+                break
+        # Place SEEKTABLE right after STREAMINFO (and PICTURE after SEEKTABLE, BEFORE VORBIS_COMMENT!)
+        all_blocks = [orig_blocks[0]] + extra_blocks + orig_blocks[1:]
+        rebuilt = bytearray(b"fLaC")
+        for i_b, (bt, bd) in enumerate(all_blocks):
+            fl = (0x80 if i_b == len(all_blocks) - 1 else 0x00) | bt
+            ln = len(bd)
+            rebuilt.extend(bytes([fl, (ln >> 16) & 0xFF, (ln >> 8) & 0xFF, ln & 0xFF]))
+            rebuilt.extend(bd)
+        rebuilt.extend(audio_body)
+        flac_path.write_bytes(bytes(rebuilt))
+    return flac_path
+
+
+def _strip_or_corrupt_flac_seektable(flac_bytes: bytes, *, corrupt: bool = False) -> bytes:
+    """Remove SEEKTABLE (or corrupt its sample monotonicity) and optionally inject fake 0xFFF8 bytes before audio."""
+    assert flac_bytes[:4] == b"fLaC"
+    pos = 4
+    blocks: list[tuple[int, bytes]] = []
+    while pos + 4 <= len(flac_bytes):
+        hdr = flac_bytes[pos : pos + 4]
+        is_last = bool(hdr[0] & 0x80)
+        btype = hdr[0] & 0x7F
+        blen = (hdr[1] << 16) | (hdr[2] << 8) | hdr[3]
+        body = flac_bytes[pos + 4 : pos + 4 + blen]
+        pos += 4 + blen
+        if btype == 3:
+            if corrupt and len(body) >= 36:
+                # Make second seekpoint sample_number smaller than first (non-monotonic corruption!)
+                b_mut = bytearray(body)
+                struct.pack_into(">QQH", b_mut, 0, 500000, 1000, 4096)
+                struct.pack_into(">QQH", b_mut, 18, 100, 500, 4096)
+                blocks.append((btype, bytes(b_mut)))
+        else:
+            blocks.append((btype, body))
+        if is_last:
+            break
+    audio_tail = flac_bytes[pos:]
+    # Inject fake 0xFFF8 sync markers at the start of audio_tail to prove bare sync bytes never fool frame validation!
+    bogus_sync = b"\xff\xf8\x99\x18\x00\x99\xde\xad\xbe\xef\xff\xf9\xf0\x0f\x00\x00"
+    out = bytearray(b"fLaC")
+    for idx, (bt, bd) in enumerate(blocks):
+        flag = (0x80 if idx == len(blocks) - 1 else 0x00) | bt
+        ln = len(bd)
+        out.extend(bytes([flag, (ln >> 16) & 0xFF, (ln >> 8) & 0xFF, ln & 0xFF]))
+        out.extend(bd)
+    out.extend(bogus_sync)
+    out.extend(audio_tail)
+    return bytes(out)
+
+
+def _make_memory_drive_service(files_by_id: dict[str, bytes]):
+    from musicvault.services.range_reader import DriveRangeReader, RangeFetchResult
+
+    class MemoryRangedDrive:
+        def open_range_reader(
+            self,
+            file_id: str,
+            budget,
+            known_size: int = 0,
+            expected_md5: str = "",
+            block_size: int = 65536,
+            max_file_bytes: int = 10 * 1024 * 1024,
+        ):
+            blob = files_by_id[file_id]
+            total = len(blob)
+
+            def _fetcher(start: int, end: int, max_allowed: int) -> RangeFetchResult:
+                real_end = min(end, total - 1)
+                chunk = blob[start : real_end + 1]
+                budget.record(len(chunk))
+                return RangeFetchResult(
+                    status_code=206,
+                    headers={"content-range": f"bytes {start}-{real_end}/{total}", "etag": f'"etag-{file_id}"'},
+                    data=chunk,
+                    bytes_transferred=len(chunk),
+                )
+
+            raw = DriveRangeReader(
+                fetcher=_fetcher,
+                known_size=known_size or total,
+                block_size=block_size,
+                max_file_bytes=max_file_bytes,
+            )
+            return io.BufferedReader(raw, buffer_size=block_size)
+
+    return MemoryRangedDrive()
+
+
+def test_v206_flac_midfile_seeking_seektable_framesync_corrupt_and_short_tracks(tmp_path: Path):
+    from musicvault.core.acoustic import (
+        analyze_drive_track_ranged,
+        inspect_flac_stream_metadata,
+        validate_flac_frame_header,
+    )
+    from musicvault.models import Track
+    from musicvault.services.range_reader import ByteBudgetTracker
+
+    # Build a 72-second WAV with a 20-second beatless intro (0..20s) followed by 155 BPM + 8A drops (20..72s)
+    sr = 22050
+    n_intro = 20 * sr
+    pcm = bytearray(b"\x00\x00" * n_intro)
+    beat_wav = _write_synth_wav(
+        tmp_path / "drop_52s.wav",
+        155.0,
+        [[220.0, 261.63, 329.63], [146.83, 174.61, 220.0]],
+        dur_s=52.0,
+        sr=sr,
+    )
+    with wave.open(str(beat_wav), "rb") as wf:
+        pcm.extend(wf.readframes(wf.getnframes()))
+    intro_drop_wav = tmp_path / "anthem_intro_then_155.wav"
+    with wave.open(str(intro_drop_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(bytes(pcm))
+
+    # Encode to FLAC with a 384 KiB PICTURE block to verify cover art is skipped via seek!
+    flac_seek = _encode_wav_to_flac_with_tags(
+        intro_drop_wav,
+        tmp_path / "anthem_seektable.flac",
+        tags={"ARTIST": "DJ Anthem", "TITLE": "Festival Intro", "INITIALKEY": "Am", "BPM": "155"},
+        inject_picture_bytes=393216,
+    )
+    raw_seek = flac_seek.read_bytes()
+
+    # 1. Validated SEEKTABLE mid-file jump skips 20s beatless intro AND skips 384 KiB PICTURE block
+    flac_no_st = _strip_or_corrupt_flac_seektable(raw_seek, corrupt=False)
+    flac_bad_st = _strip_or_corrupt_flac_seektable(raw_seek, corrupt=True)
+
+    # Confirm bare fake sync bytes injected at start of flac_no_st fail validate_flac_frame_header!
+    meta_no_st = inspect_flac_stream_metadata(io.BytesIO(flac_no_st), known_size=len(flac_no_st))
+    assert meta_no_st is not None
+    a_off = meta_no_st["audio_data_offset"]
+    assert flac_no_st[a_off : a_off + 2] == b"\xff\xf8"
+    assert validate_flac_frame_header(flac_no_st, a_off, meta_no_st["streaminfo"]) is False
+
+    # Confirm corrupt SEEKTABLE is detected and rejected cleanly
+    meta_bad_st = inspect_flac_stream_metadata(io.BytesIO(flac_bad_st), known_size=len(flac_bad_st))
+    assert meta_bad_st is not None
+    assert meta_bad_st["seekpoints_rejected"] > 0
+    assert meta_bad_st["seekpoints"] == []
+
+    # Short 16s FLAC + malformed FLAC
+    short_wav = _write_synth_wav(tmp_path / "short_16s.wav", 150.0, [[220.0, 261.63, 329.63]], dur_s=16.0, sr=sr)
+    short_flac = _encode_wav_to_flac_with_tags(short_wav, tmp_path / "short_16s.flac")
+
+    drive = _make_memory_drive_service({
+        "f_seek": raw_seek,
+        "f_nost": flac_no_st,
+        "f_badst": flac_bad_st,
+        "f_short": short_flac.read_bytes(),
+        "f_corrupt": b"fLaC\x80\x00\x00\x22" + b"\x00" * 120,
+    })
+
+    b1 = ByteBudgetTracker(max_bytes=32 * 1024 * 1024)
+    r_seek = analyze_drive_track_ranged(
+        Track(file_id="f_seek", name="anthem.flac", size=len(raw_seek)),
+        drive, b1, hydrate_header=True,
+    )
+    assert r_seek.bpm == 155
+    assert r_seek.bpm_confidence == "MEDIUM"
+    assert r_seek.decode_method == "flac_seektable_ranged"
+    assert r_seek.hydration_bytes <= 131072  # Skipped 384 KiB PICTURE block even when VORBIS_COMMENT followed PICTURE!
+    assert r_seek.hydrated_metadata.artist == "DJ Anthem"
+    assert 2 <= r_seek.range_requests <= 4
+
+    r_nost = analyze_drive_track_ranged(
+        Track(file_id="f_nost", name="anthem_nost.flac", size=len(flac_no_st)),
+        drive, b1, hydrate_header=True,
+    )
+    assert r_nost.bpm == 155
+    assert r_nost.bpm_confidence == "MEDIUM"
+    assert r_nost.decode_method == "flac_framesync_ranged"
+
+    r_badst = analyze_drive_track_ranged(
+        Track(file_id="f_badst", name="anthem_badst.flac", size=len(flac_bad_st)),
+        drive, b1,
+    )
+    assert r_badst.bpm == 155
+    assert r_badst.bpm_confidence == "MEDIUM"
+
+    r_short = analyze_drive_track_ranged(
+        Track(file_id="f_short", name="short.flac", size=short_flac.stat().st_size),
+        drive, b1,
+    )
+    assert r_short.bpm == 150
+    assert r_short.decode_method == "flac_short_single_window"
+
+    r_corrupt = analyze_drive_track_ranged(
+        Track(file_id="f_corrupt", name="broken.flac", size=128),
+        drive, b1,
+    )
+    assert r_corrupt.status == "decode_error"
+
+
+def test_v206_combined_hydration_key_policy_disagreements_and_versioned_reanalysis(tmp_path: Path):
+    from musicvault.core.acoustic import ACOUSTIC_ANALYZER_VERSION
+    from musicvault.services.range_reader import HydrationTransportError
+
+    cfg = Config(tmp_path)
+    db = Database(cfg.db_path)
+
+    wav_base = _write_synth_wav(
+        tmp_path / "base_150_8a.wav",
+        150.0,
+        [[220.0, 261.63, 329.63], [146.83, 174.61, 220.0], [164.81, 207.65, 246.94], [220.0, 261.63, 329.63]],
+        dur_s=48.0,
+    )
+    flac_agree = _encode_wav_to_flac_with_tags(
+        wav_base, tmp_path / "agree.flac",
+        tags={"ARTIST": "DJ Test", "TITLE": "Agree Track", "INITIALKEY": "A minor", "BPM": "150"},
+    ).read_bytes()
+    flac_disagree = _encode_wav_to_flac_with_tags(
+        wav_base, tmp_path / "disagree.flac",
+        tags={"ARTIST": "DJ Test", "TITLE": "Disagree Track", "INITIALKEY": "3B", "BPM": "126"},
+    ).read_bytes()
+
+    class FolderDrive:
+        def scan_inventory(self, root):
+            if root == cfg.vault_folder_id:
+                yield {"id": "f_agree", "name": "Agree.flac", "size": str(len(flac_agree)), "parents": ["hs_folder"], "scanned_parent": "hs_folder", "md5Checksum": "v1"}
+                yield {"id": "f_disagree", "name": "Disagree.flac", "size": str(len(flac_disagree)), "parents": ["hs_folder"], "scanned_parent": "hs_folder", "md5Checksum": "v2"}
+                yield {"id": "f_outside", "name": "Outside.flac", "size": str(len(flac_agree)), "parents": ["other_folder"], "scanned_parent": "other_folder", "md5Checksum": "v3"}
+            else:
+                return
+                yield
+
+    scan_root(db, FolderDrive(), cfg.source_folder_id, "source")
+    scan_root(db, FolderDrive(), cfg.vault_folder_id, "destination")
+
+    mem_drive = _make_memory_drive_service({
+        "f_agree": flac_agree,
+        "f_disagree": flac_disagree,
+        "f_outside": flac_agree,
+    })
+
+    # 1. Run combined header hydration + acoustic analysis on hs_folder ONLY
+    run1 = execute_acoustic_batch(
+        cfg, db, mem_drive, scope="destination", folder_id="hs_folder", limit=10, hydrate_headers=True
+    )
+    assert run1["attempted"] == 2
+    assert run1["hydrated_tracks"] == 2
+    assert db.get_acoustic_analysis("f_outside") is None  # Strictly 0 mutations outside hs_folder!
+
+    # Verify `f_agree`: hydrated artist/title/key normalized ("A minor" -> "8A"), BPM=150 MEDIUM,
+    # AND key stays LOW (NOT auto-elevated to HIGH_LOCKED by unverified embedded key tag!)
+    t_agree = db.get_track("f_agree")
+    assert t_agree.hydration_status == "success"
+    assert t_agree.metadata.artist == "DJ Test"
+    assert t_agree.metadata.embedded_key == "8A"
+    aa_agree = db.get_acoustic_analysis("f_agree")
+    assert aa_agree["bpm"] == 150 and aa_agree["bpm_confidence"] == "MEDIUM"
+    assert aa_agree["key"] == "8A" and aa_agree["key_confidence"] == "LOW"
+    assert aa_agree["embedded_key_ref"] == "8A"
+    cands_agree = [c for c in db.get_candidates("f_agree") if c.source_family == "local_acoustic"]
+    assert len(cands_agree) == 1 and cands_agree[0].bpm == 150.0 and cands_agree[0].key is None
+
+    # Verify `f_disagree`: disagreeing embedded BPM (126 vs 150) & Key (3B vs 8A) flagged & held LOW!
+    aa_dis = db.get_acoustic_analysis("f_disagree")
+    assert aa_dis["bpm_disagreement"] == 1 and aa_dis["bpm_confidence"] == "LOW"
+    assert aa_dis["key_disagreement"] == 1 and aa_dis["key_confidence"] == "LOW"
+    assert [c for c in db.get_candidates("f_disagree") if c.source_family == "local_acoustic"] == []
+
+    # 2. Normal idempotency: second run attempts 0 tracks
+    run2 = execute_acoustic_batch(cfg, db, mem_drive, scope="destination", folder_id="hs_folder", limit=10)
+    assert run2["attempted"] == 0
+
+    # 3. Simulate older analyzer_version='1.0' on `f_agree` + add reliable catalogue key="8A" corroboration!
+    with db._get_connection() as conn, conn:
+        conn.execute("UPDATE acoustic_analyses SET analyzer_version = '1.0' WHERE file_id = 'f_agree'")
+        db._merge_candidates_conn(
+            conn,
+            "f_agree",
+            "v1",
+            [
+                Candidate(
+                    provider="MusicBrainz",
+                    title="Agree Track",
+                    artists=["DJ Test"],
+                    duration=t_agree.metadata.duration,
+                    key="8A",
+                    verification="Duration supported",
+                    content_version="v1",
+                    match_confidence="exact",
+                    source_family="musicbrainz",
+                )
+            ],
+            "2026-12-02T00:00:00Z",
+        )
+
+    # Without --reanalyze-outdated, normal idempotency STILL skips `f_agree`!
+    run_norm = execute_acoustic_batch(cfg, db, mem_drive, scope="destination", folder_id="hs_folder", limit=10)
+    assert run_norm["attempted"] == 0
+
+    # Unscoped --reanalyze-outdated raises ValueError to prevent accidental full-library reanalysis
+    with pytest.raises(ValueError, match="requires explicit --folder-id"):
+        execute_acoustic_batch(cfg, db, mem_drive, scope="destination", reanalyze_outdated=True)
+
+    # Scoped --reanalyze-outdated revisits ONLY `f_agree` (1 track), reuses cached hydration, and promotes corroborated 8A to HIGH!
+    run_re = execute_acoustic_batch(
+        cfg, db, mem_drive, scope="destination", folder_id="hs_folder", limit=10, reanalyze_outdated=True
+    )
+    assert run_re["attempted"] == 1
+    assert run_re["cached_hydration_reused"] == 1
+    assert run_re["hydrated_tracks"] == 0
+    aa_re = db.get_acoustic_analysis("f_agree")
+    assert aa_re["analyzer_version"] == ACOUSTIC_ANALYZER_VERSION
+    assert aa_re["key_confidence"] == "HIGH"
+    cands_re = [c for c in db.get_candidates("f_agree") if c.source_family == "local_acoustic"]
+    assert len(cands_re) == 1 and cands_re[0].key == "8A"
+
+    # Subsequent --reanalyze-outdated run is 100% idempotent (0 tracks)
+    run_re2 = execute_acoustic_batch(
+        cfg, db, mem_drive, scope="destination", folder_id="hs_folder", limit=10, reanalyze_outdated=True
+    )
+    assert run_re2["attempted"] == 0
+
+    # 4. Transient Range transport failure recovery: fails cleanly to decode_error and recovers on retry!
+    class FlakyDrive:
+        def open_range_reader(self, *args, **kwargs):
+            raise HydrationTransportError("Simulated transient HTTP 503 on Range request")
+
+    with db._get_connection() as conn, conn:
+        conn.execute("DELETE FROM acoustic_analyses WHERE file_id = 'f_outside'")
+    run_fail = execute_acoustic_batch(
+        cfg, db, FlakyDrive(), scope="destination", folder_id="other_folder", limit=5
+    )
+    assert run_fail["attempted"] == 1
+    assert db.get_acoustic_analysis("f_outside")["status"] == "decode_error"
+    # Retry with healthy drive recovers automatically because status != 'completed'!
+    run_recover = execute_acoustic_batch(
+        cfg, db, mem_drive, scope="destination", folder_id="other_folder", limit=5
+    )
+    assert run_recover["attempted"] == 1
+    assert db.get_acoustic_analysis("f_outside")["status"] == "completed"

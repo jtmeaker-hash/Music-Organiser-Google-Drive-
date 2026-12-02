@@ -19,8 +19,14 @@ from ..db import Database, _utc_iso
 from ..models import Candidate, Track
 from ..providers.base import canonical_provider_family
 from ..services.range_reader import BudgetExceededError, ByteBudgetTracker, HydrationTransportError
-from .acoustic import AcousticAnalysisResult, analyze_drive_track_ranged, analyze_local_audio_file
+from .acoustic import (
+    ACOUSTIC_ANALYZER_VERSION,
+    AcousticAnalysisResult,
+    analyze_drive_track_ranged,
+    analyze_local_audio_file,
+)
 from .artist_rules import load_artist_rules
+from .hydrator import apply_fallback_identity
 from .matcher import is_valid_bpm, is_valid_camelot, normalize_key_to_camelot
 from .rules import build_track_proposal
 
@@ -35,6 +41,7 @@ def select_tracks_for_orchestration(
     file_ids: Optional[List[str]] = None,
     limit: int = 0,
     only_missing_acoustic: bool = False,
+    min_analyzer_version: str = "",
 ) -> List[Track]:
     """Select non-quarantined tracks deterministically by scope, single folder_id, or explicit file_ids."""
     where_parts = ["COALESCE(t.quarantined, 0) = 0"]
@@ -66,7 +73,16 @@ def select_tracks_for_orchestration(
         where_parts.append(f"t.file_id IN ({','.join('?' for _ in clean_ids)})")
         params.extend(clean_ids)
 
-    if only_missing_acoustic:
+    if min_analyzer_version:
+        where_parts.append(
+            "NOT EXISTS ("
+            "SELECT 1 FROM acoustic_analyses aa WHERE aa.file_id = t.file_id "
+            "AND aa.status = 'completed' "
+            "AND (aa.content_version = '' OR t.version = '' OR aa.content_version = t.version) "
+            "AND COALESCE(aa.analyzer_version, '1.0') = ?)"
+        )
+        params.append(str(min_analyzer_version))
+    elif only_missing_acoustic:
         where_parts.append(
             "NOT EXISTS ("
             "SELECT 1 FROM acoustic_analyses aa WHERE aa.file_id = t.file_id "
@@ -99,9 +115,15 @@ def build_resumable_scan_plan(
             conn, db, config, scope=scope, folder_id=folder_id, file_ids=file_ids
         )
         acoustic_by_id = {
-            r["file_id"]: (r["status"], r["content_version"], r["bpm_confidence"], r["key_confidence"])
+            r["file_id"]: (
+                r["status"],
+                r["content_version"],
+                r["bpm_confidence"],
+                r["key_confidence"],
+                r["analyzer_version"] if "analyzer_version" in r.keys() else "1.0",
+            )
             for r in conn.execute(
-                "SELECT file_id, status, content_version, bpm_confidence, key_confidence FROM acoustic_analyses"
+                "SELECT file_id, status, content_version, bpm_confidence, key_confidence, COALESCE(analyzer_version, '1.0') AS analyzer_version FROM acoustic_analyses"
             ).fetchall()
         }
 
@@ -122,9 +144,11 @@ def build_resumable_scan_plan(
             aa = acoustic_by_id.get(tr.file_id)
             if aa and aa[0] == "completed" and (not aa[1] or not ver or aa[1] == ver):
                 stage_counts["acoustic_complete"] += 1
+                if aa[4] != ACOUSTIC_ANALYZER_VERSION:
+                    stage_counts["acoustic_outdated_version"] += 1
                 if aa[2] in ("HIGH", "MEDIUM"):
                     stage_counts["acoustic_bpm_promoted"] += 1
-                if aa[3] in ("HIGH", "MEDIUM"):
+                if aa[3] == "HIGH":
                     stage_counts["acoustic_key_promoted"] += 1
             else:
                 stage_counts["acoustic_pending"] += 1
@@ -137,6 +161,7 @@ def build_resumable_scan_plan(
         return {
             "scope": scope,
             "folder_id": folder_id,
+            "analyzer_version": ACOUSTIC_ANALYZER_VERSION,
             "total_selected": len(tracks),
             "stages": [
                 {"stage": "inventory", "completed": stage_counts["inventory_ready"], "pending": 0},
@@ -149,6 +174,7 @@ def build_resumable_scan_plan(
                     "stage": "acoustic",
                     "completed": stage_counts["acoustic_complete"],
                     "pending": stage_counts["acoustic_pending"],
+                    "outdated_version": stage_counts["acoustic_outdated_version"],
                     "bpm_promoted": stage_counts["acoustic_bpm_promoted"],
                     "key_promoted": stage_counts["acoustic_key_promoted"],
                 },
@@ -173,19 +199,33 @@ def execute_acoustic_batch(
     max_mib: float = 64.0,
     max_file_mib: float = 10.0,
     force: bool = False,
+    reanalyze_outdated: bool = False,
+    hydrate_headers: bool = True,
+    header_cap_kib: int = 128,
+    sheet_identities: Optional[Dict[str, Tuple[str, str]]] = None,
     local_files_by_id: Optional[Dict[str, Path]] = None,
     progress_callback: Optional[Callable[[int, int, Track, AcousticAnalysisResult], None]] = None,
 ) -> Dict[str, Any]:
     """
-    Execute bounded, resumable first-party local acoustic BPM + Camelot key analysis.
+    Execute bounded, resumable first-party local acoustic BPM + Camelot key analysis,
+    optionally paired with bounded `64–128 KiB` header hydration in a single shared Range session:
     - Never performs full-library hydration or Drive moves.
-    - Persists ALL results (including `LOW` internal hints) to `acoustic_analyses`.
-    - Emits `local_acoustic` `Candidate` rows ONLY for `HIGH`/`MEDIUM` validated fields.
+    - `reanalyze_outdated=True` requires explicit `--folder-id` or `--file-id` scoping (unless `force=True`)
+      and revisits ONLY tracks analyzed under an older `analyzer_version` without breaking normal idempotency!
+    - Reuses cached hydration metadata when already hydrated at the current file version (`0` extra requests).
+    - Separates reliable independent catalogue corroboration (`HIGH_LOCKED` eligible) from unverified
+      embedded tags (normalized to Camelot, provenance recorded, disagreements flagged, never auto-locked!).
     """
+    if reanalyze_outdated and not force and not folder_id and not file_ids:
+        raise ValueError(
+            "Version-aware reanalysis (--reanalyze-outdated) requires explicit --folder-id or --file-id scoping."
+        )
+
     t0 = time.monotonic()
     db._ensure_additive_v3_extensions()
     budget_cap = max(65536, int(float(max_mib) * 1024 * 1024))
     per_file_cap = max(131072, int(float(max_file_mib) * 1024 * 1024))
+    hdr_cap_bytes = max(32768, int(header_cap_kib) * 1024)
     budget = ByteBudgetTracker(max_bytes=budget_cap)
 
     disabled = {
@@ -204,7 +244,8 @@ def execute_acoustic_batch(
             folder_id=folder_id,
             file_ids=file_ids,
             limit=limit,
-            only_missing_acoustic=not force,
+            only_missing_acoustic=(not force and not reanalyze_outdated),
+            min_analyzer_version=ACOUSTIC_ANALYZER_VERSION if (reanalyze_outdated and not force) else "",
         )
 
     stats = Counter()
@@ -217,6 +258,15 @@ def execute_acoustic_batch(
             break
 
         ver = tr.metadata.version or tr.md5 or tr.modified_time or ""
+        already_hydrated = bool(
+            not tr.content_stale
+            and tr.hydration_status in ("success", "partial", "unresolved")
+            and (not ver or tr.hydration_version == ver or tr.metadata.version == ver)
+        )
+        do_hydrate_hdr = bool(hydrate_headers and not already_hydrated)
+        if hydrate_headers and already_hydrated:
+            stats["cached_hydration_reused"] += 1
+
         existing_cands = [
             c
             for c in db.get_candidates(tr.file_id)
@@ -232,34 +282,68 @@ def execute_acoustic_batch(
         if sub_g == "CONFLICT":
             sub_g = ""
 
+        # Separate reliable independent catalogue references from unverified embedded tags!
         ref_bpms: List[float] = []
-        if tr.metadata.embedded_bpm and is_valid_bpm(tr.metadata.embedded_bpm):
-            ref_bpms.append(float(tr.metadata.embedded_bpm))
         for c in existing_cands:
             if c.verification in ("ISRC supported", "Duration supported") and c.bpm and is_valid_bpm(c.bpm):
                 ref_bpms.append(float(c.bpm))
 
         ref_keys: List[str] = []
-        if tr.metadata.embedded_key:
-            nk = normalize_key_to_camelot(tr.metadata.embedded_key)
-            if is_valid_camelot(nk):
-                ref_keys.append(nk)
         for c in existing_cands:
             if c.verification in ("ISRC supported", "Duration supported") and c.key:
                 nk = normalize_key_to_camelot(c.key)
                 if is_valid_camelot(nk):
                     ref_keys.append(nk)
 
+        emb_bpm_hint: Optional[float] = None
+        if tr.metadata.embedded_bpm and is_valid_bpm(tr.metadata.embedded_bpm):
+            emb_bpm_hint = float(tr.metadata.embedded_bpm)
+
+        emb_key_hint: str = ""
+        if tr.metadata.embedded_key:
+            nk = normalize_key_to_camelot(tr.metadata.embedded_key)
+            if is_valid_camelot(nk):
+                emb_key_hint = nk
+
         try:
             if local_files_by_id and tr.file_id in local_files_by_id:
+                lf = local_files_by_id[tr.file_id]
+                if do_hydrate_hdr:
+                    from .audio import extract_embedded_tags_from_stream
+                    with lf.open("rb") as lfh:
+                        l_meta, l_rec = extract_embedded_tags_from_stream(lfh, filename=tr.name, version_id=ver)
+                    if l_rec:
+                        fin_m, h_stat, h_suf = apply_fallback_identity(
+                            l_meta, tr.name, (sheet_identities or {}).get(tr.file_id)
+                        )
+                        db.update_hydration_result(
+                            tr.file_id,
+                            status=h_stat,
+                            version=ver,
+                            method=f"combined_local_header+{h_suf}" if h_suf != "embedded" else "combined_local_header",
+                            bytes_read=0,
+                            metadata=fin_m,
+                        )
+                        tr.metadata = fin_m
+                        tr.hydration_status = h_stat
+                        tr.hydration_version = ver
+                        stats["hydrated_tracks"] += 1
+                        if emb_bpm_hint is None and fin_m.embedded_bpm and is_valid_bpm(fin_m.embedded_bpm):
+                            emb_bpm_hint = float(fin_m.embedded_bpm)
+                        if not emb_key_hint and fin_m.embedded_key:
+                            nk2 = normalize_key_to_camelot(fin_m.embedded_key)
+                            if is_valid_camelot(nk2):
+                                emb_key_hint = nk2
                 res = analyze_local_audio_file(
-                    local_files_by_id[tr.file_id],
+                    lf,
                     file_id=tr.file_id,
                     content_version=ver,
                     parent_genre=parent_g,
                     subgenre=sub_g,
                     corroborating_bpms=ref_bpms,
                     corroborating_keys=ref_keys,
+                    embedded_bpm_hint=emb_bpm_hint,
+                    embedded_key_hint=emb_key_hint,
                 )
             elif drive_service is not None:
                 res = analyze_drive_track_ranged(
@@ -271,7 +355,27 @@ def execute_acoustic_batch(
                     subgenre=sub_g,
                     corroborating_bpms=ref_bpms,
                     corroborating_keys=ref_keys,
+                    embedded_bpm_hint=emb_bpm_hint,
+                    embedded_key_hint=emb_key_hint,
+                    hydrate_header=do_hydrate_hdr,
+                    header_cap_bytes=hdr_cap_bytes,
                 )
+                if do_hydrate_hdr and res.hydrated_metadata is not None and res.hydrated_recognized:
+                    fin_m, h_stat, h_suf = apply_fallback_identity(
+                        res.hydrated_metadata, tr.name, (sheet_identities or {}).get(tr.file_id)
+                    )
+                    db.update_hydration_result(
+                        tr.file_id,
+                        status=h_stat,
+                        version=ver,
+                        method=f"combined_header_ranged+{h_suf}" if h_suf != "embedded" else "combined_header_ranged",
+                        bytes_read=res.hydration_bytes,
+                        metadata=fin_m,
+                    )
+                    tr.metadata = fin_m
+                    tr.hydration_status = h_stat
+                    tr.hydration_version = ver
+                    stats["hydrated_tracks"] += 1
             else:
                 res = AcousticAnalysisResult(
                     file_id=tr.file_id,
@@ -293,17 +397,37 @@ def execute_acoustic_batch(
         res_dict = res.to_dict()
         db.save_acoustic_analysis(res_dict)
         cand = res.to_candidate(tr)
-        if cand is not None:
-            with closing(db._get_connection()) as conn, conn:
+        with closing(db._get_connection()) as conn, conn:
+            if cand is not None:
                 db._merge_candidates_conn(conn, tr.file_id, ver, [cand], _utc_iso())
-            stats["candidates_promoted"] += 1
+                stats["candidates_promoted"] += 1
+            else:
+                # Ensure no outdated prior `local_acoustic` candidate remains active if reanalysis downgraded to LOW!
+                conn.execute(
+                    """
+                    DELETE FROM candidate_provenance WHERE candidate_id IN (
+                        SELECT id FROM candidates WHERE file_id = ? AND lower(COALESCE(source_family, provider)) LIKE '%acoustic%'
+                    )
+                    """,
+                    (tr.file_id,),
+                )
+                conn.execute(
+                    "DELETE FROM candidates WHERE file_id = ? AND lower(COALESCE(source_family, provider)) LIKE '%acoustic%'",
+                    (tr.file_id,),
+                )
 
         stats["attempted"] += 1
+        stats["range_requests"] += int(res.range_requests or 0)
+        stats["hydration_bytes"] += int(res.hydration_bytes or 0)
         stats[f"status:{res.status}"] += 1
         stats[f"bpm:{res.bpm_confidence}"] += 1
         stats[f"key:{res.key_confidence}"] += 1
         if res.octave_corrected:
             stats["octave_corrected"] += 1
+        if res.bpm_disagreement:
+            stats["bpm_disagreements"] += 1
+        if res.key_disagreement:
+            stats["key_disagreements"] += 1
         results_out.append({"name": tr.name, **res_dict})
 
         if progress_callback:
@@ -313,9 +437,16 @@ def execute_acoustic_batch(
     return {
         "scope": scope,
         "folder_id": folder_id,
+        "analyzer_version": ACOUSTIC_ANALYZER_VERSION,
         "selected_count": len(queue),
         "attempted": stats["attempted"],
         "candidates_promoted": stats["candidates_promoted"],
+        "hydrated_tracks": stats["hydrated_tracks"],
+        "cached_hydration_reused": stats["cached_hydration_reused"],
+        "hydration_bytes": stats["hydration_bytes"],
+        "range_requests": stats["range_requests"],
+        "bpm_disagreements": stats["bpm_disagreements"],
+        "key_disagreements": stats["key_disagreements"],
         "bpm_confidence_counts": {
             "HIGH": stats["bpm:HIGH"],
             "MEDIUM": stats["bpm:MEDIUM"],

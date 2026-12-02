@@ -1352,8 +1352,11 @@ def run_analyze_acoustic(
     file_ids: Optional[List[str]] = None,
     limit: int = 10,
     max_mib: float = 64.0,
-    max_file_mib: float = 8.0,
+    max_file_mib: float = 10.0,
     force: bool = False,
+    reanalyze_outdated: bool = False,
+    hydrate_headers: bool = True,
+    header_cap_kib: int = 128,
     dry_run: bool = False,
     plan_only: bool = False,
     verbose: bool = False,
@@ -1367,10 +1370,15 @@ def run_analyze_acoustic(
 
     if plan_only:
         plan = build_resumable_scan_plan(db, config, scope=scope, folder_id=folder_id, file_ids=file_ids)
-        print("\n=== RESUMABLE SCAN & ENRICHMENT STAGE PLAN (0 Network Requests) ===")
+        print(f"\n=== RESUMABLE SCAN & ENRICHMENT STAGE PLAN (0 Network Requests, analyzer={plan.get('analyzer_version','')}) ===")
         print(f"  Scope: {plan['scope']} | Folder ID: {plan['folder_id'] or '(all)'} | Selected tracks: {plan['total_selected']}")
         for st in plan["stages"]:
-            extra = f" (bpm_promoted={st['bpm_promoted']}, key_promoted={st['key_promoted']})" if "bpm_promoted" in st else ""
+            extra = ""
+            if "bpm_promoted" in st:
+                extra = (
+                    f" (bpm_promoted={st['bpm_promoted']}, key_promoted={st['key_promoted']}, "
+                    f"outdated_version={st.get('outdated_version', 0)})"
+                )
             print(f"    - {st['stage']:12s}: completed={st['completed']:4d} | pending={st['pending']:4d}{extra}")
         print()
         if export_json:
@@ -1397,6 +1405,9 @@ def run_analyze_acoustic(
             max_mib=max_mib,
             max_file_mib=max_file_mib,
             force=force,
+            reanalyze_outdated=reanalyze_outdated,
+            hydrate_headers=hydrate_headers,
+            header_cap_kib=header_cap_kib,
         )
 
     if dry_run:
@@ -1412,11 +1423,25 @@ def run_analyze_acoustic(
     b_c = summary["bpm_confidence_counts"]
     k_c = summary["key_confidence_counts"]
     mib_used = summary["bytes_transferred"] / (1024.0 * 1024.0)
-    print(f"\n=== FIRST-PARTY LOCAL ACOUSTIC ANALYSIS ({summary['mode'].upper()}) ===")
+    hyd_kib = summary.get("hydration_bytes", 0) / 1024.0
+    print(f"\n=== FIRST-PARTY LOCAL ACOUSTIC ANALYSIS ({summary['mode'].upper()} | v={summary.get('analyzer_version','')}) ===")
     print(f"  Tracks attempted:     {summary['attempted']} / {summary['selected_count']} (promoted={summary['candidates_promoted']})")
-    print(f"  BPM confidence:       HIGH={b_c['HIGH']} | MEDIUM={b_c['MEDIUM']} | LOW={b_c['LOW']} (octave_corrected={summary['octave_corrected_count']})")
-    print(f"  Key confidence:       HIGH={k_c['HIGH']} | MEDIUM={k_c['MEDIUM']} | LOW={k_c['LOW']}")
-    print(f"  Bandwidth & timing:   {mib_used:.2f} MiB / {max_mib:.1f} MiB cap | {summary['elapsed_seconds']:.2f}s ({summary['avg_ms_per_track']:.0f} ms/track) | 0 external provider calls\n")
+    print(
+        f"  Header hydration:     hydrated={summary.get('hydrated_tracks', 0)} | cached_reused={summary.get('cached_hydration_reused', 0)} | "
+        f"header_data={hyd_kib:.1f} KiB"
+    )
+    print(
+        f"  BPM confidence:       HIGH={b_c['HIGH']} | MEDIUM={b_c['MEDIUM']} | LOW={b_c['LOW']} "
+        f"(octave_corrected={summary['octave_corrected_count']}, disagreements={summary.get('bpm_disagreements', 0)})"
+    )
+    print(
+        f"  Key confidence:       HIGH={k_c['HIGH']} | MEDIUM={k_c['MEDIUM']} | LOW={k_c['LOW']} "
+        f"(disagreements={summary.get('key_disagreements', 0)})"
+    )
+    print(
+        f"  Bandwidth & timing:   {mib_used:.2f} MiB / {max_mib:.1f} MiB cap | range_reqs={summary.get('range_requests', 0)} | "
+        f"{summary['elapsed_seconds']:.2f}s ({summary['avg_ms_per_track']:.0f} ms/track) | 0 external provider calls\n"
+    )
 
     if not verbose:
         summary = {
@@ -1432,9 +1457,10 @@ def run_analyze_acoustic(
         print(f"[✓] Exported acoustic analysis JSON to {export_json}")
     if export_csv and summary.get("results"):
         cols = [
-            "file_id", "name", "status", "raw_bpm", "bpm_display", "bpm_confidence",
-            "octave_corrected", "raw_key", "key", "key_confidence",
-            "seconds_analyzed", "bytes_transferred", "analysis_ms", "decode_method",
+            "file_id", "name", "status", "analyzer_version", "raw_bpm", "bpm_display", "bpm_confidence",
+            "octave_corrected", "bpm_disagreement", "raw_key", "key", "key_confidence", "key_disagreement",
+            "embedded_bpm_ref", "embedded_key_ref", "seconds_analyzed", "range_requests", "hydration_bytes",
+            "bytes_transferred", "analysis_ms", "decode_method",
         ]
         export_safe_csv(export_csv, cols, summary["results"], secrets)
         print(f"[✓] Exported acoustic analysis CSV to {export_csv}")

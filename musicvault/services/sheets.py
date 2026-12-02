@@ -307,6 +307,23 @@ class ControlledSheetsService:
         ).execute(num_retries=3)
         return resp.get("values", [])
 
+    def batch_read_values(
+        self, spreadsheet_id: str, ranges: List[str], chunk_size: int = 100
+    ) -> List[List[List[Any]]]:
+        """Fetch multiple row ranges efficiently via `values().batchGet` (2 API reads for 157 rows vs 157 reads)."""
+        out: List[List[List[Any]]] = []
+        for start in range(0, len(ranges), max(1, int(chunk_size))):
+            chunk = ranges[start : start + max(1, int(chunk_size))]
+            resp = self.service.spreadsheets().values().batchGet(
+                spreadsheetId=spreadsheet_id,
+                ranges=chunk,
+            ).execute(num_retries=3)
+            v_ranges = resp.get("valueRanges", [])
+            for idx in range(len(chunk)):
+                vr = v_ranges[idx] if idx < len(v_ranges) else {}
+                out.append(vr.get("values", []))
+        return out
+
     def ensure_tab_exists(self, spreadsheet_id: str, tab_name: str, rows: int = 100, cols: int = 18) -> None:
         meta = self.get_spreadsheet_metadata(spreadsheet_id)
         titles = {s.get("properties", {}).get("title", "") for s in meta.get("sheets", [])}

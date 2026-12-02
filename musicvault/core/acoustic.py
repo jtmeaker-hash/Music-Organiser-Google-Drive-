@@ -93,12 +93,15 @@ _SUBGENRE_TEMPO_BANDS: Dict[str, Tuple[float, float]] = {
 }
 
 
+ACOUSTIC_ANALYZER_VERSION = "2.0.6.2"
+
+
 @dataclass
 class AcousticAnalysisResult:
     """Complete structured outcome of first-party local acoustic analysis."""
     file_id: str
     content_version: str = ""
-    status: str = "completed"  # 'completed', 'insufficient_audio', 'decode_error'
+    status: str = "completed"  # 'completed', 'insufficient_audio', 'decode_error', 'range_cap_exceeded'
     raw_bpm: Optional[float] = None
     bpm: Optional[int] = None
     bpm_confidence: str = "LOW"
@@ -118,6 +121,15 @@ class AcousticAnalysisResult:
     analysis_ms: float = 0.0
     decode_method: str = ""
     error_text: str = ""
+    analyzer_version: str = ACOUSTIC_ANALYZER_VERSION
+    range_requests: int = 0
+    hydration_bytes: int = 0
+    embedded_bpm_ref: str = ""
+    embedded_key_ref: str = ""
+    bpm_disagreement: bool = False
+    key_disagreement: bool = False
+    hydrated_metadata: Optional[Any] = None
+    hydrated_recognized: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -144,6 +156,13 @@ class AcousticAnalysisResult:
             "analysis_ms": round(self.analysis_ms, 1),
             "decode_method": self.decode_method,
             "error_text": self.error_text,
+            "analyzer_version": self.analyzer_version,
+            "range_requests": self.range_requests,
+            "hydration_bytes": self.hydration_bytes,
+            "embedded_bpm_ref": self.embedded_bpm_ref,
+            "embedded_key_ref": self.embedded_key_ref,
+            "bpm_disagreement": self.bpm_disagreement,
+            "key_disagreement": self.key_disagreement,
         }
 
     def to_candidate(self, track: Track) -> Optional[Candidate]:
@@ -418,12 +437,581 @@ def extract_wav_windows_from_stream(
         read_len -= read_len % frame_bytes
         if read_len <= 0:
             continue
-        stream.seek(byte_pos, io.SEEK_SET)
-        raw_chunk = stream.read(read_len)
+        raw_chunk = _read_stream_window(stream, byte_pos, read_len)
         mono = _decode_pcm_bytes_to_mono_11025(raw_chunk, sr, n_ch, bps, audio_fmt)
         if len(mono) >= int(MIN_VALID_SECONDS * TARGET_SR * 0.5):
             windows.append(mono)
     return windows, "wav_ranged_pcm"
+
+
+def _read_stream_window(stream: BinaryIO, byte_pos: int, read_len: int) -> bytes:
+    """Read `[byte_pos, byte_pos + read_len)` via single contiguous Range request when supported."""
+    raw = getattr(stream, "raw", stream)
+    if hasattr(raw, "read_contiguous_range"):
+        return raw.read_contiguous_range(byte_pos, read_len)
+    stream.seek(byte_pos, io.SEEK_SET)
+    return stream.read(read_len)
+
+
+def _stream_range_requests(stream: Any) -> int:
+    raw = getattr(stream, "raw", stream)
+    return int(getattr(raw, "range_requests", 0) or 0)
+
+
+# ---------------------------------------------------------------------------
+# RFC 9639 FLAC Metadata, Validated SEEKTABLE & CRC-8 Frame-Sync Mid-File Seeker
+# ---------------------------------------------------------------------------
+
+_CRC8_FLAC_TABLE: List[int] = []
+for _c_init in range(256):
+    _crc = _c_init
+    for _ in range(8):
+        _crc = ((_crc << 1) ^ 0x07) & 0xFF if (_crc & 0x80) else (_crc << 1) & 0xFF
+    _CRC8_FLAC_TABLE.append(_crc)
+
+_FLAC_SR_FIXED_MAP: Dict[int, Optional[int]] = {
+    0: None,
+    1: 88200,
+    2: 176400,
+    3: 192000,
+    4: 8000,
+    5: 16000,
+    6: 22050,
+    7: 24000,
+    8: 32000,
+    9: 44100,
+    10: 48000,
+    11: 96000,
+}
+
+_FLAC_BPS_FIXED_MAP: Dict[int, Optional[int]] = {
+    0: None,
+    1: 8,
+    2: 12,
+    4: 16,
+    5: 20,
+    6: 24,
+    7: 32,
+}
+
+
+def _crc8_flac(buf: bytes | memoryview) -> int:
+    crc = 0
+    tbl = _CRC8_FLAC_TABLE
+    for b in buf:
+        crc = tbl[crc ^ b]
+    return crc
+
+
+def _parse_flac_utf8_uint(buf: bytes | memoryview, pos: int) -> Optional[Tuple[int, int]]:
+    """Decode RFC 9639 1..7-byte UTF-8 coded frame/sample number, rejecting invalid/overlong sequences."""
+    if pos >= len(buf):
+        return None
+    b0 = buf[pos]
+    if b0 < 0x80:
+        return b0, pos + 1
+    if (b0 & 0xC0) == 0x80 or b0 == 0xFF:
+        return None
+    if (b0 & 0xE0) == 0xC0:
+        total_len, val, min_val = 2, b0 & 0x1F, 0x80
+    elif (b0 & 0xF0) == 0xE0:
+        total_len, val, min_val = 3, b0 & 0x0F, 0x800
+    elif (b0 & 0xF8) == 0xF0:
+        total_len, val, min_val = 4, b0 & 0x07, 0x10000
+    elif (b0 & 0xFC) == 0xF8:
+        total_len, val, min_val = 5, b0 & 0x03, 0x200000
+    elif (b0 & 0xFE) == 0xFC:
+        total_len, val, min_val = 6, b0 & 0x01, 0x4000000
+    else:  # 0xFE (7-byte RFC 9639 36-bit sample index)
+        total_len, val, min_val = 7, 0, 0x80000000
+    if pos + total_len > len(buf):
+        return None
+    for i in range(1, total_len):
+        bi = buf[pos + i]
+        if (bi & 0xC0) != 0x80:
+            return None
+        val = (val << 6) | (bi & 0x3F)
+    if val < min_val:
+        return None
+    return val, pos + total_len
+
+
+def validate_flac_frame_header(buf: bytes | memoryview, pos: int, streaminfo: Dict[str, Any]) -> bool:
+    """
+    Strictly validate an RFC 9639 FLAC audio frame header at `buf[pos:]` against `STREAMINFO`
+    (sync + reserved bits + blocksize + sample-rate match + channel match + bit-depth match +
+    UTF-8 sample/frame bounds + exact CRC-8). Never trusts a bare 0xFFF8 sync marker!
+    """
+    mv = memoryview(buf) if not isinstance(buf, memoryview) else buf
+    n = len(mv)
+    if pos < 0 or pos + 6 > n:
+        return False
+    b0 = mv[pos]
+    b1 = mv[pos + 1]
+    if b0 != 0xFF or (b1 & 0xFC) != 0xF8:
+        return False
+    blocking_strategy = b1 & 0x01
+    b2 = mv[pos + 2]
+    b3 = mv[pos + 3]
+    bs_code = (b2 >> 4) & 0x0F
+    sr_code = b2 & 0x0F
+    if bs_code == 0 or sr_code == 0x0F:
+        return False
+    ch_assign = (b3 >> 4) & 0x0F
+    bps_code = (b3 >> 1) & 0x07
+    if ch_assign > 10 or (b3 & 0x01) != 0 or bps_code not in _FLAC_BPS_FIXED_MAP:
+        return False
+
+    frame_ch = (ch_assign + 1) if ch_assign < 8 else 2
+    if frame_ch != int(streaminfo["channels"]):
+        return False
+    exp_bps = _FLAC_BPS_FIXED_MAP[bps_code]
+    if exp_bps is not None and exp_bps != int(streaminfo["bits_per_sample"]):
+        return False
+
+    utf_res = _parse_flac_utf8_uint(mv, pos + 4)
+    if utf_res is None:
+        return False
+    num_val, cur = utf_res
+
+    tot_samples = int(streaminfo.get("total_samples") or 0)
+    min_bs = max(1, int(streaminfo.get("min_blocksize") or 4096))
+    max_bs = max(min_bs, int(streaminfo.get("max_blocksize") or 4096))
+    if tot_samples > 0:
+        if blocking_strategy == 0:
+            if num_val * min_bs > tot_samples + max_bs:
+                return False
+        else:
+            if num_val > tot_samples + max_bs:
+                return False
+
+    if bs_code == 6:
+        cur += 1
+    elif bs_code == 7:
+        cur += 2
+    if cur >= n:
+        return False
+
+    si_sr = int(streaminfo["sample_rate"])
+    if sr_code in _FLAC_SR_FIXED_MAP:
+        fixed_sr = _FLAC_SR_FIXED_MAP[sr_code]
+        if fixed_sr is not None and fixed_sr != si_sr:
+            return False
+    elif sr_code == 12:
+        if cur >= n or mv[cur] * 1000 != si_sr:
+            return False
+        cur += 1
+    elif sr_code == 13:
+        if cur + 1 >= n or struct.unpack_from(">H", mv, cur)[0] != si_sr:
+            return False
+        cur += 2
+    elif sr_code == 14:
+        if cur + 1 >= n or struct.unpack_from(">H", mv, cur)[0] * 10 != si_sr:
+            return False
+        cur += 2
+    else:
+        return False
+
+    if cur >= n:
+        return False
+    return _crc8_flac(mv[pos:cur]) == mv[cur]
+
+
+def _find_validated_flac_frame_offset(
+    buf: bytes | memoryview,
+    streaminfo: Dict[str, Any],
+    max_scan_bytes: int = 196608,
+) -> Optional[int]:
+    """Scan `buf` for the first offset passing full RFC 9639 header + STREAMINFO + CRC-8 validation."""
+    mv = memoryview(buf) if not isinstance(buf, memoryview) else buf
+    limit = min(len(mv) - 6, max(64, int(max_scan_bytes)))
+    raw_bytes = bytes(mv[: limit + 6]) if not isinstance(buf, (bytes, bytearray)) else buf
+    pos = 0
+    while pos <= limit:
+        idx = raw_bytes.find(b"\xff", pos, limit + 1)
+        if idx < 0:
+            break
+        if idx + 6 <= len(mv) and (mv[idx + 1] & 0xFC) == 0xF8:
+            if validate_flac_frame_header(mv, idx, streaminfo):
+                return idx
+        pos = idx + 1
+    return None
+
+
+def _parse_vorbis_comment_payload(payload: bytes) -> Dict[str, str]:
+    """Parse Vorbis comment key=value UTF-8 strings cleanly in pure stdlib."""
+    tags: Dict[str, str] = {}
+    if len(payload) < 8:
+        return tags
+    try:
+        vendor_len = struct.unpack_from("<I", payload, 0)[0]
+        pos = 4 + vendor_len
+        if pos + 4 > len(payload):
+            return tags
+        count = min(256, struct.unpack_from("<I", payload, pos)[0])
+        pos += 4
+        for _ in range(count):
+            if pos + 4 > len(payload):
+                break
+            clen = struct.unpack_from("<I", payload, pos)[0]
+            pos += 4
+            if clen > 65536 or pos + clen > len(payload):
+                break
+            entry = payload[pos : pos + clen].decode("utf-8", errors="ignore").strip("\x00").strip()
+            pos += clen
+            if "=" in entry:
+                k, v = entry.split("=", 1)
+                k_low = k.strip().casefold()
+                v_str = v.strip()
+                if k_low and v_str and k_low not in tags:
+                    tags[k_low] = v_str
+    except Exception:
+        return tags
+    return tags
+
+
+def inspect_flac_stream_metadata(
+    stream: BinaryIO,
+    *,
+    known_size: int = 0,
+    parse_vorbis: bool = True,
+) -> Optional[Dict[str, Any]]:
+    """
+    Parse FLAC `STREAMINFO`, validated `SEEKTABLE`, and `VORBIS_COMMENT` blocks while skipping
+    `PICTURE` and `PADDING` blocks via `stream.seek(...)` (downloading ZERO bytes of album art!).
+    Uses unbuffered `stream.raw` when available so 4-byte block-header probes never trigger
+    64 KiB read-ahead across block boundaries!
+    """
+    raw_io = getattr(stream, "raw", stream)
+    raw_io.seek(0, io.SEEK_SET)
+    pre = raw_io.read(10)
+    if len(pre) < 4:
+        return None
+    flac_start = 0
+    if pre[:3] == b"ID3" and len(pre) == 10:
+        # Synchsafe 28-bit ID3v2 header before fLaC
+        s0, s1, s2, s3 = pre[6], pre[7], pre[8], pre[9]
+        if max(s0, s1, s2, s3) < 0x80:
+            id3_sz = (s0 << 21) | (s1 << 14) | (s2 << 7) | s3
+            if 0 <= id3_sz <= 2 * 1024 * 1024:
+                flac_start = 10 + id3_sz + (10 if (pre[5] & 0x10) else 0)
+                raw_io.seek(flac_start, io.SEEK_SET)
+                magic = raw_io.read(4)
+                if magic != b"fLaC":
+                    return None
+            else:
+                return None
+        else:
+            return None
+    elif pre[:4] != b"fLaC":
+        return None
+
+    offset = flac_start + 4
+    streaminfo: Optional[Dict[str, Any]] = None
+    seekpoints: List[Tuple[int, int, int]] = []
+    seektable_present = False
+    seekpoints_rejected = 0
+    vorbis_tags: Dict[str, str] = {}
+    saw_last = False
+
+    for _ in range(64):
+        if known_size > 0 and offset + 4 > known_size:
+            return None
+        raw_io.seek(offset, io.SEEK_SET)
+        bhdr = raw_io.read(4)
+        if len(bhdr) < 4:
+            return None
+        is_last = bool(bhdr[0] & 0x80)
+        btype = bhdr[0] & 0x7F
+        blen = (bhdr[1] << 16) | (bhdr[2] << 8) | bhdr[3]
+        if btype == 127:
+            return None  # Invalid per RFC 9639
+        body_pos = offset + 4
+        next_pos = body_pos + blen
+        if known_size > 0 and next_pos > known_size:
+            return None
+
+        if btype == 0:
+            if blen != 34:
+                return None
+            raw_si = raw_io.read(34)
+            if len(raw_si) != 34:
+                return None
+            min_bs, max_bs = struct.unpack_from(">HH", raw_si, 0)
+            min_fs = (raw_si[4] << 16) | (raw_si[5] << 8) | raw_si[6]
+            max_fs = (raw_si[7] << 16) | (raw_si[8] << 8) | raw_si[9]
+            packed64 = struct.unpack_from(">Q", raw_si, 10)[0]
+            sr = (packed64 >> 44) & 0xFFFFF
+            ch = ((packed64 >> 41) & 0x07) + 1
+            bps = ((packed64 >> 36) & 0x1F) + 1
+            tot_smp = packed64 & 0xFFFFFFFFF
+            if not (8000 <= sr <= 192000 and 1 <= ch <= 8 and 8 <= bps <= 32 and min_bs >= 16 and max_bs >= min_bs):
+                return None
+            streaminfo = {
+                "raw_bytes": raw_si,
+                "min_blocksize": min_bs,
+                "max_blocksize": max_bs,
+                "min_framesize": min_fs,
+                "max_framesize": max_fs,
+                "sample_rate": sr,
+                "channels": ch,
+                "bits_per_sample": bps,
+                "total_samples": tot_smp,
+                "duration": round(tot_smp / float(sr), 2) if tot_smp > 0 else 0.0,
+            }
+        elif btype == 3 and 0 < blen <= 262144 and (blen % 18) == 0 and streaminfo is not None:
+            seektable_present = True
+            st_bytes = raw_io.read(blen)
+            if len(st_bytes) == blen:
+                tot_s = int(streaminfo["total_samples"])
+                prev_s = -1
+                prev_off = -1
+                raw_pts: List[Tuple[int, int, int]] = []
+                corrupt_table = False
+                for p_off in range(0, blen, 18):
+                    sp_sample, sp_offset, sp_nsamp = struct.unpack_from(">QQH", st_bytes, p_off)
+                    if sp_sample == 0xFFFFFFFFFFFFFFFF:
+                        continue  # Placeholder seekpoint
+                    if sp_nsamp == 0 or (tot_s > 0 and sp_sample >= tot_s):
+                        corrupt_table = True
+                        seekpoints_rejected += 1
+                        break
+                    if sp_sample < prev_s or sp_offset < prev_off:
+                        corrupt_table = True
+                        seekpoints_rejected += 1
+                        break
+                    raw_pts.append((sp_sample, sp_offset, sp_nsamp))
+                    prev_s = sp_sample
+                    prev_off = sp_offset
+                if not corrupt_table:
+                    seekpoints = raw_pts
+        elif btype == 4 and parse_vorbis and 0 < blen <= 131072:
+            vc_bytes = raw_io.read(blen)
+            if len(vc_bytes) == blen:
+                vorbis_tags.update(_parse_vorbis_comment_payload(vc_bytes))
+
+        offset = next_pos
+        if is_last:
+            saw_last = True
+            break
+
+    if streaminfo is None or not saw_last:
+        return None
+    if known_size > 0:
+        if offset >= known_size:
+            return None
+        audio_bytes = known_size - offset
+        valid_pts = [(s, o, n) for (s, o, n) in seekpoints if 0 <= o < audio_bytes]
+        if len(valid_pts) != len(seekpoints):
+            seekpoints_rejected += len(seekpoints) - len(valid_pts)
+            seekpoints = []
+    return {
+        "streaminfo": streaminfo,
+        "audio_data_offset": offset,
+        "seektable_present": seektable_present,
+        "seekpoints": seekpoints,
+        "seekpoints_rejected": seekpoints_rejected,
+        "vorbis_tags": vorbis_tags,
+    }
+
+
+def _decode_flac_frame_slice_via_ffmpeg(
+    raw_streaminfo_34: bytes,
+    frame_slice: bytes,
+    window_seconds: float = WINDOW_SECONDS,
+    ffmpeg_bin: Optional[str] = None,
+) -> Optional[array.array]:
+    """
+    Synthesize a minimal valid 42-byte `fLaC` + `STREAMINFO` stream around a validated mid-file
+    FLAC frame slice and decode `window_seconds` of mono 11025 Hz audio via `ffmpeg -f flac`.
+    """
+    ff = ffmpeg_bin or shutil.which("ffmpeg") or "/usr/local/bin/ffmpeg"
+    if not Path(ff).is_file() or len(raw_streaminfo_34) != 34 or not frame_slice:
+        return None
+    synth_stream = b"fLaC\x80\x00\x00\x22" + raw_streaminfo_34 + frame_slice
+    cmd = [
+        ff,
+        "-nostdin",
+        "-v",
+        "error",
+        "-f",
+        "flac",
+        "-i",
+        "pipe:0",
+        "-t",
+        f"{window_seconds + 0.5:.2f}",
+        "-ac",
+        "1",
+        "-ar",
+        str(TARGET_SR),
+        "-f",
+        "s16le",
+        "pipe:1",
+    ]
+    proc = subprocess.run(cmd, input=synth_stream, capture_output=True, timeout=25, check=False)
+    pcm = proc.stdout
+    min_pcm_bytes = int(max(MIN_VALID_SECONDS * 0.6, window_seconds * 0.55) * TARGET_SR) * 2
+    if not pcm or len(pcm) < min_pcm_bytes:
+        return None
+    samples = _decode_pcm_bytes_to_mono_11025(pcm, TARGET_SR, 1, 16, 1)
+    w_len = int(window_seconds * TARGET_SR)
+    return samples[:w_len] if len(samples) > w_len else samples
+
+
+def extract_flac_windows_from_stream(
+    stream: BinaryIO,
+    *,
+    known_size: int = 0,
+    window_seconds: float = WINDOW_SECONDS,
+    max_audio_bytes: Optional[int] = None,
+    preparsed_meta: Optional[Dict[str, Any]] = None,
+    ffmpeg_bin: Optional[str] = None,
+) -> Optional[Tuple[List[array.array], str, Dict[str, Any]]]:
+    """
+    Sample two bounded mid-file FLAC windows around 35% and 65% of audio duration:
+    - Uses validated `SEEKTABLE` offsets where available (`flac_seektable_ranged`), verifying the target
+      frame header (`STREAMINFO` match + UTF-8 sample bounds + CRC-8) AND `ffmpeg` frame decoding.
+    - Falls back cleanly to byte-proportional seeking + validated RFC 9639 frame-header + CRC-8 scan
+      (`flac_framesync_ranged`) when `SEEKTABLE` is absent, sparse, or rejected.
+    - Handles short tracks with a single bounded window and falls back safely to bounded prefix decode
+      if mid-file frames are malformed — never performing unbounded downloads.
+    """
+    meta = preparsed_meta if preparsed_meta is not None else inspect_flac_stream_metadata(stream, known_size=known_size)
+    if meta is None:
+        return None
+
+    si = meta["streaminfo"]
+    audio_off = int(meta["audio_data_offset"])
+    sr = int(si["sample_rate"])
+    tot_samples = int(si["total_samples"])
+    dur_s = float(si["duration"])
+
+    file_size = int(known_size or 0)
+    if file_size <= 0:
+        raw_s = getattr(stream, "raw", stream)
+        if getattr(raw_s, "size", None):
+            file_size = int(raw_s.size)
+        else:
+            try:
+                cur_p = stream.tell()
+                file_size = int(stream.seek(0, io.SEEK_END))
+                stream.seek(cur_p, io.SEEK_SET)
+            except Exception:
+                file_size = 0
+
+    if 0.0 < dur_s < MIN_VALID_SECONDS:
+        return [], "flac_short_insufficient", meta
+
+    audio_bytes = max(0, file_size - audio_off) if file_size > audio_off else 0
+    budget_cap = int(max_audio_bytes) if (max_audio_bytes and max_audio_bytes > 0) else 6 * 1024 * 1024
+
+    # Short track (<= ~40s) or unknown total size/samples -> single bounded prefix window from audio_off
+    if (0.0 < dur_s <= window_seconds * 2.2) or tot_samples <= 0 or audio_bytes < 524288:
+        take_len = min(budget_cap, audio_bytes if audio_bytes > 0 else min(budget_cap, 3 * 1024 * 1024))
+        if take_len <= 0:
+            return [], "flac_empty", meta
+        chunk = _read_stream_window(stream, audio_off, take_len)
+        sync_idx = _find_validated_flac_frame_offset(chunk, si, max_scan_bytes=min(len(chunk), 65536))
+        if sync_idx is None:
+            return [], "flac_invalid_frames", meta
+        dec = _decode_flac_frame_slice_via_ffmpeg(
+            si["raw_bytes"], chunk[sync_idx:], window_seconds=min(dur_s or window_seconds * 1.6, window_seconds * 1.6), ffmpeg_bin=ffmpeg_bin
+        )
+        if dec is None:
+            return [], "flac_decode_failed", meta
+        return [dec], "flac_short_single_window", meta
+
+    avg_bps = audio_bytes / max(dur_s, 1.0)
+    # Allocate ~19.5s of compressed FLAC bytes + 96 KiB frame-alignment slack per window (clamped to <= half of budget_cap)
+    per_win_cap = max(262144, budget_cap // 2)
+    slice_len = min(per_win_cap, max(393216, int(avg_bps * (window_seconds + 2.5)) + 98304))
+
+    seekpoints: List[Tuple[int, int, int]] = list(meta.get("seekpoints") or [])
+    windows: List[array.array] = []
+    used_seektable = False
+    used_framesync = False
+
+    for frac in (0.35, 0.65):
+        target_sample = int(tot_samples * frac)
+        seek_byte_off: Optional[int] = None
+        exact_seekpoint = False
+
+        if seekpoints:
+            # Find latest validated seekpoint <= target_sample
+            prev_sp: Optional[Tuple[int, int, int]] = None
+            next_sp: Optional[Tuple[int, int, int]] = None
+            for sp in seekpoints:
+                if sp[0] <= target_sample:
+                    prev_sp = sp
+                elif next_sp is None:
+                    next_sp = sp
+                    break
+            if prev_sp is not None and (target_sample - prev_sp[0]) / float(sr) <= 10.0:
+                cand_off = audio_off + int(prev_sp[1])
+                if cand_off < file_size:
+                    seek_byte_off = cand_off
+                    exact_seekpoint = True
+            elif prev_sp is not None and next_sp is not None and next_sp[0] > prev_sp[0]:
+                # Sparse seektable (>10s gap): interpolate between validated surrounding seekpoints
+                alpha_sp = (target_sample - prev_sp[0]) / float(next_sp[0] - prev_sp[0])
+                interp_rel = int(prev_sp[1] + alpha_sp * (next_sp[1] - prev_sp[1]))
+                seek_byte_off = min(max(audio_off, audio_off + interp_rel), max(audio_off, file_size - slice_len))
+
+        if seek_byte_off is None:
+            est_rel = int(audio_bytes * frac)
+            seek_byte_off = min(max(audio_off, audio_off + est_rel), max(audio_off, file_size - slice_len))
+
+        avail = max(0, file_size - seek_byte_off)
+        read_n = min(slice_len, avail)
+        if read_n < 16384:
+            continue
+
+        chunk = _read_stream_window(stream, seek_byte_off, read_n)
+        if len(chunk) < 64:
+            continue
+
+        sync_off: Optional[int] = None
+        if exact_seekpoint and validate_flac_frame_header(chunk, 0, si):
+            sync_off = 0
+        else:
+            exact_seekpoint = False
+            max_scan = min(len(chunk) - 6, max(131072, int(si.get("max_framesize") or 0) * 2))
+            sync_off = _find_validated_flac_frame_offset(chunk, si, max_scan_bytes=max_scan)
+
+        if sync_off is None:
+            continue
+
+        win_pcm = _decode_flac_frame_slice_via_ffmpeg(
+            si["raw_bytes"], chunk[sync_off:], window_seconds=window_seconds, ffmpeg_bin=ffmpeg_bin
+        )
+        if win_pcm is not None and len(win_pcm) >= int(MIN_VALID_SECONDS * 0.5 * TARGET_SR):
+            windows.append(win_pcm)
+            if exact_seekpoint:
+                used_seektable = True
+            else:
+                used_framesync = True
+
+    if windows:
+        if used_seektable and not used_framesync:
+            method = "flac_seektable_ranged"
+        elif used_seektable and used_framesync:
+            method = "flac_hybrid_seektable_framesync"
+        else:
+            method = "flac_framesync_ranged"
+        return windows, method, meta
+
+    # Safe bounded prefix fallback if mid-file frames failed validation/decoding
+    rem_cap = max(0, min(audio_bytes, budget_cap - 2 * slice_len))
+    if rem_cap >= 262144:
+        p_chunk = _read_stream_window(stream, audio_off, rem_cap)
+        p_sync = _find_validated_flac_frame_offset(p_chunk, si, max_scan_bytes=min(len(p_chunk), 65536))
+        if p_sync is not None:
+            fb_pcm = _decode_flac_frame_slice_via_ffmpeg(
+                si["raw_bytes"], p_chunk[p_sync:], window_seconds=window_seconds * 1.5, ffmpeg_bin=ffmpeg_bin
+            )
+            if fb_pcm is not None:
+                return [fb_pcm], "flac_prefix_fallback", meta
+    return [], "flac_decode_failed", meta
 
 
 def decode_compressed_via_ffmpeg(
@@ -641,13 +1229,17 @@ def _resolve_tempo_and_octave(
     parent_genre: str = "",
     subgenre: str = "",
     corroborating_bpms: Optional[Sequence[float]] = None,
-) -> Tuple[Optional[float], Optional[int], bool, str, str, float, Optional[float]]:
+    embedded_bpm_hint: Optional[float] = None,
+) -> Tuple[Optional[float], Optional[int], bool, str, str, float, Optional[float], bool]:
     """
     Resolve raw tempo peak, apply half-time/double-time correction safely, and calibrate confidence.
-    Returns (raw_bpm, final_int_bpm, octave_corrected, confidence, reason, prominence, window_spread).
+    Separates reliable independent catalogue BPMs (`corroborating_bpms`, eligible for HIGH) from
+    unverified embedded tags (`embedded_bpm_hint`, never auto-elevating to HIGH_LOCKED; non-octave
+    disagreements are flagged for review).
+    Returns (raw_bpm, final_int_bpm, octave_corrected, confidence, reason, prominence, window_spread, bpm_disagreement).
     """
     if not combined_scores:
-        return None, None, False, "LOW", "insufficient rhythmic onset energy", 0.0, None
+        return None, None, False, "LOW", "insufficient rhythmic onset energy", 0.0, None, False
 
     vals = list(combined_scores.values())
     mean_s = sum(vals) / len(vals)
@@ -666,7 +1258,7 @@ def _resolve_tempo_and_octave(
             octave_consistent_windows = False
 
     if prom < 1.85 or max(combined_scores.values()) < 0.09:
-        return round(raw_peak, 2), int(round(raw_peak)), False, "LOW", f"weak rhythmic periodicity (z={prom:.2f})", prom, win_spread
+        return round(raw_peak, 2), int(round(raw_peak)), False, "LOW", f"weak rhythmic periodicity (z={prom:.2f})", prom, win_spread, False
 
     if not octave_consistent_windows:
         return (
@@ -677,6 +1269,7 @@ def _resolve_tempo_and_octave(
             f"tempo varies across track sections (spread={win_spread:.1f} BPM)",
             prom,
             win_spread,
+            False,
         )
 
     def _score_near(target_b: float) -> Tuple[float, float]:
@@ -716,7 +1309,7 @@ def _resolve_tempo_and_octave(
                 octave_corrected = True
                 octave_note = f"0.5x octave-corrected into {subgenre or parent_genre} tempo band"
 
-    # 2. Check independent corroborating BPMs (embedded DJ tag or catalogue BPM) for octave, exact match, or conflict
+    # 2. Check independent reliable catalogue BPMs (`corroborating_bpms`) for octave, exact match, or conflict
     corroborated = False
     valid_refs = [float(r) for r in (corroborating_bpms or []) if is_valid_bpm(r)]
     ref_octave_compatible = False
@@ -756,9 +1349,9 @@ def _resolve_tempo_and_octave(
 
     final_int = int(round(chosen_bpm))
     if not is_valid_bpm(final_int):
-        return round(raw_peak, 2), None, octave_corrected, "LOW", "out-of-bounds tempo", prom, win_spread
+        return round(raw_peak, 2), None, octave_corrected, "LOW", "out-of-bounds tempo", prom, win_spread, False
 
-    # Flag non-octave conflicts against independent reference BPMs for human review
+    # Flag non-octave conflicts against independent catalogue reference BPMs
     if valid_refs and not ref_octave_compatible:
         return (
             round(raw_peak, 2),
@@ -768,7 +1361,48 @@ def _resolve_tempo_and_octave(
             f"conflicts with independent reference BPM ({valid_refs[0]:g}); flagged for review",
             prom,
             win_spread,
+            True,
         )
+
+    # 4. Evaluate unverified embedded BPM hint (never auto-elevates to HIGH_LOCKED; flags non-octave disagreement!)
+    emb_note = ""
+    if embedded_bpm_hint is not None and is_valid_bpm(embedded_bpm_hint):
+        emb_f = float(embedded_bpm_hint)
+        if abs(chosen_bpm - emb_f) <= 1.2:
+            emb_note = f"; agrees with embedded BPM tag ({emb_f:g})"
+        elif subgenre != "Slowtempo" and abs(chosen_bpm * 0.5 - emb_f) <= 1.2 and 118.0 <= chosen_bpm <= 215.0:
+            octave_corrected = True
+            if not octave_note:
+                octave_note = f"2x full-time tempo vs half-time embedded tag ({emb_f:g} BPM)"
+        elif subgenre != "Slowtempo" and not octave_corrected and abs(chosen_bpm * 2.0 - emb_f) <= 1.5 and 118.0 <= emb_f <= 215.0:
+            dbl_b, dbl_sc = _score_near(chosen_bpm * 2.0)
+            if dbl_sc >= combined_scores[chosen_bpm] * 0.45:
+                chosen_bpm = dbl_b
+                final_int = int(round(chosen_bpm))
+                octave_corrected = True
+                octave_note = f"2x octave-aligned with embedded BPM tag ({emb_f:g} BPM)"
+            else:
+                return (
+                    round(raw_peak, 2),
+                    final_int,
+                    octave_corrected,
+                    "LOW",
+                    f"disagrees with embedded BPM tag ({emb_f:g} vs acoustic {final_int}); flagged for review",
+                    prom,
+                    win_spread,
+                    True,
+                )
+        else:
+            return (
+                round(raw_peak, 2),
+                final_int,
+                octave_corrected,
+                "LOW",
+                f"disagrees with embedded BPM tag ({emb_f:g} vs acoustic {final_int}); flagged for review",
+                prom,
+                win_spread,
+                True,
+            )
 
     oct_suffix = f" ({octave_note}; raw={raw_peak:.1f})" if octave_corrected else ""
     if corroborated and prom >= 2.1:
@@ -777,9 +1411,10 @@ def _resolve_tempo_and_octave(
             final_int,
             octave_corrected,
             "HIGH",
-            f"local acoustic BPM corroborated by independent metadata (z={prom:.2f}){oct_suffix}",
+            f"local acoustic BPM corroborated by independent metadata (z={prom:.2f}){oct_suffix}{emb_note}",
             prom,
             win_spread,
+            False,
         )
     if prom >= 2.05 and max(combined_scores.values()) >= 0.12 and (win_spread is None or win_spread <= 1.5) and min(win_proms or [prom]) >= 1.85:
         return (
@@ -787,18 +1422,20 @@ def _resolve_tempo_and_octave(
             final_int,
             octave_corrected,
             "MEDIUM",
-            f"first-party local acoustic tempo verified across windows (z={prom:.2f}){oct_suffix}",
+            f"first-party local acoustic tempo verified across windows (z={prom:.2f}){oct_suffix}{emb_note}",
             prom,
             win_spread,
+            False,
         )
     return (
         round(raw_peak, 2),
         final_int,
         octave_corrected,
         "LOW",
-        f"provisional acoustic tempo below standalone certainty threshold (z={prom:.2f}){oct_suffix}",
+        f"provisional acoustic tempo below standalone certainty threshold (z={prom:.2f}){oct_suffix}{emb_note}",
         prom,
         win_spread,
+        False,
     )
 
 
@@ -874,14 +1511,19 @@ def _window_harmonic_chroma(samples: array.array) -> Optional[List[float]]:
 def _score_chroma_to_camelot(
     win_chromas: List[List[float]],
     corroborating_keys: Optional[Sequence[str]] = None,
-) -> Tuple[str, str, str, str, float, float]:
+    embedded_key_hint: str = "",
+) -> Tuple[str, str, str, str, float, float, bool]:
     """
     Match harmonic chroma against EDM & Krumhansl-Kessler templates across 1A..12B.
-    Returns (raw_musical_key, camelot_key, confidence, reason, best_corr, non_relative_margin).
+    - Promotes to `HIGH` ONLY when corroborated by an independent, reliable catalogue source (`corroborating_keys`)
+      and NOT contradicted by an embedded key tag.
+    - Embedded key tags (`embedded_key_hint`) are normalized to Camelot, recorded in provenance, and
+      checked for disagreement, but NEVER automatically promote an acoustic key to `HIGH_LOCKED`.
+    Returns (raw_musical_key, camelot_key, confidence, reason, best_corr, non_relative_margin, key_disagreement).
     """
     valid_chromas = [c for c in win_chromas if c and sum(c) > 0]
     if not valid_chromas:
-        return "", "", "LOW", "insufficient tonal/harmonic frames (percussive or silent)", 0.0, 0.0
+        return "", "", "LOW", "insufficient tonal/harmonic frames (percussive or silent)", 0.0, 0.0, False
 
     total_c = [sum(c[pc] for c in valid_chromas) for pc in range(12)]
     norm_c = _normalize_vec12(total_c)
@@ -929,15 +1571,21 @@ def _score_chroma_to_camelot(
             windows_agree = False
 
     norm_refs = {normalize_key_to_camelot(k) for k in (corroborating_keys or []) if is_valid_camelot(normalize_key_to_camelot(k))}
-    if best_cam in norm_refs and best_corr >= 0.58 and direct_margin >= 0.02 and margin >= 0.08:
+    emb_cam = normalize_key_to_camelot(embedded_key_hint) if embedded_key_hint else ""
+    if not is_valid_camelot(emb_cam):
+        emb_cam = ""
+
+    if emb_cam and emb_cam != best_cam:
         return (
             best_musical,
             best_cam,
-            "HIGH",
-            f"local acoustic key corroborated by independent metadata (r={best_corr:.2f}, margin={margin:.2f})",
+            "LOW",
+            f"disagrees with embedded key tag (embedded={emb_cam} vs acoustic={best_cam}); flagged for review",
             best_corr,
             margin,
+            True,
         )
+
     if norm_refs and best_cam not in norm_refs:
         return (
             best_musical,
@@ -946,7 +1594,32 @@ def _score_chroma_to_camelot(
             f"conflicts with independent reference key ({','.join(sorted(norm_refs))}); retained in acoustic_analyses for review",
             best_corr,
             margin,
+            True,
         )
+
+    if best_cam in norm_refs and best_corr >= 0.58 and direct_margin >= 0.02 and margin >= 0.08:
+        emb_suffix = f"; agrees with embedded tag {emb_cam}" if emb_cam == best_cam else ""
+        return (
+            best_musical,
+            best_cam,
+            "HIGH",
+            f"local acoustic key corroborated by independent reliable metadata (r={best_corr:.2f}, margin={margin:.2f}){emb_suffix}",
+            best_corr,
+            margin,
+            False,
+        )
+
+    if emb_cam and emb_cam == best_cam:
+        return (
+            best_musical,
+            best_cam,
+            "LOW",
+            f"agrees with unverified embedded key tag ({emb_cam}; r={best_corr:.2f}, margin={margin:.2f}), retained in acoustic_analyses awaiting independent reliable corroboration",
+            best_corr,
+            margin,
+            False,
+        )
+
     if best_corr >= 0.65 and direct_margin >= 0.025 and margin >= 0.12 and windows_agree:
         return (
             best_musical,
@@ -955,6 +1628,7 @@ def _score_chroma_to_camelot(
             f"standalone uncorroborated acoustic key retained in acoustic_analyses awaiting corroboration (r={best_corr:.2f}, margin={margin:.2f})",
             best_corr,
             margin,
+            False,
         )
     return (
         best_musical,
@@ -963,12 +1637,94 @@ def _score_chroma_to_camelot(
         f"provisional acoustic key below standalone certainty gate (r={best_corr:.2f}, margin={margin:.2f}, win_agree={windows_agree})",
         best_corr,
         margin,
+        False,
     )
 
 
 # ---------------------------------------------------------------------------
 # Public Entry Points: Analyze PCM Windows, Local File, or Bounded Drive Stream
 # ---------------------------------------------------------------------------
+
+def _flac_meta_to_track_metadata(flac_meta: Dict[str, Any], version_id: str) -> Any:
+    """Convert parsed FLAC `STREAMINFO` + `VORBIS_COMMENT` metadata into `TrackMetadata` (0 cover-art bytes read)."""
+    from ..models import TrackMetadata
+    from .audio import _normalize_isrc
+    from .matcher import normalize_bpm_str
+
+    si = flac_meta["streaminfo"]
+    vt = flac_meta.get("vorbis_tags") or {}
+    raw_artist = vt.get("artist") or vt.get("albumartist") or vt.get("author") or ""
+    raw_title = vt.get("title") or ""
+    raw_isrc = vt.get("isrc") or ""
+    raw_bpm = vt.get("bpm") or vt.get("tbpm") or vt.get("tempo") or ""
+    raw_key = vt.get("initialkey") or vt.get("key") or vt.get("tkey") or ""
+    raw_genre = vt.get("genre") or ""
+
+    norm_bpm = normalize_bpm_str(raw_bpm)
+    norm_key = normalize_key_to_camelot(raw_key)
+    norm_isrc = _normalize_isrc(raw_isrc)
+    has_full = bool(raw_artist and raw_title)
+    origin = "embedded" if (raw_artist or raw_title or norm_isrc or norm_bpm or norm_key or raw_genre) else "unresolved"
+    conf = "verified_embedded" if has_full else "unresolved"
+
+    return TrackMetadata(
+        version=version_id,
+        artist=raw_artist,
+        title=raw_title,
+        duration=float(si.get("duration") or 0.0),
+        isrc=norm_isrc,
+        embedded_bpm=norm_bpm or raw_bpm,
+        embedded_key=norm_key if is_valid_camelot(norm_key) else raw_key,
+        embedded_genre=raw_genre,
+        identity_origin=origin,
+        raw_artist=raw_artist,
+        raw_title=raw_title,
+        raw_bpm=raw_bpm,
+        raw_key=raw_key,
+        raw_genre=raw_genre,
+        raw_isrc=raw_isrc,
+        identity_confidence=conf,
+        audio_format="FLAC",
+    )
+
+
+class _HeaderCapStream(io.RawIOBase):
+    """Wrap an open seekable stream with a strict `max_new_bytes` cap for `64–128 KiB` header tag inspection."""
+
+    def __init__(self, inner: BinaryIO, budget: Any, max_new_bytes: int = 131072):
+        super().__init__()
+        self._inner = inner
+        self._budget = budget
+        self._start_used = int(getattr(budget, "bytes_used", 0))
+        self._cap = max(16384, int(max_new_bytes))
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._inner.tell()
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        return self._inner.seek(offset, whence)
+
+    def read(self, size: int = -1) -> bytes:
+        from ..services.range_reader import PerFileRangeCapError
+
+        spent = int(getattr(self._budget, "bytes_used", 0)) - self._start_used
+        if spent >= self._cap:
+            raise PerFileRangeCapError(f"Header hydration cap reached ({spent} / {self._cap} bytes)")
+        want = self._cap - spent if (size is None or size < 0) else min(int(size), self._cap - spent)
+        return self._inner.read(want)
+
+    def readinto(self, b: bytearray) -> int:
+        data = self.read(len(b))
+        n = len(data)
+        b[:n] = data
+        return n
+
 
 def analyze_pcm_windows(
     windows: List[array.array],
@@ -977,16 +1733,27 @@ def analyze_pcm_windows(
     content_version: str = "",
     decode_method: str = "pcm",
     bytes_transferred: int = 0,
+    range_requests: int = 0,
+    hydration_bytes: int = 0,
     parent_genre: str = "",
     subgenre: str = "",
     corroborating_bpms: Optional[Sequence[float]] = None,
     corroborating_keys: Optional[Sequence[str]] = None,
+    embedded_bpm_hint: Optional[float] = None,
+    embedded_key_hint: str = "",
+    hydrated_metadata: Optional[Any] = None,
+    hydrated_recognized: bool = False,
     started_mono: Optional[float] = None,
 ) -> AcousticAnalysisResult:
     """Run acoustic BPM + Camelot key DSP over 1 or more mono 11025 Hz float windows."""
     t0 = started_mono if started_mono is not None else time.monotonic()
     total_samples = sum(len(w) for w in windows)
     secs = total_samples / float(TARGET_SR)
+    emb_b_str = f"{float(embedded_bpm_hint):g}" if (embedded_bpm_hint is not None and is_valid_bpm(embedded_bpm_hint)) else ""
+    emb_k_norm = normalize_key_to_camelot(embedded_key_hint) if embedded_key_hint else ""
+    if not is_valid_camelot(emb_k_norm):
+        emb_k_norm = ""
+
     if not windows or secs < MIN_VALID_SECONDS:
         return AcousticAnalysisResult(
             file_id=file_id,
@@ -999,6 +1766,12 @@ def analyze_pcm_windows(
             decode_method=decode_method,
             bpm_reason="audio clip shorter than minimum analysis threshold",
             key_reason="audio clip shorter than minimum analysis threshold",
+            range_requests=range_requests,
+            hydration_bytes=hydration_bytes,
+            embedded_bpm_ref=emb_b_str,
+            embedded_key_ref=emb_k_norm,
+            hydrated_metadata=hydrated_metadata,
+            hydrated_recognized=hydrated_recognized,
         )
 
     combined_bpm_scores: Dict[float, float] = {}
@@ -1018,17 +1791,19 @@ def analyze_pcm_windows(
         if wc is not None:
             win_chromas.append(wc)
 
-    raw_b, final_b, oct_corr, b_conf, b_rsn, b_prom, b_spread = _resolve_tempo_and_octave(
+    raw_b, final_b, oct_corr, b_conf, b_rsn, b_prom, b_spread, b_disagree = _resolve_tempo_and_octave(
         combined_bpm_scores,
         win_peaks,
         win_proms,
         parent_genre=parent_genre,
         subgenre=subgenre,
         corroborating_bpms=corroborating_bpms,
+        embedded_bpm_hint=embedded_bpm_hint,
     )
-    raw_k, cam_k, k_conf, k_rsn, k_corr, k_margin = _score_chroma_to_camelot(
+    raw_k, cam_k, k_conf, k_rsn, k_corr, k_margin, k_disagree = _score_chroma_to_camelot(
         win_chromas,
         corroborating_keys=corroborating_keys,
+        embedded_key_hint=embedded_key_hint,
     )
 
     return AcousticAnalysisResult(
@@ -1053,6 +1828,14 @@ def analyze_pcm_windows(
         bytes_transferred=bytes_transferred,
         analysis_ms=(time.monotonic() - t0) * 1000.0,
         decode_method=decode_method,
+        range_requests=range_requests,
+        hydration_bytes=hydration_bytes,
+        embedded_bpm_ref=emb_b_str,
+        embedded_key_ref=emb_k_norm,
+        bpm_disagreement=b_disagree,
+        key_disagreement=k_disagree,
+        hydrated_metadata=hydrated_metadata,
+        hydrated_recognized=hydrated_recognized,
     )
 
 
@@ -1065,15 +1848,21 @@ def analyze_local_audio_file(
     subgenre: str = "",
     corroborating_bpms: Optional[Sequence[float]] = None,
     corroborating_keys: Optional[Sequence[str]] = None,
+    embedded_bpm_hint: Optional[float] = None,
+    embedded_key_hint: str = "",
 ) -> AcousticAnalysisResult:
     """Analyze a local WAV/FLAC/MP3/M4A/AIFF file."""
     t0 = time.monotonic()
     fid = file_id or file_path.name
     try:
+        fsize = file_path.stat().st_size
         with file_path.open("rb") as fh:
             wav_res = extract_wav_windows_from_stream(fh)
+            flac_res = extract_flac_windows_from_stream(fh, known_size=fsize) if wav_res is None else None
         if wav_res is not None:
             windows, method = wav_res
+        elif flac_res is not None:
+            windows, method, _ = flac_res
         else:
             windows, method = decode_compressed_via_ffmpeg(file_path)
         return analyze_pcm_windows(
@@ -1086,6 +1875,8 @@ def analyze_local_audio_file(
             subgenre=subgenre,
             corroborating_bpms=corroborating_bpms,
             corroborating_keys=corroborating_keys,
+            embedded_bpm_hint=embedded_bpm_hint,
+            embedded_key_hint=embedded_key_hint,
             started_mono=t0,
         )
     except Exception as exc:
@@ -1108,20 +1899,29 @@ def analyze_drive_track_ranged(
     subgenre: str = "",
     corroborating_bpms: Optional[Sequence[float]] = None,
     corroborating_keys: Optional[Sequence[str]] = None,
+    embedded_bpm_hint: Optional[float] = None,
+    embedded_key_hint: str = "",
+    hydrate_header: bool = False,
+    header_cap_bytes: int = 131072,
 ) -> AcousticAnalysisResult:
     """
-    Analyze a Google Drive audio track via bounded HTTP 206 Range reads (zero full-file downloads!).
-    - Uses 512 KiB / 1 MiB Range blocks (~6-12 HTTP 206 requests/track instead of 120+ tiny blocks).
-    - For RIFF WAVE: seeks directly to 30% and 60% PCM offsets (~5-8 MiB total, adapting to 24-bit 48/96 kHz).
-    - For FLAC/MP3/M4A/AIFF/OGG: reads up to `max_file_bytes` prefix via Range and decodes via ffmpeg.
+    Analyze a Google Drive audio track via bounded HTTP 206 Range reads (zero full-file downloads!),
+    optionally pairing `64–128 KiB` header tag hydration on the SAME open stream (0 redundant requests!):
+    - Header metadata block (`64 KiB` block_size, capped at `header_cap_bytes`): 1–2 Range requests.
+    - For FLAC: seeks around 35% and 65% of duration via validated `SEEKTABLE` or RFC 9639 `CRC-8` frame-sync (~4–5 MiB total, ~3–4 Range requests).
+    - For RIFF WAVE: seeks directly to 30% and 60% PCM offsets (~5–8 MiB total, ~3 Range requests).
+    - For AIFF/MP3/M4A/OGG: reads bounded prefix via Range and decodes via `ffmpeg`.
     """
+    from .audio import extract_embedded_tags_from_stream
     from ..services.range_reader import PerFileRangeCapError
 
     t0 = time.monotonic()
     ver = track.metadata.version or track.md5 or track.modified_time or ""
     before_used = int(getattr(budget, "bytes_used", 0))
     ext = Path(track.name or "").suffix.lower().lstrip(".")
-    ranged_block_size = 524288 if ext == "wav" else 1048576
+    # Use 64 KiB metadata block size when seekable window readers (`flac`/`wav`) or header hydration are active,
+    # since large audio windows use single-request `read_contiguous_range(...)` directly!
+    ranged_block_size = 65536 if (ext in ("flac", "wav") or hydrate_header) else 524288
 
     try:
         stream = drive_service.open_range_reader(
@@ -1141,42 +1941,133 @@ def analyze_drive_track_ranged(
             max_file_bytes=max_file_bytes,
         )
 
+    hyd_meta = None
+    hyd_recognized = False
+    hyd_bytes = 0
+    eff_emb_bpm = embedded_bpm_hint
+    eff_emb_key = embedded_key_hint
+    preparsed_flac: Optional[Dict[str, Any]] = None
+
     try:
+        # Step 1: Optional combined bounded header hydration (64-128 KiB) sharing Block 0 with acoustic seeker!
+        if ext == "flac":
+            preparsed_flac = inspect_flac_stream_metadata(stream, known_size=int(track.size or 0), parse_vorbis=True)
+            if hydrate_header and preparsed_flac is not None:
+                hyd_meta = _flac_meta_to_track_metadata(preparsed_flac, ver)
+                hyd_recognized = True
+                hyd_bytes = int(getattr(budget, "bytes_used", 0)) - before_used
+        elif hydrate_header:
+            try:
+                capped_view = io.BufferedReader(_HeaderCapStream(stream, budget, max_new_bytes=header_cap_bytes), buffer_size=65536)
+                hyd_meta, hyd_recognized = extract_embedded_tags_from_stream(capped_view, filename=track.name, version_id=ver)
+            except PerFileRangeCapError:
+                hyd_meta, hyd_recognized = None, False
+            hyd_bytes = int(getattr(budget, "bytes_used", 0)) - before_used
+
+        if hyd_meta is not None:
+            if eff_emb_bpm is None and getattr(hyd_meta, "embedded_bpm", ""):
+                try:
+                    cand_eb = float(hyd_meta.embedded_bpm)
+                    if is_valid_bpm(cand_eb):
+                        eff_emb_bpm = cand_eb
+                except ValueError:
+                    pass
+            if not eff_emb_key and getattr(hyd_meta, "embedded_key", ""):
+                eff_emb_key = str(hyd_meta.embedded_key)
+
+        # Step 2: Format-specific bounded window extraction reusing the same open stream
         if ext == "wav":
-            # Reserve 3 ranged blocks of alignment headroom so WAV window reads never trip PerFileRangeCapError
-            pcm_cap = max(1048576, max_file_bytes - 3 * ranged_block_size)
+            pcm_cap = max(1048576, max_file_bytes - max(hyd_bytes, ranged_block_size) - 262144)
             wav_res = extract_wav_windows_from_stream(stream, max_pcm_bytes=pcm_cap)
             if wav_res is not None:
                 windows, method = wav_res
                 spent = int(getattr(budget, "bytes_used", 0)) - before_used
+                reqs = _stream_range_requests(stream)
                 return analyze_pcm_windows(
                     windows,
                     file_id=track.file_id,
                     content_version=ver,
                     decode_method=method,
                     bytes_transferred=spent,
+                    range_requests=reqs,
+                    hydration_bytes=hyd_bytes,
                     parent_genre=parent_genre,
                     subgenre=subgenre,
                     corroborating_bpms=corroborating_bpms,
                     corroborating_keys=corroborating_keys,
+                    embedded_bpm_hint=eff_emb_bpm,
+                    embedded_key_hint=eff_emb_key,
+                    hydrated_metadata=hyd_meta,
+                    hydrated_recognized=hyd_recognized,
                     started_mono=t0,
                 )
 
-        # Compressed container: stream bounded prefix (leaving 1 block of alignment headroom)
-        stream.seek(0, io.SEEK_SET)
-        cap = max(262144, max_file_bytes - ranged_block_size)
+        if ext == "flac" and preparsed_flac is not None:
+            flac_cap = max(524288, max_file_bytes - max(hyd_bytes, ranged_block_size) - 131072)
+            flac_res = extract_flac_windows_from_stream(
+                stream,
+                known_size=int(track.size or 0),
+                max_audio_bytes=flac_cap,
+                preparsed_meta=preparsed_flac,
+            )
+            if flac_res is not None:
+                windows, method, _ = flac_res
+                spent = int(getattr(budget, "bytes_used", 0)) - before_used
+                reqs = _stream_range_requests(stream)
+                if not windows:
+                    return AcousticAnalysisResult(
+                        file_id=track.file_id,
+                        content_version=ver,
+                        status="insufficient_audio" if method == "flac_short_insufficient" else "decode_error",
+                        bytes_transferred=spent,
+                        range_requests=reqs,
+                        hydration_bytes=hyd_bytes,
+                        analysis_ms=(time.monotonic() - t0) * 1000.0,
+                        decode_method=method,
+                        error_text=f"FLAC ranged extraction returned 0 valid windows ({method})",
+                        hydrated_metadata=hyd_meta,
+                        hydrated_recognized=hyd_recognized,
+                    )
+                return analyze_pcm_windows(
+                    windows,
+                    file_id=track.file_id,
+                    content_version=ver,
+                    decode_method=method,
+                    bytes_transferred=spent,
+                    range_requests=reqs,
+                    hydration_bytes=hyd_bytes,
+                    parent_genre=parent_genre,
+                    subgenre=subgenre,
+                    corroborating_bpms=corroborating_bpms,
+                    corroborating_keys=corroborating_keys,
+                    embedded_bpm_hint=eff_emb_bpm,
+                    embedded_key_hint=eff_emb_key,
+                    hydrated_metadata=hyd_meta,
+                    hydrated_recognized=hyd_recognized,
+                    started_mono=t0,
+                )
+
+        # AIFF / MP3 / M4A / OGG (or unrecognized header): bounded prefix via single contiguous Range read
+        already_file_spent = int(getattr(budget, "bytes_used", 0)) - before_used
+        cap = max(262144, max_file_bytes - already_file_spent - ranged_block_size)
         if track.size and track.size > 0:
             cap = min(cap, int(track.size))
-        prefix_bytes = stream.read(cap)
+        prefix_bytes = _read_stream_window(stream, 0, cap)
+        reqs = _stream_range_requests(stream)
     except PerFileRangeCapError as exc:
         spent = int(getattr(budget, "bytes_used", 0)) - before_used
+        reqs = _stream_range_requests(stream)
         return AcousticAnalysisResult(
             file_id=track.file_id,
             content_version=ver,
             status="range_cap_exceeded",
             bytes_transferred=spent,
+            range_requests=reqs,
+            hydration_bytes=hyd_bytes,
             analysis_ms=(time.monotonic() - t0) * 1000.0,
             error_text=str(exc),
+            hydrated_metadata=hyd_meta,
+            hydrated_recognized=hyd_recognized,
         )
     finally:
         stream.close()
@@ -1189,9 +2080,13 @@ def analyze_drive_track_ranged(
             content_version=ver,
             status="decode_error",
             bytes_transferred=spent,
+            range_requests=reqs,
+            hydration_bytes=hyd_bytes,
             analysis_ms=(time.monotonic() - t0) * 1000.0,
             decode_method=method,
             error_text=f"Unable to decode bounded ranged stream ({method})",
+            hydrated_metadata=hyd_meta,
+            hydrated_recognized=hyd_recognized,
         )
     return analyze_pcm_windows(
         windows,
@@ -1199,9 +2094,15 @@ def analyze_drive_track_ranged(
         content_version=ver,
         decode_method=method,
         bytes_transferred=spent,
+        range_requests=reqs,
+        hydration_bytes=hyd_bytes,
         parent_genre=parent_genre,
         subgenre=subgenre,
         corroborating_bpms=corroborating_bpms,
         corroborating_keys=corroborating_keys,
+        embedded_bpm_hint=eff_emb_bpm,
+        embedded_key_hint=eff_emb_key,
+        hydrated_metadata=hyd_meta,
+        hydrated_recognized=hyd_recognized,
         started_mono=t0,
     )

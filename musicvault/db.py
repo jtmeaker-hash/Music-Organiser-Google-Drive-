@@ -517,10 +517,29 @@ class Database:
                 analysis_ms REAL NOT NULL DEFAULT 0.0,
                 decode_method TEXT NOT NULL DEFAULT '',
                 error_text TEXT NOT NULL DEFAULT '',
-                analyzed_utc TEXT NOT NULL DEFAULT ''
+                analyzed_utc TEXT NOT NULL DEFAULT '',
+                analyzer_version TEXT NOT NULL DEFAULT '1.0',
+                range_requests INTEGER NOT NULL DEFAULT 0,
+                hydration_bytes INTEGER NOT NULL DEFAULT 0,
+                embedded_bpm_ref TEXT NOT NULL DEFAULT '',
+                embedded_key_ref TEXT NOT NULL DEFAULT '',
+                bpm_disagreement INTEGER NOT NULL DEFAULT 0,
+                key_disagreement INTEGER NOT NULL DEFAULT 0
             )""",
         ):
             conn.execute(statement)
+        aa_cols = {r["name"] for r in conn.execute("PRAGMA table_info(acoustic_analyses)").fetchall()}
+        for col_name, col_ddl in (
+            ("analyzer_version", "TEXT NOT NULL DEFAULT '1.0'"),
+            ("range_requests", "INTEGER NOT NULL DEFAULT 0"),
+            ("hydration_bytes", "INTEGER NOT NULL DEFAULT 0"),
+            ("embedded_bpm_ref", "TEXT NOT NULL DEFAULT ''"),
+            ("embedded_key_ref", "TEXT NOT NULL DEFAULT ''"),
+            ("bpm_disagreement", "INTEGER NOT NULL DEFAULT 0"),
+            ("key_disagreement", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if aa_cols and col_name not in aa_cols:
+                conn.execute(f"ALTER TABLE acoustic_analyses ADD COLUMN {col_name} {col_ddl}")
         ew_cols = {r["name"] for r in conn.execute("PRAGMA table_info(enrichment_work)").fetchall()}
         if ew_cols and "attempts" not in ew_cols:
             conn.execute("ALTER TABLE enrichment_work ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
@@ -608,6 +627,9 @@ class Database:
                 if not needed and "process_work" in tables:
                     pw_c = {r["name"] for r in conn.execute("PRAGMA table_info(process_work)").fetchall()}
                     needed = "acoustic_done" not in pw_c
+                if not needed and "acoustic_analyses" in tables:
+                    aa_c = {r["name"] for r in conn.execute("PRAGMA table_info(acoustic_analyses)").fetchall()}
+                    needed = not {"analyzer_version", "range_requests", "hydration_bytes", "embedded_bpm_ref", "embedded_key_ref", "bpm_disagreement", "key_disagreement"} <= aa_c
                 if needed:
                     with conn:
                         self._ensure_v3_tables(conn)
@@ -3537,6 +3559,7 @@ class Database:
     # --- First-Party Local Acoustic Analyses ---
 
     def save_acoustic_analysis(self, res: Dict[str, Any]) -> None:
+        self._ensure_additive_v3_extensions()
         now = _utc_iso()
         with self._get_connection() as conn, conn:
             conn.execute(
@@ -3546,8 +3569,10 @@ class Database:
                     octave_corrected, bpm_prominence, bpm_window_spread,
                     raw_key, key, key_confidence, key_reason, key_correlation, key_margin,
                     seconds_analyzed, windows_analyzed, bytes_transferred, analysis_ms,
-                    decode_method, error_text, analyzed_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    decode_method, error_text, analyzed_utc,
+                    analyzer_version, range_requests, hydration_bytes,
+                    embedded_bpm_ref, embedded_key_ref, bpm_disagreement, key_disagreement
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(file_id) DO UPDATE SET
                     content_version=excluded.content_version,
                     status=excluded.status,
@@ -3570,7 +3595,14 @@ class Database:
                     analysis_ms=excluded.analysis_ms,
                     decode_method=excluded.decode_method,
                     error_text=excluded.error_text,
-                    analyzed_utc=excluded.analyzed_utc
+                    analyzed_utc=excluded.analyzed_utc,
+                    analyzer_version=excluded.analyzer_version,
+                    range_requests=excluded.range_requests,
+                    hydration_bytes=excluded.hydration_bytes,
+                    embedded_bpm_ref=excluded.embedded_bpm_ref,
+                    embedded_key_ref=excluded.embedded_key_ref,
+                    bpm_disagreement=excluded.bpm_disagreement,
+                    key_disagreement=excluded.key_disagreement
                 """,
                 (
                     str(res["file_id"]),
@@ -3596,6 +3628,13 @@ class Database:
                     str(res.get("decode_method") or ""),
                     str(res.get("error_text") or ""),
                     now,
+                    str(res.get("analyzer_version") or "1.0"),
+                    int(res.get("range_requests") or 0),
+                    int(res.get("hydration_bytes") or 0),
+                    str(res.get("embedded_bpm_ref") or ""),
+                    str(res.get("embedded_key_ref") or ""),
+                    int(bool(res.get("bpm_disagreement"))),
+                    int(bool(res.get("key_disagreement"))),
                 ),
             )
 

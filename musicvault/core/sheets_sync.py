@@ -577,12 +577,22 @@ def execute_approved_tracks_writes(
                 raise RuntimeError(f"Pre-flight Drift Detected at {hw['range']}: expected '{hw['before']}', found '{cur_v}'")
             batch_data.append({"range": hw["range"], "values": [[str(hw["after"])]]})
 
+    range_specs: List[str] = []
     for item in row_updates:
+        r_num = int(item["row_num"])
+        drv_col = int(item.get("drive_id_col_0", 14))
+        last_col = _col_letter(max([drv_col + 1, 27] + [int(cw["col_index_0"]) + 1 for cw in item["cell_writes"]]))
+        range_specs.append(f"Tracks!A{r_num}:{last_col}{r_num}")
+
+    if hasattr(controlled_sheets, "batch_read_values"):
+        fetched_all = controlled_sheets.batch_read_values(spreadsheet_id, range_specs)
+    else:
+        fetched_all = [controlled_sheets.read_values(spreadsheet_id, rng) for rng in range_specs]
+
+    for item, fetched in zip(row_updates, fetched_all):
         r_num = int(item["row_num"])
         fid = str(item["file_id"])
         drv_col = int(item.get("drive_id_col_0", 14))
-        last_col = _col_letter(max([drv_col + 1, 27] + [int(cw["col_index_0"]) + 1 for cw in item["cell_writes"]]))
-        fetched = controlled_sheets.read_values(spreadsheet_id, f"Tracks!A{r_num}:{last_col}{r_num}")
         live_r = fetched[0] if fetched else []
         live_fid = str(live_r[drv_col]).strip() if drv_col < len(live_r) else ""
         if live_fid != fid:
