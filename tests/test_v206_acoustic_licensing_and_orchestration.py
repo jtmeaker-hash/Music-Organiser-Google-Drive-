@@ -638,10 +638,10 @@ def test_v206_flac_midfile_seeking_seektable_framesync_corrupt_and_short_tracks(
     )
     assert r_seek.bpm == 155
     assert r_seek.bpm_confidence == "MEDIUM"
-    assert r_seek.decode_method == "flac_seektable_ranged"
+    assert r_seek.decode_method in ("flac_seektable_ranged", "flac_hybrid_seektable_framesync")
     assert r_seek.hydration_bytes <= 131072  # Skipped 384 KiB PICTURE block even when VORBIS_COMMENT followed PICTURE!
     assert r_seek.hydrated_metadata.artist == "DJ Anthem"
-    assert 2 <= r_seek.range_requests <= 4
+    assert 2 <= r_seek.range_requests <= 5
 
     r_nost = analyze_drive_track_ranged(
         Track(file_id="f_nost", name="anthem_nost.flac", size=len(flac_no_st)),
@@ -812,3 +812,59 @@ def test_v206_combined_hydration_key_policy_disagreements_and_versioned_reanalys
     )
     assert run_recover["attempted"] == 1
     assert db.get_acoustic_analysis("f_outside")["status"] == "completed"
+
+
+def test_v206_3_three_window_breakdown_tolerance_and_triplet_screening(tmp_path: Path):
+    import array
+    from musicvault.core.acoustic import extract_wav_windows_from_stream
+
+    # 1. Breakdown tolerance: 1 beatless breakdown window + 2 agreeing 155 BPM windows -> MEDIUM (2-of-3 consensus)
+    w155 = _write_synth_wav(tmp_path / "w155.wav", 155.0, [[220.0, 261.63, 329.63]], dur_s=38.0)
+    with open(w155, "rb") as fh:
+        wins155, _ = extract_wav_windows_from_stream(fh)
+    assert len(wins155) == 3
+    silent_win = array.array("f", [0.0] * len(wins155[0]))
+
+    res_bd1 = analyze_pcm_windows([silent_win, wins155[1], wins155[2]], file_id="bd1")
+    assert res_bd1.bpm == 155
+    assert res_bd1.bpm_confidence == "MEDIUM"
+    assert res_bd1.agreeing_windows == 2
+    assert res_bd1.breakdown_windows == 1
+
+    # 2 breakdown windows -> insufficient agreeing windows -> LOW
+    res_bd2 = analyze_pcm_windows([silent_win, silent_win, wins155[2]], file_id="bd2")
+    assert res_bd2.bpm_confidence == "LOW"
+    assert res_bd2.agreeing_windows == 1
+    assert res_bd2.breakdown_windows == 2
+
+    # 2. Legitimate 190 BPM 4/4 track under Hardstyle is preserved at MEDIUM (no automatic genre halving!)
+    w190 = _write_synth_wav(tmp_path / "w190.wav", 190.0, [[220.0, 261.63, 329.63]], dur_s=38.0)
+    res_190 = analyze_local_audio_file(w190, file_id="f190", parent_genre="Hardstyle")
+    assert res_190.bpm == 190
+    assert res_190.bpm_confidence == "MEDIUM"
+
+    # 3. 4:3 triplet-subdivision track (142.5 BPM base + strong 190 BPM 4:3 triplet pulses) -> held at LOW for review
+    sr = 22050
+    dur_s = 38.0
+    n = int(dur_s * sr)
+    p142 = 60.0 / 142.5
+    p190 = 60.0 / 190.0
+    pcm = bytearray()
+    for i in range(n):
+        t = i / float(sr)
+        pb = t % p142
+        pt = t % p190
+        kick = 0.45 * math.exp(-pb * 28.0) * math.sin(2.0 * math.pi * 65.0 * pb)
+        trip = 0.55 * math.exp(-pt * 32.0) * math.sin(2.0 * math.pi * 160.0 * pt)
+        val = max(-0.98, min(0.98, kick + trip))
+        pcm.extend(struct.pack("<h", int(val * 32767.0)))
+    trip_wav = tmp_path / "triplet_142_190.wav"
+    with wave.open(str(trip_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(bytes(pcm))
+    res_trip = analyze_local_audio_file(trip_wav, file_id="ftrip")
+    assert res_trip.bpm_confidence == "LOW"
+    assert "triplet" in res_trip.bpm_reason.lower()
+    assert any(alt.get("kind") == "4:3_triplet_subdivision" for alt in res_trip.alternate_tempos)

@@ -1,17 +1,18 @@
 """
-First-party local acoustic BPM and Camelot musical key analyzer (`v2.0.6`).
+First-party local acoustic BPM and Camelot musical key analyzer (`v2.0.6.3`).
 
 Features:
 - Zero third-party API calls and zero `TERMS_HOLD` restrictions (`source_family = "local_acoustic"`).
 - Pure Python stdlib DSP engine (with optional `ffmpeg` pipe decoding for FLAC/MP3/M4A/AIFF/Ogg and
-  native bounded HTTP Range RIFF/WAVE PCM seeking so uncompressed 60 MiB WAVs require only ~5-6 MiB).
-- Dual-window sampling (around 32% and 62% of track duration) to target main sections/drops and
-  validate inter-window stability while avoiding intro/outro silence or beatless breakdowns.
-- Multi-band onset-flux autocorrelation + harmonic comb tempogram (`60..215 BPM`) with genre-aware
-  and pulse-density-aware half-time / double-time (`0.5x / 2.0x`) correction (respecting `Slowtempo`).
+  native bounded HTTP Range RIFF/WAVE PCM seeking and RFC 9639 mid-file FLAC seeking).
+- Three-window sampling (around 20%, 50%, and 75% of track duration) with 2-of-3 consensus agreement,
+  breakdown tolerance, and 4:3 triplet-subdivision screening (`0.75x` / `1.333x` hypotheses).
+- Multi-band onset-flux autocorrelation + harmonic comb tempogram (`60..215 BPM`) treating alternate
+  tempos (`0.5x`, `2.0x`, `0.75x`, `1.333x`) as explicit hypotheses rather than automatic genre-based
+  corrections, preserving legitimate high-tempo tracks and holding ambiguous results for review.
 - Harmonic-percussive-filtered 12-bin pitch-class chroma (`2.69 Hz` bin resolution, `C2..B6`) scored
-  against Krumhansl-Kessler and EDM/Sha'ath tonal profiles (`1A..12B` Camelot) with strict confidence
-  gating so uncertain/percussive-only estimates remain `LOW` internal hints rather than polluting `Tracks`.
+  against Krumhansl-Kessler and EDM/Sha'ath tonal profiles (`1A..12B` Camelot) with strict corroboration
+  gating so standalone/uncertain estimates remain `LOW` internal hints rather than polluting `Tracks`.
 """
 from __future__ import annotations
 
@@ -30,7 +31,7 @@ from ..models import Candidate, Track
 from .matcher import format_display_bpm, is_valid_bpm, is_valid_camelot, normalize_key_to_camelot
 
 TARGET_SR = 11025
-WINDOW_SECONDS = 18.0
+WINDOW_SECONDS = 12.0
 MIN_VALID_SECONDS = 10.0
 
 # Pitch class index 0=C, 1=C#, 2=D, 3=D#, 4=E, 5=F, 6=F#, 7=G, 8=G#, 9=A, 10=A#, 11=B -> Camelot
@@ -93,7 +94,7 @@ _SUBGENRE_TEMPO_BANDS: Dict[str, Tuple[float, float]] = {
 }
 
 
-ACOUSTIC_ANALYZER_VERSION = "2.0.6.2"
+ACOUSTIC_ANALYZER_VERSION = "2.0.6.3"
 
 
 @dataclass
@@ -128,6 +129,10 @@ class AcousticAnalysisResult:
     embedded_key_ref: str = ""
     bpm_disagreement: bool = False
     key_disagreement: bool = False
+    window_peaks: List[float] = field(default_factory=list)
+    agreeing_windows: int = 0
+    breakdown_windows: int = 0
+    alternate_tempos: List[Dict[str, Any]] = field(default_factory=list)
     hydrated_metadata: Optional[Any] = None
     hydrated_recognized: bool = False
 
@@ -163,6 +168,10 @@ class AcousticAnalysisResult:
             "embedded_key_ref": self.embedded_key_ref,
             "bpm_disagreement": self.bpm_disagreement,
             "key_disagreement": self.key_disagreement,
+            "window_peaks": list(self.window_peaks),
+            "agreeing_windows": self.agreeing_windows,
+            "breakdown_windows": self.breakdown_windows,
+            "alternate_tempos": list(self.alternate_tempos),
         }
 
     def to_candidate(self, track: Track) -> Optional[Candidate]:
@@ -203,6 +212,10 @@ class AcousticAnalysisResult:
                 "bpm_confidence": self.bpm_confidence,
                 "bpm_prominence": round(self.bpm_prominence, 3),
                 "bpm_window_spread": self.bpm_window_spread,
+                "window_peaks": list(self.window_peaks),
+                "agreeing_windows": self.agreeing_windows,
+                "breakdown_windows": self.breakdown_windows,
+                "alternate_tempos": list(self.alternate_tempos),
                 "raw_key": self.raw_key,
                 "key_confidence": self.key_confidence,
                 "key_correlation": round(self.key_correlation, 4),
@@ -352,9 +365,9 @@ def extract_wav_windows_from_stream(
     max_pcm_bytes: Optional[int] = None,
 ) -> Optional[Tuple[List[array.array], str]]:
     """
-    Seek directly into RIFF WAVE `fmt ` + `data` chunks and read 1 or 2 analysis windows
-    (30% and 60% of track duration) without downloading full uncompressed audio!
-    Adapts window length automatically for high-bitrate (24-bit 48/96 kHz, 32-bit float) masters
+    Seek directly into RIFF WAVE `fmt ` + `data` chunks and read up to 3 analysis windows
+    (20%, 50%, and 75% of track duration) without downloading full uncompressed audio!
+    Adapts window length/count automatically for high-bitrate (24-bit 48/96 kHz, 32-bit float) masters
     so ranged reads stay strictly inside `max_pcm_bytes`.
     """
     stream.seek(0, io.SEEK_SET)
@@ -406,26 +419,37 @@ def extract_wav_windows_from_stream(
         return [], "wav_ranged_pcm"
 
     eff_win_sec = float(window_seconds)
-    single_window_only = False
+    max_windows = 3
     if max_pcm_bytes is not None and max_pcm_bytes > 0:
+        three_win_sec = (max_pcm_bytes / 3.0) / float(byte_rate)
         two_win_sec = (max_pcm_bytes * 0.5) / float(byte_rate)
-        if two_win_sec >= 11.5:
+        if three_win_sec >= 11.5:
+            eff_win_sec = min(eff_win_sec, three_win_sec)
+            max_windows = 3
+        elif two_win_sec >= 11.5:
             eff_win_sec = min(eff_win_sec, two_win_sec)
+            max_windows = 2
         else:
-            single_window_only = True
+            max_windows = 1
             eff_win_sec = min(eff_win_sec, max(MIN_VALID_SECONDS, max_pcm_bytes / float(byte_rate)))
 
     windows: List[array.array] = []
-    if single_window_only or total_sec <= eff_win_sec * 2.2:
-        dur_take = min(total_sec, eff_win_sec * (1.0 if single_window_only else 1.6))
+    if max_windows == 1 or total_sec <= eff_win_sec * 2.2:
+        dur_take = min(total_sec, eff_win_sec * (1.0 if max_windows == 1 else 1.6))
         if max_pcm_bytes is not None and max_pcm_bytes > 0:
             dur_take = min(dur_take, max_pcm_bytes / float(byte_rate))
         start_s = max(0.0, (total_sec - dur_take) * 0.5)
         anchors = [(start_s, dur_take)]
+    elif max_windows == 2 or total_sec <= eff_win_sec * 3.1:
+        anchors = [
+            (total_sec * 0.28, eff_win_sec),
+            (total_sec * 0.62, eff_win_sec),
+        ]
     else:
         anchors = [
-            (total_sec * 0.30, eff_win_sec),
-            (total_sec * 0.60, eff_win_sec),
+            (min(max(0.0, total_sec * 0.20), max(0.0, total_sec - eff_win_sec)), eff_win_sec),
+            (min(max(0.0, total_sec * 0.50), max(0.0, total_sec - eff_win_sec)), eff_win_sec),
+            (min(max(0.0, total_sec * 0.75), max(0.0, total_sec - eff_win_sec)), eff_win_sec),
         ]
 
     for start_sec, dur_sec in anchors:
@@ -868,12 +892,12 @@ def extract_flac_windows_from_stream(
     ffmpeg_bin: Optional[str] = None,
 ) -> Optional[Tuple[List[array.array], str, Dict[str, Any]]]:
     """
-    Sample two bounded mid-file FLAC windows around 35% and 65% of audio duration:
+    Sample up to three bounded mid-file FLAC windows around 20%, 50%, and 75% of audio duration:
     - Uses validated `SEEKTABLE` offsets where available (`flac_seektable_ranged`), verifying the target
       frame header (`STREAMINFO` match + UTF-8 sample bounds + CRC-8) AND `ffmpeg` frame decoding.
     - Falls back cleanly to byte-proportional seeking + validated RFC 9639 frame-header + CRC-8 scan
       (`flac_framesync_ranged`) when `SEEKTABLE` is absent, sparse, or rejected.
-    - Handles short tracks with a single bounded window and falls back safely to bounded prefix decode
+    - Handles short tracks with 1 or 2 bounded windows and falls back safely to bounded prefix decode
       if mid-file frames are malformed — never performing unbounded downloads.
     """
     meta = preparsed_meta if preparsed_meta is not None else inspect_flac_stream_metadata(stream, known_size=known_size)
@@ -922,8 +946,9 @@ def extract_flac_windows_from_stream(
         return [dec], "flac_short_single_window", meta
 
     avg_bps = audio_bytes / max(dur_s, 1.0)
-    # Allocate ~19.5s of compressed FLAC bytes + 96 KiB frame-alignment slack per window (clamped to <= half of budget_cap)
-    per_win_cap = max(262144, budget_cap // 2)
+    win_fracs: Tuple[float, ...] = (0.28, 0.62) if dur_s <= window_seconds * 3.1 else (0.20, 0.50, 0.75)
+    # Allocate ~(window_seconds + 2.5s) of compressed FLAC bytes + 96 KiB frame-alignment slack per window
+    per_win_cap = max(262144, budget_cap // len(win_fracs))
     slice_len = min(per_win_cap, max(393216, int(avg_bps * (window_seconds + 2.5)) + 98304))
 
     seekpoints: List[Tuple[int, int, int]] = list(meta.get("seekpoints") or [])
@@ -931,7 +956,7 @@ def extract_flac_windows_from_stream(
     used_seektable = False
     used_framesync = False
 
-    for frac in (0.35, 0.65):
+    for frac in win_fracs:
         target_sample = int(tot_samples * frac)
         seek_byte_off: Optional[int] = None
         exact_seekpoint = False
@@ -1001,7 +1026,7 @@ def extract_flac_windows_from_stream(
         return windows, method, meta
 
     # Safe bounded prefix fallback if mid-file frames failed validation/decoding
-    rem_cap = max(0, min(audio_bytes, budget_cap - 2 * slice_len))
+    rem_cap = max(0, min(audio_bytes, budget_cap - len(win_fracs) * slice_len))
     if rem_cap >= 262144:
         p_chunk = _read_stream_window(stream, audio_off, rem_cap)
         p_sync = _find_validated_flac_frame_offset(p_chunk, si, max_scan_bytes=min(len(p_chunk), 65536))
@@ -1059,6 +1084,11 @@ def decode_compressed_via_ffmpeg(
         return [], "ffmpeg_s16le"
 
     w_len = int(window_seconds * TARGET_SR)
+    if len(samples) >= int(w_len * 3.1):
+        s1 = int(len(samples) * 0.20)
+        s2 = int(len(samples) * 0.50)
+        s3 = min(len(samples) - w_len, int(len(samples) * 0.75))
+        return [samples[s1 : s1 + w_len], samples[s2 : s2 + w_len], samples[s3 : s3 + w_len]], "ffmpeg_s16le"
     if len(samples) >= int(w_len * 2.1):
         s1 = int(len(samples) * 0.18)
         s2 = min(len(samples) - w_len, int(len(samples) * 0.55))
@@ -1221,6 +1251,84 @@ def _estimate_window_bpm_scores(env: List[float], env_sr: float) -> Tuple[Dict[f
     return scores, best_bpm, prominence
 
 
+def _raw_acf_at_bpm(env: List[float], env_sr: float, bpm: float) -> float:
+    """Compute mean-centered unbiased onset-envelope autocorrelation at a single BPM lag."""
+    n = len(env)
+    if n < 120 or bpm <= 0.0:
+        return 0.0
+    mean_e = sum(env) / float(n)
+    z = [x - mean_e for x in env]
+    energy0 = sum(x * x for x in z)
+    if energy0 <= 1e-8:
+        return 0.0
+    lag_f = env_sr * 60.0 / bpm
+    lag = int(round(lag_f))
+    if lag < 1 or lag >= n // 2:
+        return 0.0
+    limit = n - lag
+    s = sum(z[i] * z[i + lag] for i in range(limit))
+    return s / (energy0 * (limit / float(n)))
+
+
+def _find_consensus_window_group(
+    win_peaks: List[float],
+    win_proms: List[float],
+    win_scores: List[Dict[float, float]],
+) -> Tuple[List[int], int, Optional[float]]:
+    """
+    Identify the largest consensus cluster of active rhythmic windows (prom >= 1.85, peak >= 0.09)
+    whose BPM peaks agree within <= 1.5 BPM (or 2x/0.5x octave within <= 1.5 BPM).
+    Returns (consensus_indices, breakdown_count, consensus_spread).
+    """
+    active = [
+        i
+        for i, (pk, pr, sc) in enumerate(zip(win_peaks, win_proms, win_scores))
+        if sc and pr >= 1.85 and max(sc.values()) >= 0.09
+    ]
+    breakdown_count = len(win_peaks) - len(active)
+    if not active:
+        return [], breakdown_count, None
+    if len(active) == 1:
+        return [active[0]], breakdown_count, None
+
+    best_group: List[int] = [active[0]]
+    best_spread: Optional[float] = None
+    for i in active:
+        pi = win_peaks[i]
+        group = [i]
+        diffs: List[float] = []
+        for j in active:
+            if j == i:
+                continue
+            pj = win_peaks[j]
+            d = min(abs(pi - pj), abs(pi * 2.0 - pj), abs(pi - pj * 2.0))
+            if d <= 1.5:
+                group.append(j)
+                diffs.append(d)
+        if len(group) > len(best_group) or (
+            len(group) == len(best_group)
+            and diffs
+            and (best_spread is None or max(diffs) < best_spread)
+        ):
+            best_group = sorted(group)
+            best_spread = max(diffs) if diffs else 0.0
+
+    if len(best_group) < 2:
+        # No 2-window agreement; compute minimum pairwise spread across active windows for diagnostics
+        min_pair = min(
+            min(
+                abs(win_peaks[a] - win_peaks[b]),
+                abs(win_peaks[a] * 2.0 - win_peaks[b]),
+                abs(win_peaks[a] - win_peaks[b] * 2.0),
+            )
+            for idx_a, a in enumerate(active)
+            for b in active[idx_a + 1 :]
+        )
+        return active, breakdown_count, round(min_pair, 2)
+
+    return best_group, breakdown_count, round(best_spread if best_spread is not None else 0.0, 2)
+
+
 def _resolve_tempo_and_octave(
     combined_scores: Dict[float, float],
     win_peaks: List[float],
@@ -1230,37 +1338,59 @@ def _resolve_tempo_and_octave(
     subgenre: str = "",
     corroborating_bpms: Optional[Sequence[float]] = None,
     embedded_bpm_hint: Optional[float] = None,
-) -> Tuple[Optional[float], Optional[int], bool, str, str, float, Optional[float], bool]:
+    total_windows: Optional[int] = None,
+    agreeing_windows: Optional[int] = None,
+    breakdown_windows: int = 0,
+    consensus_spread: Optional[float] = None,
+    consensus_envs: Optional[List[Tuple[List[float], float]]] = None,
+) -> Tuple[Optional[float], Optional[int], bool, str, str, float, Optional[float], bool, List[Dict[str, Any]]]:
     """
-    Resolve raw tempo peak, apply half-time/double-time correction safely, and calibrate confidence.
-    Separates reliable independent catalogue BPMs (`corroborating_bpms`, eligible for HIGH) from
-    unverified embedded tags (`embedded_bpm_hint`, never auto-elevating to HIGH_LOCKED; non-octave
-    disagreements are flagged for review).
-    Returns (raw_bpm, final_int_bpm, octave_corrected, confidence, reason, prominence, window_spread, bpm_disagreement).
+    Resolve raw tempo peak, screen alternate tempo hypotheses (0.5x, 2.0x, 0.75x, 1.333x),
+    and calibrate confidence using 2-of-3 window consensus and breakdown tolerance.
+    Returns (raw_bpm, final_int_bpm, octave_corrected, confidence, reason, prominence,
+             window_spread, bpm_disagreement, alternate_tempos).
     """
     if not combined_scores:
-        return None, None, False, "LOW", "insufficient rhythmic onset energy", 0.0, None, False
+        return None, None, False, "LOW", "insufficient rhythmic onset energy", 0.0, None, False, []
 
-    vals = list(combined_scores.values())
-    mean_s = sum(vals) / len(vals)
+    n_win = total_windows if total_windows is not None else len(win_peaks)
     raw_peak = max(combined_scores, key=combined_scores.__getitem__)
     prom = _harmonic_excluded_prominence(combined_scores, raw_peak)
 
-    # Compute inter-window tempo spread (allowing exact 2x/0.5x octave relation across windows)
-    win_spread: Optional[float] = None
-    octave_consistent_windows = True
-    if len(win_peaks) >= 2:
+    win_spread: Optional[float] = consensus_spread
+    if win_spread is None and len(win_peaks) >= 2:
         p0, p1 = win_peaks[0], win_peaks[1]
         direct_diff = abs(p0 - p1)
         oct_diff = min(abs(p0 * 2.0 - p1), abs(p0 - p1 * 2.0))
         win_spread = min(direct_diff, oct_diff)
-        if win_spread > 2.5:
-            octave_consistent_windows = False
+
+    eff_agree = agreeing_windows if agreeing_windows is not None else (
+        len(win_peaks) if (win_spread is None or win_spread <= 1.5) else 1
+    )
+
+    if n_win >= 2 and eff_agree < 2:
+        reason = (
+            f"insufficient agreeing rhythmic windows ({eff_agree}/{n_win} active, {breakdown_windows} breakdown)"
+            if breakdown_windows > 0
+            else f"tempo varies across track sections (spread={win_spread:.1f} BPM)" if win_spread is not None
+            else "tempo varies across track sections"
+        )
+        return (
+            round(raw_peak, 2),
+            int(round(raw_peak)),
+            False,
+            "LOW",
+            reason,
+            prom,
+            win_spread,
+            False,
+            [],
+        )
 
     if prom < 1.85 or max(combined_scores.values()) < 0.09:
-        return round(raw_peak, 2), int(round(raw_peak)), False, "LOW", f"weak rhythmic periodicity (z={prom:.2f})", prom, win_spread, False
+        return round(raw_peak, 2), int(round(raw_peak)), False, "LOW", f"weak rhythmic periodicity (z={prom:.2f})", prom, win_spread, False, []
 
-    if not octave_consistent_windows:
+    if win_spread is not None and win_spread > 2.5:
         return (
             round(raw_peak, 2),
             int(round(raw_peak)),
@@ -1270,6 +1400,7 @@ def _resolve_tempo_and_octave(
             prom,
             win_spread,
             False,
+            [],
         )
 
     def _score_near(target_b: float) -> Tuple[float, float]:
@@ -1284,32 +1415,55 @@ def _resolve_tempo_and_octave(
     chosen_bpm = raw_peak
     octave_corrected = False
     octave_note = ""
+    alternate_tempos: List[Dict[str, Any]] = []
+    pk_sc = max(combined_scores[raw_peak], 1e-9)
 
-    # 1. Check genre / subgenre tempo band prior (never doubling Slowtempo!)
-    band = _SUBGENRE_TEMPO_BANDS.get(subgenre) or _GENRE_TEMPO_BANDS.get(parent_genre)
-    if subgenre == "Slowtempo":
-        if 140.0 <= chosen_bpm <= 215.0:
-            half_b, half_sc = _score_near(chosen_bpm * 0.5)
-            if half_sc >= combined_scores[chosen_bpm] * 0.55 and 70.0 <= half_b <= 115.0:
-                chosen_bpm = half_b
-                octave_corrected = True
-                octave_note = "half-time Slowtempo preserved"
-    elif band is not None:
-        lo_b, hi_b = band
-        if chosen_bpm < lo_b and lo_b <= chosen_bpm * 2.0 <= hi_b + 4.0:
-            dbl_b, dbl_sc = _score_near(chosen_bpm * 2.0)
-            if dbl_sc >= max(mean_s, combined_scores[chosen_bpm] * 0.32):
-                chosen_bpm = dbl_b
-                octave_corrected = True
-                octave_note = f"2x octave-corrected into {subgenre or parent_genre} tempo band"
-        elif chosen_bpm > hi_b and lo_b - 4.0 <= chosen_bpm * 0.5 <= hi_b:
-            hlf_b, hlf_sc = _score_near(chosen_bpm * 0.5)
-            if hlf_sc >= combined_scores[chosen_bpm] * 0.58:
-                chosen_bpm = hlf_b
-                octave_corrected = True
-                octave_note = f"0.5x octave-corrected into {subgenre or parent_genre} tempo band"
+    # Record explicit alternate tempo hypotheses (0.5x, 2.0x, 0.75x, 1.333x) without automatic genre halving
+    def _mean_c1(b_val: float) -> float:
+        if not consensus_envs:
+            return 0.0
+        return sum(_raw_acf_at_bpm(e, sr_e, b_val) for e, sr_e in consensus_envs) / float(len(consensus_envs))
 
-    # 2. Check independent reliable catalogue BPMs (`corroborating_bpms`) for octave, exact match, or conflict
+    c1_pk = _mean_c1(raw_peak)
+    for ratio, kind, min_ratio in (
+        (0.5, "half_time", 0.32),
+        (2.0, "double_time", 0.32),
+    ):
+        cand_target = raw_peak * ratio
+        if 60.0 <= cand_target <= 215.0:
+            alt_b, alt_sc = _score_near(cand_target)
+            if alt_sc > 0.0 and (alt_sc / pk_sc) >= min_ratio:
+                alternate_tempos.append({
+                    "bpm": round(alt_b, 2),
+                    "ratio": round(ratio, 3),
+                    "score_ratio": round(alt_sc / pk_sc, 3),
+                    "kind": kind,
+                })
+    for ratio, kind, min_c1_ratio in (
+        (0.75, "4:3_triplet_subdivision", 0.15),
+        (4.0 / 3.0, "3:4_triplet_subdivision", 0.45),
+    ):
+        cand_target = raw_peak * ratio
+        if 60.0 <= cand_target <= 215.0 and c1_pk > 0.05:
+            c1_alt = _mean_c1(cand_target)
+            c1_ratio = c1_alt / c1_pk
+            if c1_ratio >= min_c1_ratio:
+                alternate_tempos.append({
+                    "bpm": round(cand_target, 2),
+                    "ratio": round(ratio, 3),
+                    "score_ratio": round(c1_ratio, 3),
+                    "kind": kind,
+                })
+
+    # 0. Preserve Slowtempo half-time when the 2x harmonic peak (140..215) has a strong 0.5x fundamental
+    if subgenre == "Slowtempo" and 140.0 <= chosen_bpm <= 215.0:
+        half_b, half_sc = _score_near(chosen_bpm * 0.5)
+        if half_sc >= combined_scores[chosen_bpm] * 0.55 and 70.0 <= half_b <= 115.0:
+            chosen_bpm = half_b
+            octave_corrected = True
+            octave_note = "half-time Slowtempo preserved"
+
+    # 1. Check independent reliable catalogue BPMs (`corroborating_bpms`) for octave, exact match, or conflict
     corroborated = False
     valid_refs = [float(r) for r in (corroborating_bpms or []) if is_valid_bpm(r)]
     ref_octave_compatible = False
@@ -1334,10 +1488,10 @@ def _resolve_tempo_and_octave(
                 octave_note = f"2x full-time tempo vs half-time reference ({ref_b:g} BPM)"
             break
 
-    # 3. Unassisted electronic pulse-density check when genre is unknown and raw peak is 70..96 BPM
-    if not octave_corrected and not band and subgenre != "Slowtempo" and 70.0 <= chosen_bpm <= 96.0:
+    # 2. Acoustic double-time pulse-density check (respecting Slowtempo; never auto-halving high-tempo tracks!)
+    if not octave_corrected and subgenre != "Slowtempo" and 70.0 <= chosen_bpm <= 96.0:
         dbl_b, dbl_sc = _score_near(chosen_bpm * 2.0)
-        if dbl_sc >= combined_scores[chosen_bpm] * 0.90:
+        if dbl_sc >= combined_scores[chosen_bpm] * 0.80:
             chosen_bpm = dbl_b
             octave_corrected = True
             octave_note = "2x pulse-subdivision prominence"
@@ -1349,7 +1503,7 @@ def _resolve_tempo_and_octave(
 
     final_int = int(round(chosen_bpm))
     if not is_valid_bpm(final_int):
-        return round(raw_peak, 2), None, octave_corrected, "LOW", "out-of-bounds tempo", prom, win_spread, False
+        return round(raw_peak, 2), None, octave_corrected, "LOW", "out-of-bounds tempo", prom, win_spread, False, alternate_tempos
 
     # Flag non-octave conflicts against independent catalogue reference BPMs
     if valid_refs and not ref_octave_compatible:
@@ -1362,9 +1516,10 @@ def _resolve_tempo_and_octave(
             prom,
             win_spread,
             True,
+            alternate_tempos,
         )
 
-    # 4. Evaluate unverified embedded BPM hint (never auto-elevates to HIGH_LOCKED; flags non-octave disagreement!)
+    # 3. Evaluate unverified embedded BPM hint (never auto-elevates to HIGH_LOCKED; flags non-octave disagreement!)
     emb_note = ""
     if embedded_bpm_hint is not None and is_valid_bpm(embedded_bpm_hint):
         emb_f = float(embedded_bpm_hint)
@@ -1391,6 +1546,7 @@ def _resolve_tempo_and_octave(
                     prom,
                     win_spread,
                     True,
+                    alternate_tempos,
                 )
         else:
             return (
@@ -1402,40 +1558,80 @@ def _resolve_tempo_and_octave(
                 prom,
                 win_spread,
                 True,
+                alternate_tempos,
             )
 
+    # 4. Screen 4:3 / 3:4 triplet-subdivision ambiguity unless corroborated at chosen_bpm
+    if not corroborated and consensus_envs:
+        c1_chosen = _mean_c1(chosen_bpm)
+        if c1_chosen > 0.05:
+            if chosen_bpm >= 150.0 and chosen_bpm * 0.75 >= 110.0:
+                trip_b = chosen_bpm * 0.75
+                trip_ratio = _mean_c1(trip_b) / c1_chosen
+                if trip_ratio >= 0.15:
+                    return (
+                        round(raw_peak, 2),
+                        final_int,
+                        octave_corrected,
+                        "LOW",
+                        f"ambiguous 4:3 triplet subdivision ({trip_b:.1f} vs {chosen_bpm:.1f} BPM, c1_ratio={trip_ratio:.2f}); held for review",
+                        prom,
+                        win_spread,
+                        False,
+                        alternate_tempos,
+                    )
+            if chosen_bpm <= 160.0 and chosen_bpm * (4.0 / 3.0) <= 215.0:
+                trip_b = chosen_bpm * (4.0 / 3.0)
+                trip_ratio = _mean_c1(trip_b) / c1_chosen
+                if trip_ratio >= 0.45:
+                    return (
+                        round(raw_peak, 2),
+                        final_int,
+                        octave_corrected,
+                        "LOW",
+                        f"ambiguous 3:4 triplet subdivision ({chosen_bpm:.1f} vs {trip_b:.1f} BPM, c1_ratio={trip_ratio:.2f}); held for review",
+                        prom,
+                        win_spread,
+                        False,
+                        alternate_tempos,
+                    )
+
     oct_suffix = f" ({octave_note}; raw={raw_peak:.1f})" if octave_corrected else ""
+    bd_suffix = f", {breakdown_windows} breakdown tolerated" if breakdown_windows > 0 else ""
     if corroborated and prom >= 2.1:
         return (
             round(raw_peak, 2),
             final_int,
             octave_corrected,
             "HIGH",
-            f"local acoustic BPM corroborated by independent metadata (z={prom:.2f}){oct_suffix}{emb_note}",
+            f"local acoustic BPM corroborated by independent metadata (z={prom:.2f}{bd_suffix}){oct_suffix}{emb_note}",
             prom,
             win_spread,
             False,
+            alternate_tempos,
         )
-    if prom >= 2.05 and max(combined_scores.values()) >= 0.12 and (win_spread is None or win_spread <= 1.5) and min(win_proms or [prom]) >= 1.85:
+    if prom >= 2.05 and max(combined_scores.values()) >= 0.12 and (win_spread is None or win_spread <= 1.5) and (eff_agree >= 2 or n_win == 1):
         return (
             round(raw_peak, 2),
             final_int,
             octave_corrected,
             "MEDIUM",
-            f"first-party local acoustic tempo verified across windows (z={prom:.2f}){oct_suffix}{emb_note}",
+            f"first-party local acoustic tempo verified across {eff_agree}/{n_win} windows (z={prom:.2f}{bd_suffix}){oct_suffix}{emb_note}",
             prom,
             win_spread,
             False,
+            alternate_tempos,
         )
     return (
         round(raw_peak, 2),
         final_int,
         octave_corrected,
         "LOW",
-        f"provisional acoustic tempo below standalone certainty threshold (z={prom:.2f}){oct_suffix}{emb_note}",
+        f"provisional acoustic tempo below standalone certainty threshold (z={prom:.2f}{bd_suffix}){oct_suffix}{emb_note}",
         prom,
         win_spread,
         False,
+        alternate_tempos,
     )
 
 
@@ -1774,24 +1970,38 @@ def analyze_pcm_windows(
             hydrated_recognized=hydrated_recognized,
         )
 
-    combined_bpm_scores: Dict[float, float] = {}
+    win_envs: List[Tuple[List[float], float]] = []
+    win_scores: List[Dict[float, float]] = []
     win_peaks: List[float] = []
     win_proms: List[float] = []
     win_chromas: List[List[float]] = []
 
     for w in windows:
         env, env_sr = _compute_onset_envelope(w)
+        win_envs.append((env, env_sr))
         sc_map, w_peak, w_prom = _estimate_window_bpm_scores(env, env_sr)
+        win_scores.append(sc_map or {})
         if sc_map:
             win_peaks.append(w_peak)
             win_proms.append(w_prom)
-            for b_val, sc in sc_map.items():
-                combined_bpm_scores[b_val] = combined_bpm_scores.get(b_val, 0.0) + sc / len(windows)
+        else:
+            win_peaks.append(0.0)
+            win_proms.append(0.0)
         wc = _window_harmonic_chroma(w)
         if wc is not None:
             win_chromas.append(wc)
 
-    raw_b, final_b, oct_corr, b_conf, b_rsn, b_prom, b_spread, b_disagree = _resolve_tempo_and_octave(
+    consensus_idx, bd_count, c_spread = _find_consensus_window_group(win_peaks, win_proms, win_scores)
+    agreeing_count = len(consensus_idx) if (len(consensus_idx) >= 2 or (len(windows) == 1 and len(consensus_idx) == 1)) else (1 if any(win_scores) else 0)
+    score_indices = consensus_idx if consensus_idx else [i for i, sc in enumerate(win_scores) if sc]
+    combined_bpm_scores: Dict[float, float] = {}
+    if score_indices:
+        denom = float(len(score_indices))
+        for idx in score_indices:
+            for b_val, sc in win_scores[idx].items():
+                combined_bpm_scores[b_val] = combined_bpm_scores.get(b_val, 0.0) + sc / denom
+
+    raw_b, final_b, oct_corr, b_conf, b_rsn, b_prom, b_spread, b_disagree, alt_tempos = _resolve_tempo_and_octave(
         combined_bpm_scores,
         win_peaks,
         win_proms,
@@ -1799,6 +2009,11 @@ def analyze_pcm_windows(
         subgenre=subgenre,
         corroborating_bpms=corroborating_bpms,
         embedded_bpm_hint=embedded_bpm_hint,
+        total_windows=len(windows),
+        agreeing_windows=agreeing_count,
+        breakdown_windows=bd_count,
+        consensus_spread=c_spread,
+        consensus_envs=[win_envs[i] for i in score_indices] if score_indices else None,
     )
     raw_k, cam_k, k_conf, k_rsn, k_corr, k_margin, k_disagree = _score_chroma_to_camelot(
         win_chromas,
@@ -1834,6 +2049,10 @@ def analyze_pcm_windows(
         embedded_key_ref=emb_k_norm,
         bpm_disagreement=b_disagree,
         key_disagreement=k_disagree,
+        window_peaks=[round(p, 2) for p in win_peaks if p > 0.0],
+        agreeing_windows=agreeing_count,
+        breakdown_windows=bd_count,
+        alternate_tempos=alt_tempos,
         hydrated_metadata=hydrated_metadata,
         hydrated_recognized=hydrated_recognized,
     )
