@@ -108,7 +108,7 @@ DB, Drive or Sheets mutation.
   floor could pace faster than the provider allows after a restart. It now uses
   `_effective_pacing_delay()`. Older saved rows (only `last_request_utc`) remain compatible.
 
-Test suite: **226 passed, 0 failed** (37 new regression tests across the four areas).
+Test suite: **227 passed, 0 failed** (38 new regression tests across the four areas).
 
 ## 2.0.6
 

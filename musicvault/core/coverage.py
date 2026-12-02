@@ -508,6 +508,23 @@ def _genre_routing_evidence(field_item: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _identity_verification_status(track, candidates) -> str:
+    """
+    How the recording identity itself was established, independent of any genre evidence.
+
+    A catalogue entry matched only on artist/title text is ``text_only``: it is not recording
+    verification, and an uncorroborated genre derived from it must not be presented as if it were.
+    """
+    if (getattr(getattr(track, "metadata", None), "isrc", "") or "").strip():
+        return "isrc_supported"
+    verifications = {str(getattr(c, "verification", "") or "") for c in candidates}
+    if "ISRC supported" in verifications:
+        return "isrc_supported"
+    if "Duration supported" in verifications:
+        return "duration_supported"
+    return "text_only"
+
+
 def _field_genre_evidence_kind(candidates, field: str, value: Any) -> str:
     """Distinct provenance for the proposed genre/subgenre value, per candidate."""
     if field == "genre":
@@ -800,12 +817,7 @@ def _track_report(conn, db, row, config, sheet_info, folders, location_verified,
     routing_evidence = _genre_routing_evidence(genre)
     # Independent verification of the recording identity itself, kept separate from genre evidence:
     # a text-only HDRR title/artist match is not recording verification.
-    if track.metadata.isrc or any((c.verification or "") == "ISRC supported" for c in candidates):
-        identity_verification = "isrc_supported"
-    elif any((c.verification or "") == "Duration supported" for c in candidates):
-        identity_verification = "duration_supported"
-    else:
-        identity_verification = "text_only"
+    identity_verification = _identity_verification_status(track, candidates)
     conflict_reasons: List[str] = []
     if genre["conflict"] or genre["state"] == "conflicting":
         conflict_reasons.append("conflicting_evidence")

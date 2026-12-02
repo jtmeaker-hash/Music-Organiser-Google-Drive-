@@ -393,7 +393,7 @@ TMP_CI_HOME=$(mktemp -d); HOME=$TMP_CI_HOME MUSICVAULT_CONFIG_DIR=$TMP_CI_HOME/.
   PATH="$PWD/.venv/bin:$PATH" .venv/bin/python -m pytest tests/ -q -p no:cacheprovider
 ```
 
-Result: **226 passed, 0 failed** (was 189). New coverage:
+Result: **227 passed, 0 failed** (was 189). New coverage:
 
 * `tests/test_v2064_acoustic_key_and_tempo.py` — 28 added: Cmaj7 and six transpositions, inversion,
   relative-pair seventh chords, multi-chord progression, power chord, noise, LOW-never-promoted, the
@@ -401,8 +401,9 @@ Result: **226 passed, 0 failed** (was 189). New coverage:
   controls, out-of-window control, raw-vs-resolved auditability.
 * `tests/test_v2064_provider_pacing.py` — 3 added: floor-vs-configuration restart, legacy saved row,
   restored cooldown with a floor.
-* `tests/test_v2064_genre_routing_reconciliation.py` — 7 added: single-source provisional,
-  two-family corroborated, HIGH, syndicated families, artist-rule-only, manual/embedded, unknown.
+* `tests/test_v2064_genre_routing_reconciliation.py` — 8 added: single-source provisional,
+  two-family corroborated, HIGH, syndicated families, artist-rule-only, manual/embedded, unknown,
+  and text-only identity not counting as recording verification.
 * `tests/test_v2064_verification_routing_reporting.py` — 1 added: report-level provisional route with
   all move-safety flags and summary counters.
 

@@ -299,3 +299,37 @@ def test_unknown_provenance_is_labelled_conservatively():
     ev = _genre_routing_evidence(_genre_item(provenance=[], genre_evidence_kind="unknown_provenance"))
     assert ev["genre_provenance"] == "unknown_provenance"
     assert ev["routing_confidence"] == "provisional"
+
+
+def test_text_only_hdrr_identity_is_not_recording_verification():
+    """
+    An HDRR catalogue item matched on artist/title text verifies neither duration nor ISRC. The
+    provisional route must say so, so a single-source genre derived from it is never read as if the
+    recording had been verified.
+    """
+    from musicvault.core.coverage import _identity_verification_status
+    from musicvault.models import Track
+
+    text_only = Candidate(
+        provider="HDRR",
+        title="Famous",
+        artists=["PEYGAN"],
+        genre=["Euphoric Hardstyle"],
+        verification="Text only",
+        source_family="hdrr",
+        match_confidence="exact",
+    )
+    track = Track("fid", "PEYGAN - Famous.flac", metadata=TrackMetadata(artist="PEYGAN", title="Famous"))
+    assert _identity_verification_status(track, [text_only]) == "text_only"
+
+    duration = replace(text_only, verification="Duration supported")
+    assert _identity_verification_status(track, [duration]) == "duration_supported"
+
+    isrc = replace(text_only, verification="ISRC supported")
+    assert _identity_verification_status(track, [isrc]) == "isrc_supported"
+
+    embedded_isrc = Track(
+        "fid", "PEYGAN - Famous.flac",
+        metadata=TrackMetadata(artist="PEYGAN", title="Famous", isrc="BEB682600029"),
+    )
+    assert _identity_verification_status(embedded_isrc, [text_only]) == "isrc_supported"
