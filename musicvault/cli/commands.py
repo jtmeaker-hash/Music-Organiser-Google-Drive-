@@ -1066,6 +1066,9 @@ def run_sheets_sync(
     accept_manual_edit_overwrite: bool = False,
     verbose: bool = False,
     max_row_updates: int = 25,
+    file_ids: Optional[List[str]] = None,
+    writable_fields: Optional[List[str]] = None,
+    catalogue_only: bool = False,
     sheets_override: Optional[Any] = None,
     controlled_sheets_override: Optional[Any] = None,
 ) -> Dict[str, Any]:
@@ -1154,6 +1157,9 @@ def run_sheets_sync(
         artist_rules=merged_rules,
         raw_rows_by_num=raw_by_num,
         max_row_updates=max_row_updates,
+        file_ids=file_ids,
+        writable_fields=writable_fields,
+        catalogue_only=catalogue_only,
     )
     result_out["preview"] = preview
     sm = preview["summary"]
@@ -1163,6 +1169,19 @@ def run_sheets_sync(
     print(f"  Planned by this pilot:      {sm.get('planned_row_updates', 0)} row(s) ({sm.get('planned_cell_writes', 0)} cell(s)); max per run {preview.get('max_row_updates')}")
     if preview.get("truncated_by_limit"):
         print(f"  Deferred by row limit:      {sm.get('rows_deferred_by_limit', 0)} row(s) remain for a later approved batch")
+    selection = preview.get("selection") or {}
+    if selection.get("mode") == "file_id":
+        print(
+            f"  Scoped selection:           requested={len(selection.get('requested_file_ids') or [])} "
+            f"matched={len(selection.get('matched_file_ids') or [])} "
+            f"missing={len(selection.get('missing_from_sheet') or [])} "
+            f"held={len(selection.get('held_quarantined_or_stale') or [])} "
+            f"no_change={len(selection.get('no_change') or [])}"
+        )
+    print(
+        f"  Pilot scope:                fields={','.join(preview.get('pilot_fields') or [])} "
+        f"catalogue_only={'YES' if preview.get('catalogue_only') else 'NO'}"
+    )
     if sm.get("stale_acoustic_candidates_skipped"):
         print(f"  Stale acoustic evidence:    {sm['stale_acoustic_candidates_skipped']} candidate(s) excluded (run acoustic-audit / targeted reanalysis)")
     print(f"  Protected locked fields:    {sm.get('locked_fields_protected', 0)} | Protected existing values: {sm.get('existing_values_protected', 0)}")
@@ -1827,7 +1846,9 @@ def run_preflight(
     backups = dur["backups"]
     markers = dur["markers_and_journals"]
     print(
-        f"  Backups:                    last_verified={'yes' if backups['last_backup_exists'] else 'NO'} "
+        f"  Backups:                    status={backups.get('backup_status', 'unknown')} "
+        f"latest_integrity={backups.get('latest_backup_integrity', 'not_checked')} "
+        f"last_recorded={'yes' if backups['last_backup_exists'] else 'no'} "
         f"files_in_config_dir={backups['backup_files_in_config_dir']}"
     )
     if markers.get("status") == "checked":
@@ -1866,6 +1887,8 @@ def run_pilot_reconcile(
     drive_journal_id: str = "",
     export_json: Optional[Path] = None,
     export_csv: Optional[Path] = None,
+    expectations_path: Optional[Path] = None,
+    sheets_override: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Read-only per-file reconciliation of a Sheets apply and a Drive move journal.
@@ -1878,10 +1901,35 @@ def run_pilot_reconcile(
     if not sheets_manifest_id.strip() and not drive_journal_id.strip():
         raise RuntimeError("reconcile-pilot requires --sheets-manifest and/or --drive-journal.")
 
+    expectations = None
+    sheet_index = None
+    if expectations_path is not None:
+        if not expectations_path.is_file():
+            raise RuntimeError(f"Expectations file not found: {expectations_path}")
+        import json as _json
+        from ..services.sheets import SheetsService, _col_letter, validate_and_index_tracks_sheet
+
+        raw_exp = _json.loads(expectations_path.read_text(encoding="utf-8"))
+        expectations = raw_exp.get("rows") if isinstance(raw_exp, dict) else None
+        if not isinstance(expectations, dict) or not expectations:
+            raise RuntimeError("Expectations file must contain a non-empty 'rows' object keyed by Drive ID.")
+        ro_sh = sheets_override
+        if ro_sh is None:
+            creds = GoogleAuthManager(config).get_credentials()
+            if not creds:
+                raise RuntimeError("Google authentication is required to check Sheets expectations.")
+            ro_sh = SheetsService(creds)
+        header_row = ro_sh.fetch_header_row(config.sheet_id, "Tracks!1:1")
+        last_col = _col_letter(max(27, len(header_row)))
+        raw_rows = ro_sh.fetch_master_rows(config.sheet_id, f"Tracks!A2:{last_col}")
+        sheet_index = validate_and_index_tracks_sheet(header_row, raw_rows)
+
     payload = reconcile_pilot(
         db,
         sheets_manifest_id=sheets_manifest_id.strip(),
         drive_journal_id=drive_journal_id.strip(),
+        expectations=expectations,
+        sheet_index=sheet_index,
     )
     totals = payload["totals"]
     print("\n=== PILOT RECONCILIATION (read-only) ===")
@@ -1903,4 +1951,85 @@ def run_pilot_reconcile(
         ]
         export_safe_csv(export_csv, fields, payload["rows"], secrets)
         print(f"[\u2713] Exported reconciliation CSV to {export_csv}")
+    return payload
+
+
+def run_reconcile_id_sets(
+    config: Config,
+    db: Database,
+    *,
+    export_json: Optional[Path] = None,
+    sample_limit: int = 50,
+    sheets_override: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Read-only ID-set reconciliation between local membership and indexed Tracks rows."""
+    from ..core.pilot_reconcile import reconcile_id_sets
+    from ..services.sheets import SheetsService, _col_letter, validate_and_index_tracks_sheet
+
+    ro_sh = sheets_override
+    if ro_sh is None:
+        creds = GoogleAuthManager(config).get_credentials()
+        if not creds:
+            raise RuntimeError("Google authentication is required for Tracks ID-set reconciliation.")
+        ro_sh = SheetsService(creds)
+
+    header_row = ro_sh.fetch_header_row(config.sheet_id, "Tracks!1:1")
+    last_col = _col_letter(max(27, len(header_row)))
+    raw_data_rows = ro_sh.fetch_master_rows(config.sheet_id, f"Tracks!A2:{last_col}")
+    sheet_index = validate_and_index_tracks_sheet(header_row, raw_data_rows)
+    payload = reconcile_id_sets(db, sheet_index, config, sample_limit=sample_limit)
+    totals = payload["totals"]
+    print("\n=== TRACKS ID-SET RECONCILIATION (read-only) ===")
+    print(
+        f"  Local inventory IDs:        {totals['local_inventory_ids']} "
+        f"(source={totals['local_source_ids']}, destination={totals['local_destination_ids']}, "
+        f"overlap={totals['local_overlap_ids']})"
+    )
+    print(
+        f"  Indexed Tracks IDs:         {totals['sheet_indexed_unique_ids']} "
+        f"(duplicate rows={totals['sheet_duplicate_rows']}, rows_without_id={totals['sheet_rows_without_id']})"
+    )
+    print(
+        f"  Missing from Sheets:        {totals['missing_from_sheets']} "
+        f"{payload['missing_from_sheets_by_scope']} (excluded/stale={totals['missing_from_sheets_excluded']})"
+    )
+    print(f"  Sheets-only IDs:            {totals['sheets_only']}")
+    print(f"  Net (Sheets minus local):   {totals['net_sheet_minus_local']}\n")
+    if export_json:
+        export_safe_json(export_json, payload, config.known_secrets())
+        print(f"[✓] Exported ID-set reconciliation JSON to {export_json}")
+    return payload
+
+
+def run_move_repair_membership(
+    config: Config,
+    db: Database,
+    *,
+    manifest_id: str,
+    apply: bool = False,
+    journal_path: Optional[Path] = None,
+    drive_override: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Read live parents and (optionally) converge local membership without repeating a move."""
+    from ..core.drive_moves import repair_local_membership
+
+    if not str(manifest_id or "").strip():
+        raise RuntimeError("move-repair-membership requires --manifest <journal id>.")
+    drive = drive_override
+    if drive is None:
+        creds = GoogleAuthManager(config).get_credentials()
+        if not creds:
+            raise RuntimeError("Google authentication is required for parent read-back.")
+        drive = DriveService(creds)
+    payload = repair_local_membership(
+        config, db, drive, manifest_id.strip(), apply=apply, journal_path=journal_path
+    )
+    counts = payload["counts"]
+    print("\n=== LOCAL MEMBERSHIP REPAIR (read-only) ===" if payload["read_only"] else "\n=== LOCAL MEMBERSHIP REPAIR (apply) ===")
+    print(f"  Journal:                    {payload['journal_id']} ({payload['kind']})")
+    print(f"  Counts:                     {counts}")
+    if payload["read_only"]:
+        print("  Mode:                       DRY-RUN (no local or remote mutation; pass --apply to converge)\n")
+    else:
+        print("  Mode:                       APPLIED (local membership only; no Drive move repeated)\n")
     return payload

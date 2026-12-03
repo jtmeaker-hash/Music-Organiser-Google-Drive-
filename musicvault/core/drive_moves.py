@@ -31,7 +31,7 @@ from .coverage import (
     _identity_verification_status,
     decisions as coverage_decisions,
 )
-from .genre import canonical_genre
+from .genre import canonical_genre, validate_effective_pair
 from .organizer import _vault_parent_folder_key, safe_segment
 from .rules import independent_genre_family_count
 
@@ -198,6 +198,20 @@ def build_move_plan(
             continue
 
         canon_g = canonical_genre(str(genre.get("value") or ""))
+        subgenre_item = field_data.get("subgenre") or {}
+        effective_subgenre = str(subgenre_item.get("value") or "").strip()
+        if canon_g and effective_subgenre:
+            pair_ok, pair_reason = validate_effective_pair(canon_g, effective_subgenre)
+            if not pair_ok:
+                holds.append(
+                    _hold(
+                        fid,
+                        name,
+                        "incompatible_genre_subgenre_pair",
+                        f"{canon_g!r}/{effective_subgenre!r}: {pair_reason}",
+                    )
+                )
+                continue
         folder_key = _vault_parent_folder_key(canon_g) if canon_g else ""
         folder_ids = list(vault_folders.get(folder_key, [])) if folder_key else []
         # get_children_folders is keyed by folder *name*; resolve the same way provenance does.
@@ -266,6 +280,14 @@ def build_move_plan(
             }
         )
 
+    inventory_source_ids = {
+        t.file_id
+        for t in tracks.values()
+        if t.is_live_source and str(t.configured_source_id or "") == source_folder_id
+    }
+    inventory_not_listed = sorted(inventory_source_ids - seen)
+    listed_not_in_inventory = sorted(seen - set(tracks))
+
     truncated = max(0, len(items) - max_items)
     if truncated:
         items = items[:max_items]
@@ -289,6 +311,18 @@ def build_move_plan(
             "holds": len(holds),
             "holds_by_reason": {r: sum(1 for h in holds if h["reason"] == r) for r in sorted({h["reason"] for h in holds})},
             "items_truncated_by_limit": truncated,
+        },
+        "scope_diagnostics": {
+            "inventory_source_tracks": len(inventory_source_ids),
+            "drive_scoped_audio_items": len(seen),
+            "inventory_not_listed_in_source_count": len(inventory_not_listed),
+            "inventory_not_listed_in_source_sample": inventory_not_listed[:50],
+            "listed_not_in_inventory_count": len(listed_not_in_inventory),
+            "listed_not_in_inventory_sample": listed_not_in_inventory[:50],
+            "note": (
+                "A plan only evaluates audio children the live Drive listing returns. Inventory rows "
+                "that the listing did not return are reported here rather than silently inferred."
+            ),
         },
     }
     plan["plan_sha256"] = compute_plan_sha256(plan)
@@ -368,6 +402,54 @@ def build_rollback_plan(db: Database, journal_manifest_id: str) -> Dict[str, Any
     }
     plan["plan_sha256"] = compute_rollback_sha256(plan)
     return plan
+
+
+def _finalize_local_membership(
+    db: Database,
+    config: Config,
+    journal: Dict[str, Any],
+    manifest_id: str,
+    journal_path: Optional[Path],
+    record: Dict[str, Any],
+    item: Dict[str, Any],
+    *,
+    reverse: bool = False,
+    name: str = "",
+) -> None:
+    """
+    Apply a *verified* remote parent to local membership with durable recovery state.
+
+    The journal records ``pending`` before the local commit, so a crash or database error after the
+    remote move leaves a repairable marker instead of triggering a second move. The local update only
+    touches membership/location by stable file ID and is idempotent.
+    """
+    fid = str(item.get("file_id") or record.get("file_id") or "")
+    record["local_membership"] = "pending"
+    record["local_membership_updated_utc"] = _utc_iso()
+    _write_journal(db, manifest_id, journal, journal_path)
+    try:
+        if reverse:
+            result = db.mark_track_restored(
+                fid,
+                source_root_id=config.source_folder_id,
+                vault_root_id=config.vault_folder_id,
+                original_parent_id=str(item.get("original_parent_id") or ""),
+                name=name,
+            )
+        else:
+            result = db.mark_track_moved(
+                fid,
+                source_root_id=config.source_folder_id,
+                vault_root_id=config.vault_folder_id,
+                destination_parent_id=str(item.get("destination_parent_id") or ""),
+                name=name,
+            )
+        record["local_membership"] = "updated"
+        record["local_membership_detail"] = result
+    except Exception as exc:  # local commit failure must not be mistaken for a remote failure
+        record["local_membership"] = "failed"
+        record["local_membership_error"] = config.redact(exc)
+    record["local_membership_updated_utc"] = _utc_iso()
 
 
 def execute_move_plan(
@@ -481,6 +563,9 @@ def execute_move_plan(
         parents = [str(p) for p in (info.get("parents") or [])]
         if str(item["destination_parent_id"]) in parents:
             record.update(state="already_correct", detail="file is already at the destination")
+            _finalize_local_membership(
+                db, config, journal, manifest_id, journal_path, record, item, name=str(item.get("name") or "")
+            )
             _write_journal(db, manifest_id, journal, journal_path)
             continue
         if str(item["source_parent_id"]) not in parents:
@@ -548,6 +633,10 @@ def execute_move_plan(
                 ambiguous = True
             break
 
+        if record.get("state") in _MOVED_STATES and record.get("local_membership") != "updated":
+            _finalize_local_membership(
+                db, config, journal, manifest_id, journal_path, record, item, name=str(item.get("name") or "")
+            )
         record["updated_utc"] = _utc_iso()
         if not moved and not ambiguous and record.get("state") not in ("failed", "conflict", "already_correct"):
             record["state"] = "failed"
@@ -626,7 +715,13 @@ def rollback_move_plan(
         fid = str(item["file_id"])
         current_parent = str(item.get("current_parent_id") or "")
         original_parent = str(item.get("original_parent_id") or "")
-        record = {"file_id": fid, "state": "planned", "detail": ""}
+        record = {
+            "file_id": fid,
+            "state": "planned",
+            "detail": "",
+            "original_parent_id": original_parent,
+            "destination_parent_id": current_parent,
+        }
         journal["items"][fid] = record
         try:
             info = drive.inspect_file(fid)
@@ -637,6 +732,9 @@ def rollback_move_plan(
         parents = [str(p) for p in (info.get("parents") or [])]
         if original_parent in parents:
             record.update(state="already_correct", detail="file is already back at the original parent")
+            _finalize_local_membership(
+                db, config, journal, manifest_id, journal_path, record, item, reverse=True
+            )
         elif current_parent not in parents:
             record.update(state="skipped_current_state_changed", detail=f"current parents {parents}")
         else:
@@ -652,6 +750,10 @@ def rollback_move_plan(
                 record.update(state="restored", detail="verified by readback")
             else:
                 record.update(state="unknown_needs_reconcile", detail="readback did not confirm the original parent")
+        if record.get("state") in ("restored", "already_correct") and record.get("local_membership") != "updated":
+            _finalize_local_membership(
+                db, config, journal, manifest_id, journal_path, record, item, reverse=True
+            )
         record["updated_utc"] = _utc_iso()
         _write_journal(db, manifest_id, journal, journal_path)
 
@@ -666,3 +768,127 @@ def rollback_move_plan(
     journal["updated_utc"] = _utc_iso()
     _write_journal(db, manifest_id, journal, journal_path)
     return {"manifest_id": manifest_id, "status": status, "plan_sha256": expected, "counts": counts, "items": list(journal["items"].values())}
+
+
+def repair_local_membership(
+    config: Config,
+    db: Database,
+    drive: Any,
+    journal_id: str,
+    *,
+    apply: bool = False,
+    journal_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Idempotent local repair for a journal whose remote outcome is already decided.
+
+    Reads live parents and only updates local membership when the server state matches the journal's
+    verified destination/original parent. It never calls ``move_file``: a repair cannot repeat, reverse
+    or widen a move. Without ``apply`` it reports what it would do and writes nothing.
+    """
+    journal_id = str(journal_id or "").strip()
+    journal = db.get_rollback_manifest(journal_id) or {}
+    kind = str(journal.get("kind") or "")
+    if kind not in ("drive_move_execution", "drive_move_rollback"):
+        raise RuntimeError(f"No Drive move journal named '{journal_id}'.")
+    reverse = kind == "drive_move_rollback"
+    rows: List[Dict[str, Any]] = []
+    counts = {
+        "would_update": 0,
+        "updated": 0,
+        "already_consistent": 0,
+        "pending_remote": 0,
+        "conflict": 0,
+        "read_failed": 0,
+        "unknown_state": 0,
+    }
+    for fid, record in (journal.get("items") or {}).items():
+        rec = record or {}
+        state = str(rec.get("state") or "")
+        item = {**rec, "file_id": fid}
+        row: Dict[str, Any] = {
+            "file_id": fid,
+            "name": str(rec.get("name") or ""),
+            "journal_state": state,
+            "action": "",
+            "status": "",
+            "detail": "",
+        }
+        if reverse:
+            if state not in ("restored", "already_correct"):
+                row.update(status="unknown_state", detail="journal did not verify a rollback")
+                counts["unknown_state"] += 1
+                rows.append(row)
+                continue
+        elif state not in _MOVED_STATES:
+            row.update(status="unknown_state", detail="journal did not verify a move")
+            counts["unknown_state"] += 1
+            rows.append(row)
+            continue
+
+        try:
+            info = drive.inspect_file(fid)
+        except Exception as exc:
+            row.update(status="read_failed", detail=config.redact(exc))
+            counts["read_failed"] += 1
+            rows.append(row)
+            continue
+        parents = [str(p) for p in (info.get("parents") or [])]
+        if reverse:
+            target_parent = str(rec.get("original_parent_id") or "")
+            other_parent = str(rec.get("destination_parent_id") or rec.get("current_parent_id") or "")
+            action = "restore"
+        else:
+            target_parent = str(rec.get("destination_parent_id") or "")
+            other_parent = str(rec.get("source_parent_id") or "")
+            action = "move"
+
+        if target_parent and target_parent in parents:
+            row["action"] = action
+            if apply:
+                try:
+                    if reverse:
+                        db.mark_track_restored(
+                            fid,
+                            source_root_id=config.source_folder_id,
+                            vault_root_id=config.vault_folder_id,
+                            original_parent_id=target_parent,
+                            name=row["name"],
+                        )
+                    else:
+                        db.mark_track_moved(
+                            fid,
+                            source_root_id=config.source_folder_id,
+                            vault_root_id=config.vault_folder_id,
+                            destination_parent_id=target_parent,
+                            name=row["name"],
+                        )
+                    rec["local_membership"] = "updated"
+                    rec["local_membership_repaired_utc"] = _utc_iso()
+                    row.update(status="updated", detail="live parent matched; local membership converged")
+                    counts["updated"] += 1
+                except Exception as exc:
+                    row.update(status="conflict", detail=f"local commit failed: {config.redact(exc)}")
+                    counts["conflict"] += 1
+            else:
+                row.update(status="would_update", detail="live parent matches the journal; local repair is safe")
+                counts["would_update"] += 1
+        elif other_parent and other_parent in parents:
+            row.update(status="pending_remote", detail="live parent still shows the pre-move location")
+            counts["pending_remote"] += 1
+        else:
+            row.update(status="conflict", detail=f"live parents {parents} match neither journal parent")
+            counts["conflict"] += 1
+        rows.append(row)
+
+    if apply:
+        journal["membership_repaired_utc"] = _utc_iso()
+        _write_journal(db, journal_id, journal, journal_path)
+    return {
+        "journal_id": journal_id,
+        "kind": kind,
+        "read_only": not apply,
+        "mutations_performed": bool(apply),
+        "counts": counts,
+        "rows": rows,
+    }

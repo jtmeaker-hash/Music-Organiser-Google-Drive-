@@ -1,5 +1,39 @@
 # Changelog
 
+## 2.0.7.1
+
+Production integration patch: exact one-track Sheets selection, taxonomy-pair holds, post-move local
+membership with crash recovery, an explicit catalogue-only gate, and read-only coverage diagnostics.
+No production pilot, live Sheets write or Drive move was performed in this cycle.
+
+- `sheets-sync` accepts repeatable `--file-id FILE_ID` for exact full Drive IDs, applied **before**
+  the row cap across source and destination inventory. Empty, unknown, duplicate or ambiguous
+  selections fail closed (never fall back to all rows); the preview reports requested, matched,
+  missing, ambiguous, held, no-change, planned and deferred IDs. The digest now binds the selected
+  IDs, pilot fields and catalogue-only flag, and execution refuses rows/fields outside that scope.
+- Final `(genre, subgenre)` pair validation uses the existing configured `SUBGENRE_PARENT` mapping.
+  If a proposed genre and subgenre would form an unknown or contradictory pair, both changed halves
+  are held (`PAIR_INCOMPATIBLE_HOLD`) and prior provisional/conflict flags are restored. Compatible
+  pairs (for example Hardstyle + Rawstyle) still pass; no confidence is promoted by compatibility.
+- Verified Drive moves now update local `tracks` and `root_membership` by stable file ID, preserving
+  identity, candidates, hydration/research evidence and review state. The journal records
+  `local_membership=pending/updated/failed` before the local commit; new
+  `musicvault move-repair-membership --manifest ID [--apply]` reads live parents and converges local
+  membership idempotently without re-issuing a move. Verified rollback reconciles in reverse.
+  `move-plan` also reports inventory-vs-live-listing scope diagnostics.
+- New `--fields` and `--catalogue-only` pilot flags. Catalogue-only previews remove acoustic
+  candidates before proposal and report `pilot_gates` (catalogue GO, acoustic NO-GO, provider terms
+  and approval requirements). Execution rejects any acoustic provenance in a catalogue-only plan.
+  No thresholds, provider restrictions or acoustic validation requirements were relaxed.
+- New read-only `musicvault reconcile-id-sets` reports local-vs-Tracks missing, Sheets-only,
+  duplicate, no-ID and excluded sets without assuming the observed net difference. `reconcile-pilot
+  --expectations FILE` can mark a file `already_correct_verified` only from explicit per-ID field
+  expectations read this run. A missing manifest or no planned change is still not proof of
+  completion. Preflight backup status now distinguishes verified / verified-on-disk /
+  present-unverified / missing via read-only `quick_check` instead of reporting a false `NO`.
+- Version metadata is consistent at **2.0.7.1** (`musicvault.__version__`, `setup.py`, installer
+  banner). New tests: `tests/test_v2071_integration.py` (19). No schema migration.
+
 ## 2.0.7
 
 Production pilot readiness: noise-degraded acoustic reliability, explicit analyzer provenance,

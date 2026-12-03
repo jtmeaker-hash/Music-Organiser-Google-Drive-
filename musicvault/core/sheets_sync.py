@@ -103,6 +103,7 @@ def _compute_preview_sha256(
     spreadsheet_id: str,
     row_updates: List[Dict[str, Any]],
     header_writes: Optional[List[Dict[str, Any]]] = None,
+    scope: Optional[Dict[str, Any]] = None,
 ) -> str:
     canonical_items = [
         {
@@ -116,13 +117,38 @@ def _compute_preview_sha256(
         {"range": hw["range"], "before": hw["before"], "after": hw["after"]}
         for hw in sorted(header_writes or [], key=lambda x: int(x["col_index_0"]))
     ]
+    payload: Dict[str, Any] = {
+        "spreadsheet_id": spreadsheet_id,
+        "headers": canonical_headers,
+        "updates": canonical_items,
+    }
+    # A scoped preview binds its selection and field scope into the digest, so an approved one-file
+    # plan can never be executed as a wider plan (or with a different field scope). Unscoped legacy
+    # previews omit the key and keep their historical digest.
+    if scope is not None:
+        payload["scope"] = scope
     blob = json.dumps(
-        {"spreadsheet_id": spreadsheet_id, "headers": canonical_headers, "updates": canonical_items},
+        payload,
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
     ).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()
+
+
+def _preview_scope(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Canonical execution scope carried by a preview (kept absent for pre-v2.0.7.1 previews)."""
+    if (
+        payload.get("selected_file_ids") is None
+        and payload.get("pilot_fields") is None
+        and "catalogue_only" not in payload
+    ):
+        return None
+    return {
+        "selected_file_ids": sorted(str(x) for x in (payload.get("selected_file_ids") or [])),
+        "fields": sorted(str(x) for x in (payload.get("pilot_fields") or [])),
+        "catalogue_only": bool(payload.get("catalogue_only")),
+    }
 
 
 def _field_provenance_sources(
@@ -164,11 +190,34 @@ def build_tracks_write_preview(
     artist_rules: Optional[Iterable[ArtistRule]] = None,
     raw_rows_by_num: Optional[Dict[int, List[str]]] = None,
     max_row_updates: int = PILOT_MAX_ROW_UPDATES,
+    file_ids: Optional[Iterable[str]] = None,
+    writable_fields: Optional[Iterable[str]] = None,
+    catalogue_only: bool = False,
 ) -> Dict[str, Any]:
     """
     Generate a complete, non-destructive before-and-after write preview for `Tracks` and `Artist_Rules`.
     Performs ZERO cloud writes.
+
+    `file_ids` scopes the plan to exact full Drive IDs *before* the row cap; an empty/missing/ambiguous
+    selection fails closed and can never fall back to every row. `writable_fields` bounds which core
+    fields a pilot may write, and `catalogue_only` removes acoustic evidence from consideration entirely
+    so a catalogue pilot is independent of the unvalidated acoustic acceptance gate.
     """
+    selected_ids: Optional[List[str]] = None
+    if file_ids is not None:
+        selected_ids = [str(x).strip() for x in file_ids]
+        if not selected_ids or any(not x for x in selected_ids):
+            raise ValueError("A --file-id selection must contain at least one non-empty full Drive file ID.")
+        if len(set(selected_ids)) != len(selected_ids):
+            raise ValueError("A --file-id selection must not contain duplicate Drive file IDs.")
+    if writable_fields is None:
+        field_list = list(FIELDS)
+    else:
+        field_list = [str(f).strip().lower() for f in writable_fields if str(f).strip()]
+        unknown = [f for f in field_list if f not in FIELDS]
+        if not field_list or unknown:
+            raise ValueError(f"Unsupported pilot field(s): {unknown or 'none'}; expected a subset of {FIELDS}.")
+    writable_set = set(field_list)
     active_rules = (
         [r for r in artist_rules if r.is_active]
         if artist_rules is not None
@@ -194,7 +243,16 @@ def build_tracks_write_preview(
             "approval_id": uuid.uuid4().hex,
             "approval_created_utc": _utc_iso(),
             "forced_drive_dry_run": True,
-            "preview_sha256": _compute_preview_sha256(config.sheet_id, []),
+            "selected_file_ids": selected_ids,
+            "pilot_fields": field_list,
+            "catalogue_only": bool(catalogue_only),
+            "preview_sha256": _compute_preview_sha256(
+                config.sheet_id,
+                [],
+                scope=_preview_scope(
+                    {"selected_file_ids": selected_ids, "pilot_fields": field_list, "catalogue_only": catalogue_only}
+                ),
+            ),
             "summary": {"eligible_row_updates": 0, "eligible_cell_writes": 0},
             "proposed_row_updates": [],
             "terms_held_candidates": [],
@@ -222,6 +280,29 @@ def build_tracks_write_preview(
 
     tracks_by_id = {t.file_id: t for t in db.get_all_tracks(live_only=False)}
 
+    selected_set = set(selected_ids) if selected_ids is not None else None
+    selection_missing: List[str] = []
+    selection_ambiguous: List[str] = []
+    matched_ids: List[str] = []
+    selection_no_change: List[str] = []
+    selection_not_in_inventory: List[str] = []
+    selection_held: List[str] = []
+    if selected_set is not None:
+        ambiguous_requested = [fid for fid in selected_ids or [] if fid in sheet_index.duplicate_ids]
+        if ambiguous_requested:
+            raise ValueError(
+                "Refusing scoped Sheets preview: requested Drive ID(s) appear in more than one Tracks row: "
+                + ", ".join(ambiguous_requested)
+            )
+        sheet_ids = set(sheet_index.unique_rows_by_id)
+        selection_missing = [fid for fid in selected_ids or [] if fid not in sheet_ids]
+        matched_ids = [fid for fid in selected_ids or [] if fid in sheet_ids]
+        if not matched_ids:
+            raise ValueError(
+                "Refusing scoped Sheets preview: none of the requested Drive IDs exist in the indexed Tracks sheet. "
+                "No rows were selected."
+            )
+
     proposed_row_updates: List[Dict[str, Any]] = []
     terms_held_candidates: List[Dict[str, Any]] = []
     discrepancies_held: List[Dict[str, Any]] = []
@@ -245,18 +326,32 @@ def build_tracks_write_preview(
         "planned_cell_writes": 0,
         "rows_deferred_by_limit": 0,
         "stale_acoustic_candidates_skipped": 0,
+        "catalogue_acoustic_candidates_excluded": 0,
+        "mixed_provenance_held": 0,
+        "pair_incompatible_fields_held": 0,
     }
+    held_by_field: Dict[str, int] = {f: 0 for f in FIELDS}
+    terms_held_by_field: Dict[str, int] = {f: 0 for f in FIELDS}
+    terms_held_hdrr_fields = 0
 
     for fid, (row_num, canon_row) in sorted(sheet_index.unique_rows_by_id.items(), key=lambda kv: kv[1][0]):
+        if selected_set is not None and fid not in selected_set:
+            continue
         tr = tracks_by_id.get(fid)
         if tr is None or tr.quarantined or tr.content_stale:
             if tr is not None and (tr.quarantined or tr.content_stale):
                 counts["quarantined_or_stale_skipped"] += 1
+                if selected_set is not None:
+                    selection_held.append(fid)
+            elif selected_set is not None:
+                selection_not_in_inventory.append(fid)
             continue
 
         states_check, lock_err = parse_lock_states(canon_row)
         if lock_err is not None:
             counts["malformed_lock_rows_held"] += 1
+            if selected_set is not None:
+                selection_held.append(fid)
             continue
 
         all_cands = [
@@ -266,6 +361,18 @@ def build_tracks_write_preview(
             and (not c.content_version or not tr.metadata.version or c.content_version == tr.metadata.version)
             and canonical_provider_family(c.source_family or c.provider) not in disabled
         ]
+        if catalogue_only:
+            acoustic_only = [
+                c
+                for c in all_cands
+                if canonical_provider_family(c.source_family or c.provider) == "local_acoustic"
+            ]
+            counts["catalogue_acoustic_candidates_excluded"] += len(acoustic_only)
+            all_cands = [
+                c
+                for c in all_cands
+                if canonical_provider_family(c.source_family or c.provider) != "local_acoustic"
+            ]
         cands = [c for c in all_cands if _acoustic_evidence_is_current(c)]
         counts["stale_acoustic_candidates_skipped"] += len(all_cands) - len(cands)
         proposal = build_track_proposal(
@@ -279,6 +386,7 @@ def build_tracks_write_preview(
             provider_terms_cleared=terms_cleared,
             artist_rules=active_rules,
             cleared_families=cleared_fams,
+            writable_fields=writable_set,
         )
 
         # Also inspect what WOULD qualify if provider retention terms were cleared (for transparent reporting)
@@ -289,6 +397,7 @@ def build_tracks_write_preview(
             save_medium=save_medium,
             provider_terms_cleared=True,
             artist_rules=active_rules,
+            writable_fields=writable_set,
         )
 
         for f_name in FIELDS:
@@ -300,6 +409,7 @@ def build_tracks_write_preview(
             elif dec == "EXISTING_CONFLICT_REVIEW":
                 counts["existing_values_protected"] += 1
                 counts["discrepancy_flags_held"] += 1
+                held_by_field[f_name] += 1
                 lvl_d, rsn_d = field_decision(cands, f_name, proposal)
                 discrepancies_held.append({
                     "row_num": row_num,
@@ -314,6 +424,9 @@ def build_tracks_write_preview(
                 })
             elif dec == "TERMS_HOLD":
                 counts["terms_hold_fields_held"] += 1
+                terms_held_by_field[f_name] += 1
+                if "hdrr" in _field_provenance_sources(tr, cands, f_name, proposal):
+                    terms_held_hdrr_fields += 1
                 if f_name in changed_if_terms_ok:
                     lvl_t, rsn_t = field_decision(cands, f_name, proposal)
                     terms_held_candidates.append({
@@ -327,8 +440,26 @@ def build_tracks_write_preview(
                         "provenance": _field_provenance_sources(tr, cands, f_name, proposal),
                         "reason": rsn_t,
                     })
+            elif dec == "PAIR_INCOMPATIBLE_HOLD":
+                counts["low_or_conflict_fields_held"] += 1
+                counts["pair_incompatible_fields_held"] += 1
+                held_by_field[f_name] += 1
+                lvl_p, rsn_p = field_decision(cands, f_name, proposal)
+                if len(low_or_conflict_held) < 50:
+                    low_or_conflict_held.append({
+                        "row_num": row_num,
+                        "file_id": fid,
+                        "track_name": tr.name,
+                        "field": f_name,
+                        "existing_preserved": canon_row[COL[f_name]].strip(),
+                        "unwritten_candidate_value": str(proposal.get(f_name, "") or ""),
+                        "hdrr_raw_genres": proposal.get("hdrr_raw_genres", []),
+                        "confidence": lvl_p,
+                        "reason": rsn_p + " (effective genre/subgenre pair is incompatible)",
+                    })
             elif dec in ("REVIEW", "REVIEW_HOLD"):
                 counts["low_or_conflict_fields_held"] += 1
+                held_by_field[f_name] += 1
                 prop_v = str(proposal.get(f_name, "") or "")
                 r_ev = proposal.get("artist_rule_eval") or {}
                 if prop_v or r_ev.get("hdrr_rule_conflict") or proposal.get("hdrr_raw_genres"):
@@ -381,6 +512,9 @@ def build_tracks_write_preview(
                 continue
             if lvl_f == "MEDIUM" and not save_medium:
                 continue
+            if catalogue_only and any(str(p) == "local_acoustic" for p in prov_f):
+                counts["mixed_provenance_held"] += 1
+                continue
             phys_idx = phys_col_map[f_name]
             col_a1 = _col_letter(phys_idx + 1)
             before_val = (
@@ -409,6 +543,8 @@ def build_tracks_write_preview(
             })
 
         if not verified_field_changes:
+            if selected_set is not None:
+                selection_no_change.append(fid)
             continue
 
         # Also include provenance/lock/review audit columns Q:Z (indices 16..25) on updated rows when compatible
@@ -474,7 +610,58 @@ def build_tracks_write_preview(
         for r in all_configured_rules
         if r.approval_status == "approved"
     ]
-    preview_sha = _compute_preview_sha256(config.sheet_id, proposed_row_updates, header_writes)
+    preview_scope = _preview_scope(
+        {"selected_file_ids": selected_ids, "pilot_fields": field_list, "catalogue_only": catalogue_only}
+    )
+    preview_sha = _compute_preview_sha256(
+        config.sheet_id, proposed_row_updates, header_writes, scope=preview_scope
+    )
+    selection_report: Dict[str, Any] = {"mode": "all"}
+    if selected_set is not None:
+        selection_report = {
+            "mode": "file_id",
+            "requested_file_ids": list(selected_ids or []),
+            "matched_file_ids": matched_ids,
+            "missing_from_sheet": selection_missing,
+            "ambiguous_in_sheet": selection_ambiguous,
+            "not_in_inventory": selection_not_in_inventory,
+            "held_quarantined_or_stale": selection_held,
+            "no_change": selection_no_change,
+            "planned_file_ids": [str(item["file_id"]) for item in proposed_row_updates],
+            "deferred_by_limit": [str(item["file_id"]) for item in deferred_row_updates],
+        }
+    pilot_gates = {
+        "explicit_approval": {
+            "status": "REQUIRED",
+            "detail": "A live Tracks write still requires the exact preview_sha256 from this file.",
+        },
+        "catalogue_only": {
+            "status": "GO" if catalogue_only else "NOT_CHECKED",
+            "detail": (
+                "Acoustic candidates were excluded before proposal; only catalogue/embedded/artist-rule "
+                "provenance can contribute."
+                if catalogue_only
+                else "Preview is not restricted to catalogue-only evidence."
+            ),
+        },
+        "acoustic_validation": {
+            "status": "NO-GO",
+            "detail": (
+                "Real-audio acceptance gate is not met; acoustic-derived metadata must not be written. "
+                "A catalogue-only preview does not use it."
+                if catalogue_only
+                else "Acoustic evidence is not validated for live writes."
+            ),
+        },
+        "provider_terms": {
+            "status": "GO" if terms_cleared else "RESTRICTED",
+            "detail": "Provider retention terms remain enforced per field.",
+        },
+        "identity_and_locks": {
+            "status": "ENFORCED",
+            "detail": "Exact Drive ID, lock, existing-value, disagreement and term checks remain active.",
+        },
+    }
 
     return {
         "schema_valid": True,
@@ -489,6 +676,11 @@ def build_tracks_write_preview(
         "save_medium": save_medium,
         "forced_drive_dry_run": True,
         "tracks_live_write_requires_approval": True,
+        "selected_file_ids": selected_ids,
+        "pilot_fields": field_list,
+        "catalogue_only": bool(catalogue_only),
+        "selection": selection_report,
+        "pilot_gates": pilot_gates,
         "max_row_updates": limit,
         "truncated_by_limit": bool(deferred_row_updates),
         "deferred_row_nums": [int(item["row_num"]) for item in deferred_row_updates],
@@ -496,6 +688,10 @@ def build_tracks_write_preview(
         "summary": {
             **counts,
             "terms_held_field_candidates_count": len(terms_held_candidates),
+            "terms_held_by_field": terms_held_by_field,
+            "terms_held_hdrr_fields": terms_held_hdrr_fields,
+            "held_by_field": held_by_field,
+            "writable_fields": field_list,
             "approved_artist_rules_count": len(approved_ar_rows),
             "review_header_writes_needed": len(header_writes),
         },
@@ -817,9 +1013,57 @@ def execute_approved_tracks_writes(
 
     row_updates = list(preview_payload.get("proposed_row_updates") or [])
     header_writes = list(preview_payload.get("header_writes") or [])
-    recomputed_sha = _compute_preview_sha256(spreadsheet_id, row_updates, header_writes)
+    recomputed_sha = _compute_preview_sha256(
+        spreadsheet_id, row_updates, header_writes, scope=_preview_scope(preview_payload)
+    )
     if recomputed_sha != expected_sha:
         raise RuntimeError("Refusing live Tracks write: preview payload failed integrity SHA-256 verification.")
+
+    # A scoped preview can only ever write the exact rows and fields it was generated for. There is
+    # deliberately no execution-time flag that widens this scope.
+    selected_scope = preview_payload.get("selected_file_ids")
+    if selected_scope is not None:
+        if not isinstance(selected_scope, list):
+            raise RuntimeError("Refusing live Tracks write: selected_file_ids in the preview is malformed.")
+        scope_ids = [str(x) for x in selected_scope]
+        if len(set(scope_ids)) != len(scope_ids) or any(not x for x in scope_ids):
+            raise RuntimeError("Refusing live Tracks write: selected_file_ids is empty, blank or duplicated.")
+        planned_outside_scope = sorted(
+            {str(item.get("file_id") or "") for item in row_updates} - set(scope_ids)
+        )
+        if planned_outside_scope:
+            raise RuntimeError(
+                "Refusing live Tracks write: the preview contains row(s) outside its approved --file-id "
+                f"scope: {', '.join(planned_outside_scope)}"
+            )
+    allowed_fields = preview_payload.get("pilot_fields")
+    if allowed_fields is not None:
+        allowed = {str(f) for f in allowed_fields}
+        fields_outside_scope = sorted(
+            {
+                str(fc.get("field") or "")
+                for item in row_updates
+                for fc in (item.get("field_changes") or [])
+                if str(fc.get("field") or "") not in allowed
+            }
+        )
+        if fields_outside_scope:
+            raise RuntimeError(
+                "Refusing live Tracks write: the preview writes field(s) outside its approved pilot scope: "
+                f"{', '.join(fields_outside_scope)}"
+            )
+    if preview_payload.get("catalogue_only"):
+        acoustic_provenance = [
+            str(fc.get("range") or "")
+            for item in row_updates
+            for fc in (item.get("field_changes") or [])
+            if "local_acoustic" in {str(p) for p in (fc.get("provenance") or [])}
+        ]
+        if acoustic_provenance:
+            raise RuntimeError(
+                "Refusing live Tracks write: a catalogue-only preview contains acoustic-derived field "
+                f"change(s): {', '.join(acoustic_provenance)}"
+            )
 
     if not row_updates:
         return {"manifest_id": "", "rows_updated": 0, "cells_updated": 0, "status": "noop_empty_preview"}

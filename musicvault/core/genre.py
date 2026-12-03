@@ -314,6 +314,30 @@ def canonical_genre(genre_name: Optional[str]) -> str:
     return SUBGENRE_PARENT.get(sub, "") if sub else ""
 
 
+def validate_effective_pair(genre_name: Optional[str], subgenre_name: Optional[str]) -> Tuple[bool, str]:
+    """
+    Validate the *final* (genre, subgenre) pair against the configured taxonomy.
+
+    A blank or review-placeholder subgenre imposes no pairing constraint (it is not a routing claim).
+    A granular subgenre that is unknown to the taxonomy, or whose configured parent differs from the
+    effective parent genre, is an incompatible pair: callers must hold the routing metadata for review
+    instead of writing either half of a contradictory pair. This never invents a new taxonomy.
+    """
+    raw_sub = str(subgenre_name or "").strip()
+    if not raw_sub or is_subgenre_placeholder(raw_sub):
+        return True, ""
+    canon_sub = canonical_subgenre(raw_sub)
+    if not canon_sub:
+        return False, f"unknown_subgenre:{raw_sub}"
+    canon_g = canonical_genre(genre_name)
+    if not canon_g:
+        return False, f"unknown_parent_genre:{str(genre_name or '').strip()}"
+    configured_parent = SUBGENRE_PARENT.get(canon_sub, "")
+    if configured_parent != canon_g:
+        return False, f"subgenre_parent_mismatch:{canon_sub}->{configured_parent or 'unmapped'}"
+    return True, ""
+
+
 def decide_genre(existing_genre: str, evidence_genres: List[str], locked: bool = False) -> Tuple[str, str]:
     """
     Decide parent genre based on existing spreadsheet value vs fresh catalogue evidence.

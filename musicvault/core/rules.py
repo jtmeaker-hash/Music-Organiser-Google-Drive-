@@ -25,6 +25,7 @@ from .genre import (
     is_genre_placeholder,
     is_subgenre_placeholder,
     is_umbrella_club_genre,
+    validate_effective_pair,
 )
 from .matcher import (
     extract_version_tokens,
@@ -1225,6 +1226,7 @@ def planned_row(
     overrides: Optional[Dict[str, str]] = None,
     artist_rules: Optional[List[ArtistRule]] = None,
     cleared_families: Optional[Set[str]] = None,
+    writable_fields: Optional[Set[str]] = None,
 ) -> Tuple[List[str], Dict[str, str], List[str]]:
     """
     Compute proposed row updates while strictly preserving human locks (L/M/P & Q:AA),
@@ -1237,12 +1239,14 @@ def planned_row(
     """
     out = list(old_row) + [""] * max(0, 27 - len(old_row))
     out = [str(x) if x is not None else "" for x in out[:27]]
+    old_values = {f: out[COL[f]].strip() for f in FIELDS}
 
     states, lock_err = parse_lock_states(old_row)
     if lock_err is not None:
         decisions = {f: "LOCK_ERROR_HOLD" for f in FIELDS}
         out[16] = "★"
         return out, decisions, []
+    old_states = {f: dict(states[f]) for f in FIELDS if isinstance(states.get(f), dict)}
 
     sem = inspect_sheet_row_semantics(old_row)
     reasons: List[str] = []
@@ -1355,6 +1359,10 @@ def planned_row(
             continue
 
         if level == "HIGH" or (level == "MEDIUM" and save_medium):
+            if writable_fields is not None and field not in writable_fields:
+                decisions[field] = "SCOPED_FIELD_EXCLUDED"
+                reasons.append(f"{field}: outside the scoped pilot field list; preserved")
+                continue
             ov_set = set(effective_proposal.get("artist_rule_override_fields") or [])
             is_rule_override = field in ov_set
             implied_by_sub_override = (
@@ -1431,6 +1439,24 @@ def planned_row(
             decisions[field] = "REVIEW"
             reasons.append(f"{field}: {why}")
 
+    # Final-pair consistency: a genre change and a subgenre change must not combine into a
+    # contradictory or unknown pair. Holding both changed halves is safer than writing either one.
+    pair_changed = [f for f in changes if f in ("genre", "subgenre")]
+    if pair_changed:
+        pair_ok, pair_reason = validate_effective_pair(out[COL["genre"]], out[COL["subgenre"]])
+        if not pair_ok:
+            for f in pair_changed:
+                out[COL[f]] = old_values[f]
+                if f in old_states:
+                    states[f] = old_states[f]
+                else:
+                    states.pop(f, None)
+                decisions[f] = "PAIR_INCOMPATIBLE_HOLD"
+                reasons.append(
+                    f"{f}: held for review; effective genre/subgenre pair is incompatible ({pair_reason})"
+                )
+            changes = [f for f in changes if f not in pair_changed]
+
     rule_eval = effective_proposal.get("artist_rule_eval") or {}
     for c_rsn in (rule_eval.get("conflict_reasons") or []):
         reasons.append(c_rsn)
@@ -1450,7 +1476,7 @@ def planned_row(
     out[24] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     star = any(
-        decisions.get(f) in ("REVIEW", "REVIEW_HOLD", "TERMS_HOLD", "MEDIUM_PROVISIONAL", "EXISTING_CONFLICT_REVIEW", "EXISTING")
+        decisions.get(f) in ("REVIEW", "REVIEW_HOLD", "TERMS_HOLD", "MEDIUM_PROVISIONAL", "EXISTING_CONFLICT_REVIEW", "EXISTING", "PAIR_INCOMPATIBLE_HOLD")
         and (not out[COL[f]] or decisions.get(f) != "EXISTING")
         for f in FIELDS
     )

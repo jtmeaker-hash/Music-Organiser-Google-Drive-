@@ -387,11 +387,53 @@ def build_pilot_preflight(
         p for p in Path(config.config_dir).glob("*.sqlite") if p.is_file()
     )
     last_backup = db.last_backup_path if hasattr(db, "last_backup_path") else None
+
+    def _backup_integrity(path: Optional[Path]) -> str:
+        """Read-only quick_check of a backup file; never opens it read-write."""
+        if path is None or not Path(path).is_file():
+            return "not_checked"
+        try:
+            conn = sqlite3.connect(f"file:{Path(path)}?mode=ro", uri=True)
+            try:
+                row = conn.execute("PRAGMA quick_check").fetchone()
+            finally:
+                conn.close()
+            return "ok" if row and str(row[0]).lower() == "ok" else f"failed:{row[0] if row else 'no_result'}"
+        except Exception as exc:  # pragma: no cover - unreadable backup path
+            return f"unreadable:{type(exc).__name__}"
+
+    latest_integrity = _backup_integrity(backup_files[-1] if backup_files else None)
+    last_exists = bool(last_backup and Path(last_backup).is_file())
+    last_integrity = _backup_integrity(Path(last_backup)) if last_exists else "not_checked"
+    if last_exists and last_integrity == "ok":
+        backup_status = "verified"
+    elif last_exists:
+        backup_status = "present_failed_integrity"
+    elif backup_files and latest_integrity == "ok":
+        backup_status = "verified_on_disk"
+    elif backup_files:
+        backup_status = "present_unverified"
+    else:
+        backup_status = "missing"
     backups = {
         "last_backup_path": str(last_backup) if last_backup else "",
-        "last_backup_exists": bool(last_backup and Path(last_backup).is_file()),
+        "last_backup_exists": last_exists,
+        "last_backup_integrity": last_integrity,
         "backup_files_in_config_dir": len(backup_files),
         "latest_backup_file": backup_files[-1].name if backup_files else "",
+        "latest_backup_integrity": latest_integrity,
+        "backup_status": backup_status,
+        "backup_status_detail": (
+            "A prior process recorded this backup and it passes quick_check."
+            if backup_status == "verified"
+            else "No in-process backup record, but a backup file exists and passes quick_check."
+            if backup_status == "verified_on_disk"
+            else "A backup file exists but could not be verified in this read; treat its status as unknown."
+            if backup_status == "present_unverified"
+            else "The recorded backup file failed integrity checking."
+            if backup_status == "present_failed_integrity"
+            else "No backup file was found in the configured workspace."
+        ),
     }
 
     sheets_plan = (
@@ -431,8 +473,10 @@ def build_pilot_preflight(
         blocking.append(f"database_integrity_{integrity.get('status')}")
     if not (Path(config.config_dir) / ".env").is_file():
         blocking.append("config_env_missing")
-    if not backups["last_backup_exists"] and backups["backup_files_in_config_dir"] == 0:
+    if backups["backup_status"] == "missing":
         warnings.append("no_verified_backup_recorded")
+    elif backups["backup_status"] in ("present_unverified", "present_failed_integrity"):
+        warnings.append(f"backup_status_{backups['backup_status']}")
     if markers.get("status") == "checked":
         if markers["sheets_apply_markers"]["recorded_in_other_workspace"]:
             warnings.append("markers_recorded_in_other_workspace")

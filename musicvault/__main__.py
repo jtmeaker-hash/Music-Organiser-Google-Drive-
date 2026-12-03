@@ -1,5 +1,5 @@
 """
-Package CLI entrypoint for Music Vault Manager v2.0.4.
+Package CLI entrypoint for Music Vault Manager v2.0.7.1.
 """
 import argparse
 import sys
@@ -17,8 +17,10 @@ from .cli.commands import (
     run_hydrate,
     run_move_execute,
     run_move_plan,
+    run_move_repair_membership,
     run_move_rollback,
     run_pilot_reconcile,
+    run_reconcile_id_sets,
     run_preflight,
     run_preview,
     run_recover_research,
@@ -186,8 +188,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rcp.add_argument("--sheets-manifest", type=str, default="", help="Sheets Tracks write manifest ID")
     rcp.add_argument("--drive-journal", type=str, default="", help="Drive move journal manifest ID")
+    rcp.add_argument(
+        "--expectations",
+        type=str,
+        default="",
+        help="Optional JSON file of reviewed per-ID field expectations (read-only already-correct check)",
+    )
     rcp.add_argument("--export-json", type=str, default="", help="Export reconciliation rows to UTF-8 JSON")
     rcp.add_argument("--export-csv", type=str, default="", help="Export reconciliation rows to safe UTF-8 CSV")
+
+    rid = subparsers.add_parser(
+        "reconcile-id-sets",
+        help="Read-only local vs Tracks ID-set reconciliation (missing/duplicate/Sheets-only IDs)",
+    )
+    rid.add_argument("--sample-limit", type=int, default=50, help="Maximum IDs listed per section (default: 50)")
+    rid.add_argument("--export-json", type=str, default="", help="Export the ID-set reconciliation to UTF-8 JSON")
 
     # acoustic-audit (read-only stale acoustic evidence audit)
     aa_audit = subparsers.add_parser(
@@ -215,6 +230,14 @@ def build_parser() -> argparse.ArgumentParser:
     mr_p.add_argument("--plan", type=str, default="", help="Path to an approved rollback plan JSON")
     mr_p.add_argument("--confirm-sha256", type=str, default="", help="Exact rollback plan digest being approved")
     mr_p.add_argument("--export-json", type=str, default="", help="Save the rollback plan to review and approve")
+
+    mrm = subparsers.add_parser(
+        "move-repair-membership",
+        help="Read live parents and converge local membership for a verified move journal (no remote move)",
+    )
+    mrm.add_argument("--manifest", type=str, required=True, help="Drive move/rollback journal manifest ID")
+    mrm.add_argument("--apply", action="store_true", help="Apply the local-only repair (default: read-only report)")
+    mrm.add_argument("--journal", type=str, default="", help="Optional path to write the updated journal copy")
 
     # benchmark
     bm_p = subparsers.add_parser("benchmark", help="Run isolated offline benchmark regression check")
@@ -255,6 +278,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Allow a rollback to discard cell edits made after the apply (explicit review required)",
     )
     ss_p.add_argument("--max-row-updates", type=int, default=25, help="Maximum Tracks rows in one approved write (pilot bound, default: 25)")
+    ss_p.add_argument(
+        "--file-id",
+        action="append",
+        default=[],
+        help="Restrict the preview to exact full Drive file ID(s) (repeatable; applies before the row cap)",
+    )
+    ss_p.add_argument(
+        "--fields",
+        type=str,
+        default="",
+        help="Comma-separated core fields a pilot may write (bpm,key,genre,subgenre; default: all)",
+    )
+    ss_p.add_argument(
+        "--catalogue-only",
+        action="store_true",
+        help="Exclude local acoustic evidence entirely so the plan is independent of the acoustic gate",
+    )
     ss_p.add_argument("--verbose", action="store_true", help="Show unmasked Drive IDs in console/exports")
 
     # analyze-acoustic (bounded ranged first-party local BPM & Camelot key analysis + stage plan)
@@ -540,6 +580,9 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 accept_manual_edit_overwrite=args.accept_manual_edit_overwrite,
                 verbose=args.verbose,
                 max_row_updates=args.max_row_updates,
+                file_ids=args.file_id or None,
+                writable_fields=[f for f in (args.fields or "").split(",") if f.strip()] or None,
+                catalogue_only=args.catalogue_only,
             )
         elif args.command == "preflight":
             run_preflight(
@@ -558,6 +601,14 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 drive_journal_id=args.drive_journal,
                 export_json=Path(args.export_json) if args.export_json else None,
                 export_csv=Path(args.export_csv) if args.export_csv else None,
+                expectations_path=Path(args.expectations) if args.expectations else None,
+            )
+        elif args.command == "reconcile-id-sets":
+            run_reconcile_id_sets(
+                config,
+                db,
+                export_json=Path(args.export_json) if args.export_json else None,
+                sample_limit=args.sample_limit,
             )
         elif args.command == "acoustic-audit":
             run_acoustic_audit(
@@ -592,6 +643,14 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 plan_path=Path(args.plan) if args.plan else None,
                 confirm_sha256=args.confirm_sha256,
                 export_json=Path(args.export_json) if args.export_json else None,
+            )
+        elif args.command == "move-repair-membership":
+            run_move_repair_membership(
+                config,
+                db,
+                manifest_id=args.manifest,
+                apply=args.apply,
+                journal_path=Path(args.journal) if args.journal else None,
             )
         elif args.command == "analyze-acoustic":
             ac_res = run_analyze_acoustic(

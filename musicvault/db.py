@@ -2296,6 +2296,112 @@ class Database:
                 tr.location_ambiguous = bool(amb and amb[0])
             return tr
 
+    def mark_track_moved(
+        self,
+        file_id: str,
+        *,
+        source_root_id: str,
+        vault_root_id: str,
+        destination_parent_id: str,
+        name: str = "",
+    ) -> Dict[str, Any]:
+        """
+        Record a *verified* remote move in the local inventory by stable Drive file ID.
+
+        Only membership/location columns change: identity, metadata, candidates, hydration, research,
+        review flags and history stay untouched. The operation is idempotent, so a repair after a
+        crash converges to the same rows instead of duplicating membership or re-moving a file.
+        """
+        fid = str(file_id or "").strip()
+        if not fid:
+            raise ValueError("mark_track_moved requires a Drive file ID")
+        with self._get_connection() as conn:
+            row = conn.execute("SELECT * FROM tracks WHERE file_id = ?", (fid,)).fetchone()
+            if row is None:
+                raise RuntimeError(f"Track {fid} is not present in the local inventory")
+            before = {
+                "parent_id": row["parent_id"] or "",
+                "observed_parent_id": (row["observed_parent_id"] if "observed_parent_id" in row.keys() else "") or "",
+                "configured_source_id": (row["configured_source_id"] if "configured_source_id" in row.keys() else "") or "",
+                "is_live_source": int(row["is_live_source"] or 0) if "is_live_source" in row.keys() else 0,
+            }
+            has_rm = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='root_membership'"
+            ).fetchone()
+            if has_rm:
+                conn.execute(
+                    """DELETE FROM root_membership WHERE file_id=?
+                       AND ((role='source' AND root_id=?) OR (role='destination' AND root_id=?))""",
+                    (fid, source_root_id, vault_root_id),
+                )
+                conn.execute(
+                    """INSERT OR REPLACE INTO root_membership
+                       (role, root_id, file_id, parent_id, path_json, scan_id, ambiguous)
+                       VALUES ('destination', ?, ?, ?, ?, 0, 0)""",
+                    (vault_root_id, fid, destination_parent_id, json.dumps([name or row["name"] or ""])),
+                )
+            conn.execute(
+                """UPDATE tracks SET is_live_source=0, configured_source_id='',
+                   parent_id=?, observed_parent_id=?, scan_generation=0 WHERE file_id=?""",
+                (destination_parent_id, destination_parent_id, fid),
+            )
+            return {"file_id": fid, "action": "moved", "before": before, "after": {
+                "parent_id": destination_parent_id,
+                "observed_parent_id": destination_parent_id,
+                "configured_source_id": "",
+                "is_live_source": 0,
+            }}
+
+    def mark_track_restored(
+        self,
+        file_id: str,
+        *,
+        source_root_id: str,
+        vault_root_id: str,
+        original_parent_id: str,
+        name: str = "",
+    ) -> Dict[str, Any]:
+        """Record a verified rollback in local membership (inverse of ``mark_track_moved``)."""
+        fid = str(file_id or "").strip()
+        if not fid:
+            raise ValueError("mark_track_restored requires a Drive file ID")
+        with self._get_connection() as conn:
+            row = conn.execute("SELECT * FROM tracks WHERE file_id = ?", (fid,)).fetchone()
+            if row is None:
+                raise RuntimeError(f"Track {fid} is not present in the local inventory")
+            before = {
+                "parent_id": row["parent_id"] or "",
+                "observed_parent_id": (row["observed_parent_id"] if "observed_parent_id" in row.keys() else "") or "",
+                "configured_source_id": (row["configured_source_id"] if "configured_source_id" in row.keys() else "") or "",
+                "is_live_source": int(row["is_live_source"] or 0) if "is_live_source" in row.keys() else 0,
+            }
+            has_rm = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='root_membership'"
+            ).fetchone()
+            if has_rm:
+                conn.execute(
+                    """DELETE FROM root_membership WHERE file_id=?
+                       AND ((role='source' AND root_id=?) OR (role='destination' AND root_id=?))""",
+                    (fid, source_root_id, vault_root_id),
+                )
+                conn.execute(
+                    """INSERT OR REPLACE INTO root_membership
+                       (role, root_id, file_id, parent_id, path_json, scan_id, ambiguous)
+                       VALUES ('source', ?, ?, ?, ?, 0, 0)""",
+                    (source_root_id, fid, original_parent_id, json.dumps([name or row["name"] or ""])),
+                )
+            conn.execute(
+                """UPDATE tracks SET is_live_source=1, configured_source_id=?,
+                   parent_id=?, observed_parent_id=?, scan_generation=0 WHERE file_id=?""",
+                (source_root_id, original_parent_id, original_parent_id, fid),
+            )
+            return {"file_id": fid, "action": "restored", "before": before, "after": {
+                "parent_id": original_parent_id,
+                "observed_parent_id": original_parent_id,
+                "configured_source_id": source_root_id,
+                "is_live_source": 1,
+            }}
+
     def get_all_tracks(self, live_only: bool = False) -> List[Track]:
         """Fetch stored tracks (optionally restricted to live non-quarantined source tracks)."""
         with self._get_connection() as conn:
