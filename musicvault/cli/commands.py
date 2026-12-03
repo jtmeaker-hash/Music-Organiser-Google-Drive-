@@ -4,6 +4,7 @@ Implements local status diagnostics, verified DB backups, transactional inventor
 bandwidth-bounded audio hydration, resumable online research, selective dry-run-first recovery,
 real read-only Sheets/Drive preview, and isolated offline benchmarks.
 """
+import json
 import logging
 import time
 from pathlib import Path
@@ -1077,6 +1078,7 @@ def run_validate(
     max_mib: float = 32.0,
     max_file_mib: float = 2.0,
     resume: bool = False,
+    file_ids: Optional[List[str]] = None,
     verbose: bool = False,
     quiet: bool = False,
     export_json: Optional[Path] = None,
@@ -1096,6 +1098,26 @@ def run_validate(
     from ..core.progress import render_metadata_line, should_use_color, short_track_name
 
     color = should_use_color()
+    requested_ids = [str(fid).strip() for fid in (file_ids or []) if str(fid).strip()]
+    if requested_ids:
+        known_ids = {t.file_id for t in db.get_all_tracks(live_only=False)}
+        unknown_ids = [fid for fid in requested_ids if fid not in known_ids]
+        if not (set(requested_ids) & known_ids):
+            print("[✗] No requested exact file ID exists in the stored inventory; nothing was selected.")
+            return {
+                "mode": "error",
+                "error": "no_known_file_ids",
+                "selection": {
+                    "mode": "exact_file_ids",
+                    "requested_file_ids": requested_ids,
+                    "unknown_file_ids": unknown_ids,
+                    "known_selected": 0,
+                    "expanded_beyond_allowlist": False,
+                },
+            }
+        if unknown_ids:
+            print(f"[!] Ignoring {len(unknown_ids)} unknown exact file ID(s); the allowlist never expands.")
+
     drive = drive_override
     if not dry_run and drive is None and stage_runners is None:
         creds = GoogleAuthManager(config).get_credentials()
@@ -1114,6 +1136,7 @@ def run_validate(
             max_mib=max_mib,
             max_file_mib=max_file_mib,
             resume=resume,
+            file_ids=requested_ids or None,
             drive=drive,
             providers_override=providers_override,
             stage_runners=stage_runners,
@@ -1131,12 +1154,27 @@ def run_validate(
         print("=" * width)
         for line in validation_core.validation_summary_lines(summary):
             print(line)
-        print(
-            f"  Batch:       selected={result['batch']['selected']} of "
-            f"pending_total={result['batch']['pending_total']} (limit={limit})"
-        )
+        selection = (result.get("plan_before") or {}).get("selection") or {}
+        if selection.get("mode") == "exact_file_ids":
+            print(
+                f"  Allowlist:   requested={len(selection.get('requested_file_ids') or [])} "
+                f"known={selection.get('known_selected', 0)} "
+                f"unknown={len(selection.get('unknown_file_ids') or [])} (never expanded)"
+            )
+        print(f"  Batch:       selected={result['batch']['selected']} of "
+              f"pending_total={result['batch']['pending_total']} (limit={limit})")
         if result.get("run_id"):
             print(f"  Run ledger:  validation_runs.run_id={result['run_id']} (continue with --resume)")
+        aggregate = result.get("aggregate") or {}
+        totals = aggregate.get("totals") or {}
+        if totals:
+            print(
+                f"  Aggregate:   attempted={totals.get('attempted', 0)} "
+                f"bytes={totals.get('bytes_transferred', 0)} "
+                f"provider_calls={totals.get('provider_calls', 0)} "
+                f"cache_hits={totals.get('provider_cache_hits', 0)} "
+                f"deferrals={totals.get('deferrals', 0)}"
+            )
         for stage in validation_core.STAGE_ORDER:
             stage_info = result["stages"].get(stage)
             if not stage_info:
@@ -1183,7 +1221,9 @@ def run_validate(
         "mode": result["mode"],
         "scope": scope,
         "run_id": result.get("run_id"),
+        "selection": (result.get("plan_before") or {}).get("selection"),
         "batch": result["batch"],
+        "aggregate": result.get("aggregate"),
         "stages": result["stages"],
         "plan_before": result["plan_before"],
         "plan_after": result.get("plan_after"),
@@ -1284,7 +1324,60 @@ def run_diagnose(
 
     plan = validation_core.plan_validation(db, config, scope="library", sample_limit=0)
     by_id = {r["file_id"]: r for r in plan["records"]}
+    tracks_by_id = {t.file_id: t for t in all_tracks}
     records = [by_id[fid] for fid in requested if fid in by_id]
+    for rec in records:
+        candidates = db.get_candidates(rec["file_id"], include_stale=False)
+        evidence_rows = validation_core.candidate_evidence_summary(candidates)
+        rec["hold_reason"] = rec.get("verdict_reason") or ""
+        track = tracks_by_id.get(rec["file_id"])
+        try:
+            raw_audit = json.loads(getattr(track, "provider_calls_json", "") or "{}")
+        except (TypeError, ValueError):
+            raw_audit = {}
+        provider_audit: Dict[str, Any] = {}
+        if isinstance(raw_audit, dict):
+            for provider_name, entry in raw_audit.items():
+                if provider_name == "_meta" or not isinstance(entry, dict):
+                    continue
+                provider_audit[str(provider_name)] = {
+                    key: entry.get(key)
+                    for key in (
+                        "status",
+                        "lookup_result",
+                        "lookup_provenance",
+                        "lookup_detail",
+                        "error_kind",
+                        "http",
+                        "matches",
+                        "from_cache",
+                        "request_made",
+                        "actual_calls",
+                        "cache_hits",
+                        "skipped_calls",
+                        "lookup_completed",
+                        "retryable",
+                        "retry_until_utc",
+                        "waiting_on",
+                        "query_artist",
+                        "query_title",
+                        "query_isrc",
+                    )
+                }
+        rec["provider_audit"] = provider_audit
+        rec["candidate_evidence"] = evidence_rows
+        rec["candidate_evidence_count"] = len(candidates)
+        rec["candidate_evidence_truncated"] = len(candidates) > len(evidence_rows)
+        rec["candidate_rejected"] = [
+            {
+                "provider": row["provider"],
+                "title": row["title"],
+                "verification": row["verification"],
+                "reason": row["rejected_reason"],
+            }
+            for row in evidence_rows
+            if row["rejected_reason"]
+        ]
 
     if not quiet:
         width = min(get_terminal_width(), 78)
@@ -2460,6 +2553,14 @@ def run_move_plan(
     print(f"  Executable moves:           {counts.get('executable_items', 0)} (max {plan.get('max_items')})")
     print(f"  Already correct (no-op):    {counts.get('already_correct', 0)}")
     print(f"  Held for review:            {counts.get('holds', 0)} {counts.get('holds_by_reason', {})}")
+    route = plan.get("parent_route_preview") or {}
+    route_counts = route.get("counts") or {}
+    print(
+        f"  Parent-only proposals:      {route_counts.get('eligible', 0)} "
+        f"(subgenre review outstanding={route_counts.get('subgenre_review_outstanding', 0)}, "
+        f"held destination={route_counts.get('held_destination', 0)})"
+    )
+    print("  [!] Parent-only proposals are read-only and never fully verified or move-authorized.")
     print("  [!] move_authorized=False, executable=False. Review, then execute with the exact digest.")
     if export_json:
         export_safe_json(export_json, plan, config.known_secrets())

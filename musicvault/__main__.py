@@ -1,5 +1,5 @@
 """
-Package CLI entrypoint for Music Vault Manager v2.1.0.
+Package CLI entrypoint for Music Vault Manager v2.1.1.
 """
 import argparse
 import sys
@@ -172,6 +172,8 @@ def build_parser() -> argparse.ArgumentParser:
     val_p.add_argument("--resume", action="store_true", help="Continue the latest interrupted validation run for this scope")
     val_p.add_argument("--verbose", action="store_true", help="Include full Drive file IDs in exports")
     val_p.add_argument("--quiet", action="store_true", help="Suppress per-track output (summary and exports unchanged)")
+    val_p.add_argument("--file-id", action="append", default=[], help="Exact full Drive file ID allowlist (repeatable; never expands)")
+    val_p.add_argument("--ids-file", type=str, default="", help="UTF-8 file with one exact file ID per line (allowlist)")
     val_p.add_argument("--export-json", type=str, default="", help="Export validation plan/results to UTF-8 JSON")
     val_p.add_argument("--export-csv", type=str, default="", help="Export per-track validation rows to formula-safe CSV")
 
@@ -583,7 +585,18 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 scope=args.scope,
             )
         elif args.command == "validate":
-            run_validate(
+            ids = list(args.file_id or [])
+            if args.ids_file:
+                try:
+                    ids.extend(
+                        line.strip()
+                        for line in Path(args.ids_file).read_text(encoding="utf-8").splitlines()
+                        if line.strip() and not line.strip().startswith("#")
+                    )
+                except OSError as exc:
+                    print(f"[✗] Could not read --ids-file: {exc}")
+                    return 1
+            val_res = run_validate(
                 config,
                 db,
                 scope=args.scope,
@@ -592,11 +605,13 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 max_mib=args.max_mib,
                 max_file_mib=args.max_file_mib,
                 resume=args.resume,
+                file_ids=ids or None,
                 verbose=args.verbose,
                 quiet=args.quiet,
                 export_json=Path(args.export_json) if args.export_json else None,
                 export_csv=Path(args.export_csv) if args.export_csv else None,
             )
+            return 1 if val_res.get("mode") == "error" else 0
         elif args.command == "diagnose":
             ids = list(args.file_id or [])
             if args.ids_file:

@@ -11,7 +11,7 @@ import logging
 import random
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional
@@ -89,6 +89,9 @@ class ProviderCallOutcome:
     # Catalogue providers use e.g. 'track_exact_hit', 'artist_only_no_track_match', 'negative_cache_hit'.
     lookup_result: str = ""
     lookup_provenance: str = ""
+    # Additive, secret-free per-lookup detail (rejected editions, ISRC evidence, counts). Never a
+    # substitute for the persisted candidates themselves; JSON-serialisable only.
+    lookup_detail: Dict[str, Any] = field(default_factory=dict)
 
 
 def _default_utc_now() -> datetime:

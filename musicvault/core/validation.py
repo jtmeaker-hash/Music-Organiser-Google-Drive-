@@ -368,6 +368,40 @@ def _persisted_provider_audit(track: Track) -> Dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def provider_audit_summary(track: Track) -> Dict[str, Any]:
+    """Compact, secret-free per-provider audit persisted by the research policy (read-only)."""
+    raw = _persisted_provider_audit(track)
+    out: Dict[str, Any] = {}
+    for provider_name, entry in raw.items():
+        if provider_name == "_meta" or not isinstance(entry, dict):
+            continue
+        out[str(provider_name)] = {
+            key: entry.get(key)
+            for key in (
+                "status",
+                "lookup_result",
+                "lookup_provenance",
+                "lookup_detail",
+                "error_kind",
+                "http",
+                "matches",
+                "from_cache",
+                "request_made",
+                "actual_calls",
+                "cache_hits",
+                "skipped_calls",
+                "lookup_completed",
+                "retryable",
+                "retry_until_utc",
+                "waiting_on",
+                "query_artist",
+                "query_title",
+                "query_isrc",
+            )
+        }
+    return out
+
+
 def hdrr_lookup_summary(
     candidates: Sequence[Any],
     research_done: bool,
@@ -385,17 +419,20 @@ def hdrr_lookup_summary(
         if canonical_provider_family(getattr(c, "source_family", "") or getattr(c, "provider", ""))
         == "hdrr"
     ]
+    audit_detail = audit.get("lookup_detail") if isinstance(audit, dict) else {}
     common = {
         "invoked": bool(audit),
         "status": str(audit.get("status") or "") if isinstance(audit, dict) else "",
         "from_cache": bool(audit.get("from_cache")) if isinstance(audit, dict) else False,
         "request_made": bool(audit.get("request_made")) if isinstance(audit, dict) else False,
+        "lookup_detail": dict(audit_detail) if isinstance(audit_detail, dict) else {},
     }
     if not hdrr:
         return {
             **common,
             "result": recorded_audit or ("no_stored_track_match" if research_done else "not_invoked"),
             "track_matches": 0,
+            "provisional_track_matches": 0,
             "provenance": audit_provenance or "not_recorded",
         }
     recorded = next(
@@ -409,19 +446,92 @@ def hdrr_lookup_summary(
     track_matches = [
         c for c in hdrr if str(getattr(c, "match_confidence", "") or "") in ("exact", "fuzzy_conservative")
     ]
+    provisional = [
+        c
+        for c in track_matches
+        if (
+            str(getattr(c, "genre_evidence_kind", "") or "") == "artist_derived"
+            or (getattr(c, "source_metadata", None) or {}).get("genre_provenance_status")
+            == "artist_level_genre_only"
+        )
+    ]
     if track_matches:
         return {
             **common,
             "result": recorded or recorded_audit or "track_level_candidate",
             "track_matches": len(track_matches),
+            "provisional_track_matches": len(provisional),
             "provenance": audit_provenance or "stored_candidate",
         }
     return {
         **common,
         "result": recorded or recorded_audit or "artist_level_hint_only",
         "track_matches": 0,
+        "provisional_track_matches": 0,
         "provenance": audit_provenance or "stored_candidate",
     }
+
+
+def candidate_evidence_summary(candidates: Sequence[Any], max_items: int = 50) -> List[Dict[str, Any]]:
+    """Secret-free per-candidate evidence for exact-ID diagnostics (read-only).
+
+    This reports what the engine actually stored: provider/source family, identity confidence,
+    edition tokens, ISRC/duration support, taxonomy labels and the recorded lookup provenance.
+    It never infers a rejected edition that was not persisted; HDRR rejected-edition counts live in
+    ``hdrr_lookup.lookup_detail`` instead.
+    """
+    from .matcher import extract_version_tokens
+
+    rows: List[Dict[str, Any]] = []
+    for candidate in list(candidates)[: max(0, int(max_items))]:
+        verification = str(getattr(candidate, "verification", "") or "")
+        low = verification.casefold()
+        rejected_reason = ""
+        if "identity mismatch" in low:
+            rejected_reason = "identity_mismatch"
+        elif "version conflict" in low:
+            rejected_reason = "edition_conflict"
+        elif "isrc conflict" in low:
+            rejected_reason = "isrc_conflict"
+        elif "duration conflict" in low:
+            rejected_reason = "duration_conflict"
+        elif "text only" in low or "title-only" in low:
+            rejected_reason = "text_only_unverified"
+        title = str(getattr(candidate, "title", "") or "")
+        _base, editions, remixer = extract_version_tokens(title)
+        meta = dict(getattr(candidate, "source_metadata", None) or {})
+        rows.append(
+            {
+                "provider": str(getattr(candidate, "provider", "") or ""),
+                "source_family": str(getattr(candidate, "source_family", "") or ""),
+                "title": title,
+                "artists": list(getattr(candidate, "artists", None) or []),
+                "duration": getattr(candidate, "duration", None),
+                "isrc": str(getattr(candidate, "isrc", "") or ""),
+                "bpm": getattr(candidate, "bpm", None),
+                "key": str(getattr(candidate, "key", "") or ""),
+                "genre": list(getattr(candidate, "genre", None) or []),
+                "raw_source_genre": list(getattr(candidate, "raw_source_genre", None) or []),
+                "verification": verification,
+                "identity_accepted": verification in ("ISRC supported", "Duration supported"),
+                "rejected_reason": rejected_reason,
+                "match_confidence": str(getattr(candidate, "match_confidence", "") or ""),
+                "genre_evidence_kind": str(getattr(candidate, "genre_evidence_kind", "") or ""),
+                "content_version": str(getattr(candidate, "content_version", "") or ""),
+                "release_year": getattr(candidate, "release_year", None),
+                "edition_tokens": sorted(editions),
+                "remixer": remixer or "",
+                "is_remix": bool(meta.get("is_remix") or remixer),
+                "is_collaboration": bool(meta.get("is_collaboration")),
+                "lookup_result": str(meta.get("lookup_result") or ""),
+                "lookup_provenance": str(meta.get("lookup_provenance") or ""),
+                "lookup_detail": dict(meta.get("lookup_detail") or {}),
+                "isrc_match": bool(meta.get("isrc_match")),
+                "genre_provenance_status": str(meta.get("genre_provenance_status") or ""),
+                "url": str(getattr(candidate, "url", "") or ""),
+            }
+        )
+    return rows
 
 
 def field_provenance(name: str, item: DisplayField, research_done: bool) -> str:
@@ -548,7 +658,8 @@ def evaluate_track(
     provenance = {name: field_provenance(name, fields[name], research_done) for name in FIELD_ORDER}
     actions = field_action_plan(fields, res_state, evidence)
     parent_route_ok, parent_route_reason = parent_route_eligibility(fields, candidates, ver, res_state)
-    hdrr_lookup = hdrr_lookup_summary(candidates, research_done, _persisted_provider_audit(track))
+    persisted_audit = _persisted_provider_audit(track)
+    hdrr_lookup = hdrr_lookup_summary(candidates, research_done, persisted_audit)
 
     pending_stage = ""
     verdict = VERDICT_PENDING
@@ -655,6 +766,7 @@ def evaluate_track(
             parent_route_ok and parent_route_reason == "parent_genre_ready_subgenre_review"
         ),
         "hdrr_lookup": hdrr_lookup,
+        "provider_audit": provider_audit_summary(track),
         "fields": {
             name: {
                 "value": fields[name].value or None,
@@ -705,8 +817,13 @@ def plan_validation(
     memberships: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     candidates_map: Optional[Dict[str, List[Any]]] = None,
     acoustic_map: Optional[Dict[str, Dict[str, Any]]] = None,
+    file_ids: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
-    """Build the read-only full-library validation plan. Zero network calls, zero writes."""
+    """Build the read-only validation plan. Zero network calls, zero writes.
+
+    ``file_ids`` is a strict allowlist: only those exact stable IDs are planned, unknown IDs are
+    reported, and no other track is ever added. An empty/omitted allowlist keeps scope semantics.
+    """
     now_dt = now_utc or datetime.now(timezone.utc)
     now_iso = _utc_iso(now_dt)
     source_root = str(getattr(config, "source_folder_id", "") or "")
@@ -723,6 +840,21 @@ def plan_validation(
                 }
     else:
         all_tracks = list(tracks)
+
+    requested_ids: List[str] = []
+    unknown_ids: List[str] = []
+    selection_mode = "scope"
+    library_record_count = len(all_tracks)
+    if file_ids:
+        selection_mode = "exact_file_ids"
+        for fid in file_ids:
+            value = str(fid or "").strip()
+            if value and value not in requested_ids:
+                requested_ids.append(value)
+        known_ids = {t.file_id for t in all_tracks}
+        unknown_ids = [fid for fid in requested_ids if fid not in known_ids]
+        wanted_ids = set(requested_ids) & known_ids
+        all_tracks = [t for t in all_tracks if t.file_id in wanted_ids]
 
     if candidates_map is None:
         candidates_map = db.get_candidates_map([t.file_id for t in all_tracks])
@@ -790,23 +922,45 @@ def plan_validation(
         if len(samples[record["verdict"]]) < max(0, int(sample_limit)):
             samples[record["verdict"]].append(record["file_id"])
 
-    with closing(db._get_connection()) as conn:
-        source_ids = conn.execute(
-            "SELECT COUNT(DISTINCT file_id) FROM root_membership WHERE role='source'"
-        ).fetchone()[0]
-        dest_ids = conn.execute(
-            "SELECT COUNT(DISTINCT file_id) FROM root_membership WHERE role='destination'"
-        ).fetchone()[0]
-        unique_ids = conn.execute("SELECT COUNT(DISTINCT file_id) FROM root_membership").fetchone()[0]
-        overlap_ids = conn.execute(
-            "SELECT COUNT(*) FROM (SELECT file_id FROM root_membership GROUP BY file_id HAVING COUNT(DISTINCT role) > 1)"
-        ).fetchone()[0]
+    if requested_ids:
+        selected_ids = {t.file_id for t in all_tracks}
+        selected_memberships = {
+            fid: rows for fid, rows in memberships.items() if fid in selected_ids
+        }
+        source_ids = sum(1 for rows in selected_memberships.values() if any(r["role"] == "source" for r in rows))
+        dest_ids = sum(1 for rows in selected_memberships.values() if any(r["role"] == "destination" for r in rows))
+        unique_ids = len(selected_memberships)
+        overlap_ids = sum(
+            1
+            for rows in selected_memberships.values()
+            if {r["role"] for r in rows} >= {"source", "destination"}
+        )
+    else:
+        with closing(db._get_connection()) as conn:
+            source_ids = conn.execute(
+                "SELECT COUNT(DISTINCT file_id) FROM root_membership WHERE role='source'"
+            ).fetchone()[0]
+            dest_ids = conn.execute(
+                "SELECT COUNT(DISTINCT file_id) FROM root_membership WHERE role='destination'"
+            ).fetchone()[0]
+            unique_ids = conn.execute("SELECT COUNT(DISTINCT file_id) FROM root_membership").fetchone()[0]
+            overlap_ids = conn.execute(
+                "SELECT COUNT(*) FROM (SELECT file_id FROM root_membership GROUP BY file_id HAVING COUNT(DISTINCT role) > 1)"
+            ).fetchone()[0]
 
     included_records = [r for r in records if r["included"]]
     summary = {
         "validation_version": VALIDATION_VERSION,
         "scope": scope,
         "generated_utc": now_iso,
+        "selection": {
+            "mode": selection_mode,
+            "requested_file_ids": requested_ids,
+            "known_selected": len(all_tracks),
+            "unknown_file_ids": unknown_ids,
+            "library_stored_records": int(library_record_count),
+            "expanded_beyond_allowlist": False,
+        },
         "authorized_roots": {"source": source_root, "destination": vault_root},
         "inventory": {
             "stored_records": len(all_tracks),
@@ -937,6 +1091,7 @@ def run_validation(
     stage_runners: Optional[Dict[str, Callable[[List[Track]], Dict[str, Any]]]] = None,
     now_utc: Optional[datetime] = None,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    file_ids: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Plan and (unless ``dry_run``) execute only the missing stages for a bounded track batch.
 
@@ -946,7 +1101,9 @@ def run_validation(
     per-stage tables, which makes a re-run idempotent and interruption-safe.
     """
     started = time.monotonic()
-    plan = plan_validation(db, config, scope=scope, now_utc=now_utc, max_attempts=max_attempts)
+    plan = plan_validation(
+        db, config, scope=scope, now_utc=now_utc, max_attempts=max_attempts, file_ids=file_ids
+    )
     pending = [r for r in plan["records"] if r["verdict"] == VERDICT_PENDING]
     batch_ids = [r["file_id"] for r in pending[: max(0, int(limit)) if int(limit) > 0 else len(pending)]]
 
@@ -956,6 +1113,7 @@ def run_validation(
         "mode": "dry_run" if dry_run else "applied_checkpointed",
         "run_id": None,
         "limit": int(limit),
+        "selection": plan["summary"].get("selection"),
         "plan_before": plan["summary"],
         "batch": {"selected": len(batch_ids), "file_ids": batch_ids, "pending_total": len(pending)},
         "stages": {},
@@ -1006,15 +1164,20 @@ def run_validation(
             except KeyboardInterrupt:
                 db.save_validation_work(run_id, [(t.file_id, stage, "interrupted", {}) for t in stage_tracks])
                 raise
-            current = plan_validation(db, config, scope=scope, max_attempts=max_attempts)
+            current = plan_validation(
+                db, config, scope=scope, max_attempts=max_attempts, file_ids=file_ids
+            )
     except KeyboardInterrupt:
         interrupted = True
     finally:
-        final = plan_validation(db, config, scope=scope, max_attempts=max_attempts)
+        final = plan_validation(
+            db, config, scope=scope, max_attempts=max_attempts, file_ids=file_ids
+        )
         batch_set = set(batch_ids)
         batch_records = [r for r in final["records"] if r["file_id"] in batch_set]
         result["records"] = batch_records
         result["plan_after"] = final["summary"]
+        result["aggregate"] = aggregate_stage_counters(result.get("stages") or {})
         db.save_validation_work(
             run_id,
             [
@@ -1041,6 +1204,61 @@ def run_validation(
 # --------------------------------------------------------------------------------------------
 # Reporting helpers
 # --------------------------------------------------------------------------------------------
+
+def aggregate_stage_counters(stages: Dict[str, Any]) -> Dict[str, Any]:
+    """Secret-free aggregate of bounded execution stage summaries.
+
+    ``provider_calls``/``provider_cache_hits`` are reported only when the research stage supplied
+    telemetry; an absent counter is not guessed as zero network activity.
+    """
+    provider_outcomes: Dict[str, Dict[str, int]] = {}
+    deferrals: Dict[str, int] = {}
+    per_stage: Dict[str, Dict[str, Any]] = {}
+    totals = {"attempted": 0, "bytes_transferred": 0, "provider_calls": 0, "provider_cache_hits": 0, "deferrals": 0}
+    telemetry_seen = False
+    for stage, info in (stages or {}).items():
+        if not isinstance(info, dict):
+            continue
+        attempted = int(info.get("attempted") or 0)
+        byte_count = int(info.get("bytes") or 0)
+        totals["attempted"] += attempted
+        totals["bytes_transferred"] += byte_count
+        stage_out: Dict[str, Any] = {
+            "selected": int(info.get("selected") or 0),
+            "attempted": attempted,
+            "skipped": info.get("skipped") or "",
+            "bytes_transferred": byte_count,
+        }
+        telemetry = info.get("provider_telemetry") or {}
+        if isinstance(telemetry, dict) and telemetry:
+            telemetry_seen = True
+            for provider, values in telemetry.items():
+                if not isinstance(values, dict):
+                    continue
+                totals["provider_calls"] += int(values.get("calls") or 0)
+                totals["provider_cache_hits"] += int(values.get("cache_hits") or 0)
+                stage_out.setdefault("providers", {})[str(provider)] = {
+                    "calls": int(values.get("calls") or 0),
+                    "cache_hits": int(values.get("cache_hits") or 0),
+                    "status": str(values.get("status") or ""),
+                }
+        for provider, counts in (info.get("provider_outcome_counts") or {}).items():
+            if isinstance(counts, dict):
+                bucket = provider_outcomes.setdefault(str(provider), {})
+                for outcome, count in counts.items():
+                    bucket[str(outcome)] = bucket.get(str(outcome), 0) + int(count or 0)
+        for reason, count in (info.get("deferred_reason_counts") or {}).items():
+            deferrals[str(reason)] = deferrals.get(str(reason), 0) + int(count or 0)
+        totals["deferrals"] += int((info.get("deferred_without_attempt") or 0))
+        per_stage[str(stage)] = stage_out
+    totals["provider_telemetry_reported"] = telemetry_seen
+    return {
+        "totals": totals,
+        "stages": per_stage,
+        "provider_outcomes": provider_outcomes,
+        "deferral_reasons": deferrals,
+    }
+
 
 def validation_summary_lines(summary: Dict[str, Any]) -> List[str]:
     """Compact read-only lines for status output (no fake completion)."""
@@ -1129,6 +1347,20 @@ def validation_export_rows(records: Iterable[Dict[str, Any]], verbose: bool = Fa
             "hdrr_lookup_result": (r.get("hdrr_lookup") or {}).get("result") or "",
             "hdrr_lookup_provenance": (r.get("hdrr_lookup") or {}).get("provenance") or "",
             "hdrr_lookup_invoked": (r.get("hdrr_lookup") or {}).get("invoked"),
+            "hdrr_rejected_total": ((r.get("hdrr_lookup") or {}).get("lookup_detail") or {}).get("rejected_total", 0),
+            "candidate_evidence_count": r.get("candidate_evidence_count", r.get("candidates_count", 0)),
+            "candidate_rejected_count": len(r.get("candidate_rejected") or []),
+            "provider_audit_providers": ",".join(sorted((r.get("provider_audit") or {}).keys())),
+            "provider_audit_requests": sum(
+                1
+                for entry in (r.get("provider_audit") or {}).values()
+                if isinstance(entry, dict) and entry.get("request_made")
+            ),
+            "provider_audit_cache_hits": sum(
+                int(entry.get("cache_hits") or 0)
+                for entry in (r.get("provider_audit") or {}).values()
+                if isinstance(entry, dict)
+            ),
             "parent_route_eligible": r.get("parent_route_eligible", False),
             "parent_route_reason": r.get("parent_route_reason") or "",
             "genre_action": (r.get("field_actions") or {}).get("genre", {}).get("action", ""),
@@ -1182,6 +1414,12 @@ VALIDATION_CSV_FIELDS = [
     "hdrr_lookup_result",
     "hdrr_lookup_provenance",
     "hdrr_lookup_invoked",
+    "hdrr_rejected_total",
+    "candidate_evidence_count",
+    "candidate_rejected_count",
+    "provider_audit_providers",
+    "provider_audit_requests",
+    "provider_audit_cache_hits",
     "parent_route_eligible",
     "parent_route_reason",
     "genre_action",

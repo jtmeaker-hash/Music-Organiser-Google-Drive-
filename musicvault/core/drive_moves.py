@@ -165,6 +165,7 @@ def build_move_plan(
     items: List[Dict[str, Any]] = []
     already_correct: List[Dict[str, Any]] = []
     holds: List[Dict[str, Any]] = []
+    parent_route_proposals: List[Dict[str, Any]] = []
     seen: set = set()
 
     for child in sorted(children, key=lambda c: (str(c.get("name") or "").casefold(), str(c.get("id") or ""))):
@@ -219,6 +220,62 @@ def build_move_plan(
             for folder_name, ids in vault_folders.items():
                 if _vault_parent_folder_key(folder_name) == folder_key:
                     folder_ids.extend(ids)
+
+        genre_confidence = str(genre.get("confidence") or "").upper()
+        identity_status = _identity_verification_status(track, candidates)
+        candidate_parents = {
+            canonical_genre(str(raw))
+            for candidate in candidates
+            for raw in (getattr(candidate, "genre", None) or [])[:1]
+            if canonical_genre(str(raw))
+        }
+        disputed_parent = bool(genre.get("conflict")) or len(candidate_parents) > 1
+        subgenre_ready = bool(effective_subgenre) and subgenre_item.get("state") not in (
+            "missing",
+            "provisional",
+            "retained",
+            "conflicting",
+        ) and str(subgenre_item.get("confidence") or "").upper() in ("HIGH", "MEDIUM")
+        if (
+            canon_g
+            and safe_segment(canon_g)
+            and not disputed_parent
+            and genre_confidence in ("HIGH", "MEDIUM")
+            and identity_status in ("isrc_supported", "duration_supported")
+        ):
+            destination_candidate = str(folder_ids[0]) if len(folder_ids) == 1 else ""
+            if len(folder_ids) > 1:
+                destination_status = "held_ambiguous_destination"
+            elif not folder_ids:
+                destination_status = "held_missing_destination"
+            elif destination_candidate in parents:
+                destination_status = "already_in_destination"
+            elif source_folder_id not in parents:
+                destination_status = "held_unexpected_parent"
+            elif destination_candidate == source_folder_id:
+                destination_status = "held_destination_equals_source"
+            elif allowlist is not None and destination_candidate not in allowlist:
+                destination_status = "held_not_allowlisted"
+            else:
+                destination_status = "resolved_existing_vault_folder"
+            parent_route_proposals.append(
+                {
+                    "file_id": fid,
+                    "name": name,
+                    "route_kind": "parent_only",
+                    "parent_genre": canon_g,
+                    "subgenre": effective_subgenre or "needs_review",
+                    "subgenre_review_outstanding": not subgenre_ready,
+                    "identity_verification": identity_status,
+                    "genre_confidence": genre_confidence,
+                    "destination_parent_id": destination_candidate or None,
+                    "destination_name": canon_g if len(folder_ids) == 1 else "",
+                    "destination_status": destination_status,
+                    "fully_verified": False,
+                    "move_authorized": False,
+                    "executable": False,
+                }
+            )
 
         if not canon_g or not safe_segment(canon_g):
             holds.append(_hold(fid, name, "missing_genre_evidence", "no resolvable parent genre"))
@@ -276,6 +333,9 @@ def build_move_plan(
                 "destination_parent_id": destination_id,
                 "destination_name": canon_g,
                 "reason": "corroborated_parent_genre",
+                "route_kind": "parent_only",
+                "subgenre_review_outstanding": not subgenre_ready,
+                "fully_verified": False,
                 "evidence": evidence,
             }
         )
@@ -304,12 +364,36 @@ def build_move_plan(
         "items": items,
         "already_correct": already_correct,
         "holds": holds,
+        "parent_route_preview": {
+            "mode": "read_only_parent_only",
+            "move_authorized": False,
+            "executable": False,
+            "note": (
+                "Parent-only proposals are reported separately from full verification. They never "
+                "authorize or execute a move; an existing Vault folder is required and subgenre review "
+                "may remain outstanding."
+            ),
+            "proposals": parent_route_proposals,
+            "counts": {
+                "eligible": len(parent_route_proposals),
+                "subgenre_review_outstanding": sum(
+                    1 for p in parent_route_proposals if p["subgenre_review_outstanding"]
+                ),
+                "resolved_destination": sum(
+                    1 for p in parent_route_proposals if p["destination_status"] == "resolved_existing_vault_folder"
+                ),
+                "held_destination": sum(
+                    1 for p in parent_route_proposals if p["destination_status"].startswith("held_")
+                ),
+            },
+        },
         "counts": {
             "scoped_audio_items": len(seen),
             "executable_items": len(items),
             "already_correct": len(already_correct),
             "holds": len(holds),
             "holds_by_reason": {r: sum(1 for h in holds if h["reason"] == r) for r in sorted({h["reason"] for h in holds})},
+            "parent_route_eligible": len(parent_route_proposals),
             "items_truncated_by_limit": truncated,
         },
         "scope_diagnostics": {

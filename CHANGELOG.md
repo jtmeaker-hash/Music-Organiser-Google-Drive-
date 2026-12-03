@@ -1,5 +1,41 @@
 # Changelog
 
+## 2.1.1
+
+Targeted completion check on top of v2.1.0. The v2.1.0 engine is unchanged: this patch closes the
+gaps found while auditing the truncated brief against the actual code. Additive only: schema stays 3,
+no evidence or research attempts are reset, no live provider/Drive/Sheet call and no full-library run
+occurred. **380 tests pass** with ffmpeg present.
+
+- **Exact-ID execution allowlist.** `musicvault validate` now accepts repeatable `--file-id` and
+  `--ids-file`. The allowlist is strict: only those stable IDs are planned and executed, unknown IDs
+  are reported, and a run with no known ID exits before any stage. `--dry-run` still performs zero
+  network calls and zero writes. JSON output gains a `selection` block and stage/provider aggregates.
+- **HDRR ISRC and edition evidence.** A recording ISRC is now used during matching: equal ISRCs are
+  exact recording evidence; a conflicting ISRC or incompatible edition is rejected and counted instead
+  of becoming a candidate. Lookup outcomes add `track_rejected_edition`, `empty` and explicit
+  `skipped_missing_identity`, provenance adds `mixed`, and `lookup_detail` records rejected-edition
+  counts. HDRR publishes no duration, so duration is reported as unavailable, not invented. The
+  artist-profile genre path remains artist-derived LOW review evidence and never authorizes routing.
+- **Taxonomy correction.** HDRR `Classic Hardstyle` / `Early Hardstyle` labels no longer invent the
+  `Reverse Bass` subgenre; the parent stays Hardstyle and the optional subgenre stays unresolved.
+  Compatible parent/child pairs (House/Progressive House, Happy Hardcore/UK Hardcore,
+  Hardstyle/Euphoric, Hardstyle/Rawstyle) are tested as compatible; genuinely incompatible pairs
+  still fail closed.
+- **Targeted diagnostic evidence.** `musicvault diagnose` now exports per-candidate title/artist,
+  ISRC, duration, edition tokens, remixer, verification and rejection reason, plus the persisted
+  per-provider audit (lookup result/provenance/detail, cache vs request, retry state). It remains
+  strictly read-only with zero network calls and zero DB mutations.
+- **Parent-only move preview.** `move-plan` now reports `parent_route_preview` separately from
+  executable items. Proposals are explicitly `parent_only`, `fully_verified=false`,
+  `move_authorized=false`, `executable=false`, and carry `subgenre_review_outstanding` plus the
+  existing-folder destination status. Disputed parents, artist-only hints, quarantined tracks and
+  missing destinations are never executable. No folder is created and no move is authorized.
+- **Recovery evidence kept explicit.** The existing offline `replay-research` path is covered by a
+  test that recovers a terminal `partial` track from the local HDRR catalogue with zero network
+  requests; an exhausted track with no new evidence stays held. Acoustic benchmark instructions are
+  in `docs/BENCHMARK_KEY_BPM.md`.
+
 ## 2.1.0
 
 Targeted metadata resolution and recovery. The v2.0.9 validation engine is kept; this release fixes

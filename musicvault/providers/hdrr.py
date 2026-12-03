@@ -84,8 +84,11 @@ HDRR_GENRE_MAP: Dict[str, Tuple[str, str]] = {
     "experimentalrawstyle": ("Hardstyle", "Experimental Raw"),
     "mainsteamhardstyle": ("Hardstyle", "Mainstream Hardstyle"),  # Exact HDRR slug typo in llms.txt
     "mainstreamhardstyle": ("Hardstyle", "Mainstream Hardstyle"),
-    "classichardstyle": ("Hardstyle", "Reverse Bass"),
-    "earlyhardstyle": ("Hardstyle", "Reverse Bass"),
+    # A Classic/Early Hardstyle label does not by itself prove Reverse Bass (or any other
+    # granular subgenre). Keep the parent and leave the optional subgenre unresolved rather than
+    # inventing a specific label that the source did not publish.
+    "classichardstyle": ("Hardstyle", ""),
+    "earlyhardstyle": ("Hardstyle", ""),
     "reversebass": ("Hardstyle", "Reverse Bass"),
     "hardstyle": ("Hardstyle", ""),
     "uptempohardcore": ("Hardcore", "Uptempo"),
@@ -791,26 +794,23 @@ class HDRRProvider(BaseProvider):
     # --- Matching & Candidate Construction ---
 
     @staticmethod
-    def _match_track_item(
+    def _classify_track_item(
         query_artist: str,
         query_title: str,
         item: Dict[str, Any],
-    ) -> Optional[str]:
-        """
-        Evaluate whether an HDRR track item matches `(query_artist, query_title)`:
-        - Enforces `versions_compatible()` across original, remix, named DJ edit, and extended mixes.
-        - Requires at least one overlapping artist (accounting for remixers credited either in
-          `item["artists"]` or in the remix title).
-        - Returns `'exact'` on normalized base-title equality, `'fuzzy_conservative'` on >= 0.90
-          similarity (or festival anthem subtitle strip) when editions & artists match, else `None`.
+        query_isrc: str = "",
+    ) -> Tuple[Optional[str], str]:
+        """Return ``(match_kind, reason)`` for one catalogue item.
+
+        A recording ISRC, when both sides carry one, is decisive supporting evidence: equal ISRCs
+        identify the same recording even if a title carries an extra edition word, while different
+        ISRCs reject a same-title edition. HDRR does not publish durations, so duration cannot be
+        used for this provider and is deliberately not invented.
         """
         cand_title = str(item.get("title") or "").strip()
         cand_artists = list(item.get("artists") or [])
         if not cand_title or not query_title or not query_artist:
-            return None
-
-        if not versions_compatible(query_title, cand_title):
-            return None
+            return None, "missing_query"
 
         q_base, q_vers, q_rem = extract_version_tokens(query_title)
         c_base, c_vers, c_rem = extract_version_tokens(cand_title)
@@ -823,25 +823,46 @@ class HDRRProvider(BaseProvider):
             c_art_set.update(parse_artists(ca))
         if c_rem:
             c_art_set.add(c_rem)
-
         if not (q_art_set & c_art_set):
-            return None
+            return None, "artist_mismatch"
 
+        q_isrc = str(query_isrc or "").strip().upper()
+        cand_isrc = str(item.get("isrc") or "").strip().upper()
+        if q_isrc and cand_isrc:
+            if q_isrc != cand_isrc:
+                return None, "isrc_mismatch"
+            # The same recording ISRC identifies the recording even when a title carries an extra
+            # edition word; artist overlap above is still required.
+            return "exact", "isrc_exact"
+
+        if not versions_compatible(query_title, cand_title):
+            return None, "edition_mismatch"
         if norm(query_title) == norm(cand_title) or (q_base and q_base == c_base):
-            return "exact"
+            return "exact", "title_exact"
 
         # Conservative fuzzy match: strip festival anthem subtitles from raw titles or check >= 0.92 base similarity
         q_stripped = _strip_benign_subtitle(query_title)
         c_stripped = _strip_benign_subtitle(cand_title)
         if q_stripped and q_stripped == c_stripped and len(q_stripped) >= 4:
-            return "fuzzy_conservative"
+            return "fuzzy_conservative", "festival_subtitle_variant"
 
         if q_base and c_base and min(len(q_base), len(c_base)) >= 6:
             ratio = difflib.SequenceMatcher(None, q_base, c_base).ratio()
             if ratio >= 0.92 and q_base[0] == c_base[0]:
-                return "fuzzy_conservative"
+                return "fuzzy_conservative", "base_title_similarity"
 
-        return None
+        return None, "title_mismatch"
+
+    @staticmethod
+    def _match_track_item(
+        query_artist: str,
+        query_title: str,
+        item: Dict[str, Any],
+        query_isrc: str = "",
+    ) -> Optional[str]:
+        """Backward-compatible wrapper returning only the match kind."""
+        kind, _reason = HDRRProvider._classify_track_item(query_artist, query_title, item, query_isrc)
+        return kind
 
     def _enrich_track_detail_if_needed(
         self, item: Dict[str, Any], local_isrc: Optional[str]
@@ -1019,8 +1040,14 @@ class HDRRProvider(BaseProvider):
         """
         clean_artist = (artist or "").strip()
         clean_title = (title or "").strip()
+        query_isrc = str(isrc or "").strip().upper()
         if not clean_artist or not clean_title:
-            return [], ProviderCallOutcome(provider=self.name, status=ProviderStatus.EMPTY)
+            return [], ProviderCallOutcome(
+                provider=self.name,
+                status=ProviderStatus.EMPTY,
+                lookup_result="skipped_missing_identity",
+                lookup_provenance="not_run",
+            )
 
         # Build ordered artist names to inspect (cached full duo first, remixer, split collaborators, unsplit '&' duo)
         artist_tokens: List[str] = []
@@ -1046,7 +1073,12 @@ class HDRRProvider(BaseProvider):
         ):
             artist_tokens.append(clean_artist)
         if not artist_tokens:
-            return [], ProviderCallOutcome(provider=self.name, status=ProviderStatus.EMPTY)
+            return [], ProviderCallOutcome(
+                provider=self.name,
+                status=ProviderStatus.EMPTY,
+                lookup_result="skipped_missing_identity",
+                lookup_provenance="not_run",
+            )
 
         matched_candidates: Dict[str, Candidate] = {}
         incomplete_out: Optional[ProviderCallOutcome] = None
@@ -1054,6 +1086,7 @@ class HDRRProvider(BaseProvider):
         any_cache_hit = False
         artist_resolved = False
         negative_cache_used = False
+        rejected_counts: Dict[str, int] = {}
         last_http: Optional[int] = None
 
         for target_art in artist_tokens[:4]:
@@ -1078,9 +1111,11 @@ class HDRRProvider(BaseProvider):
             )
             local_hits: List[Tuple[Dict[str, Any], str]] = []
             for item in cached_tracks:
-                mk = self._match_track_item(clean_artist, clean_title, item)
+                mk, why = self._classify_track_item(clean_artist, clean_title, item, query_isrc)
                 if mk:
                     local_hits.append((item, mk))
+                elif why not in ("missing_query",):
+                    rejected_counts[why] = rejected_counts.get(why, 0) + 1
 
             # Incremental lookup for prolific artists (>20 releases) whose full catalogue isn't cached yet
             if not local_hits and not artist_row.get("catalogue_complete") and not self.offline_only:
@@ -1114,9 +1149,11 @@ class HDRRProvider(BaseProvider):
                                             (a_slug, it["track_slug"]),
                                         )
                             for it in parsed_q["items"]:
-                                mk = self._match_track_item(clean_artist, clean_title, it)
+                                mk, why = self._classify_track_item(clean_artist, clean_title, it, query_isrc)
                                 if mk:
                                     local_hits.append((it, mk))
+                                elif why not in ("missing_query",):
+                                    rejected_counts[why] = rejected_counts.get(why, 0) + 1
                         if not local_hits:
                             self._save_negative(q_key)
                     elif q_out.status not in (ProviderStatus.OK, ProviderStatus.EMPTY):
@@ -1128,6 +1165,12 @@ class HDRRProvider(BaseProvider):
                 if det_err is not None and det_err.status not in (ProviderStatus.OK, ProviderStatus.EMPTY):
                     if incomplete_out is None:
                         incomplete_out = det_err
+                # A detail-page ISRC is fetched after the title/artist match: re-check it before the
+                # item can become a candidate, so a wrong same-title edition is not promoted.
+                fetched_isrc = str(enriched_item.get("isrc") or "").strip().upper()
+                if query_isrc and fetched_isrc and fetched_isrc != query_isrc:
+                    rejected_counts["isrc_mismatch"] = rejected_counts.get("isrc_mismatch", 0) + 1
+                    continue
                 cand = self._build_candidate(enriched_item, mk, artist_row=artist_row)
                 matched_candidates[enriched_item["track_slug"]] = cand
 
@@ -1135,29 +1178,60 @@ class HDRRProvider(BaseProvider):
                 break
 
         candidates = list(matched_candidates.values())
+        exact_matches = sum(1 for c in candidates if str(c.match_confidence or "") == "exact")
+        fuzzy_matches = sum(1 for c in candidates if str(c.match_confidence or "") == "fuzzy_conservative")
+        edition_rejections = sum(
+            rejected_counts.get(reason, 0)
+            for reason in ("edition_mismatch", "isrc_mismatch", "duration_mismatch")
+        )
         if candidates:
-            lookup_result = (
-                "track_exact_hit"
-                if any(str(c.match_confidence or "") == "exact" for c in candidates)
-                else "track_fuzzy_hit"
-            )
+            lookup_result = "track_exact_hit" if exact_matches else "track_fuzzy_hit"
         elif negative_cache_used and not any_request_made:
             lookup_result = "negative_cache_hit"
+        elif edition_rejections:
+            lookup_result = "track_rejected_edition"
         elif artist_resolved:
             lookup_result = "artist_only_no_track_match"
+        elif any_request_made:
+            lookup_result = "empty"
         else:
-            lookup_result = "no_result"
-        lookup_provenance = "cache" if (any_cache_hit and not any_request_made) else ("live" if any_request_made else "unknown")
+            lookup_result = "unknown"
+        if any_cache_hit and any_request_made:
+            lookup_provenance = "mixed"
+        elif any_cache_hit and not any_request_made:
+            lookup_provenance = "cache"
+        elif any_request_made:
+            lookup_provenance = "live"
+        else:
+            lookup_provenance = "unknown"
+        lookup_detail = {
+            "query_isrc_present": bool(query_isrc),
+            "candidate_count": len(candidates),
+            "exact_matches": exact_matches,
+            "fuzzy_matches": fuzzy_matches,
+            "rejected": {k: int(v) for k, v in sorted(rejected_counts.items())},
+            "rejected_total": int(sum(rejected_counts.values())),
+            "artist_resolved": bool(artist_resolved),
+            "negative_cache_used": bool(negative_cache_used),
+            "duration_evidence": "provider_not_published",
+        }
         for cand in candidates:
             cand.source_metadata = dict(cand.source_metadata or {})
             cand.source_metadata["lookup_result"] = lookup_result
             cand.source_metadata["lookup_provenance"] = lookup_provenance
+            cand.source_metadata["lookup_detail"] = dict(lookup_detail)
+            cand.source_metadata["isrc_match"] = bool(
+                query_isrc
+                and cand.isrc
+                and str(cand.isrc).strip().upper() == query_isrc
+            )
 
         if incomplete_out is not None:
             incomplete_out.lookup_result = (
                 incomplete_out.lookup_result or f"provider_{getattr(incomplete_out.status, 'value', incomplete_out.status)}"
             )
             incomplete_out.lookup_provenance = incomplete_out.lookup_provenance or lookup_provenance
+            incomplete_out.lookup_detail = incomplete_out.lookup_detail or lookup_detail
             return candidates, incomplete_out
 
         status = ProviderStatus.OK if candidates else ProviderStatus.EMPTY
@@ -1169,6 +1243,7 @@ class HDRRProvider(BaseProvider):
             request_made=any_request_made,
             lookup_result=lookup_result,
             lookup_provenance=lookup_provenance,
+            lookup_detail=lookup_detail,
         )
         return candidates, final_out
 
