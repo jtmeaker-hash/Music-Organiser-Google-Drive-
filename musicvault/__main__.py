@@ -1,5 +1,5 @@
 """
-Package CLI entrypoint for Music Vault Manager v2.0.7.1.
+Package CLI entrypoint for Music Vault Manager v2.0.8.
 """
 import argparse
 import sys
@@ -26,6 +26,7 @@ from .cli.commands import (
     run_recover_research,
     run_replay_research,
     run_research,
+    run_research_status,
     run_scan,
     run_sheets_sync,
     run_sonovault_cleanup,
@@ -117,8 +118,27 @@ def build_parser() -> argparse.ArgumentParser:
     rs_p.add_argument("--include-title-only", action="store_true", help="Include title-only review queue")
     rs_p.add_argument("--no-wikidata", action="store_true", help="Disable Wikidata inferred genre hints")
     rs_p.add_argument("--verbose", action="store_true", help="Include full Drive file IDs in exports")
+    rs_p.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress per-track progress lines (summary and exports are unchanged)",
+    )
     rs_p.add_argument("--export-json", type=str, default="", help="Export research summary to JSON")
     rs_p.add_argument("--export-csv", type=str, default="", help="Export research status table to safe CSV")
+
+    # research-status (read-only scope + provider diagnostics, zero network calls)
+    rst_p = subparsers.add_parser(
+        "research-status",
+        help="Explain research scope, provider configuration/cooldowns and why work remains (no network calls)",
+    )
+    rst_p.add_argument("--verbose", action="store_true", help="Show full Drive file IDs")
+    rst_p.add_argument(
+        "--samples",
+        type=int,
+        default=5,
+        help="Read-only sample file IDs per exclusion/ambiguity bucket (default: 5, 0 disables)",
+    )
+    rst_p.add_argument("--export-json", type=str, default="", help="Export research diagnostics to UTF-8 JSON")
 
     # recover-research (dry-run default; requires --apply + verified backup to mutate)
     rc_p = subparsers.add_parser(
@@ -496,6 +516,15 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 verbose=args.verbose,
                 export_json=Path(args.export_json) if args.export_json else None,
                 export_csv=Path(args.export_csv) if args.export_csv else None,
+                quiet=args.quiet,
+            )
+        elif args.command == "research-status":
+            run_research_status(
+                config,
+                db,
+                verbose=args.verbose,
+                export_json=Path(args.export_json) if args.export_json else None,
+                samples=args.samples,
             )
         elif args.command == "recover-research":
             rec_res = run_recover_research(

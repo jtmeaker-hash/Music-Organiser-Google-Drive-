@@ -382,6 +382,194 @@ def run_hydrate(
     return summary
 
 
+_RESEARCH_CSV_FIELDS = [
+    "file_id",
+    "name",
+    "artist",
+    "title",
+    "research_status",
+    "research_incomplete",
+    "attempts",
+    "deferrals",
+    "next_retry_utc",
+    "candidates_count",
+    "genre",
+    "subgenre",
+    "key",
+    "bpm",
+    "genre_confidence",
+    "subgenre_confidence",
+    "key_confidence",
+    "bpm_confidence",
+    "genre_state",
+    "subgenre_state",
+    "key_state",
+    "bpm_state",
+    "genre_reason",
+    "subgenre_reason",
+    "key_reason",
+    "bpm_reason",
+    "core_fields_ready",
+    "readiness_reasons",
+    "resolution_status",
+    "run_attempt_state",
+    "run_defer_reason_code",
+    "queue_state",
+    "research_error",
+]
+
+_CORE_DISPLAY_FIELDS = ("genre", "subgenre", "key", "bpm")
+
+# Read-only queue classification for exports; mirrors db.get_research_queue_diagnostics without
+# writing anything. This is a research state, never a move authorization.
+def _research_queue_state(track: Track, now_iso: str) -> str:
+    if track.quarantined:
+        return "excluded_quarantined"
+    if track.content_stale:
+        return "excluded_stale"
+    if not (track.metadata.artist.strip() and track.metadata.title.strip()):
+        return "excluded_missing_identity"
+    if track.research_version and track.metadata.version and track.research_version != track.metadata.version:
+        return "eligible_due_version_changed"
+    status = track.research_status or "pending"
+    next_retry = (track.research_next_retry_utc or "").strip()
+    if status == "unresolved":
+        return "unresolved_blocked"
+    if status == "pending":
+        return "deferred_retry" if (next_retry and next_retry > now_iso) else "eligible_due"
+    if status == "retryable_failure" or track.research_incomplete:
+        if track.research_attempts >= 3:
+            return "exhausted_retry_limit"
+        return "deferred_retry" if (next_retry and next_retry > now_iso) else "eligible_due"
+    if status in ("success", "partial", "no_match"):
+        return "researched_complete"
+    return f"other_status:{status}"
+
+
+def _resolution_status(candidates: List[Any]) -> str:
+    if not candidates:
+        return "no_candidates"
+    rejected = {"Identity mismatch", "Version conflict", "ISRC conflict", "Duration conflict"}
+    if any((c.verification or "") in ("ISRC supported", "Duration supported") for c in candidates):
+        return "recording_verified"
+    if any((c.verification or "") not in rejected for c in candidates):
+        return "review_only"
+    return "rejected_only"
+
+
+def _core_fields_readiness(fields: Dict[str, Any]) -> tuple[bool, str]:
+    """Read-only readiness view of the four core metadata fields (never a write authorization)."""
+    problems: List[str] = []
+    for name in _CORE_DISPLAY_FIELDS:
+        item = fields.get(name)
+        if item is None or not item.value:
+            problems.append(f"{name}:missing")
+            continue
+        if item.state == "conflict":
+            problems.append(f"{name}:conflict")
+            continue
+        if item.state == "provisional":
+            problems.append(f"{name}:provisional_low_confidence")
+            continue
+        if item.state == "retained":
+            problems.append(f"{name}:retained_unverified")
+            continue
+        if name in ("genre", "subgenre") and (item.confidence or "").upper() not in ("HIGH", "MEDIUM"):
+            problems.append(f"{name}:confidence_{item.confidence or 'unknown'}")
+    if problems:
+        return False, ",".join(problems)
+    return True, "all_core_fields_resolved"
+
+
+def _research_report_rows(
+    db: Database,
+    verbose: bool,
+    run_events: Optional[Dict[str, Dict[str, str]]] = None,
+    artist_rules: Optional[List[Any]] = None,
+) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """
+    Build the additive per-track research export (CSV rows + JSON records) in two bulk reads.
+
+    Uses the existing resolver on already-stored candidates only: no provider requests, no writes,
+    and unresolved values stay empty/None rather than being filled with a guess.
+    """
+    from datetime import datetime, timezone
+
+    from ..core.progress import resolve_display_fields
+
+    run_events = run_events or {}
+    now_iso = datetime.now(timezone.utc).isoformat()
+    tracks = db.get_all_tracks(live_only=True)
+    cands_map = db.get_candidates_map([t.file_id for t in tracks])
+    csv_rows: List[Dict[str, Any]] = []
+    json_rows: List[Dict[str, Any]] = []
+    for t in tracks:
+        cands = cands_map.get(t.file_id, [])
+        fields = resolve_display_fields(t.metadata, cands, artist_rules=artist_rules, file_id=t.file_id)
+        ready, readiness_reason = _core_fields_readiness(fields)
+        ev = run_events.get(t.file_id) or {}
+        csv_row: Dict[str, Any] = {
+            "file_id": short_file_id(t.file_id, verbose=verbose),
+            "name": t.name,
+            "artist": t.metadata.artist,
+            "title": t.metadata.title,
+            "research_status": t.research_status,
+            "research_incomplete": t.research_incomplete,
+            "attempts": t.research_attempts,
+            "deferrals": t.research_deferrals,
+            "next_retry_utc": t.research_next_retry_utc,
+            "candidates_count": len(cands),
+            "core_fields_ready": ready,
+            "readiness_reasons": readiness_reason,
+            "resolution_status": _resolution_status(cands),
+            "run_attempt_state": ev.get("attempt_state", "not_in_this_run"),
+            "run_defer_reason_code": ev.get("defer_reason_code", ""),
+            "queue_state": _research_queue_state(t, now_iso),
+            "research_error": t.research_error or "",
+        }
+        for name in _CORE_DISPLAY_FIELDS:
+            item = fields[name]
+            csv_row[name] = item.value
+            csv_row[f"{name}_confidence"] = item.confidence
+            csv_row[f"{name}_state"] = item.state
+            csv_row[f"{name}_reason"] = item.reason
+        csv_rows.append(csv_row)
+
+        json_rows.append(
+            {
+                "file_id": t.file_id,
+                "name": t.name,
+                "artist": t.metadata.artist,
+                "title": t.metadata.title,
+                "research_status": t.research_status,
+                "research_incomplete": bool(t.research_incomplete),
+                "research_attempts": t.research_attempts,
+                "research_deferrals": t.research_deferrals,
+                "research_next_retry_utc": t.research_next_retry_utc or None,
+                "research_error": t.research_error or None,
+                "candidates_count": len(cands),
+                "resolution_status": _resolution_status(cands),
+                "queue_state": _research_queue_state(t, now_iso),
+                "run_attempt_state": ev.get("attempt_state", "not_in_this_run"),
+                "run_defer_reason_code": ev.get("defer_reason_code") or None,
+                "core_fields_ready": ready,
+                "readiness_reasons": readiness_reason,
+                "fields": {
+                    name: {
+                        # null (never "Unknown") for unresolved structured data
+                        "value": fields[name].value or None,
+                        "confidence": fields[name].confidence or None,
+                        "state": fields[name].state,
+                        "provenance": fields[name].reason or None,
+                        "hint": fields[name].hint or None,
+                    }
+                    for name in _CORE_DISPLAY_FIELDS
+                },
+            }
+        )
+    return csv_rows, json_rows
+
+
 def run_research(
     config: Config,
     db: Database,
@@ -393,16 +581,45 @@ def run_research(
     export_json: Optional[Path] = None,
     export_csv: Optional[Path] = None,
     providers_override: Optional[Dict[str, Any]] = None,
+    quiet: bool = False,
 ) -> Any:
     """
     Run resumable online metadata research for eligible live tracks with known identity.
     Never prints fake completion when 0 tracks were attempted.
     """
-    started = time.monotonic()
+    from ..core.progress import ResearchProgressReporter, should_use_color
 
-    def _on_progress(i: int, total: int, tr: Track, status: str, cand_cnt: int) -> None:
-        elapsed = time.monotonic() - started
-        print(f"  [{i}/{total}] {tr.name[:44]} -> {status} ({cand_cnt} candidates, {elapsed:.1f}s)")
+    started = time.monotonic()
+    color = should_use_color()
+    run_events: Dict[str, Dict[str, str]] = {}
+    reporter_holder: Dict[str, Any] = {}
+
+    def _reporter(total: int) -> Any:
+        if "r" not in reporter_holder:
+            reporter_holder["r"] = ResearchProgressReporter(
+                total=total,
+                write=print,
+                color=color,
+                verbose=verbose,
+                started_at=started,
+            )
+        return reporter_holder["r"]
+
+    def _on_progress_event(ev: Any, track: Track) -> None:
+        if ev.kind == "deferred":
+            run_events[ev.file_id] = {
+                "attempt_state": "deferred_without_attempt",
+                "defer_reason_code": ev.reason_code or "unknown",
+            }
+        else:
+            run_events[ev.file_id] = {"attempt_state": "attempted", "defer_reason_code": ""}
+        if quiet:
+            return
+        rep = _reporter(ev.total)
+        if ev.kind == "deferred":
+            rep.deferred(ev, track.metadata)
+        else:
+            rep.attempt(ev, track.metadata)
 
     with termux_wake_lock():
         summary = execute_research_batch(
@@ -413,8 +630,12 @@ def run_research(
             include_title_only=include_title_only,
             enable_wikidata_fallback=enable_wikidata,
             providers_override=providers_override,
-            progress_callback=_on_progress,
+            progress_event_callback=_on_progress_event,
         )
+
+    if not quiet and "r" in reporter_holder:
+        for line in reporter_holder["r"].finish():
+            print(line)
 
     print("\n--- Online Metadata Research Summary ---")
     print(
@@ -434,27 +655,35 @@ def run_research(
     secrets = config.known_secrets()
 
     def _write_research_exports() -> None:
+        artist_rules = None
+        try:
+            artist_rules = load_artist_rules(db=db, config=config, active_only=True)
+        except Exception as exc:  # read-only export must not fail the run
+            print(f"  [i] Artist rules unavailable for export ({type(exc).__name__}); using default rules.")
+        csv_rows, json_rows = _research_report_rows(
+            db, verbose=verbose, run_events=run_events, artist_rules=artist_rules
+        )
+        scope = db.research_scope_report(include_title_only=include_title_only)
+        payload = dict(summary.__dict__)
+        payload["schema"] = "v2.0.8_research"
+        payload["counting_semantics"] = {
+            "attempted": "queue positions whose lookup completed this run (with or without an HTTP call)",
+            "attempts_consumed": "positions that incremented tracks.research_attempts",
+            "attempted_with_deferral": (
+                "positions that were attempted but recorded a deferral instead of consuming an attempt; "
+                "attempted = attempts_consumed + attempted_with_deferral"
+            ),
+            "deferred_without_attempt": "positions skipped for provider cooldown/budget without a lookup",
+            "providers": "provider_telemetry counts HTTP calls; provider_outcome_counts counts per-track provider answers",
+        }
+        payload["scope_reconciliation"] = scope
+        payload["tracks"] = json_rows
         if export_json:
-            export_safe_json(export_json, summary.__dict__, secrets)
+            export_safe_json(export_json, payload, secrets)
             print(f"[✓] Exported research JSON summary to {export_json}")
         if export_csv:
-            rows_out = [
-                {
-                    "file_id": short_file_id(t.file_id, verbose=verbose),
-                    "name": t.name,
-                    "artist": t.metadata.artist,
-                    "title": t.metadata.title,
-                    "research_status": t.research_status,
-                    "research_incomplete": t.research_incomplete,
-                    "attempts": t.research_attempts,
-                    "deferrals": t.research_deferrals,
-                    "next_retry_utc": t.research_next_retry_utc,
-                    "candidates_count": len(db.get_candidates(t.file_id)),
-                }
-                for t in db.get_all_tracks(live_only=True)
-            ]
-            if rows_out:
-                export_safe_csv(export_csv, list(rows_out[0].keys()), rows_out, secrets)
+            if csv_rows:
+                export_safe_csv(export_csv, _RESEARCH_CSV_FIELDS, csv_rows, secrets)
                 print(f"[✓] Exported research CSV report to {export_csv}")
 
     if summary.attempted == 0:
@@ -496,8 +725,20 @@ def run_research(
     if summary.unresolved_blocked:
         print(f"  Blocked / unresolved:  {summary.unresolved_blocked}")
     print(
+        f"  Queue reconciliation:  eligible={summary.queue_size} = attempted {summary.attempted} "
+        f"({summary.attempts_consumed} attempts consumed + {summary.attempted_with_deferral} attempted-with-deferral) "
+        f"+ deferred_without_attempt {summary.deferred_without_attempt} + unattempted {summary.unattempted_in_queue}"
+    )
+    if summary.unattempted_in_queue:
+        print(f"  [!] Unattempted:       {summary.unattempted_in_queue} ({summary.unattempted_reason})")
+    if summary.deferred_reason_counts:
+        reasons = ", ".join(f"{k}={v}" for k, v in sorted(summary.deferred_reason_counts.items()))
+        print(f"  Deferral reasons:      {reasons}")
+    if summary.run_exit_reason:
+        print(f"  Run exit reason:       {summary.run_exit_reason}")
+    print(
         f"  Traffic diagnostics:   actual_http_requests={summary.total_actual_http_requests} | "
-        f"cache_hits={summary.total_cache_hits}"
+        f"cache_hits={summary.total_cache_hits} (provider-level; track outcomes are counted separately)"
     )
 
     if summary.provider_telemetry:
@@ -512,11 +753,18 @@ def run_research(
                 print(
                     f"    - {p_name}: http_calls={stats.get('calls', 0)}, cache_hits={stats.get('cache_hits', 0)}, "
                     f"skipped={skipped_tot} (cd={stats.get('skipped_cooldown', 0)}/cap={stats.get('skipped_budget', 0)}/blk={stats.get('skipped_blocked', 0)}), "
-                    f"ok={stats.get('ok', 0)}, rate_lim={stats.get('rate_limited', 0)}, "
+                    f"ok={stats.get('ok', 0)}, empty={stats.get('empty', 0)}, "
+                    f"rate_lim={stats.get('rate_limited', 0)}, "
                     f"auth_err={stats.get('auth_errors', 0)}, quota_err={stats.get('quota_exceeded', 0)}, "
-                    f"err={stats.get('server_errors', 0) + stats.get('network_errors', 0) + stats.get('timeouts', 0)}"
+                    f"req_err={stats.get('request_errors', 0)}, "
+                    f"err={stats.get('server_errors', 0) + stats.get('network_errors', 0) + stats.get('timeouts', 0)}, "
+                    f"local_lookups={stats.get('local_lookups', 0)}"
                 )
-
+    if summary.provider_outcome_counts:
+        print("  Provider per-track outcomes:")
+        for p_name, counts in sorted(summary.provider_outcome_counts.items()):
+            breakdown = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+            print(f"    - {p_name}: {breakdown}")
     if summary.provider_cooldowns:
         print("  Active provider cooldowns:")
         for p_name, cd_utc in sorted(summary.provider_cooldowns.items()):
@@ -527,6 +775,8 @@ def run_research(
         print("  [!] Stopped early: eligible providers entered cooldown (unqueried tracks preserved).")
     if summary.next_retry_utc and (summary.incomplete_tracks > 0 or summary.paused_provider_cooldown):
         print(f"  [i] Earliest scheduled retry UTC: {summary.next_retry_utc}")
+    if not quiet and "r" in reporter_holder and reporter_holder["r"].eta_printed:
+        print("  [i] The ETA shown above covers the current pass only; it is not a library-completion estimate.")
     for issue in summary.actionable_issues:
         print(f"  [!] Provider issue: {config.redact(issue)}")
     if summary.interrupted:
@@ -536,6 +786,232 @@ def run_research(
     _write_research_exports()
 
     return summary
+
+
+_DEFER_REASON_TEXT_MAP = (
+    ("cooling down", "provider_cooldown"),
+    ("budget", "provider_request_budget"),
+    ("no applicable provider request", "no_applicable_provider"),
+    ("blocked", "provider_blocked"),
+)
+
+
+def defer_reason_code_from_text(text: str) -> str:
+    """Map a persisted deferral reason sentence to a stable machine-readable code."""
+    low = (text or "").lower()
+    for needle, code in _DEFER_REASON_TEXT_MAP:
+        if needle in low:
+            return code
+    return "unknown" if (text or "").strip() else ""
+
+
+def _provider_configuration_state(config: Config) -> Dict[str, Any]:
+    """Describe every catalogue provider without contacting it (no network calls)."""
+    from ..core.provider_policy import CAPABILITIES, DEFAULT_ORDER, ProviderPolicy
+
+    policy = None
+    policy_error = ""
+    try:
+        policy = ProviderPolicy(config)
+    except Exception as exc:  # invalid optional policy config must be reported, not raised
+        policy_error = config.redact(f"{type(exc).__name__}: {exc}")
+
+    families = list(DEFAULT_ORDER) + ["wikidata"]
+    configured = {
+        "musicbrainz": True,
+        "discogs": bool(config.discogs_token),
+        "hdrr": config.get_bool("HDRR_ENABLED", True),
+        "audiometa": bool(config.audiometa_api_key),
+        "sonovault": bool(config.sonovault_api_key),
+        "wikidata": True,
+    }
+    state: Dict[str, Any] = {}
+    for fam in families:
+        entry: Dict[str, Any] = {
+            "configured": bool(configured.get(fam, False)),
+            "capabilities": sorted(CAPABILITIES.get(fam, set())),
+            "disabled_by_policy": bool(policy is not None and fam in policy.disabled),
+            "fallback_only": bool(policy is not None and fam in policy.fallback),
+            "required": (
+                bool(policy is not None and policy.required is not None and fam in policy.required)
+            ),
+            "in_priority_order": bool(
+                policy is not None
+                and any(fam in fams for fams in policy.order.values())
+            ),
+        }
+        if fam == "hdrr":
+            entry["offline_only"] = config.get_bool("HDRR_OFFLINE_ONLY", False)
+        if fam == "sonovault":
+            entry["mode"] = (config.get("SONOVAULT_MODE", "fallback") or "fallback").strip()
+        state[fam] = entry
+    return {
+        "providers": state,
+        "policy_error": policy_error,
+        "provider_priority_json": (config.get("PROVIDER_PRIORITY_JSON", "") or "").strip(),
+        "disabled_research_providers": (config.get("DISABLED_RESEARCH_PROVIDERS", "") or "").strip(),
+        "fallback_research_providers": (config.get("FALLBACK_RESEARCH_PROVIDERS", "") or "").strip(),
+        "required_research_providers": (config.get("REQUIRED_RESEARCH_PROVIDERS", "") or "").strip(),
+        "musicbrainz_delay_seconds": config.get("MUSICBRAINZ_REQUEST_DELAY_SECONDS", "1.5") or "1.5",
+        "hdrr_delay_seconds": config.get("HDRR_REQUEST_DELAY_SECONDS", "2.0") or "2.0",
+        "provider_terms_cleared": config.provider_terms_cleared,
+    }
+
+
+def run_research_status(
+    config: Config,
+    db: Database,
+    verbose: bool = False,
+    export_json: Optional[Path] = None,
+    samples: int = 5,
+) -> Dict[str, Any]:
+    """
+    Read-only research and provider diagnostics (zero network calls, zero writes).
+
+    Explains inventory scope, provider configuration/availability, cooldowns and retry deadlines,
+    the last run's per-provider answers, and why outstanding research work remains.
+    """
+    from ..core.provider_policy import AUDIT_NAMES
+
+    scope = db.research_scope_report(sample_limit=max(0, int(samples)))
+    queue = db.get_research_queue_diagnostics()
+    last_run = db.get_last_research_run_summary()
+    provider_state = {k: v for k, v in (db.get_all_provider_operational_states() or {}).items()}
+
+    payload: Dict[str, Any] = {
+        "schema": "v2.0.8_research_status",
+        "scope": scope,
+        "queue": queue,
+        "last_run": last_run,
+        "providers": _provider_configuration_state(config),
+        "operational_state": provider_state,
+    }
+
+    width = min(get_terminal_width(), 78)
+    print("\n" + "=" * width)
+    print(f"  RESEARCH STATUS — v{__version__} (read-only, 0 network calls)")
+    print("=" * width)
+    print(
+        f"  Inventory:      records={scope['total_records']} | unique_file_ids={scope['unique_library_file_ids']} "
+        f"(source={scope['source_membership_file_ids']}, destination={scope['destination_membership_file_ids']})"
+    )
+    print(
+        f"  Research scope: live_source={scope['live_source_records']} | "
+        f"with_identity={scope['live_source_with_identity']} | reconciled={scope['reconciles']}"
+    )
+    for name, count in sorted(scope["buckets"].items()):
+        print(f"    - {name}: {count}")
+    # Read-only review list for legitimate exclusions/ambiguity (never a re-queue action).
+    review_buckets = (
+        "live_source_unresolved_blocked",
+        "live_source_exhausted_retry",
+        "live_source_missing_identity",
+        "live_source_title_only_excluded",
+        "quarantined",
+    )
+    for name in review_buckets:
+        ids = (scope.get("bucket_samples") or {}).get(name) or []
+        if ids:
+            shown = ", ".join(short_file_id(fid, verbose=verbose) for fid in ids)
+            print(f"      review {name} ({len(ids)} shown): {shown}")
+    print(
+        f"  Queue:          due_now={queue['due_now']} | deferred_not_due={queue['deferred_retry_not_due']} | "
+        f"exhausted_cap={queue['exhausted_retry_limit']} | unresolved_blocked={queue['unresolved_blocked']} | "
+        f"completed_clean={queue['completed_clean']}"
+    )
+    if queue.get("earliest_next_retry_utc"):
+        print(f"  Next retry:     {queue['earliest_next_retry_utc']}")
+    if queue.get("active_provider_cooldowns"):
+        for fam, st in sorted(queue["active_provider_cooldowns"].items()):
+            print(
+                f"  Cooldown:       {fam} until {st.get('cooldown_until_utc') or 'unknown'} "
+                f"({st.get('remaining_cooldown_seconds', 0)}s) reason={st.get('error_kind') or '-'}"
+            )
+
+    print("-" * width)
+    print("  Providers (configured means credentials/flag present; 0 calls is not proof of failure):")
+    providers = payload["providers"]["providers"]
+    for fam, info in providers.items():
+        label = AUDIT_NAMES.get(fam, fam.capitalize())
+        flags = []
+        if info.get("disabled_by_policy"):
+            flags.append("DISABLED_BY_POLICY")
+        if info.get("fallback_only"):
+            flags.append("FALLBACK_ONLY")
+        if info.get("required"):
+            flags.append("REQUIRED")
+        if info.get("offline_only"):
+            flags.append("OFFLINE_ONLY")
+        op = provider_state.get(fam) or {}
+        availability = "AVAILABLE"
+        if op.get("cooldown_active"):
+            availability = f"COOLDOWN until {op.get('cooldown_until_utc')}"
+        elif op.get("last_status") in ("auth_error", "quota_exceeded"):
+            availability = str(op.get("last_status")).upper()
+        if not info.get("configured"):
+            availability = "NOT_CONFIGURED"
+        print(
+            f"    - {label:<12} configured={str(info.get('configured')).lower():<5} "
+            f"state={availability} {' '.join(flags)}".rstrip()
+        )
+        if info.get("mode"):
+            print(f"      mode={info['mode']} (fallback-only providers run when primaries are incomplete)")
+    if payload["providers"]["policy_error"]:
+        print(f"  [!] Provider policy config invalid: {payload['providers']['policy_error']}")
+
+    print("-" * width)
+    if last_run.get("tracks"):
+        print(
+            f"  Last run:       watermark={last_run['watermark_utc']} tracks={last_run['tracks']}"
+            f"{' (truncated)' if last_run.get('truncated') else ''}"
+        )
+        if last_run.get("track_status"):
+            print(
+                "    track_status: "
+                + ", ".join(f"{k}={v}" for k, v in sorted(last_run["track_status"].items()))
+            )
+        for prov, counts in sorted((last_run.get("provider_outcomes") or {}).items()):
+            print(f"    {prov}: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
+        if last_run.get("errors"):
+            for msg, count in sorted(last_run["errors"].items(), key=lambda kv: -kv[1])[:5]:
+                print(f"    reason ({count}): {config.redact(msg)}")
+    else:
+        print("  Last run:       no recorded research batch in this database")
+
+    reasons: List[str] = []
+    if queue["due_now"]:
+        reasons.append(f"{queue['due_now']} eligible track(s) are due now; run 'musicvault research' to continue.")
+    if queue["deferred_retry_not_due"]:
+        reasons.append(
+            f"{queue['deferred_retry_not_due']} track(s) are deferred until {queue.get('earliest_next_retry_utc') or 'their retry window'}; "
+            "these are provider-paced retries, not failures."
+        )
+    if queue["exhausted_retry_limit"]:
+        reasons.append(
+            f"{queue['exhausted_retry_limit']} track(s) reached the retry cap (3 attempts); review them read-only "
+            "before any targeted re-queue."
+        )
+    if queue["unresolved_blocked"]:
+        reasons.append(
+            f"{queue['unresolved_blocked']} track(s) are blocked by provider auth/quota or a missing endpoint; "
+            "inspect 'musicvault research-status' provider state (no blanket retry)."
+        )
+    if not reasons:
+        reasons.append("No due, deferred or blocked research work is outstanding.")
+    print("-" * width)
+    print("  Why work remains / what to do:")
+    for reason in reasons:
+        print(f"    - {config.redact(reason)}")
+    print(
+        f"  Scope note:     research covers live source records only; destination records "
+        f"({scope['destination_membership_file_ids']}) are inventoried, not re-researched."
+    )
+    print()
+
+    if export_json:
+        export_safe_json(export_json, payload, config.known_secrets())
+        print(f"[✓] Exported research status JSON to {export_json}")
+    return payload
 
 
 def run_recover_research(

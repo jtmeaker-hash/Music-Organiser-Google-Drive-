@@ -2840,6 +2840,52 @@ class Database:
             rows = self._select_candidate_rows_conn(conn, file_id, include_stale=include_stale)
             return [self._row_to_candidate(row) for row in rows]
 
+    def get_candidates_map(
+        self, file_ids: Optional[Any] = None, include_stale: bool = False
+    ) -> Dict[str, List[Candidate]]:
+        """
+        Fetch active candidates for many tracks in ONE query per chunk (read-only).
+
+        Keeps exports and progress rendering from issuing one query per track. When `file_ids` is
+        None every stored candidate row is returned. Unknown IDs are simply absent from the map.
+        """
+        ids = [str(f) for f in file_ids] if file_ids is not None else None
+        out: Dict[str, List[Candidate]] = {}
+        stale_clause = "" if include_stale else "AND COALESCE(c.is_stale, 0) = 0"
+        with self._get_connection() as conn:
+            has_prov = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidate_provenance'"
+            ).fetchone()
+            select_cols = (
+                "c.*, cp.raw_source_genre_json, cp.release_year, cp.genre_evidence_kind, cp.source_metadata_json"
+                if has_prov
+                else "c.*"
+            )
+            join_sql = (
+                "LEFT JOIN candidate_provenance cp ON cp.candidate_id = c.id" if has_prov else ""
+            )
+            if ids is None:
+                rows = conn.execute(
+                    f"SELECT {select_cols} FROM candidates c {join_sql} "
+                    f"WHERE 1=1 {stale_clause} ORDER BY c.id ASC"
+                ).fetchall()
+                for row in rows:
+                    out.setdefault(str(row["file_id"]), []).append(self._row_to_candidate(row))
+                return out
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                if not chunk:
+                    continue
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT {select_cols} FROM candidates c {join_sql} "
+                    f"WHERE c.file_id IN ({placeholders}) {stale_clause} ORDER BY c.id ASC",
+                    tuple(chunk),
+                ).fetchall()
+                for row in rows:
+                    out.setdefault(str(row["file_id"]), []).append(self._row_to_candidate(row))
+        return out
+
     # --- Provider Operational Cooldown State & Cache ---
 
     def get_provider_operational_state(self, provider: str) -> Optional[Dict[str, Any]]:
@@ -3476,6 +3522,259 @@ class Database:
         }
 
     # --- Local Read-Only Diagnostic Summary (Zero Network Calls) ---
+
+    def research_scope_report(
+        self,
+        include_title_only: bool = False,
+        max_attempts: int = 3,
+        now_utc: Optional[datetime] = None,
+        sample_limit: int = 10,
+    ) -> Dict[str, Any]:
+        """
+        Read-only reconciliation of the inventory scope used by research (zero network calls).
+
+        Every stored track lands in exactly one mutually exclusive bucket, so the bucket counts sum
+        to `total_records`. This answers "why does research cover N of M records?" without assuming
+        that the difference is a bug or that every destination record should be researched.
+        """
+        now_dt = _norm_utc(now_utc)
+        now = _utc_iso(now_dt)
+        with self._get_connection() as conn:
+            has_rm = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='root_membership'"
+            ).fetchone()
+            roles_sql = (
+                "(SELECT GROUP_CONCAT(DISTINCT rm.role) FROM root_membership rm WHERE rm.file_id = t.file_id)"
+                if has_rm
+                else "NULL"
+            )
+            rows = conn.execute(
+                f"""
+                SELECT t.file_id, t.name, t.is_live_source, t.quarantined, t.content_stale,
+                       t.record_origin, t.artist, t.title, t.identity_confidence,
+                       t.filename_title_hint, t.research_status, t.research_attempts,
+                       t.research_incomplete, t.research_next_retry_utc, t.research_version, t.version,
+                       {roles_sql} AS roles
+                FROM tracks t
+                """
+            ).fetchall()
+            src_ids = (
+                int(
+                    conn.execute(
+                        "SELECT COUNT(DISTINCT file_id) FROM root_membership WHERE role = 'source'"
+                    ).fetchone()[0]
+                )
+                if has_rm
+                else 0
+            )
+            dst_ids = (
+                int(
+                    conn.execute(
+                        "SELECT COUNT(DISTINCT file_id) FROM root_membership WHERE role = 'destination'"
+                    ).fetchone()[0]
+                )
+                if has_rm
+                else 0
+            )
+            uniq_ids = (
+                int(conn.execute("SELECT COUNT(DISTINCT file_id) FROM root_membership").fetchone()[0])
+                if has_rm
+                else int(conn.execute("SELECT COUNT(*) FROM tracks").fetchone()[0])
+            )
+            ovl_ids = (
+                int(
+                    conn.execute(
+                        """SELECT COUNT(*) FROM (SELECT file_id FROM root_membership
+                           GROUP BY file_id HAVING COUNT(DISTINCT role) > 1)"""
+                    ).fetchone()[0]
+                )
+                if has_rm
+                else 0
+            )
+
+        buckets: Dict[str, int] = {}
+        samples: Dict[str, List[str]] = {}
+        destination_status: Dict[str, int] = {}
+        research_buckets = (
+            "live_source_researched_complete",
+            "live_source_eligible_due",
+            "live_source_deferred_retry",
+            "live_source_exhausted_retry",
+            "live_source_unresolved_blocked",
+        )
+
+        live_source_rows = 0
+        live_source_with_identity = 0
+
+        sample_cap = max(0, int(sample_limit))
+
+        def _bucket(name: str, row: sqlite3.Row) -> None:
+            buckets[name] = buckets.get(name, 0) + 1
+            if len(samples.setdefault(name, [])) < sample_cap:
+                samples[name].append(str(row["file_id"]))
+
+        for r in rows:
+            live = bool(int(r["is_live_source"] or 0))
+            quarantined = bool(int(r["quarantined"] or 0))
+            stale = bool(int(r["content_stale"] or 0))
+            artist = str(r["artist"] or "").strip()
+            title = str(r["title"] or "").strip()
+            has_identity = bool(artist and title)
+            roles = {p.strip() for p in str(r["roles"] or "").split(",") if p.strip()}
+
+            if quarantined:
+                _bucket("quarantined", r)
+                continue
+            if str(r["record_origin"] or "") == "checkpoint_import":
+                _bucket("checkpoint_import_only", r)
+                continue
+            if not roles:
+                _bucket("local_record_without_root_membership", r)
+                continue
+            if live:
+                live_source_rows += 1
+                if has_identity:
+                    live_source_with_identity += 1
+            if live and stale:
+                _bucket("live_source_stale", r)
+                continue
+            if live and not has_identity:
+                title_hint = bool(
+                    str(r["identity_confidence"] or "") == "title_only"
+                    or str(r["filename_title_hint"] or "").strip()
+                )
+                if title_hint and include_title_only:
+                    _bucket("live_source_title_only_included", r)
+                elif title_hint:
+                    _bucket("live_source_title_only_excluded", r)
+                else:
+                    _bucket("live_source_missing_identity", r)
+                continue
+            status = str(r["research_status"] or "pending")
+            attempts = int(r["research_attempts"] or 0)
+            incomplete = bool(r["research_incomplete"])
+            next_retry = str(r["research_next_retry_utc"] or "").strip()
+            ver_mismatch = bool(
+                r["research_version"] and r["version"] and r["research_version"] != r["version"]
+            )
+            if not live:
+                _bucket("destination_only_not_research_scope", r)
+                destination_status[status] = destination_status.get(status, 0) + 1
+                continue
+            if ver_mismatch:
+                _bucket("live_source_eligible_due", r)
+            elif status == "unresolved":
+                _bucket("live_source_unresolved_blocked", r)
+            elif status == "pending":
+                _bucket(
+                    "live_source_deferred_retry" if (next_retry and next_retry > now) else "live_source_eligible_due",
+                    r,
+                )
+            elif status == "retryable_failure" or incomplete:
+                if attempts >= max_attempts:
+                    _bucket("live_source_exhausted_retry", r)
+                else:
+                    _bucket(
+                        "live_source_deferred_retry" if (next_retry and next_retry > now) else "live_source_eligible_due",
+                        r,
+                    )
+            elif status in ("success", "partial", "no_match"):
+                _bucket("live_source_researched_complete", r)
+            else:
+                _bucket("live_source_other_status", r)
+
+        total = len(rows)
+        bucket_total = sum(buckets.values())
+        return {
+            "total_records": total,
+            "unique_library_file_ids": uniq_ids,
+            "source_membership_file_ids": src_ids,
+            "destination_membership_file_ids": dst_ids,
+            "overlapping_root_file_ids": ovl_ids,
+            "live_source_records": live_source_rows,
+            "live_source_with_identity": live_source_with_identity,
+            "live_source_research_outcomes": {
+                name: buckets.get(name, 0) for name in research_buckets if buckets.get(name, 0)
+            },
+            "buckets": buckets,
+            "bucket_samples": samples,
+            "destination_research_status": destination_status,
+            "include_title_only": bool(include_title_only),
+            "reconciles": bucket_total == total,
+            "bucket_total": bucket_total,
+            "notes": [
+                "Research operates on live source records only; destination (already organised) records "
+                "are inventoried and reconciled but not re-researched.",
+                "`unique_library_file_ids` counts source + destination membership and is therefore larger "
+                "than the live source research scope; the difference is not missing research.",
+                "Offline inspection of all inventory: 'musicvault replay-research --scope all'.",
+            ],
+        }
+
+    def get_last_research_run_summary(self, max_rows: int = 5000) -> Dict[str, Any]:
+        """
+        Aggregate the most recent research batch from persisted per-track audit (read-only).
+
+        The batch watermark is the newest `research_last_utc`; only rows stamped with that instant are
+        counted, so this describes one run rather than the lifetime history of the library.
+        """
+        out: Dict[str, Any] = {
+            "watermark_utc": "",
+            "tracks": 0,
+            "track_status": {},
+            "provider_outcomes": {},
+            "errors": {},
+            "next_retry_utc": "",
+            "truncated": False,
+        }
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT MAX(research_last_utc) FROM tracks WHERE COALESCE(research_last_utc, '') != ''"
+            ).fetchone()
+            watermark = str(row[0] or "") if row else ""
+            if not watermark:
+                return out
+            rows = conn.execute(
+                """
+                SELECT research_status, research_error, provider_calls_json,
+                       research_next_retry_utc, research_incomplete
+                FROM tracks WHERE research_last_utc = ? LIMIT ?
+                """,
+                (watermark, int(max_rows)),
+            ).fetchall()
+            total = conn.execute(
+                "SELECT COUNT(*) FROM tracks WHERE research_last_utc = ?", (watermark,)
+            ).fetchone()[0]
+        out["watermark_utc"] = watermark
+        out["tracks"] = int(total or 0)
+        out["truncated"] = int(total or 0) > len(rows)
+        future_retries: List[str] = []
+        for r in rows:
+            st = str(r["research_status"] or "pending")
+            out["track_status"][st] = out["track_status"].get(st, 0) + 1
+            err = str(r["research_error"] or "").strip()
+            if err:
+                out["errors"][err] = out["errors"].get(err, 0) + 1
+            nr = str(r["research_next_retry_utc"] or "").strip()
+            if nr:
+                future_retries.append(nr)
+            raw = r["provider_calls_json"]
+            if not raw:
+                continue
+            try:
+                audit = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(audit, dict):
+                continue
+            for name, entry in audit.items():
+                if name == "_meta" or not isinstance(entry, dict):
+                    continue
+                status = str(entry.get("status") or "unknown")
+                fam = out["provider_outcomes"].setdefault(name, {})
+                fam[status] = fam.get(status, 0) + 1
+        out["next_retry_utc"] = min(future_retries) if future_retries else ""
+        return out
 
     def get_inventory_summary(self) -> Dict[str, Any]:
         """Compute local database diagnostic counts with zero network calls."""

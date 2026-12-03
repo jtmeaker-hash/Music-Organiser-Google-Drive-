@@ -62,6 +62,9 @@ class ProviderStatus(str, Enum):
     MALFORMED_JSON = "malformed_json"
     UNSUPPORTED_ENDPOINT = "unsupported_endpoint"
     SERVER_ERROR = "server_error"
+    # Provider-level 4xx client/request error (malformed query, invalid parameter). Never a
+    # provider-wide cooldown: the service is reachable, this specific request was rejected.
+    REQUEST_ERROR = "request_error"
     NETWORK_ERROR = "network_error"
     NOT_CONFIGURED = "not_configured"
     BUDGET_EXHAUSTED = "budget_exhausted"
@@ -388,6 +391,10 @@ class BaseProvider:
             "calls": 0,
             "cache_hits": 0,
             "ok": 0,
+            # 200 responses that carried no usable results (provider-level EMPTY is counted per
+            # track in the research audit; this covers the transport-level empty path).
+            "empty": 0,
+            "request_errors": 0,
             "auth_errors": 0,
             "rate_limited": 0,
             "mb_503_rate_limited": 0,
@@ -694,6 +701,13 @@ class BaseProvider:
         """
         return max(0.0, float(self.default_delay), self.pacing_floor_seconds)
 
+    def _on_rate_limit_observed(self, http_status: Optional[int], is_mb_503: bool = False) -> None:
+        """Hook for a bounded, provider-specific adaptive response to observed rate limiting.
+
+        The default is a no-op: no provider's published pacing floor is raised implicitly.
+        """
+        return None
+
     def _transient_backoff(self, base_seconds: float, attempt: int) -> float:
         """
         Client-side exponential backoff with proportional jitter for TRANSIENT failures only
@@ -791,11 +805,17 @@ class BaseProvider:
             "requests_made": int(self.request_count),
             "max_requests": int(self.max_requests),
             "cache_hits": int(self.stats.get("cache_hits", 0)),
+            "empty": int(self.stats.get("empty", 0)),
+            "request_errors": int(self.stats.get("request_errors", 0)),
             "skipped_cooldown": int(self.stats.get("skipped_cooldown", 0)),
             "skipped_blocked": int(self.stats.get("skipped_blocked", 0)),
             "skipped_budget": int(self.stats.get("skipped_budget", 0)),
             "rate_limited": int(self.stats.get("rate_limited", 0)),
             "mb_503_rate_limited": int(self.stats.get("mb_503_rate_limited", 0)),
+            "adaptive_rate_limit_backoff": int(self.stats.get("adaptive_rate_limit_backoff", 0)),
+            "local_lookups": int(self.stats.get("local_lookups", 0)),
+            "local_hits": int(self.stats.get("local_hits", 0)),
+            "negative_cache_hits": int(self.stats.get("negative_cache_hits", 0)),
             "server_errors": int(self.stats.get("server_errors", 0)),
             "timeouts": int(self.stats.get("timeouts", 0)),
             "network_errors": int(self.stats.get("network_errors", 0)),
@@ -995,6 +1015,7 @@ class BaseProvider:
                     return outcome
 
                 if code == 404 and allow_404_as_empty:
+                    self.stats["empty"] += 1
                     self._clear_cooldown_after_ok(code)
                     outcome = ProviderCallOutcome(
                         provider=self.name,
@@ -1025,6 +1046,30 @@ class BaseProvider:
                         error=self.hard_block_reason,
                         error_kind="unsupported_endpoint",
                         hard_blocked=True,
+                        request_made=True,
+                    )
+                    self.last_outcome = outcome
+                    return outcome
+
+                if 400 <= code < 500 and code not in (402, 408, 425, 429):
+                    # Request-level client error. Classify from the actual response instead of
+                    # turning it into a timed provider cooldown based on unrelated rate-limit
+                    # headers (the 2.0.7.1 defect that produced "HTTP 400 cooldown" reports).
+                    self.stats["request_errors"] += 1
+                    reason = f"HTTP {code} request rejected (client/query error)"
+                    self._persist_operational_state(
+                        cooldown_until_utc="",
+                        last_status=ProviderStatus.REQUEST_ERROR.value,
+                        last_http_status=code,
+                        error_kind="http_4xx_request_error",
+                        reason=reason,
+                    )
+                    outcome = ProviderCallOutcome(
+                        provider=self.name,
+                        status=ProviderStatus.REQUEST_ERROR,
+                        http_status=code,
+                        error=reason,
+                        error_kind="http_4xx_request_error",
                         request_made=True,
                     )
                     self.last_outcome = outcome
@@ -1083,6 +1128,7 @@ class BaseProvider:
                         continue
 
                     reason = f"HTTP {code} rate limited (retry after {wait_s:.1f}s)"
+                    self._on_rate_limit_observed(code, is_mb_503_rl)
                     cd_utc = self._set_cooldown(
                         wait_s,
                         status=ProviderStatus.RATE_LIMITED.value,

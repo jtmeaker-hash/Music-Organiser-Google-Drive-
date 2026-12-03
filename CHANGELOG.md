@@ -1,5 +1,67 @@
 # Changelog
 
+## 2.0.8
+
+Research visibility, additive exports, scope reconciliation and provider-reliability fixes. No schema
+migration, no engine redesign, no blanket retry or rehydration. Every test is offline; **no production
+database, Google Sheet cell or Drive file was touched in this cycle**, and no live provider load test
+was run.
+
+- **Live research progress now shows resolved metadata.** `musicvault research` keeps the existing
+  `[current/total] filename -> status (N candidates, Xs)` line and prints a second line underneath
+  every attempted position: `Genre - Subgenre - Key - BPM`. Values come from the existing resolver
+  (`build_track_proposal`) over already-stored candidates only: HIGH/MEDIUM/LOW confidence, orientation
+  and provenance are unchanged, no candidate is presented as final, and unresolved values print
+  `Unknown` with unresolved contradictions printing `Conflict`. BPM is displayed as an integer (stored
+  measurements are not rewritten), keys use Camelot when reliably convertible, and an unparseable key is
+  left `Unknown` rather than guessed. Retained embedded values carry a `~` marker, provisional
+  low-confidence values a `*` marker, with a one-line legend when ANSI colour is unavailable.
+- **Deferrals are visible and machine-readable.** A queue position skipped for a provider cooldown,
+  request budget, hard block or missing applicable provider prints
+  `-> deferred (reason) , retry_after=... | reason=<code>` with the same metadata line (retained values
+  shown where known) and is counted separately from attempts. Non-verbose runs add a contiguous
+  `[start-end]` deferral digest. The original `[current/total]` semantics are unchanged.
+- **Honest counters.** New `attempts_consumed` and `attempted_with_deferral` split the existing
+  `attempted` count so `attempted = attempts_consumed + attempted_with_deferral` and
+  `eligible = attempted + deferred_without_attempt + unattempted` reconcile. `attempted_with_deferral`
+  is the previously implicit case behind observed "JSON attempted +3 vs CSV attempt counter +2"
+  differences: a position whose providers answered (call or cache) but whose lookup stayed incomplete,
+  so it recorded a deferral instead of consuming a track attempt. `run_exit_reason`,
+  `deferred_reason_counts` and per-provider `provider_outcome_counts` were added. Compact running totals
+  and an ETA for **the current pass only** are printed periodically (ETA requires measured throughput
+  and is never presented as library completion).
+- **Deferral persistence fix.** An untimed cooldown deferral is now recorded even when no provider
+  policy is active (plain `musicvault research`), so the persisted `research_deferrals` counter
+  reconciles with the reported deferral total. Research status, attempts, candidates and scheduling
+  order are untouched; the track stays eligible.
+- **Additive exports.** Research JSON keeps every existing summary key and adds `schema`,
+  `counting_semantics`, `scope_reconciliation` and a per-track `tracks` array; CSV keeps its existing
+  columns and appends resolved `genre/subgenre/key/bpm`, per-field confidence/state/provenance,
+  `core_fields_ready` + `readiness_reasons`, `resolution_status`, `queue_state`,
+  `run_attempt_state`/`run_defer_reason_code` and `research_error`. Unknown structured values are
+  `null`/empty (never a fabricated `Unknown`), and CSV formula-injection protection is unchanged. Both
+  exports now read candidates in bulk (`Database.get_candidates_map`) instead of one query per track.
+- **New read-only `musicvault research-status`** (`--samples`, `--export-json`): inventory scope and
+  mutually exclusive reconciling buckets, live-source research outcomes, queue buckets, next retry and
+  active cooldowns, per-provider configured/disabled/fallback/offline state with persisted operational
+  status, the last batch's per-provider answers, and a plain-language reason why work remains. Sample
+  file IDs are exposed for legitimate exclusions/ambiguity. Zero network calls, zero writes, no
+  automatic re-queue of anything.
+- **Provider fixes.** HTTP 4xx client/request errors are no longer converted into a timed provider
+  cooldown from unrelated rate-limit headers; the new `ProviderStatus.REQUEST_ERROR` is non-retryable,
+  keeps the provider available, and is counted as `request_errors` (this is the code path that produced
+  the reported SonoVault "HTTP 400 cooldown"). 429/503/quota/auth handling is unchanged. MusicBrainz now
+  applies a bounded, run-scoped 2.0 s pacing floor after it has actually rate-limited this client
+  (`RATE_LIMIT_RECOVERY_DELAY_SECONDS`, never below the published 1.1 s floor) and its configured delay
+  is settable via `MUSICBRAINZ_REQUEST_DELAY_SECONDS`. HDRR counts local SQLite catalogue lookups/hits
+  and negative-cache hits separately from HTTP, so a local-only or zero-HTTP run is no longer
+  indistinguishable from "provider never ran". Telemetry gained `empty`, `request_errors`,
+  `adaptive_rate_limit_backoff` and the HDRR local counters.
+- Version metadata is consistent at **2.0.8** (`musicvault.__version__`, `setup.py`, installer banner).
+  New tests: `tests/test_v208_research_progress.py` (20). Full suite: **339 passed, 0 failed**. No schema
+  migration; rollback is a git revert plus `pip install -e .` (no database change to undo).
+
+
 ## 2.0.7.1
 
 Production integration patch: exact one-track Sheets selection, taxonomy-pair holds, post-move local

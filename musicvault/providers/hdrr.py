@@ -487,6 +487,11 @@ class HDRRProvider(BaseProvider):
         self.DEFAULT_CACHE_TTL_SECONDS = max(60, int(cache_ttl_seconds))
         self.offline_only = bool(offline_only)
         self.fetch_track_details_for_isrc = bool(fetch_track_details_for_isrc)
+        # HDRR answers from its local SQLite catalogue first; these counters keep a "0 HTTP calls"
+        # run distinguishable from "the provider never ran".
+        self.stats.setdefault("local_lookups", 0)
+        self.stats.setdefault("local_hits", 0)
+        self.stats.setdefault("negative_cache_hits", 0)
 
         def _guard_redirect_response(resp: Any, *args: Any, **kw: Any) -> None:
             resp_url = getattr(resp, "url", "")
@@ -715,6 +720,9 @@ class HDRRProvider(BaseProvider):
         n_art = norm(artist_name)
         if not n_art:
             return None
+        # HDRR is a local catalogue lookup as well as an HTML client: count local lookups/hits
+        # separately so "0 HTTP calls" can never be read as "provider never ran".
+        self.stats["local_lookups"] = int(self.stats.get("local_lookups", 0)) + 1
         with closing(self.db._get_connection()) as conn:
             row = conn.execute(
                 "SELECT * FROM hdrr_artists WHERE norm_name = ? ORDER BY tracked_releases DESC LIMIT 1",
@@ -724,6 +732,7 @@ class HDRRProvider(BaseProvider):
             return None
         if not self._is_fresh(row["fetched_utc"], row["ttl_seconds"]):
             return None
+        self.stats["local_hits"] = int(self.stats.get("local_hits", 0)) + 1
         return dict(row)
 
     def _get_cached_artist_by_slug(self, artist_slug: str) -> Optional[Dict[str, Any]]:
@@ -760,6 +769,7 @@ class HDRRProvider(BaseProvider):
     def _get_cached_tracks_for_artist(self, artist_slug: str) -> List[Dict[str, Any]]:
         if self.db is None or not artist_slug:
             return []
+        self.stats["local_lookups"] = int(self.stats.get("local_lookups", 0)) + 1
         with closing(self.db._get_connection()) as conn:
             rows = conn.execute(
                 """
@@ -1073,6 +1083,7 @@ class HDRRProvider(BaseProvider):
                 q_key = f"artist_q:{a_slug}:{norm(q_term)}"
                 if self._has_fresh_negative(q_key):
                     self._record_cache_hit()
+                    self.stats["negative_cache_hits"] = int(self.stats.get("negative_cache_hits", 0)) + 1
                     any_cache_hit = True
                 else:
                     q_out = self._fetch_permitted_html(

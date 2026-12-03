@@ -27,6 +27,7 @@ from ..providers.research import ResearchProvider
 from ..providers.sonovault import SonoVaultProvider
 from .genre import GENERIC_TAGS, canonical_genre
 from .matcher import extract_version_tokens, norm, parse_filename_identity, verify_recording_candidate, versions_compatible
+from .progress import ResearchProgressEvent
 
 
 _REAL_TRANSIENT_HTTP_FAILURE_STATUSES = {
@@ -48,6 +49,9 @@ _HARD_BLOCKED_OUTCOME_STATUSES = {
     ProviderStatus.QUOTA_EXCEEDED,
     ProviderStatus.UNSUPPORTED_ENDPOINT,
     ProviderStatus.MALFORMED_JSON,
+    # A provider-level request error (HTTP 4xx client error) is not retryable for the same query
+    # and must never be treated as a clean catalogue answer.
+    ProviderStatus.REQUEST_ERROR,
 }
 
 
@@ -140,6 +144,19 @@ class ResearchRunSummary:
     provider_cooldowns: Dict[str, str] = field(default_factory=dict)
     provider_telemetry: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     actionable_issues: List[str] = field(default_factory=list)
+    # --- v2.0.8 counting semantics (additive; existing fields keep their meaning) ---
+    # `attempted` counts queue positions whose lookups completed (with or without an HTTP call).
+    # A track can be attempted and still be deferred: its provider evidence stayed incomplete while
+    # no track attempt was consumed and a deferral was recorded. Those are reported separately so
+    # `attempted`, `research_attempts` deltas and deferral deltas reconcile exactly.
+    queue_size: int = 0
+    attempts_consumed: int = 0
+    attempted_with_deferral: int = 0
+    unattempted_in_queue: int = 0
+    unattempted_reason: str = ""
+    run_exit_reason: str = ""
+    deferred_reason_counts: Dict[str, int] = field(default_factory=dict)
+    provider_outcome_counts: Dict[str, Dict[str, int]] = field(default_factory=dict)
 
 
 def build_research_providers(config, db, limit, clock_utc=None, clock_mono=None, sleep_fn=None):
@@ -189,11 +206,13 @@ def build_research_providers(config, db, limit, clock_utc=None, clock_mono=None,
         if config.discogs_token
         else None
     )
+    mb_delay = float(config.get("MUSICBRAINZ_REQUEST_DELAY_SECONDS", "1.5") or 1.5)
     mb = MusicBrainzProvider(
         contact=config.contact,
         max_requests=scaled_req_cap,
         db=db,
         provider_terms_cleared=terms_ok,
+        default_delay=mb_delay,
         **clock_kwargs,
     )
     wiki = ResearchProvider(
@@ -232,6 +251,7 @@ def execute_research_batch(
     enable_wikidata_fallback: bool = True,
     providers_override: Optional[Dict[str, Any]] = None,
     progress_callback: Optional[Callable[[int, int, Track, str, int], None]] = None,
+    progress_event_callback: Optional[Callable[[ResearchProgressEvent, Track], None]] = None,
     clock_utc: Optional[Callable[[], datetime]] = None,
     clock_mono: Optional[Callable[[], float]] = None,
     sleep_fn: Optional[Callable[[float], None]] = None,
@@ -247,6 +267,32 @@ def execute_research_batch(
     cur_utc = _norm_utc(now_fn())
 
     summary = ResearchRunSummary()
+    last_queue_index = 0
+    candidate_cache: Optional[Dict[str, List[Candidate]]] = None
+
+    def _candidates_for_display(file_id: str) -> List[Candidate]:
+        """
+        Stored candidates for display-only progress lines (read-only, no writes).
+
+        The whole queue is loaded with one bulk query on first use instead of one query per deferred
+        track, so rendering cannot add N+1 database reads to a research run.
+        """
+        nonlocal candidate_cache
+        if candidate_cache is None:
+            candidate_cache = {}
+            loader = getattr(db, "get_candidates_map", None)
+            if callable(loader):
+                try:
+                    candidate_cache = loader([t.file_id for t in queue]) or {}
+                except Exception:
+                    candidate_cache = {}
+        if file_id not in candidate_cache:
+            candidate_cache[file_id] = list(db.get_candidates(file_id))
+        return candidate_cache[file_id]
+
+    def _emit_event(event: ResearchProgressEvent, track: Track) -> None:
+        if progress_event_callback is not None:
+            progress_event_callback(event, track)
     if selected_tracks is None:
         inv = db.get_inventory_summary()
         summary.live_total = inv["live_source_tracks"]
@@ -294,6 +340,7 @@ def execute_research_batch(
         q_diag = {"unresolved_blocked": 0}
         queue = selected_tracks
         summary.live_total = summary.eligible_queue_size = len(queue)
+    summary.queue_size = len(queue)
 
     if not queue:
         if summary.live_total == 0:
@@ -328,6 +375,7 @@ def execute_research_batch(
             )
         else:
             summary.no_work_reason = "No eligible tracks due for research or retry."
+        summary.run_exit_reason = "no_work"
         return summary
 
     providers = providers_override if providers_override is not None else build_research_providers(
@@ -346,6 +394,7 @@ def execute_research_batch(
             ProviderStatus.COOLDOWN_DEFERRED,
             ProviderStatus.UNSUPPORTED_ENDPOINT,
             ProviderStatus.MALFORMED_JSON,
+            ProviderStatus.REQUEST_ERROR,
         ):
             key = (outcome.provider, outcome.status.value)
             if key not in seen_issue_keys:
@@ -360,7 +409,9 @@ def execute_research_batch(
     try:
         for idx, t in enumerate(queue, 1):
             if summary.attempted >= max(1, int(limit)):
+                summary.run_exit_reason = "attempt_limit_reached"
                 break
+            last_queue_index = idx
 
             track_now_utc = _norm_utc(now_fn())
             ver = t.metadata.version or t.md5 or t.modified_time or ""
@@ -814,7 +865,25 @@ def execute_research_batch(
                 and track_cache_hits == 0
             ):
                 summary.deferred_without_attempt += 1
-                if policy is not None and not retry_deadlines_utc:
+                defer_reason_code = "unknown"
+                if retry_deadlines_utc:
+                    defer_reason_code = "provider_cooldown"
+                elif budget_exhausted_without_call > 0:
+                    defer_reason_code = "provider_request_budget"
+                elif cooldown_deferred_without_call > 0:
+                    defer_reason_code = "provider_cooldown"
+                elif hard_blocked_without_call > 0:
+                    defer_reason_code = "provider_blocked"
+                else:
+                    defer_reason_code = "no_applicable_provider"
+                summary.deferred_reason_counts[defer_reason_code] = (
+                    summary.deferred_reason_counts.get(defer_reason_code, 0) + 1
+                )
+                # Record the deferral even when no timed deadline exists, so the persisted
+                # `research_deferrals` counter reconciles with the reported deferral total instead of
+                # silently under-counting untimed cooldown deferrals. Status, attempts and evidence
+                # are untouched, so the track stays eligible.
+                if not retry_deadlines_utc:
                     db.record_research_deferral(
                         file_id=t.file_id, retry_until_utc="",
                         reason="Deferred: no applicable provider request could run",
@@ -831,6 +900,23 @@ def execute_research_batch(
                         reason="Deferred: needed provider(s) cooling down (attempts preserved)",
                         now_utc=track_now_utc,
                     )
+
+                _emit_event(
+                    ResearchProgressEvent(
+                        kind="deferred",
+                        index=idx,
+                        total=len(queue),
+                        name=t.name,
+                        file_id=t.file_id,
+                        status="deferred",
+                        candidate_count=len(_candidates_for_display(t.file_id)),
+                        candidates=tuple(_candidates_for_display(t.file_id)),
+                        reason_code=defer_reason_code,
+                        reason="Deferred without attempt; no track attempt consumed",
+                        retry_until_utc=(min(retry_deadlines_utc) if retry_deadlines_utc else ""),
+                    ),
+                    t,
+                )
 
                 any_healthy_provider = (
                     (mb is not None and mb.can_request())
@@ -851,6 +937,7 @@ def execute_research_batch(
                     if cooldown_deferred_without_call > 0:
                         summary.paused_provider_cooldown = True
                     summary.paused_all_providers_unavailable = True
+                    summary.run_exit_reason = "paused_all_providers_unavailable"
                     break
                 # At least one configured provider is still healthy for subsequent tracks in queue -> continue!
                 continue
@@ -1077,11 +1164,44 @@ def execute_research_batch(
                 now_utc=track_now_utc,
             )
 
+            if consume_attempt:
+                summary.attempts_consumed += 1
+            if increment_deferral:
+                # Attempted, but no track attempt was consumed: this is the position that makes the
+                # JSON `attempted` count differ from the persisted `research_attempts` delta.
+                summary.attempted_with_deferral += 1
+
+            for audit_name, audit_entry in provider_audit.items():
+                if audit_name == "_meta" or not isinstance(audit_entry, dict):
+                    continue
+                status_key = str(audit_entry.get("status") or "unknown")
+                fam_counts = summary.provider_outcome_counts.setdefault(audit_name, {})
+                fam_counts[status_key] = fam_counts.get(status_key, 0) + 1
+
+            if progress_event_callback is not None:
+                _emit_event(
+                    ResearchProgressEvent(
+                        kind="attempt",
+                        index=idx,
+                        total=len(queue),
+                        name=t.name,
+                        file_id=t.file_id,
+                        status=next_status,
+                        candidate_count=len(merged_after),
+                        candidates=tuple(merged_after),
+                        reason_code="",
+                        reason=config.redact(err_text),
+                        retry_until_utc=target_retry_utc or "",
+                    ),
+                    t,
+                )
+
             if progress_callback:
                 progress_callback(idx, len(queue), t, next_status, len(merged_after))
 
     except KeyboardInterrupt:
         summary.interrupted = True
+        summary.run_exit_reason = "interrupted"
 
     for p_label, p_obj in [
         ("SonoVault", sono),
@@ -1105,5 +1225,30 @@ def execute_research_batch(
         earliest_obs = min(observed_retry_deadlines)
         if not summary.next_retry_utc or earliest_obs < summary.next_retry_utc:
             summary.next_retry_utc = earliest_obs
+
+    # Queue reconciliation: every position is attempted, deferred without attempt, or unattempted.
+    summary.unattempted_in_queue = max(0, summary.queue_size - summary.attempted - summary.deferred_without_attempt)
+    if summary.unattempted_in_queue:
+        if not summary.unattempted_reason:
+            summary.unattempted_reason = (
+                "paused_all_providers_unavailable"
+                if summary.paused_all_providers_unavailable
+                else ("interrupted" if summary.interrupted else "attempt_limit_reached")
+            )
+        if not summary.run_exit_reason:
+            summary.run_exit_reason = summary.unattempted_reason
+    elif not summary.run_exit_reason:
+        # The queue itself is bounded by `--limit`, so reaching the attempt limit means more work may
+        # be due rather than that the library is finished.
+        summary.run_exit_reason = (
+            "attempt_limit_reached"
+            if summary.attempted >= max(1, int(limit))
+            else "queue_exhausted"
+        )
+    if summary.unattempted_in_queue and last_queue_index:
+        summary.actionable_issues.append(
+            f"{summary.unattempted_in_queue} queue position(s) after [{last_queue_index}/{summary.queue_size}] "
+            f"were not attempted ({summary.unattempted_reason}); re-run to continue."
+        )
 
     return summary

@@ -17,6 +17,18 @@ class MusicBrainzProvider(BaseProvider):
     ALLOWS_OPEN_PERSISTENT_CACHE = True
     DEFAULT_CACHE_TTL_SECONDS = 7 * 86400
     MIN_REQUIRED_DELAY_SECONDS = 1.1
+    # Bounded, run-scoped response to observed 429/503 rate limiting: once the server has rate-limited
+    # this client, subsequent requests in the same run are spaced at this interval. It never lowers the
+    # published 1.1s floor and is reset on the next process. 0 disables the adaptive floor.
+    RATE_LIMIT_RECOVERY_DELAY_SECONDS = 2.0
+
+    def _on_rate_limit_observed(self, http_status: Optional[int], is_mb_503: bool = False) -> None:
+        self.stats["adaptive_rate_limit_backoff"] = int(
+            self.stats.get("adaptive_rate_limit_backoff", 0)
+        ) + 1
+        floor = max(0.0, float(self.RATE_LIMIT_RECOVERY_DELAY_SECONDS))
+        if floor > 0.0 and self.default_delay < floor:
+            self.default_delay = floor
 
     def __init__(
         self,
