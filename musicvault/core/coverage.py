@@ -11,6 +11,7 @@ from typing import Any, Dict, List
 from ..cli.formatting import _redact_json_tree, sanitize_csv_cell, short_file_id
 from ..providers.base import canonical_provider_family
 from ..services.sheets import _DRIVE_ID_TOKEN_RE, normalize_tracks_row, resolve_tracks_headers
+from .acoustic import ACOUSTIC_ANALYZER_VERSION
 from .artist_rules import DEFAULT_PEYGAN_RULE, _classification_matches_list, load_artist_rules
 from .licensing import resolve_cleared_families
 from .genre import (
@@ -557,6 +558,11 @@ def _track_report(conn, db, row, config, sheet_info, folders, location_verified,
         and c.content_version in ("", track.metadata.version)
         and _family(c) not in disabled
     ]
+    stale_acoustic_evidence = any(
+        canonical_provider_family(c.source_family or c.provider) == "local_acoustic"
+        and str((c.source_metadata or {}).get("analyzer_version") or "") != ACOUSTIC_ANALYZER_VERSION
+        for c in candidates
+    )
     manual = {
         field: (value, state)
         for field, value, state in conn.execute(
@@ -594,6 +600,8 @@ def _track_report(conn, db, row, config, sheet_info, folders, location_verified,
         double_check_flags.append("artist_rule_conflict_detected")
     if field_data["subgenre"].get("investigation_cues"):
         double_check_flags.append("investigate:" + ",".join(field_data["subgenre"]["investigation_cues"]))
+    if stale_acoustic_evidence:
+        double_check_flags.append("acoustic_evidence_stale")
 
     try:
         audit = json.loads(track.provider_calls_json)
@@ -902,6 +910,7 @@ def _track_report(conn, db, row, config, sheet_info, folders, location_verified,
         "routing_ready": route == "preview_ready",
         "routing_preview_ready": route in ("preview_ready", "preview_ready_provisional"),
         "routing_provisional": route == "preview_ready_provisional",
+        "acoustic_evidence_stale": stale_acoustic_evidence,
         "provider_complete": research_complete,
     }
     detail = {
@@ -922,6 +931,8 @@ def _track_report(conn, db, row, config, sheet_info, folders, location_verified,
         "genre_corroborated": routing_evidence["genre_corroborated"],
         "identity_verification": identity_verification,
         "conflict_reasons": conflict_reasons,
+        "stale_acoustic_evidence": stale_acoustic_evidence,
+        "acoustic_analyzer_version": ACOUSTIC_ANALYZER_VERSION,
         "move_authorized": False,
         "executable": False,
         "sheet_row": sheet_rows[0][0] if len(sheet_rows) == 1 else None,
@@ -994,6 +1005,8 @@ def library_report(conn, db, config, args, sheets, drive):
         "genre_corroborated",
         "identity_verification",
         "conflict_reasons",
+        "stale_acoustic_evidence",
+        "acoustic_analyzer_version",
         "move_authorized",
         "executable",
         "sheet_row",

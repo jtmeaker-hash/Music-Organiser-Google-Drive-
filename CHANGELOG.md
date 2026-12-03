@@ -1,5 +1,45 @@
 # Changelog
 
+## 2.0.7
+
+Production pilot readiness: noise-degraded acoustic reliability, explicit analyzer provenance,
+bounded Sheets writes and the missing Drive move execution workflow. Every new command defaults to
+read-only; no production DB, Drive or Sheets mutation was performed in this cycle.
+
+- Acoustic key scoring no longer requires a triad pitch class to be *materially* above the noise
+  floor. Presence is measured strictly above the mean, so noise-degraded minor thirds (measured at
+  +0.5% to +5% of peak) count while a power chord's absent third (−34%) still does not. Correct
+  noise-degraded fixtures now reach MEDIUM instead of LOW.
+- A relative major/minor pair (same Camelot number, different mode) is capped at MEDIUM with an
+  explicit `relative major/minor mode ambiguous ... mode unconfirmed` reason and a
+  `key_mode_ambiguous` field, instead of claiming a confident exact key. Different-number
+  disagreements stay LOW.
+- `ACOUSTIC_ANALYZER_VERSION` is `2.0.7`; every acoustic candidate now records `analyzer_version` in
+  `source_metadata`, and `sheets_sync` excludes acoustic candidates without the current version from
+  live Tracks write previews (`stale_acoustic_candidates_skipped`).
+- New read-only `musicvault acoustic-audit` reports stored analyses by analyzer version/status/
+  confidence, stale acoustic candidates blocked from writes, unresolved-fold samples and the bounded
+  targeted-reanalysis batch count. It never re-scores stored rows: chroma is not persisted.
+- `sheets-sync` gains a bounded pilot: `--max-row-updates` (default and hard pilot bound 25). The
+  preview reports `planned_row_updates`, `rows_deferred_by_limit`, `truncated_by_limit` and the
+  deferred row numbers; execution refuses an approved preview wider than the limit. Each approved
+  preview applies at most once (durable `sheets_apply_<sha16>` marker, `already_applied*` statuses),
+  and written cells are read back and reported as `applied_verified` / `applied_verification_mismatch`
+  (never silently retried); services that cannot return single-cell reads report `unavailable`.
+- New Drive move workflow in `musicvault/core/drive_moves.py` with CLI `move-plan`, `move-execute`
+  and `move-rollback`. Plans are digest-bound, read-only (`move_authorized=False`, `executable=False`),
+  capped at 10 items, restricted to corroborated destination-level evidence with ISRC/duration
+  identity, and exclude provisional single-source routes, unexpected parents, ambiguous destinations
+  and already-correct files (recorded as verified no-ops). Execution revalidates identity and
+  destination immediately before each parent change, journals every per-file state, reconciles
+  ambiguous transport outcomes before retrying, and never renames, copies, trashes or creates folders.
+  Rollback is a separately approved plan built from the journal's recorded original parents.
+- `musicvault/core/coverage.py` now exposes `acoustic_evidence_stale` per track (state, detail and
+  `double_check_flags`), so stale acoustic evidence is visible in offline accounting.
+- New tests: `tests/test_v207_acoustic_and_stale_evidence.py` (10),
+  `tests/test_v207_sheets_pilot.py` (10), `tests/test_v207_cli_wiring.py` (8); the pre-existing
+  `tests/test_v207_drive_moves.py` (25) covers the mocked Drive API surface.
+
 ## 2.0.6.4
 
 Offline verification, routing diagnostics, resume reporting, and the approved classification,

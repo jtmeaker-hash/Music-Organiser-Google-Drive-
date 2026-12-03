@@ -35,6 +35,7 @@ from ..services.sheets import (
     VerifiedSheetIndex,
     _col_letter,
 )
+from .acoustic import ACOUSTIC_ANALYZER_VERSION
 from .artist_rules import ArtistRule, artist_rule_to_sheet_row, load_artist_rules
 from .licensing import resolve_cleared_families
 from .provider_policy import _families
@@ -54,6 +55,23 @@ from .rules import (
 
 def _utc_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+# A live Tracks write is bounded to a reviewed pilot subset, never a whole-sheet rewrite.
+PILOT_MAX_ROW_UPDATES = 25
+
+
+def _acoustic_evidence_is_current(candidate: Candidate) -> bool:
+    """
+    Standalone acoustic values may only be written when produced by the current analyzer.
+
+    Acoustic output is versioned because its thresholds change between releases; an old row is not
+    automatically wrong, but it must not be promoted into a live write without a targeted reanalysis.
+    """
+    if canonical_provider_family(candidate.source_family or candidate.provider) != "local_acoustic":
+        return True
+    version = str((candidate.source_metadata or {}).get("analyzer_version") or "").strip()
+    return version == ACOUSTIC_ANALYZER_VERSION
 
 
 def _disabled_provider_families(config: Config) -> Set[str]:
@@ -128,6 +146,7 @@ def build_tracks_write_preview(
     sheet_index: VerifiedSheetIndex,
     artist_rules: Optional[Iterable[ArtistRule]] = None,
     raw_rows_by_num: Optional[Dict[int, List[str]]] = None,
+    max_row_updates: int = PILOT_MAX_ROW_UPDATES,
 ) -> Dict[str, Any]:
     """
     Generate a complete, non-destructive before-and-after write preview for `Tracks` and `Artist_Rules`.
@@ -203,6 +222,10 @@ def build_tracks_write_preview(
         "eligible_row_updates": 0,
         "eligible_field_updates": 0,
         "eligible_cell_writes": 0,
+        "planned_row_updates": 0,
+        "planned_cell_writes": 0,
+        "rows_deferred_by_limit": 0,
+        "stale_acoustic_candidates_skipped": 0,
     }
 
     for fid, (row_num, canon_row) in sorted(sheet_index.unique_rows_by_id.items(), key=lambda kv: kv[1][0]):
@@ -217,13 +240,15 @@ def build_tracks_write_preview(
             counts["malformed_lock_rows_held"] += 1
             continue
 
-        cands = [
+        all_cands = [
             c
             for c in db.get_candidates(fid)
             if not c.is_stale
             and (not c.content_version or not tr.metadata.version or c.content_version == tr.metadata.version)
             and canonical_provider_family(c.source_family or c.provider) not in disabled
         ]
+        cands = [c for c in all_cands if _acoustic_evidence_is_current(c)]
+        counts["stale_acoustic_candidates_skipped"] += len(all_cands) - len(cands)
         proposal = build_track_proposal(
             tr.metadata, cands, artist_rules=active_rules, file_id=fid
         )
@@ -399,6 +424,18 @@ def build_tracks_write_preview(
             "review_reasons": new_canon_row[17],
         })
 
+    # Bound the live pilot: the plan may propose at most `max_row_updates` rows. Everything else is
+    # explicitly deferred (not silently dropped) so the remaining volume stays auditable.
+    proposed_row_updates.sort(key=lambda item: int(item["row_num"]))
+    eligible_rows_total = len(proposed_row_updates)
+    limit = max(1, int(max_row_updates))
+    deferred_row_updates = proposed_row_updates[limit:]
+    proposed_row_updates = proposed_row_updates[:limit]
+    counts["eligible_row_updates"] = eligible_rows_total
+    counts["planned_row_updates"] = len(proposed_row_updates)
+    counts["rows_deferred_by_limit"] = len(deferred_row_updates)
+    counts["planned_cell_writes"] = sum(len(item["cell_writes"]) for item in proposed_row_updates)
+
     header_writes: List[Dict[str, Any]] = []
     if proposed_row_updates and review_headers_missing:
         for off, h_name in enumerate(EXTRA_HEADERS):
@@ -431,6 +468,9 @@ def build_tracks_write_preview(
         "save_medium": save_medium,
         "forced_drive_dry_run": True,
         "tracks_live_write_requires_approval": True,
+        "max_row_updates": limit,
+        "truncated_by_limit": bool(deferred_row_updates),
+        "deferred_row_nums": [int(item["row_num"]) for item in deferred_row_updates],
         "preview_sha256": preview_sha,
         "summary": {
             **counts,
@@ -537,6 +577,7 @@ def execute_approved_tracks_writes(
     preview_payload: Dict[str, Any],
     confirm_preview_sha256: str,
     backup_dir: Optional[Path] = None,
+    max_row_updates: int = PILOT_MAX_ROW_UPDATES,
 ) -> Dict[str, Any]:
     """
     Execute controlled `Tracks` cell updates ONLY after explicit user approval of `preview_sha256`
@@ -562,6 +603,35 @@ def execute_approved_tracks_writes(
 
     if not row_updates:
         return {"manifest_id": "", "rows_updated": 0, "cells_updated": 0, "status": "noop_empty_preview"}
+
+    # Bounded pilot: refuse an over-limit plan rather than writing part of an approved plan.
+    row_limit = max(1, min(int(max_row_updates), int(preview_payload.get("max_row_updates") or max_row_updates)))
+    if len(row_updates) > row_limit:
+        raise RuntimeError(
+            f"Refusing live Tracks write: approved preview has {len(row_updates)} rows, limit is {row_limit}."
+        )
+
+    # Restart safety: the same approved preview is applied at most once. A repeated invocation
+    # (for example after a lost response) returns the recorded result instead of writing again.
+    apply_marker = f"sheets_apply_{expected_sha[:16]}"
+    prior_apply = db.get_rollback_manifest(apply_marker) or {}
+    if prior_apply.get("kind") == "sheets_tracks_apply_marker":
+        prior_verification = dict(prior_apply.get("verification") or {})
+        prior_verification_status = str(prior_verification.get("status") or "")
+        already_status = (
+            "already_applied_verified"
+            if prior_verification_status == "verified"
+            else "already_applied_verification_mismatch"
+            if prior_verification_status == "mismatch"
+            else "already_applied"
+        )
+        return {
+            "manifest_id": str(prior_apply.get("manifest_id") or ""),
+            "rows_updated": 0,
+            "cells_updated": 0,
+            "status": already_status,
+            "verification": prior_verification,
+        }
 
     # Pre-flight optimistic concurrency check: re-fetch every target row live and verify Drive ID + before values!
     live_before_rows: List[Dict[str, Any]] = []
@@ -647,14 +717,76 @@ def execute_approved_tracks_writes(
             manifest_payload["prior_column_count"] = prior_col_count
 
     controlled_sheets.batch_write_values_raw(spreadsheet_id, batch_data)
-    db.save_rollback_manifest(manifest_id, "applied", {**manifest_payload, "backup_file": str(backup_file)})
+
+    # Before/after verification: read the written cells back and compare with what was approved.
+    # A mismatch is reported, never silently retried, because the write already happened.
+    verification: Dict[str, Any] = {"status": "unavailable", "verified_cells": 0, "mismatched_cells": []}
+    readback = None
+    try:
+        ranges = [entry["range"] for entry in batch_data]
+        if hasattr(controlled_sheets, "batch_read_values"):
+            raw_readback = controlled_sheets.batch_read_values(spreadsheet_id, ranges)
+        elif hasattr(controlled_sheets, "read_values"):
+            raw_readback = [controlled_sheets.read_values(spreadsheet_id, rng) for rng in ranges]
+        else:
+            raw_readback = None
+        # Single-cell readback only: a service that returns a whole grid for a cell range cannot
+        # verify the write, so verification is reported unavailable rather than falsely failing.
+        if (
+            raw_readback is not None
+            and len(raw_readback) == len(batch_data)
+            and all(
+                isinstance(v, list) and len(v) == 1 and isinstance(v[0], list) and len(v[0]) == 1
+                for v in raw_readback
+            )
+        ):
+            readback = raw_readback
+    except Exception as exc:  # pragma: no cover - transport failure path
+        verification = {"status": "unavailable", "error": config.redact(exc), "verified_cells": 0, "mismatched_cells": []}
+        readback = None
+    if readback is not None:
+        mismatched: List[Dict[str, Any]] = []
+        for entry, values in zip(batch_data, readback):
+            expected_value = str(entry["values"][0][0])
+            found = str(values[0][0]) if (values and values[0]) else ""
+            if found != expected_value:
+                mismatched.append({"range": entry["range"], "expected": expected_value, "found": found})
+        verification = {
+            "status": "verified" if not mismatched else "mismatch",
+            "verified_cells": len(batch_data) - len(mismatched),
+            "mismatched_count": len(mismatched),
+            "mismatched_cells": mismatched[:20],
+        }
+
+    apply_status = (
+        "applied_verified"
+        if verification.get("status") == "verified"
+        else "applied_verification_mismatch"
+        if verification.get("status") == "mismatch"
+        else "applied"
+    )
+    db.save_rollback_manifest(
+        manifest_id, "applied", {**manifest_payload, "backup_file": str(backup_file), "verification": verification}
+    )
+    db.save_rollback_manifest(
+        apply_marker,
+        "applied",
+        {
+            "kind": "sheets_tracks_apply_marker",
+            "manifest_id": manifest_id,
+            "preview_sha256": expected_sha,
+            "verification": verification,
+            "applied_utc": _utc_iso(),
+        },
+    )
 
     return {
         "manifest_id": manifest_id,
         "rows_updated": len(row_updates),
         "cells_updated": len(batch_data),
         "backup_file": str(backup_file),
-        "status": "applied",
+        "status": apply_status,
+        "verification": verification,
     }
 
 

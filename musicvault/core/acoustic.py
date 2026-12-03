@@ -97,7 +97,7 @@ _SUBGENRE_TEMPO_BANDS: Dict[str, Tuple[float, float]] = {
 }
 
 
-ACOUSTIC_ANALYZER_VERSION = "2.0.6.4"
+ACOUSTIC_ANALYZER_VERSION = "2.0.7"
 
 # Minimum 2x autocorrelation support required before a hardstyle-family fold correction is applied.
 # Measured on synthetic kick patterns at 75-80 BPM: the genuine double-time harmonic peak scores
@@ -169,6 +169,7 @@ class AcousticAnalysisResult:
     embedded_key_ref: str = ""
     bpm_disagreement: bool = False
     key_disagreement: bool = False
+    key_mode_ambiguous: bool = False
     window_peaks: List[float] = field(default_factory=list)
     agreeing_windows: int = 0
     breakdown_windows: int = 0
@@ -208,6 +209,7 @@ class AcousticAnalysisResult:
             "embedded_key_ref": self.embedded_key_ref,
             "bpm_disagreement": self.bpm_disagreement,
             "key_disagreement": self.key_disagreement,
+            "key_mode_ambiguous": self.key_mode_ambiguous,
             "window_peaks": list(self.window_peaks),
             "agreeing_windows": self.agreeing_windows,
             "breakdown_windows": self.breakdown_windows,
@@ -259,8 +261,10 @@ class AcousticAnalysisResult:
                 "alternate_tempos": list(self.alternate_tempos),
                 "raw_key": self.raw_key,
                 "key_confidence": self.key_confidence,
+                "key_mode_ambiguous": self.key_mode_ambiguous,
                 "key_correlation": round(self.key_correlation, 4),
                 "key_margin": round(self.key_margin, 4),
+                "analyzer_version": self.analyzer_version,
                 "decode_method": self.decode_method,
             },
         )
@@ -1825,15 +1829,26 @@ def _window_harmonic_chroma(samples: array.array) -> Optional[List[float]]:
 # wheel than the contained triad does. The helpers below therefore reason about which triads the
 # observed pitch-class set actually contains, instead of which template happens to score best.
 _TRIAD_TONE_MIN_RELATIVE = 0.25   # "strong" pitch class: enough energy to be a chord tone
-_TRIAD_COMPLETE_MIN_RELATIVE = 0.10  # "present" pitch class: enough to say a triad exists at all
+# "Present" means above the track mean. Chroma is mean-centred, so a negative bin is evidence the
+# pitch class is *absent*; a noise-degraded minor third can sit only a few percent above the mean
+# and is still real (measured +0.4% at noise 0.10), while a power chord's missing third is strongly
+# negative (measured -34%). Requiring a larger share of the peak would demote genuinely correct
+# noise-degraded keys, which is the regression this threshold exists to avoid.
+_TRIAD_COMPLETE_MIN_RELATIVE = 0.0
 _TRIAD_CONTEXT_MAX_PCS = 5        # more strong pitch classes than this is a track, not one voicing
 _TRIAD_COMPETITOR_MIN_SCORE_RATIO = 0.55  # the rival reading must still explain this share of the best
+
+# Reason marker used by the reports/tests and by `analyze_pcm_windows` to expose mode ambiguity.
+_MODE_AMBIGUOUS_MARKER = "relative major/minor mode ambiguous"
 
 
 def _salient_pitch_classes(norm_c: Sequence[float], min_relative: float = _TRIAD_TONE_MIN_RELATIVE) -> Set[int]:
     peak = max(norm_c) if norm_c else 0.0
     if peak <= 0.0:
         return set()
+    if min_relative <= 0.0:
+        # Presence only: strictly above the mean.
+        return {pc for pc in range(12) if norm_c[pc] > 0.0}
     return {pc for pc in range(12) if norm_c[pc] >= min_relative * peak}
 
 
@@ -1854,14 +1869,16 @@ def _has_complete_triad(norm_c: Sequence[float], cam: str) -> bool:
     )
 
 
-def _competing_triad_keys(
+def _contained_triad_keys(
     norm_c: Sequence[float], cam_scores: Dict[str, Tuple[float, str]]
 ) -> List[str]:
     """
-    Return the Camelot keys whose tonic triad is fully present in a sparse, chord-like observation
-    when more than one such key exists and the rival still explains a meaningful share of the
-    harmony. A relative major/minor pair shares a Camelot number (the same wheel position), so it is
-    one interpretation rather than an ambiguity.
+    Camelot keys whose tonic triad is fully present in a sparse, chord-like observation and whose
+    template still explains a meaningful share of the harmony, strongest first.
+
+    Returns every contained key, including both members of a relative major/minor pair, so callers
+    can distinguish "two different keys" (genuinely ambiguous) from "A versus B unresolved"
+    (same Camelot number, mode unknown).
     """
     salient = _salient_pitch_classes(norm_c)
     if not (3 <= len(salient) <= _TRIAD_CONTEXT_MAX_PCS):
@@ -1869,13 +1886,33 @@ def _competing_triad_keys(
     best_corr = max((corr for corr, _ in cam_scores.values()), default=0.0)
     if best_corr <= 0.0:
         return []
-    contained: Dict[int, str] = {}
-    for cam, (corr, _musical) in cam_scores.items():
-        if corr < best_corr * _TRIAD_COMPETITOR_MIN_SCORE_RATIO:
-            continue
-        if _triad_pitch_classes(cam) <= salient:
-            contained.setdefault(int(cam[:-1]), cam)
-    return sorted(contained.values()) if len(contained) > 1 else []
+    contained = [
+        cam
+        for cam, (corr, _musical) in cam_scores.items()
+        if corr >= best_corr * _TRIAD_COMPETITOR_MIN_SCORE_RATIO and _triad_pitch_classes(cam) <= salient
+    ]
+    return sorted(contained, key=lambda cam: -cam_scores[cam][0])
+
+
+def _competing_triad_keys(
+    norm_c: Sequence[float], cam_scores: Dict[str, Tuple[float, str]]
+) -> List[str]:
+    """Contained triads that imply *different* Camelot numbers (relative pairs are one position)."""
+    contained = _contained_triad_keys(norm_c, cam_scores)
+    numbers: Dict[int, str] = {}
+    for cam in contained:
+        numbers.setdefault(int(cam[:-1]), cam)
+    return sorted(numbers.values()) if len(numbers) > 1 else []
+
+
+def _relative_mode_pair(
+    norm_c: Sequence[float], cam_scores: Dict[str, Tuple[float, str]]
+) -> List[str]:
+    """Both members of one relative major/minor pair, when the observation cannot separate them."""
+    contained = _contained_triad_keys(norm_c, cam_scores)
+    if len({int(cam[:-1]) for cam in contained}) != 1 or len(contained) < 2:
+        return []
+    return contained
 
 
 def _score_chroma_to_camelot(
@@ -2002,6 +2039,21 @@ def _score_chroma_to_camelot(
             "LOW",
             f"ambiguous harmony fits multiple keys ({', '.join(competing)}; best={best_cam}, "
             f"r={best_corr:.2f}, win_agree={windows_agree}); no track key asserted, retained for review",
+            best_corr,
+            margin,
+            False,
+        )
+    # The relative major/minor pair shares a Camelot number, but that is not evidence that A versus B
+    # is known: C6 and Am7 are the same pitch set. Keep the proposal (the wheel position is solid)
+    # while making the mode uncertainty explicit and capping it below HIGH.
+    mode_pair = _relative_mode_pair(norm_c, cam_scores)
+    if mode_pair:
+        return (
+            best_musical,
+            best_cam,
+            "MEDIUM",
+            f"{_MODE_AMBIGUOUS_MARKER} ({'/'.join(mode_pair)}; best={best_cam}, "
+            f"r={best_corr:.2f}, margin={margin:.2f}); key position proposed for review, mode unconfirmed",
             best_corr,
             margin,
             False,
@@ -2291,6 +2343,7 @@ def analyze_pcm_windows(
         embedded_key_ref=emb_k_norm,
         bpm_disagreement=b_disagree,
         key_disagreement=k_disagree,
+        key_mode_ambiguous=_MODE_AMBIGUOUS_MARKER in k_rsn,
         window_peaks=[round(p, 2) for p in win_peaks if p > 0.0],
         agreeing_windows=agreeing_count,
         breakdown_windows=bd_count,

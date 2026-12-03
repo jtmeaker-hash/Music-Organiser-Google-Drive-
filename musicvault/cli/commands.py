@@ -1064,6 +1064,7 @@ def run_sheets_sync(
     confirm_sha256: str = "",
     rollback_manifest_id: str = "",
     verbose: bool = False,
+    max_row_updates: int = 25,
     sheets_override: Optional[Any] = None,
     controlled_sheets_override: Optional[Any] = None,
 ) -> Dict[str, Any]:
@@ -1113,7 +1114,12 @@ def run_sheets_sync(
             raise RuntimeError("--apply-tracks requires --confirm-sha256 matching preview_sha256.")
         preview_loaded = _json.loads(approved_preview_path.read_text(encoding="utf-8"))
         tr_res = execute_approved_tracks_writes(
-            config, db, ctrl_sh, preview_loaded, confirm_sha256.strip()
+            config,
+            db,
+            ctrl_sh,
+            preview_loaded,
+            confirm_sha256.strip(),
+            max_row_updates=max_row_updates,
         )
         result_out["tracks_write"] = tr_res
         print(
@@ -1140,12 +1146,18 @@ def run_sheets_sync(
         sheet_index=sheet_index,
         artist_rules=merged_rules,
         raw_rows_by_num=raw_by_num,
+        max_row_updates=max_row_updates,
     )
     result_out["preview"] = preview
     sm = preview["summary"]
     print(f"\n=== CONTROLLED GOOGLE SHEETS WRITE PREVIEW (v{__version__}) ===")
     print(f"  Preview SHA-256:            {preview['preview_sha256']}")
     print(f"  Eligible Tracks row writes: {sm['eligible_row_updates']} row(s) ({sm.get('eligible_field_updates', 0)} core field(s), {sm['eligible_cell_writes']} total cell(s))")
+    print(f"  Planned by this pilot:      {sm.get('planned_row_updates', 0)} row(s) ({sm.get('planned_cell_writes', 0)} cell(s)); max per run {preview.get('max_row_updates')}")
+    if preview.get("truncated_by_limit"):
+        print(f"  Deferred by row limit:      {sm.get('rows_deferred_by_limit', 0)} row(s) remain for a later approved batch")
+    if sm.get("stale_acoustic_candidates_skipped"):
+        print(f"  Stale acoustic evidence:    {sm['stale_acoustic_candidates_skipped']} candidate(s) excluded (run acoustic-audit / targeted reanalysis)")
     print(f"  Protected locked fields:    {sm.get('locked_fields_protected', 0)} | Protected existing values: {sm.get('existing_values_protected', 0)}")
     print(f"  Held by TERMS_HOLD:         {sm.get('terms_held_field_candidates_count', 0)} | Discrepancies held: {sm.get('discrepancy_flags_held', 0)}")
     print("  Physical Drive Operations:  FORCED DRY-RUN (0 moves, 0 renames, 0 folder edits)\n")
@@ -1520,3 +1532,187 @@ def run_sonovault_cleanup(
         print(f"[✓] Exported SonoVault compliance audit JSON to {export_json}")
     return report
 
+
+
+def run_acoustic_audit(
+    config: Config,
+    db: Database,
+    sample_limit: int = 100,
+    export_json: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Read-only audit of stored first-party acoustic evidence.
+
+    Reports which analyses came from an older analyzer and which stored acoustic candidates are
+    therefore excluded from live Tracks write previews. Performs no network access and no writes.
+    """
+    from ..core.acoustic_audit import audit_acoustic_evidence
+
+    db._ensure_additive_v3_extensions()
+    with db._get_connection() as conn:
+        payload = audit_acoustic_evidence(conn, sample_limit=sample_limit)
+
+    analyses = payload["analyses"]
+    candidates = payload["candidates"]
+    reanalysis = payload["reanalysis"]
+    print(f"\n=== ACOUSTIC EVIDENCE AUDIT (analyzer {payload['analyzer_version']}) ===")
+    print(f"  Stored analyses:            {analyses['total']} (current: {analyses['current_analyzer_version']}, stale: {analyses['stale_analyzer_version']})")
+    print(f"  Key confidence:             {analyses['by_key_confidence']}")
+    print(f"  BPM confidence:             {analyses['by_bpm_confidence']}")
+    print(f"  Acoustic candidates:        {candidates['total']} (current: {candidates['current_analyzer_version']}, stale: {candidates['stale_or_missing_version']})")
+    print(f"  Blocked from live writes:   {candidates['stale_or_missing_version']} stale candidate(s)")
+    print(f"  Targeted reanalysis:        {reanalysis['files_requiring_targeted_reanalysis']} file(s) (~{reanalysis['batches_of_25']} batch(es) of 25)")
+    print("  [i] Stored chroma is not persisted, so rows cannot be re-scored offline; only re-analysis can re-derive mode/fold decisions.")
+    if export_json:
+        export_safe_json(export_json, payload, config.known_secrets())
+        print(f"[✓] Exported acoustic audit to {export_json}")
+    return payload
+
+
+def _resolve_drive_service(config: Config, override: Optional[Any] = None) -> Optional[Any]:
+    if override is not None:
+        return override
+    creds = GoogleAuthManager(config).get_credentials()
+    if not creds:
+        return None
+    return DriveService(creds)
+
+
+def run_move_plan(
+    config: Config,
+    db: Database,
+    *,
+    export_json: Optional[Path] = None,
+    max_items: int = 10,
+    allowlist_folder_ids: Optional[List[str]] = None,
+    verbose: bool = False,
+    drive_override: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Build a read-only, digest-bound Drive move plan from current evidence.
+
+    Nothing is moved here: the plan carries move_authorized=False / executable=False and must be
+    saved, reviewed and then executed by an explicit `move-execute --plan ... --confirm-sha256 ...`.
+    """
+    from ..core.drive_moves import build_move_plan
+
+    drive = _resolve_drive_service(config, drive_override)
+    if drive is None:
+        print("[✗] Google authentication is required to build a Drive move plan.")
+        return {"mode": "error", "error": "authentication_required"}
+
+    plan = build_move_plan(
+        db,
+        config,
+        drive,
+        source_folder_id=config.source_folder_id,
+        vault_folder_id=config.vault_folder_id,
+        max_items=max_items,
+        allowlist_folder_ids=allowlist_folder_ids or None,
+    )
+    counts = plan.get("counts", {})
+    print("\n=== DRIVE MOVE PLAN (read-only) ===")
+    print(f"  Plan SHA-256:               {plan['plan_sha256']}")
+    print(f"  Scoped audio items:         {counts.get('scoped_audio_items', 0)}")
+    print(f"  Executable moves:           {counts.get('executable_items', 0)} (max {plan.get('max_items')})")
+    print(f"  Already correct (no-op):    {counts.get('already_correct', 0)}")
+    print(f"  Held for review:            {counts.get('holds', 0)} {counts.get('holds_by_reason', {})}")
+    print("  [!] move_authorized=False, executable=False. Review, then execute with the exact digest.")
+    if export_json:
+        export_safe_json(export_json, plan, config.known_secrets())
+        print(f"[✓] Saved move plan to {export_json}")
+    else:
+        print("  [!] No --export-json given: this plan was not saved and cannot be executed yet.")
+    return plan
+
+
+def run_move_execute(
+    config: Config,
+    db: Database,
+    *,
+    plan_path: Optional[Path],
+    confirm_sha256: str,
+    max_items: int = 10,
+    journal_path: Optional[Path] = None,
+    drive_override: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Execute exactly one approved Drive move plan. Requires the exact plan digest."""
+    import json as _json
+
+    from ..core.drive_moves import execute_move_plan
+
+    if plan_path is None or not plan_path.is_file():
+        raise RuntimeError("--execute requires an existing --plan JSON file.")
+    if not confirm_sha256.strip():
+        raise RuntimeError("--execute requires --confirm-sha256 matching the plan digest.")
+    plan = _json.loads(plan_path.read_text(encoding="utf-8"))
+    drive = _resolve_drive_service(config, drive_override)
+    if drive is None:
+        print("[✗] Google authentication is required to execute Drive moves.")
+        return {"mode": "error", "error": "authentication_required"}
+
+    result = execute_move_plan(
+        config,
+        db,
+        drive,
+        plan,
+        confirm_sha256.strip(),
+        max_items=max_items,
+        journal_path=journal_path,
+    )
+    counts = result.get("counts", {})
+    print("\n=== DRIVE MOVE EXECUTION ===")
+    print(f"  Journal manifest:           {result.get('manifest_id')}")
+    print(f"  Status:                     {result.get('status')}")
+    print(f"  Moved / already correct:    {counts.get('moved', 0)} / {counts.get('already_correct', 0)}")
+    print(f"  Conflicts / failed:         {counts.get('conflict', 0)} / {counts.get('failed', 0)}")
+    print(f"  Unknown (reconcile):        {counts.get('unknown_needs_reconcile', 0)}")
+    print(f"  Systemic aborts:            {counts.get('held_systemic_error', 0)}")
+    return result
+
+
+def run_move_rollback(
+    config: Config,
+    db: Database,
+    *,
+    manifest_id: str = "",
+    plan_path: Optional[Path] = None,
+    confirm_sha256: str = "",
+    export_json: Optional[Path] = None,
+    drive_override: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Rollback is a separately reviewed plan.
+
+    Without `--plan`/`--confirm-sha256` this only builds the rollback plan from a move journal and
+    prints its digest. Execution requires the saved plan and that exact digest.
+    """
+    import json as _json
+
+    from ..core.drive_moves import build_rollback_plan, rollback_move_plan
+
+    if plan_path is not None and confirm_sha256.strip():
+        plan = _json.loads(plan_path.read_text(encoding="utf-8"))
+        drive = _resolve_drive_service(config, drive_override)
+        if drive is None:
+            print("[✗] Google authentication is required to execute a rollback.")
+            return {"mode": "error", "error": "authentication_required"}
+        result = rollback_move_plan(config, db, drive, plan, confirm_sha256.strip())
+        print("\n=== DRIVE MOVE ROLLBACK ===")
+        print(f"  Status:                     {result.get('status')}")
+        print(f"  Restored / skipped:         {result.get('counts', {})}")
+        return result
+
+    if not manifest_id.strip():
+        raise RuntimeError("Pass --manifest <journal id> to build a rollback plan, or --plan + --confirm-sha256 to execute one.")
+    plan = build_rollback_plan(db, manifest_id.strip())
+    print("\n=== DRIVE MOVE ROLLBACK PLAN (read-only) ===")
+    print(f"  Rollback SHA-256:           {plan['plan_sha256']}")
+    print(f"  Files to restore:           {len(plan.get('items') or [])}")
+    print(f"  Skipped (state changed):    {len(plan.get('skipped') or [])}")
+    if export_json:
+        export_safe_json(export_json, plan, config.known_secrets())
+        print(f"[✓] Saved rollback plan to {export_json}")
+    else:
+        print("  [!] No --export-json given: rollback plan not saved.")
+    return plan

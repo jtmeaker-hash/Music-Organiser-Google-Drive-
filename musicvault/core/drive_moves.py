@@ -1,0 +1,668 @@
+"""
+v2.0.7 approved Google Drive move workflow.
+
+This is the smallest safe executor for already-resolved parent-genre routes. It is deliberately not
+a general file mover:
+
+- A plan is built from stable Drive file IDs, the current source parent, and an existing Vault
+  folder whose name matches the resolved parent genre. Folders are never created and destinations
+  are never guessed: a missing or duplicated folder is a HOLD.
+- Only corroborated destination evidence is executable. A single-source MEDIUM classification
+  (for example one exact track-level HDRR label, or an approved artist rule) is recorded as a hold
+  with reason ``provisional_requires_track_review``; it can never become an item through a config
+  flag.
+- ``move_authorized`` and ``executable`` are always ``False`` in the plan. Execution requires the
+  exact plan digest supplied out of band, plus a live re-validation of file identity and
+  destination before each parent change. Sheets approval never authorises a move.
+- Every attempt is journalled in ``rollback_manifests`` before mutation, so a crash resumes to a
+  verified state instead of repeating work. Rollback is a separate, separately approved plan.
+"""
+import hashlib
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence
+
+from ..config import Config
+from ..db import Database
+from ..providers.base import canonical_provider_family
+from .coverage import (
+    _disabled_families,
+    _identity_verification_status,
+    decisions as coverage_decisions,
+)
+from .genre import canonical_genre
+from .organizer import _vault_parent_folder_key, safe_segment
+from .rules import independent_genre_family_count
+
+PLAN_VERSION = 1
+MAX_PLAN_ITEMS = 10
+MOVE_MODE = "drive_move_plan"
+ROLLBACK_MODE = "drive_move_rollback"
+
+# Provenance families that describe a preserved human value, a local tag or an artist preference
+# rather than independent evidence about this recording.
+_NON_EVIDENCE_FAMILIES = frozenset({"embedded", "manual", "artist_rule"})
+
+_MOVED_STATES = frozenset({"moved", "already_correct"})
+
+
+def _utc_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _canonical_item(item: Dict[str, Any]) -> Dict[str, Any]:
+    evidence = item.get("evidence") or {}
+    return {
+        "file_id": str(item.get("file_id") or ""),
+        "name": str(item.get("name") or ""),
+        "source_parent_id": str(item.get("source_parent_id") or ""),
+        "destination_parent_id": str(item.get("destination_parent_id") or ""),
+        "destination_name": str(item.get("destination_name") or ""),
+        "reason": str(item.get("reason") or ""),
+        "evidence": {
+            "genre_confidence": str(evidence.get("genre_confidence") or ""),
+            "genre_provenance": str(evidence.get("genre_provenance") or ""),
+            "identity_verification": str(evidence.get("identity_verification") or ""),
+            "genre_source_families": sorted(str(f) for f in (evidence.get("genre_source_families") or [])),
+        },
+    }
+
+
+def compute_plan_sha256(plan: Dict[str, Any]) -> str:
+    """
+    Digest over exactly what a human approves: the scope and the executable items.
+
+    Cosmetic or generated fields (timestamps, counts, holds) are excluded so regenerating a report
+    cannot silently change the approved action, and so tampering with an item invalidates the digest.
+    """
+    payload = {
+        "plan_version": int(plan.get("plan_version") or 0),
+        "source_folder_id": str(plan.get("source_folder_id") or ""),
+        "vault_folder_id": str(plan.get("vault_folder_id") or ""),
+        "max_items": int(plan.get("max_items") or 0),
+        "items": [_canonical_item(item) for item in (plan.get("items") or [])],
+    }
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def compute_rollback_sha256(plan: Dict[str, Any]) -> str:
+    payload = {
+        "plan_version": int(plan.get("plan_version") or 0),
+        "mode": str(plan.get("mode") or ""),
+        "items": [
+            {
+                "file_id": str(item.get("file_id") or ""),
+                "current_parent_id": str(item.get("current_parent_id") or ""),
+                "original_parent_id": str(item.get("original_parent_id") or ""),
+            }
+            for item in (plan.get("items") or [])
+        ],
+    }
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def _genre_evidence(field_item: Dict[str, Any]) -> Dict[str, Any]:
+    families = sorted(
+        {str(f) for f in (field_item.get("provenance") or []) if f} - _NON_EVIDENCE_FAMILIES
+    )
+    independent = independent_genre_family_count(set(families))
+    confidence = str(field_item.get("confidence") or "LOW")
+    corroborated = confidence == "HIGH" or independent >= 2
+    if field_item.get("genre_evidence_kind") == "recording_specific" and "hdrr" in families:
+        provenance = "track_level_catalogue"
+    elif field_item.get("genre_evidence_kind") == "recording_specific":
+        provenance = "recording_verified"
+    elif field_item.get("genre_evidence_kind") == "artist_derived":
+        provenance = "artist_derived"
+    else:
+        provenance = "unknown_provenance"
+    return {
+        "genre_confidence": confidence,
+        "genre_provenance": provenance,
+        "genre_source_families": families,
+        "genre_corroborated": corroborated,
+    }
+
+
+def _hold(file_id: str, name: str, reason: str, detail: str = "") -> Dict[str, Any]:
+    return {"file_id": file_id, "name": name, "reason": reason, "detail": detail}
+
+
+def build_move_plan(
+    db: Database,
+    config: Config,
+    drive: Any,
+    *,
+    source_folder_id: str,
+    vault_folder_id: str,
+    max_items: int = MAX_PLAN_ITEMS,
+    allowlist_folder_ids: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """
+    Build a read-only, digest-bound move plan from stored evidence and the live folder listing.
+
+    Never mutates Drive, Sheets or the database. Every file that cannot be moved on corroborated,
+    current evidence is reported in ``holds`` with a specific reason.
+    """
+    if not isinstance(max_items, int) or not (1 <= max_items <= MAX_PLAN_ITEMS):
+        raise ValueError(f"max_items must be an integer between 1 and {MAX_PLAN_ITEMS}")
+    source_folder_id = str(source_folder_id or "").strip()
+    vault_folder_id = str(vault_folder_id or "").strip()
+    if not source_folder_id or not vault_folder_id:
+        raise ValueError("source_folder_id and vault_folder_id are required")
+    if source_folder_id == vault_folder_id:
+        raise ValueError("Source and Vault folders must be different Drive folders")
+
+    allowlist = {str(f).strip() for f in (allowlist_folder_ids or []) if str(f).strip()} or None
+    children = list(drive.list_audio_children(source_folder_id) or [])
+    vault_folders = drive.get_children_folders(vault_folder_id) or {}
+    tracks = {t.file_id: t for t in db.get_all_tracks(live_only=False)}
+    disabled = _disabled_families(config)
+
+    items: List[Dict[str, Any]] = []
+    already_correct: List[Dict[str, Any]] = []
+    holds: List[Dict[str, Any]] = []
+    seen: set = set()
+
+    for child in sorted(children, key=lambda c: (str(c.get("name") or "").casefold(), str(c.get("id") or ""))):
+        fid = str(child.get("id") or "").strip()
+        name = str(child.get("name") or "")
+        if not fid or fid in seen:
+            continue
+        seen.add(fid)
+
+        track = tracks.get(fid)
+        if track is None:
+            holds.append(_hold(fid, name, "not_in_inventory", "file is not present in the stored inventory"))
+            continue
+        if track.quarantined or track.content_stale:
+            holds.append(_hold(fid, name, "stale_or_quarantined", "evidence is stale or the track is quarantined"))
+            continue
+
+        parents = [str(p) for p in (child.get("parents") or [])]
+        candidates = [
+            c
+            for c in db.get_candidates(fid)
+            if not c.is_stale
+            and c.content_version in ("", track.metadata.version)
+            and canonical_provider_family(c.source_family or c.provider) not in disabled
+        ]
+        field_data, _tempo_hint = coverage_decisions(track, candidates, {})
+        genre = field_data["genre"]
+
+        if genre.get("state") == "conflicting" or genre.get("conflict") or genre.get("artist_rule_conflicts"):
+            holds.append(_hold(fid, name, "conflicting_evidence", str(genre.get("reason") or "genre evidence conflicts")))
+            continue
+
+        canon_g = canonical_genre(str(genre.get("value") or ""))
+        folder_key = _vault_parent_folder_key(canon_g) if canon_g else ""
+        folder_ids = list(vault_folders.get(folder_key, [])) if folder_key else []
+        # get_children_folders is keyed by folder *name*; resolve the same way provenance does.
+        if folder_key and not folder_ids:
+            for folder_name, ids in vault_folders.items():
+                if _vault_parent_folder_key(folder_name) == folder_key:
+                    folder_ids.extend(ids)
+
+        if not canon_g or not safe_segment(canon_g):
+            holds.append(_hold(fid, name, "missing_genre_evidence", "no resolvable parent genre"))
+            continue
+        if len(folder_ids) > 1:
+            holds.append(_hold(fid, name, "ambiguous_destination_folder", f"{len(folder_ids)} Vault folders match {canon_g!r}"))
+            continue
+        if not folder_ids:
+            holds.append(_hold(fid, name, "missing_destination_folder", f"no existing Vault folder for {canon_g!r}"))
+            continue
+        destination_id = str(folder_ids[0])
+        if destination_id == source_folder_id:
+            holds.append(_hold(fid, name, "destination_equals_source", "resolved destination is the source folder"))
+            continue
+        if allowlist is not None and destination_id not in allowlist:
+            holds.append(_hold(fid, name, "destination_not_allowlisted", destination_id))
+            continue
+
+        evidence = _genre_evidence(genre)
+        evidence["identity_verification"] = _identity_verification_status(track, candidates)
+
+        if destination_id in parents:
+            already_correct.append(
+                {
+                    "file_id": fid,
+                    "name": name,
+                    "destination_parent_id": destination_id,
+                    "destination_name": canon_g,
+                    "evidence": evidence,
+                }
+            )
+            continue
+        if source_folder_id not in parents:
+            holds.append(_hold(fid, name, "unexpected_parent", f"current parents {parents} do not include the source folder"))
+            continue
+        if not evidence["genre_corroborated"]:
+            holds.append(
+                _hold(
+                    fid,
+                    name,
+                    "provisional_requires_track_review",
+                    f"single-source genre evidence ({evidence['genre_provenance']}, {evidence['genre_confidence']})",
+                )
+            )
+            continue
+        if evidence["identity_verification"] not in ("isrc_supported", "duration_supported"):
+            holds.append(_hold(fid, name, "text_only_identity", "recording identity is not ISRC- or duration-verified"))
+            continue
+
+        items.append(
+            {
+                "file_id": fid,
+                "name": name,
+                "source_parent_id": source_folder_id,
+                "destination_parent_id": destination_id,
+                "destination_name": canon_g,
+                "reason": "corroborated_parent_genre",
+                "evidence": evidence,
+            }
+        )
+
+    truncated = max(0, len(items) - max_items)
+    if truncated:
+        items = items[:max_items]
+
+    plan: Dict[str, Any] = {
+        "plan_version": PLAN_VERSION,
+        "mode": MOVE_MODE,
+        "created_utc": _utc_iso(),
+        "source_folder_id": source_folder_id,
+        "vault_folder_id": vault_folder_id,
+        "max_items": int(max_items),
+        "move_authorized": False,
+        "executable": False,
+        "items": items,
+        "already_correct": already_correct,
+        "holds": holds,
+        "counts": {
+            "scoped_audio_items": len(seen),
+            "executable_items": len(items),
+            "already_correct": len(already_correct),
+            "holds": len(holds),
+            "holds_by_reason": {r: sum(1 for h in holds if h["reason"] == r) for r in sorted({h["reason"] for h in holds})},
+            "items_truncated_by_limit": truncated,
+        },
+    }
+    plan["plan_sha256"] = compute_plan_sha256(plan)
+    return plan
+
+
+def _is_systemic_error(exc: BaseException) -> bool:
+    if isinstance(exc, (PermissionError, SystemExit)):
+        return True
+    response = getattr(exc, "response", None)
+    code = getattr(response, "status_code", None) or getattr(response, "status", None)
+    return code in (401, 403)
+
+
+def _readback_state(drive: Any, item: Dict[str, Any]) -> Optional[str]:
+    """Reconcile the actual server state for one item without moving anything."""
+    try:
+        info = drive.inspect_file(item["file_id"])
+    except Exception:
+        return None
+    if info.get("trashed"):
+        return "failed"
+    parents = [str(p) for p in (info.get("parents") or [])]
+    if item["destination_parent_id"] in parents:
+        return "already_correct"
+    if item["source_parent_id"] not in parents:
+        return "conflict"
+    return "pending"
+
+
+def _write_journal(
+    db: Database,
+    manifest_id: str,
+    journal: Dict[str, Any],
+    journal_path: Optional[Path],
+) -> None:
+    db.save_rollback_manifest(manifest_id, str(journal.get("status") or "planned"), journal)
+    if journal_path is not None:
+        journal_path.parent.mkdir(parents=True, exist_ok=True)
+        journal_path.write_text(json.dumps(journal, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def build_rollback_plan(db: Database, journal_manifest_id: str) -> Dict[str, Any]:
+    """
+    Build a reviewed rollback plan from a move journal.
+
+    Only files that were actually moved are included. A file that started with several parents is
+    refused rather than guessed at, because restoring it would mean deciding which parent to keep.
+    """
+    journal = db.get_rollback_manifest(str(journal_manifest_id or "")) or {}
+    if not journal or journal.get("kind") != "drive_move_execution":
+        raise RuntimeError(f"No Drive move journal named '{journal_manifest_id}'.")
+    items: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+    for fid, record in (journal.get("items") or {}).items():
+        if record.get("state") != "moved":
+            continue
+        originals = list(record.get("original_parents") or [])
+        if len(originals) != 1:
+            skipped.append({"file_id": fid, "reason": "original_parents_not_unique", "original_parents": originals})
+            continue
+        items.append(
+            {
+                "file_id": str(fid),
+                "current_parent_id": str(record.get("destination_parent_id") or ""),
+                "original_parent_id": str(originals[0]),
+            }
+        )
+    plan: Dict[str, Any] = {
+        "plan_version": PLAN_VERSION,
+        "mode": ROLLBACK_MODE,
+        "created_utc": _utc_iso(),
+        "source_journal": str(journal_manifest_id),
+        "move_plan_sha256": str(journal.get("plan_sha256") or ""),
+        "items": items,
+        "skipped": skipped,
+    }
+    plan["plan_sha256"] = compute_rollback_sha256(plan)
+    return plan
+
+
+def execute_move_plan(
+    config: Config,
+    db: Database,
+    drive: Any,
+    plan: Dict[str, Any],
+    confirm_sha256: str,
+    *,
+    max_items: int = MAX_PLAN_ITEMS,
+    journal_path: Optional[Path] = None,
+    sleep_fn: Optional[Callable[[float], None]] = None,
+) -> Dict[str, Any]:
+    """
+    Execute exactly the approved items, revalidating identity and destination immediately before
+    each parent change. Idempotent: already-moved or already-correct items are never attempted again.
+    """
+    if not isinstance(plan, dict):
+        raise RuntimeError("Refusing Drive move: plan must be a parsed JSON object.")
+    if plan.get("mode") != MOVE_MODE:
+        raise RuntimeError("Refusing Drive move: plan mode is not a drive_move_plan.")
+    if int(plan.get("plan_version") or 0) != PLAN_VERSION:
+        raise RuntimeError("Refusing Drive move: unsupported plan_version.")
+    if plan.get("move_authorized") is not False or plan.get("executable") is not False:
+        raise RuntimeError("Refusing Drive move: a plan must carry move_authorized=False and executable=False.")
+    if str(plan.get("source_folder_id") or "") != config.source_folder_id:
+        raise RuntimeError("Refusing Drive move: plan source folder does not match configuration.")
+    if str(plan.get("vault_folder_id") or "") != config.vault_folder_id:
+        raise RuntimeError("Refusing Drive move: plan Vault folder does not match configuration.")
+    if str(plan.get("source_folder_id")) == str(plan.get("vault_folder_id")):
+        raise RuntimeError("Refusing Drive move: source and Vault folders are identical.")
+
+    if not isinstance(max_items, int) or max_items < 1:
+        raise RuntimeError("Refusing Drive move: invalid max_items.")
+    items = list(plan.get("items") or [])
+    limit = min(max_items, MAX_PLAN_ITEMS)
+    if len(items) > limit:
+        raise RuntimeError(f"Refusing Drive move: plan has {len(items)} items, limit is {limit}.")
+    if len({str(i.get("file_id")) for i in items}) != len(items):
+        raise RuntimeError("Refusing Drive move: plan contains duplicate file IDs.")
+
+    expected = str(plan.get("plan_sha256") or "").strip()
+    given = str(confirm_sha256 or "").strip()
+    recomputed = compute_plan_sha256(plan)
+    if not expected or given != expected or recomputed != expected:
+        raise RuntimeError("Refusing Drive move: --confirm-sha256 does not match the approved plan digest.")
+
+    # A destination that vanished, was duplicated or moved outside the Vault invalidates the plan
+    # before any mutation happens.
+    vault_folders = drive.get_children_folders(plan["vault_folder_id"]) or {}
+    live_folder_ids = {str(fid) for ids in vault_folders.values() for fid in ids}
+    for item in items:
+        if str(item.get("destination_parent_id")) not in live_folder_ids:
+            raise RuntimeError(
+                f"Refusing Drive move: destination {item.get('destination_parent_id')} for {item.get('file_id')} "
+                "no longer exists in the Vault (stale plan)."
+            )
+
+    manifest_id = f"drive_move_{expected[:12]}"
+    existing = db.get_rollback_manifest(manifest_id) or {}
+    journal: Dict[str, Any] = {
+        "manifest_id": manifest_id,
+        "kind": "drive_move_execution",
+        "mode": MOVE_MODE,
+        "plan_sha256": expected,
+        "source_folder_id": plan["source_folder_id"],
+        "vault_folder_id": plan["vault_folder_id"],
+        "created_utc": existing.get("created_utc") or _utc_iso(),
+        "updated_utc": _utc_iso(),
+        "status": "in_progress",
+        "items": dict(existing.get("items") or {}),
+    }
+    _write_journal(db, manifest_id, journal, journal_path)
+
+    systemic = False
+    for item in items:
+        fid = str(item["file_id"])
+        prior = journal["items"].get(fid) or {}
+        if prior.get("state") in _MOVED_STATES:
+            continue
+        record: Dict[str, Any] = {
+            "file_id": fid,
+            "name": str(item.get("name") or ""),
+            "state": "planned",
+            "attempts": 0,
+            "original_parents": list(prior.get("original_parents") or []),
+            "source_parent_id": str(item.get("source_parent_id") or ""),
+            "destination_parent_id": str(item.get("destination_parent_id") or ""),
+            "detail": "",
+        }
+        journal["items"][fid] = record
+
+        if systemic:
+            record["state"] = "held_systemic_error"
+            record["detail"] = "skipped after a systemic authorization error"
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
+
+        try:
+            info = drive.inspect_file(fid)
+        except Exception as exc:  # pragma: no cover - defensive transport path
+            record.update(state="failed", detail=f"pre-flight inspect failed: {exc}")
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
+
+        if info.get("trashed"):
+            record.update(state="failed", detail="file is trashed")
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
+
+        parents = [str(p) for p in (info.get("parents") or [])]
+        if str(item["destination_parent_id"]) in parents:
+            record.update(state="already_correct", detail="file is already at the destination")
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
+        if str(item["source_parent_id"]) not in parents:
+            record.update(state="conflict", detail=f"current parents {parents} do not include the expected source")
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
+
+        record["original_parents"] = parents
+        record["state"] = "in_progress"
+        record["updated_utc"] = _utc_iso()
+        _write_journal(db, manifest_id, journal, journal_path)
+
+        moved = False
+        ambiguous = False
+        for attempt in (1, 2):
+            record["attempts"] = attempt
+            try:
+                drive.move_file(
+                    fid,
+                    str(item["destination_parent_id"]),
+                    str(item["source_parent_id"]),
+                    allow_live_writes=True,
+                )
+            except Exception as exc:
+                if _is_systemic_error(exc):
+                    record.update(state="failed", detail=f"systemic error: {exc}")
+                    systemic = True
+                    break
+                reconciled = _readback_state(drive, item)
+                if reconciled == "already_correct":
+                    record.update(state="moved", detail=f"reconciled after transport error: {exc}")
+                    moved = True
+                    break
+                if reconciled == "conflict":
+                    record.update(state="conflict", detail=f"file no longer under expected source: {exc}")
+                    break
+                if reconciled == "failed":
+                    record.update(state="failed", detail=f"file is no longer usable: {exc}")
+                    break
+                if attempt == 2:
+                    record.update(state="unknown_needs_reconcile", detail=f"transport error: {exc}")
+                    ambiguous = True
+                    break
+                if sleep_fn is not None:
+                    sleep_fn(0.05 * attempt)
+                continue
+
+            try:
+                after = drive.inspect_file(fid)
+            except Exception as exc:  # pragma: no cover - defensive transport path
+                record.update(state="unknown_needs_reconcile", detail=f"readback failed: {exc}")
+                ambiguous = True
+                break
+            after_parents = [str(p) for p in (after.get("parents") or [])]
+            if (
+                str(item["destination_parent_id"]) in after_parents
+                and str(after.get("id") or fid) == fid
+                and str(after.get("name") or "") == str(item.get("name") or "")
+                and not after.get("trashed")
+            ):
+                record.update(state="moved", detail="verified by readback")
+                moved = True
+            else:
+                record.update(state="unknown_needs_reconcile", detail="readback did not confirm the destination")
+                ambiguous = True
+            break
+
+        record["updated_utc"] = _utc_iso()
+        if not moved and not ambiguous and record.get("state") not in ("failed", "conflict", "already_correct"):
+            record["state"] = "failed"
+        _write_journal(db, manifest_id, journal, journal_path)
+
+    counts = {"moved": 0, "already_correct": 0, "conflict": 0, "failed": 0, "unknown_needs_reconcile": 0, "held_systemic_error": 0}
+    for rec in journal["items"].values():
+        state = str(rec.get("state") or "")
+        if state in counts:
+            counts[state] += 1
+    if counts["moved"] and (counts["conflict"] or counts["failed"] or counts["unknown_needs_reconcile"]):
+        status = "partial"
+    elif counts["moved"]:
+        status = "applied"
+    elif counts["failed"] or counts["conflict"] or counts["unknown_needs_reconcile"] or counts["held_systemic_error"]:
+        status = "failed"
+    else:
+        status = "noop"
+    journal["status"] = status
+    journal["counts"] = counts
+    journal["updated_utc"] = _utc_iso()
+    _write_journal(db, manifest_id, journal, journal_path)
+
+    return {
+        "manifest_id": manifest_id,
+        "status": status,
+        "plan_sha256": expected,
+        "counts": counts,
+        "items": [journal["items"][str(i["file_id"])] for i in items if str(i["file_id"]) in journal["items"]],
+    }
+
+
+def rollback_move_plan(
+    config: Config,
+    db: Database,
+    drive: Any,
+    rollback_plan: Dict[str, Any],
+    confirm_sha256: str,
+    *,
+    journal_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Move approved files back to their recorded original parents.
+
+    A separate plan with its own digest: it never reverses unrelated user changes and never deletes
+    anything. An item whose current state no longer matches the plan is skipped, not forced.
+    """
+    if not isinstance(rollback_plan, dict) or rollback_plan.get("mode") != ROLLBACK_MODE:
+        raise RuntimeError("Refusing Drive rollback: plan mode is not a drive_move_rollback.")
+    items = list(rollback_plan.get("items") or [])
+    if not items:
+        raise RuntimeError("Refusing Drive rollback: plan has no items.")
+    if len({str(i.get("file_id")) for i in items}) != len(items):
+        raise RuntimeError("Refusing Drive rollback: plan contains duplicate file IDs.")
+
+    expected = str(rollback_plan.get("plan_sha256") or "").strip()
+    given = str(confirm_sha256 or "").strip()
+    recomputed = compute_rollback_sha256(rollback_plan)
+    if not expected or given != expected or recomputed != expected:
+        raise RuntimeError("Refusing Drive rollback: --confirm-sha256 does not match the approved rollback digest.")
+
+    manifest_id = f"drive_move_rollback_{expected[:12]}"
+    journal: Dict[str, Any] = {
+        "manifest_id": manifest_id,
+        "kind": "drive_move_rollback",
+        "mode": ROLLBACK_MODE,
+        "plan_sha256": expected,
+        "created_utc": _utc_iso(),
+        "updated_utc": _utc_iso(),
+        "status": "in_progress",
+        "items": {},
+    }
+    _write_journal(db, manifest_id, journal, journal_path)
+
+    for item in items:
+        fid = str(item["file_id"])
+        current_parent = str(item.get("current_parent_id") or "")
+        original_parent = str(item.get("original_parent_id") or "")
+        record = {"file_id": fid, "state": "planned", "detail": ""}
+        journal["items"][fid] = record
+        try:
+            info = drive.inspect_file(fid)
+        except Exception as exc:  # pragma: no cover - defensive transport path
+            record.update(state="failed", detail=f"inspect failed: {exc}")
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
+        parents = [str(p) for p in (info.get("parents") or [])]
+        if original_parent in parents:
+            record.update(state="already_correct", detail="file is already back at the original parent")
+        elif current_parent not in parents:
+            record.update(state="skipped_current_state_changed", detail=f"current parents {parents}")
+        else:
+            try:
+                drive.move_file(fid, original_parent, current_parent, allow_live_writes=True)
+                after = drive.inspect_file(fid)
+            except Exception as exc:
+                record.update(state="failed", detail=str(exc))
+                _write_journal(db, manifest_id, journal, journal_path)
+                continue
+            after_parents = [str(p) for p in (after.get("parents") or [])]
+            if original_parent in after_parents and current_parent not in after_parents:
+                record.update(state="restored", detail="verified by readback")
+            else:
+                record.update(state="unknown_needs_reconcile", detail="readback did not confirm the original parent")
+        record["updated_utc"] = _utc_iso()
+        _write_journal(db, manifest_id, journal, journal_path)
+
+    counts = {"restored": 0, "already_correct": 0, "skipped_current_state_changed": 0, "failed": 0, "unknown_needs_reconcile": 0}
+    for rec in journal["items"].values():
+        state = str(rec.get("state") or "")
+        if state in counts:
+            counts[state] += 1
+    status = "applied" if counts["restored"] else ("failed" if (counts["failed"] or counts["unknown_needs_reconcile"]) else "noop")
+    journal["status"] = status
+    journal["counts"] = counts
+    journal["updated_utc"] = _utc_iso()
+    _write_journal(db, manifest_id, journal, journal_path)
+    return {"manifest_id": manifest_id, "status": status, "plan_sha256": expected, "counts": counts, "items": list(journal["items"].values())}

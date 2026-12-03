@@ -9,11 +9,15 @@ from typing import List, Optional
 
 from . import __version__
 from .cli.commands import (
+    run_acoustic_audit,
     run_analyze_acoustic,
     run_artist_rules,
     run_backup,
     run_benchmark,
     run_hydrate,
+    run_move_execute,
+    run_move_plan,
+    run_move_rollback,
     run_preview,
     run_recover_research,
     run_replay_research,
@@ -155,6 +159,33 @@ def build_parser() -> argparse.ArgumentParser:
     pv_p.add_argument("--export-json", type=str, default="", help="Export preview report to UTF-8 JSON")
     pv_p.add_argument("--export-csv", type=str, default="", help="Export preview report to formula-safe UTF-8 CSV")
 
+    # acoustic-audit (read-only stale acoustic evidence audit)
+    aa_audit = subparsers.add_parser(
+        "acoustic-audit",
+        help="Audit stored acoustic evidence, analyzer versions and stale candidates (read-only)",
+    )
+    aa_audit.add_argument("--sample-limit", type=int, default=100, help="Maximum file IDs listed per section (default: 100)")
+    aa_audit.add_argument("--export-json", type=str, default="", help="Export the audit to UTF-8 JSON")
+
+    # move-plan / move-execute / move-rollback (approved Drive move execution, default read-only)
+    mp_p = subparsers.add_parser("move-plan", help="Build a read-only, digest-bound Drive move plan")
+    mp_p.add_argument("--max-items", type=int, default=10, help="Maximum executable moves in this plan (1-10, default: 10)")
+    mp_p.add_argument("--allow-folder-id", action="append", default=[], help="Restrict destinations to these Vault folder IDs (repeatable)")
+    mp_p.add_argument("--export-json", type=str, default="", help="Save the exact plan to review and approve")
+    mp_p.add_argument("--verbose", action="store_true", help="Show full Drive file IDs")
+
+    me_p = subparsers.add_parser("move-execute", help="Execute exactly one approved Drive move plan")
+    me_p.add_argument("--plan", type=str, default="", help="Path to the approved move plan JSON")
+    me_p.add_argument("--confirm-sha256", type=str, default="", help="Exact plan digest being approved")
+    me_p.add_argument("--max-items", type=int, default=10, help="Maximum items this run may execute (1-10)")
+    me_p.add_argument("--journal", type=str, default="", help="Optional path for a per-item execution journal copy")
+
+    mr_p = subparsers.add_parser("move-rollback", help="Build (read-only) or execute a separately approved rollback plan")
+    mr_p.add_argument("--manifest", type=str, default="", help="Move journal manifest ID to build a rollback plan from")
+    mr_p.add_argument("--plan", type=str, default="", help="Path to an approved rollback plan JSON")
+    mr_p.add_argument("--confirm-sha256", type=str, default="", help="Exact rollback plan digest being approved")
+    mr_p.add_argument("--export-json", type=str, default="", help="Save the rollback plan to review and approve")
+
     # benchmark
     bm_p = subparsers.add_parser("benchmark", help="Run isolated offline benchmark regression check")
     bm_p.add_argument("--size", type=int, default=10, help="Benchmark sample size (10 or 50; default: 10)")
@@ -188,6 +219,7 @@ def build_parser() -> argparse.ArgumentParser:
     ss_p.add_argument("--approved-preview", type=str, default="", help="Path to approved write-preview JSON file")
     ss_p.add_argument("--confirm-sha256", type=str, default="", help="Explicit preview_sha256 confirmation required for --apply-tracks")
     ss_p.add_argument("--rollback-manifest", type=str, default="", help="Restore pre-write Google Sheets cells from a saved rollback manifest ID")
+    ss_p.add_argument("--max-row-updates", type=int, default=25, help="Maximum Tracks rows in one approved write (pilot bound, default: 25)")
     ss_p.add_argument("--verbose", action="store_true", help="Show unmasked Drive IDs in console/exports")
 
     # analyze-acoustic (bounded ranged first-party local BPM & Camelot key analysis + stage plan)
@@ -466,6 +498,41 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 confirm_sha256=args.confirm_sha256,
                 rollback_manifest_id=args.rollback_manifest,
                 verbose=args.verbose,
+                max_row_updates=args.max_row_updates,
+            )
+        elif args.command == "acoustic-audit":
+            run_acoustic_audit(
+                config,
+                db,
+                sample_limit=args.sample_limit,
+                export_json=Path(args.export_json) if args.export_json else None,
+            )
+        elif args.command == "move-plan":
+            run_move_plan(
+                config,
+                db,
+                export_json=Path(args.export_json) if args.export_json else None,
+                max_items=args.max_items,
+                allowlist_folder_ids=args.allow_folder_id or None,
+                verbose=args.verbose,
+            )
+        elif args.command == "move-execute":
+            run_move_execute(
+                config,
+                db,
+                plan_path=Path(args.plan) if args.plan else None,
+                confirm_sha256=args.confirm_sha256,
+                max_items=args.max_items,
+                journal_path=Path(args.journal) if args.journal else None,
+            )
+        elif args.command == "move-rollback":
+            run_move_rollback(
+                config,
+                db,
+                manifest_id=args.manifest,
+                plan_path=Path(args.plan) if args.plan else None,
+                confirm_sha256=args.confirm_sha256,
+                export_json=Path(args.export_json) if args.export_json else None,
             )
         elif args.command == "analyze-acoustic":
             ac_res = run_analyze_acoustic(
