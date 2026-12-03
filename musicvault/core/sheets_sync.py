@@ -87,8 +87,10 @@ def _acoustic_evidence_is_current(candidate: Candidate) -> bool:
     """
     if canonical_provider_family(candidate.source_family or candidate.provider) != "local_acoustic":
         return True
-    version = str((candidate.source_metadata or {}).get("analyzer_version") or "").strip()
-    return version == ACOUSTIC_ANALYZER_VERSION
+    # One canonical rule shared with the validation planner and the audit (exact version only).
+    from .acoustic_evidence import candidate_analyzer_version_is_current
+
+    return candidate_analyzer_version_is_current(candidate.source_metadata or {})
 
 
 def _disabled_provider_families(config: Config) -> Set[str]:

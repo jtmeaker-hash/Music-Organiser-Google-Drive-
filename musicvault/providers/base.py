@@ -85,6 +85,10 @@ class ProviderCallOutcome:
     error_kind: str = ""
     deferred_by_cooldown: bool = False
     hard_blocked: bool = False
+    # Additive per-lookup classification (v2.1.0). Empty means the provider did not record one.
+    # Catalogue providers use e.g. 'track_exact_hit', 'artist_only_no_track_match', 'negative_cache_hit'.
+    lookup_result: str = ""
+    lookup_provenance: str = ""
 
 
 def _default_utc_now() -> datetime:

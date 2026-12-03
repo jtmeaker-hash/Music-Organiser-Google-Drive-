@@ -621,7 +621,7 @@ def test_research_status_command_is_read_only_and_explains_outstanding_work(
     assert "eligible track(s) are due now" in text
 
     saved = json.loads(out.read_text(encoding="utf-8"))
-    assert saved["schema"] == "v2.0.9_research_status"
+    assert saved["schema"] == "v2.1.0_research_status"
     assert saved["providers"]["providers"]["audiometa"]["configured"] is False
     assert saved["providers"]["providers"]["musicbrainz"]["configured"] is True
 

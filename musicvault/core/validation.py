@@ -33,6 +33,15 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 
 from ..db import Database, _utc_iso
 from ..models import Track
+from .acoustic_evidence import (
+    ACTION_ANALYZE,
+    ACTION_COMPLETE,
+    ACTION_HOLD,
+    AcousticEvidence,
+    acoustic_field_action,
+    acoustic_stage_state,
+    assess_acoustic_evidence,
+)
 from .progress import (
     CONFLICT_LABEL,
     FIELD_ORDER,
@@ -44,7 +53,7 @@ from .progress import (
     resolve_display_fields,
 )
 
-VALIDATION_VERSION = "v2.0.9"
+VALIDATION_VERSION = "v2.1.0"
 
 LOCATION_SOURCE = "source_only"
 LOCATION_DESTINATION = "destination_only"
@@ -157,27 +166,28 @@ def research_state(track: Track, now_iso: str = "", max_attempts: int = DEFAULT_
         return RESEARCH_EXHAUSTED, "research_retry_limit"
     if next_retry and now_iso and next_retry > now_iso:
         return RESEARCH_DEFERRED, f"retry_after:{next_retry}"
-    if status == "pending" and track.research_attempts == 0 and track.research_last_utc:
-        # A recorded attempt that never advanced the attempt counter still counts as pending work.
+    if status == "pending" and track.research_attempts > 0:
+        # A consumed attempt that stayed due (e.g. a provider answered without terminal evidence) is
+        # still pending work. The reason makes the counter reconciliation explicit instead of hiding it.
         return RESEARCH_PENDING, "pending_after_attempt"
+    if status == "pending" and track.research_last_utc:
+        # A recorded attempt that never advanced the attempt counter still counts as pending work.
+        return RESEARCH_PENDING, "pending_after_recorded_lookup"
     return RESEARCH_PENDING, "due"
 
 
 def acoustic_state(track: Track, analysis: Optional[Dict[str, Any]]) -> Tuple[str, str]:
-    """Return ``(state, reason)`` for the acoustic stage from the persisted analysis row."""
+    """Return ``(state, reason)`` for the acoustic stage from the canonical currency rule.
+
+    File-content freshness and analyzer-algorithm freshness are assessed separately: an old
+    analyzer version is stale evidence even when the file has not changed, and is eligible for one
+    targeted re-analysis (see ``acoustic_evidence``).
+    """
     if track.quarantined:
         return "excluded", "quarantined"
     if track.content_stale:
         return "excluded", "content_stale"
-    ver = _norm_version(track)
-    if not analysis:
-        return "pending", "not_analyzed"
-    status = str(analysis.get("status") or "")
-    if status != "completed":
-        return "insufficient", f"analysis_{status or 'unknown'}"
-    if not _version_matches(str(analysis.get("content_version") or ""), ver):
-        return "pending", "version_changed"
-    return "complete", "analysis_current_version"
+    return acoustic_stage_state(assess_acoustic_evidence(analysis, _norm_version(track)))
 
 
 def _confidence_accepted(confidence: str) -> bool:
@@ -211,6 +221,207 @@ def core_fields_readiness(fields: Dict[str, DisplayField]) -> Tuple[bool, str]:
     if problems:
         return False, ",".join(problems)
     return True, "all_core_fields_resolved"
+
+
+def field_is_resolved(name: str, item: Optional[DisplayField]) -> bool:
+    """True only when stored evidence accepts the field under the existing HIGH/MEDIUM policy."""
+    if item is None or not item.value:
+        return False
+    if item.state in (STATE_CONFLICT, STATE_PROVISIONAL, STATE_RETAINED):
+        return False
+    return _confidence_accepted(item.confidence)
+
+
+def field_action_plan(
+    fields: Dict[str, DisplayField],
+    research_stage_state: str,
+    evidence: AcousticEvidence,
+) -> Dict[str, Dict[str, str]]:
+    """Derive one honest next action per core field (no writes, no provider calls)."""
+    actions: Dict[str, Dict[str, str]] = {}
+    for name in ("bpm", "key"):
+        action, reason = acoustic_field_action(evidence, field_is_resolved(name, fields[name]))
+        actions[name] = {"action": action, "reason": reason}
+
+    research_pending = research_stage_state in (
+        RESEARCH_PENDING,
+        RESEARCH_DEFERRED,
+        RESEARCH_NO_ENGINE_ATTEMPT,
+    )
+    for name in ("genre", "subgenre"):
+        item = fields[name]
+        if field_is_resolved(name, item):
+            action, reason = ACTION_COMPLETE, "field_resolved_by_evidence"
+        elif item.state == STATE_CONFLICT:
+            action, reason = ACTION_HOLD, "conflicting_evidence_review"
+        elif research_stage_state == RESEARCH_DEFERRED:
+            action, reason = "waiting_provider", "research_deferred_retry"
+        elif research_pending:
+            action, reason = "research_due", "research_stage_pending"
+        elif research_stage_state == RESEARCH_EXHAUSTED:
+            action, reason = ACTION_HOLD, "research_retry_limit"
+        elif research_stage_state == RESEARCH_BLOCKED:
+            action, reason = ACTION_HOLD, "research_provider_blocked"
+        elif research_stage_state == RESEARCH_COMPLETE:
+            action, reason = ACTION_HOLD, "no_additional_evidence_route"
+        else:
+            action, reason = ACTION_HOLD, "research_not_terminal"
+        actions[name] = {"action": action, "reason": reason}
+    return actions
+
+
+def _recording_identity_verified(candidates: Sequence[Any], version: str) -> bool:
+    from ..providers.base import canonical_provider_family
+
+    for candidate in candidates:
+        family = canonical_provider_family(
+            getattr(candidate, "source_family", "") or getattr(candidate, "provider", "")
+        )
+        if family == "wikidata":
+            continue
+        if str(getattr(candidate, "verification", "") or "") not in (
+            "ISRC supported",
+            "Duration supported",
+        ):
+            continue
+        candidate_version = str(getattr(candidate, "content_version", "") or "").strip()
+        if not candidate_version or not version or candidate_version == version:
+            return True
+    return False
+
+
+def _candidate_parent_genres(candidates: Sequence[Any], version: str) -> set:
+    """Distinct canonical parent genres supported by recording-verified candidates."""
+    from ..providers.base import canonical_provider_family
+    from .genre import canonical_genre
+
+    parents = set()
+    for candidate in candidates:
+        if canonical_provider_family(
+            getattr(candidate, "source_family", "") or getattr(candidate, "provider", "")
+        ) == "wikidata":
+            continue
+        if str(getattr(candidate, "verification", "") or "") not in (
+            "ISRC supported",
+            "Duration supported",
+        ):
+            continue
+        candidate_version = str(getattr(candidate, "content_version", "") or "").strip()
+        if candidate_version and version and candidate_version != version:
+            continue
+        for raw in (getattr(candidate, "genre", None) or [])[:1]:
+            parent = canonical_genre(str(raw))
+            if parent:
+                parents.add(parent)
+    return parents
+
+
+def parent_route_eligibility(
+    fields: Dict[str, DisplayField],
+    candidates: Sequence[Any],
+    version: str,
+    research_stage_state: str,
+) -> Tuple[bool, str]:
+    """Read-only parent-folder route rule (separate from full verification).
+
+    An exact recording with a reliable, undisputed parent genre may be proposed for a
+    parent-folder-only preview even while the subgenre needs review. Missing BPM/key never blocks
+    that preview by itself. A disputed parent genre still holds. This NEVER authorizes a move.
+    """
+    if research_stage_state != RESEARCH_COMPLETE:
+        return False, "research_not_terminal"
+    if not _recording_identity_verified(candidates, version):
+        return False, "recording_identity_not_verified"
+
+    genre = fields["genre"]
+    reason_text = (genre.reason or "").lower()
+    if (
+        genre.state == STATE_CONFLICT
+        or "conflict" in reason_text
+        or "disputed" in reason_text
+        or len(_candidate_parent_genres(candidates, version)) > 1
+    ):
+        return False, "parent_genre_disputed"
+    if not genre.value or genre.state in (STATE_MISSING, STATE_PROVISIONAL, STATE_RETAINED):
+        return False, "parent_genre_unresolved"
+    if not _confidence_accepted(genre.confidence):
+        return False, f"parent_genre_confidence_{genre.confidence or 'unknown'}"
+    try:
+        from .genre import canonical_genre
+
+        if not canonical_genre(genre.value):
+            return False, "parent_genre_not_supported"
+    except Exception:
+        return False, "parent_genre_taxonomy_unavailable"
+
+    if field_is_resolved("subgenre", fields["subgenre"]):
+        return True, "parent_and_subgenre_ready"
+    return True, "parent_genre_ready_subgenre_review"
+
+
+def _persisted_provider_audit(track: Track) -> Dict[str, Any]:
+    """Read the per-track provider audit persisted by the research policy (read-only)."""
+    try:
+        data = json.loads(getattr(track, "provider_calls_json", "") or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def hdrr_lookup_summary(
+    candidates: Sequence[Any],
+    research_done: bool,
+    provider_audit: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Describe stored HDRR evidence honestly; never infer an unrecorded lookup result."""
+    from ..providers.base import canonical_provider_family
+
+    audit = (provider_audit or {}).get("HDRR") or (provider_audit or {}).get("hdrr") or {}
+    recorded_audit = str(audit.get("lookup_result") or "") if isinstance(audit, dict) else ""
+    audit_provenance = str(audit.get("lookup_provenance") or "") if isinstance(audit, dict) else ""
+    hdrr = [
+        c
+        for c in candidates
+        if canonical_provider_family(getattr(c, "source_family", "") or getattr(c, "provider", ""))
+        == "hdrr"
+    ]
+    common = {
+        "invoked": bool(audit),
+        "status": str(audit.get("status") or "") if isinstance(audit, dict) else "",
+        "from_cache": bool(audit.get("from_cache")) if isinstance(audit, dict) else False,
+        "request_made": bool(audit.get("request_made")) if isinstance(audit, dict) else False,
+    }
+    if not hdrr:
+        return {
+            **common,
+            "result": recorded_audit or ("no_stored_track_match" if research_done else "not_invoked"),
+            "track_matches": 0,
+            "provenance": audit_provenance or "not_recorded",
+        }
+    recorded = next(
+        (
+            str((getattr(c, "source_metadata", None) or {}).get("lookup_result") or "")
+            for c in hdrr
+            if str((getattr(c, "source_metadata", None) or {}).get("lookup_result") or "")
+        ),
+        "",
+    )
+    track_matches = [
+        c for c in hdrr if str(getattr(c, "match_confidence", "") or "") in ("exact", "fuzzy_conservative")
+    ]
+    if track_matches:
+        return {
+            **common,
+            "result": recorded or recorded_audit or "track_level_candidate",
+            "track_matches": len(track_matches),
+            "provenance": audit_provenance or "stored_candidate",
+        }
+    return {
+        **common,
+        "result": recorded or recorded_audit or "artist_level_hint_only",
+        "track_matches": 0,
+        "provenance": audit_provenance or "stored_candidate",
+    }
 
 
 def field_provenance(name: str, item: DisplayField, research_done: bool) -> str:
@@ -323,7 +534,8 @@ def evaluate_track(
     ver = _norm_version(track)
     hyd_state, hyd_reason = hydration_state(track)
     res_state, res_reason = research_state(track, now_iso=now_iso, max_attempts=max_attempts)
-    ac_state, ac_reason = acoustic_state(track, analysis)
+    evidence = assess_acoustic_evidence(analysis, ver)
+    ac_state, ac_reason = acoustic_stage_state(evidence)
     has_identity = _has_identity(track)
 
     research_done = res_state == RESEARCH_COMPLETE
@@ -334,6 +546,9 @@ def evaluate_track(
     )
     ready, readiness_reasons = core_fields_readiness(fields)
     provenance = {name: field_provenance(name, fields[name], research_done) for name in FIELD_ORDER}
+    actions = field_action_plan(fields, res_state, evidence)
+    parent_route_ok, parent_route_reason = parent_route_eligibility(fields, candidates, ver, res_state)
+    hdrr_lookup = hdrr_lookup_summary(candidates, research_done, _persisted_provider_audit(track))
 
     pending_stage = ""
     verdict = VERDICT_PENDING
@@ -363,21 +578,26 @@ def evaluate_track(
     elif res_state == RESEARCH_BLOCKED:
         verdict, reason = VERDICT_HELD, "research_provider_blocked"
     else:
-        # Research is terminal at the current version. Now decide whether evidence is sufficient.
+        # Research is terminal at the current version. BPM/key may still be recoverable from audio,
+        # including after a terminal no_match: a missing genre citation must not starve acoustic work.
         unresolved_core = [
             name
             for name in ("bpm", "key")
             if fields[name].state in (STATE_MISSING, STATE_PROVISIONAL, STATE_RETAINED, STATE_CONFLICT)
             or not _confidence_accepted(fields[name].confidence)
         ]
-        if (track.research_status or "") == "no_match":
-            # Terminal: no catalogue match means genre/subgenre cannot become engine-verified.
-            verdict, reason = VERDICT_HELD, "research_no_match"
-        elif unresolved_core and ac_state in ("pending",):
-            verdict, pending_stage, reason = VERDICT_PENDING, STAGE_ACOUSTIC, "bpm_key_need_acoustic"
+        if unresolved_core and ac_state == "pending":
+            verdict, pending_stage, reason = VERDICT_PENDING, STAGE_ACOUSTIC, ac_reason
         elif any(fields[name].state == STATE_CONFLICT for name in FIELD_ORDER):
             conflicts = ",".join(name for name in FIELD_ORDER if fields[name].state == STATE_CONFLICT)
             verdict, reason = VERDICT_HELD, f"conflict:{conflicts}"
+        elif unresolved_core and ac_state == "complete":
+            # Current evidence exists but does not resolve the field. Repeating the same analyzer on
+            # the same bytes is not a justified retry; hold with an explicit reason.
+            verdict, reason = VERDICT_HELD, "acoustic_evidence_insufficient_no_retry"
+        elif (track.research_status or "") == "no_match":
+            # Terminal: no catalogue match means genre/subgenre cannot become engine-verified.
+            verdict, reason = VERDICT_HELD, "research_no_match"
         elif ac_state == "insufficient" and (fields["bpm"].value in ("", CONFLICT_LABEL) or fields["key"].value in ("", CONFLICT_LABEL)):
             verdict, reason = VERDICT_HELD, f"acoustic_{ac_reason}"
         elif ready:
@@ -427,6 +647,14 @@ def evaluate_track(
         "research_deferrals": track.research_deferrals,
         "research_next_retry_utc": track.research_next_retry_utc or None,
         "acoustic_analyzer_version": (analysis or {}).get("analyzer_version"),
+        "acoustic_evidence": evidence.to_dict(),
+        "field_actions": actions,
+        "parent_route_eligible": bool(parent_route_ok),
+        "parent_route_reason": parent_route_reason,
+        "parent_route_subgenre_review": bool(
+            parent_route_ok and parent_route_reason == "parent_genre_ready_subgenre_review"
+        ),
+        "hdrr_lookup": hdrr_lookup,
         "fields": {
             name: {
                 "value": fields[name].value or None,
@@ -517,6 +745,10 @@ def plan_validation(
     hold_reasons: Counter = Counter()
     samples: Dict[str, List[str]] = {v: [] for v in VERDICT_ORDER}
     provenance_counts: Counter = Counter()
+    field_action_counts: Counter = Counter()
+    acoustic_currency_counts: Counter = Counter()
+    parent_route_counts: Counter = Counter()
+    parent_route_hold_reasons: Counter = Counter()
 
     for track in all_tracks:
         roles = memberships.get(track.file_id, [])
@@ -539,6 +771,18 @@ def plan_validation(
         verdict_counts[record["verdict"]] += 1
         verdicts_by_location[record["location"]][record["verdict"]] += 1
         provenance_counts[record["engine_evidence_origin"]] += 1
+        for name, info in (record.get("field_actions") or {}).items():
+            field_action_counts[f"{name}:{info.get('action')}"] += 1
+        acoustic_currency_counts[
+            str((record.get("acoustic_evidence") or {}).get("currency") or "unknown")
+        ] += 1
+        if record["included"]:
+            if record.get("parent_route_eligible"):
+                parent_route_counts["eligible"] += 1
+                if record.get("parent_route_subgenre_review"):
+                    parent_route_counts["subgenre_review_required"] += 1
+            else:
+                parent_route_hold_reasons[str(record.get("parent_route_reason") or "unknown")] += 1
         if record["pending_stage"]:
             stage_counts[record["pending_stage"]] += 1
         if record["verdict"] in (VERDICT_HELD, VERDICT_PARTIAL):
@@ -583,6 +827,15 @@ def plan_validation(
         "pending_stages": {stage: int(stage_counts.get(stage, 0)) for stage in STAGE_ORDER},
         "hold_reasons": dict(hold_reasons.most_common()),
         "evidence_origin": dict(provenance_counts),
+        "parent_route": {
+            "eligible": int(parent_route_counts["eligible"]),
+            "subgenre_review_required": int(parent_route_counts["subgenre_review_required"]),
+            "included_records": len(included_records),
+            "not_eligible": len(included_records) - int(parent_route_counts["eligible"]),
+            "not_eligible_reasons": dict(parent_route_hold_reasons.most_common()),
+        },
+        "field_actions": dict(field_action_counts),
+        "acoustic_evidence": dict(acoustic_currency_counts),
         "samples": samples,
         "reconciles": (
             sum(verdict_counts.values()) == len(records)
@@ -639,6 +892,12 @@ def _default_stage_runners(
             "match_verified": summary.matched_verified,
             "match_review_only": summary.matched_review_only,
             "deferred_reason_counts": dict(summary.deferred_reason_counts),
+            "provider_outcome_counts": {
+                str(k): dict(v) for k, v in (summary.provider_outcome_counts or {}).items()
+            },
+            "provider_telemetry": {
+                str(k): dict(v) for k, v in (summary.provider_telemetry or {}).items()
+            },
         }
 
     def _acoustic(tracks: List[Track]) -> Dict[str, Any]:
@@ -804,6 +1063,22 @@ def validation_summary_lines(summary: Dict[str, Any]) -> List[str]:
         )
     if summary.get("evidence_origin"):
         lines.append("  Evidence:    " + " | ".join(f"{k}={v}" for k, v in summary["evidence_origin"].items()))
+    route = summary.get("parent_route") or {}
+    if route:
+        lines.append(
+            f"  Parent route: eligible={route.get('eligible', 0)} "
+            f"(subgenre review={route.get('subgenre_review_required', 0)}) | "
+            f"not_eligible={route.get('not_eligible', 0)}"
+        )
+    acoustic = summary.get("acoustic_evidence") or {}
+    if acoustic:
+        lines.append(
+            "  Acoustic:    "
+            + " | ".join(
+                f"{name}={acoustic.get(name, 0)}"
+                for name in ("current", "stale_analyzer", "stale_content", "failed", "missing")
+            )
+        )
     return lines
 
 
@@ -847,6 +1122,19 @@ def validation_export_rows(records: Iterable[Dict[str, Any]], verbose: bool = Fa
             "acoustic_state": r["stages"][STAGE_ACOUSTIC]["state"],
             "acoustic_reason": r["stages"][STAGE_ACOUSTIC]["reason"],
             "acoustic_analyzer_version": r.get("acoustic_analyzer_version") or "",
+            "acoustic_currency": (r.get("acoustic_evidence") or {}).get("currency") or "",
+            "acoustic_content_current": (r.get("acoustic_evidence") or {}).get("content_version_matches"),
+            "acoustic_analyzer_current": (r.get("acoustic_evidence") or {}).get("analyzer_version_matches"),
+            "acoustic_retryable": (r.get("acoustic_evidence") or {}).get("retryable"),
+            "hdrr_lookup_result": (r.get("hdrr_lookup") or {}).get("result") or "",
+            "hdrr_lookup_provenance": (r.get("hdrr_lookup") or {}).get("provenance") or "",
+            "hdrr_lookup_invoked": (r.get("hdrr_lookup") or {}).get("invoked"),
+            "parent_route_eligible": r.get("parent_route_eligible", False),
+            "parent_route_reason": r.get("parent_route_reason") or "",
+            "genre_action": (r.get("field_actions") or {}).get("genre", {}).get("action", ""),
+            "subgenre_action": (r.get("field_actions") or {}).get("subgenre", {}).get("action", ""),
+            "key_action": (r.get("field_actions") or {}).get("key", {}).get("action", ""),
+            "bpm_action": (r.get("field_actions") or {}).get("bpm", {}).get("action", ""),
             "core_fields_ready": r["core_fields_ready"],
             "readiness_reasons": r["readiness_reasons"],
             "legacy_fields_present": r["legacy_fields_present"],
@@ -887,6 +1175,19 @@ VALIDATION_CSV_FIELDS = [
     "acoustic_state",
     "acoustic_reason",
     "acoustic_analyzer_version",
+    "acoustic_currency",
+    "acoustic_content_current",
+    "acoustic_analyzer_current",
+    "acoustic_retryable",
+    "hdrr_lookup_result",
+    "hdrr_lookup_provenance",
+    "hdrr_lookup_invoked",
+    "parent_route_eligible",
+    "parent_route_reason",
+    "genre_action",
+    "subgenre_action",
+    "key_action",
+    "bpm_action",
     "core_fields_ready",
     "readiness_reasons",
     "legacy_fields_present",

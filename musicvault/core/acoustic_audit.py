@@ -19,6 +19,16 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List
 
 from .acoustic import ACOUSTIC_ANALYZER_VERSION
+from .acoustic_evidence import (
+    CURRENCY_CURRENT,
+    CURRENCY_FAILED,
+    CURRENCY_MISSING,
+    CURRENCY_STALE_ANALYZER,
+    CURRENCY_STALE_CONTENT,
+    analyzer_version_is_current,
+    assess_acoustic_evidence,
+    candidate_analyzer_version_is_current,
+)
 
 
 def _utc_iso() -> str:
@@ -29,12 +39,15 @@ def _audit_payload() -> Dict[str, Any]:
     return {
         "generated_utc": _utc_iso(),
         "analyzer_version": ACOUSTIC_ANALYZER_VERSION,
+        "analyzer_compatibility_rule": "exact_analyzer_version",
         "analyses": {},
         "candidates": {},
         "reanalysis": {},
         "notes": [
             "Chroma/onset evidence is not persisted, so stored rows cannot be re-scored offline; "
             "mode-ambiguity and fold decisions are re-derived only by re-analysis.",
+            "Current evidence requires the current file content AND the exact current analyzer version; "
+            "there is no implicit compatibility alias between analyzer builds.",
             "Acoustic candidates from an older analyzer are excluded from live Tracks write previews.",
         ],
     }
@@ -52,13 +65,31 @@ def audit_acoustic_evidence(conn, sample_limit: int = 100) -> Dict[str, Any]:
     )
     rows: List[Any] = []
     if has_analyses:
-        rows = list(conn.execute("SELECT * FROM acoustic_analyses"))
+        # The track's current content version is required to separate file freshness from analyzer
+        # freshness. It is a read-only LEFT JOIN; a missing track row yields an unknown version.
+        rows = list(
+            conn.execute(
+                """
+                SELECT aa.*, t.version AS track_content_version
+                FROM acoustic_analyses aa
+                LEFT JOIN tracks t ON t.file_id = aa.file_id
+                """
+            )
+        )
 
     by_version: Dict[str, int] = {}
     by_status: Dict[str, int] = {}
     by_key_conf: Dict[str, int] = {}
     by_bpm_conf: Dict[str, int] = {}
+    by_currency: Dict[str, int] = {
+        CURRENCY_CURRENT: 0,
+        CURRENCY_STALE_ANALYZER: 0,
+        CURRENCY_STALE_CONTENT: 0,
+        CURRENCY_FAILED: 0,
+        CURRENCY_MISSING: 0,
+    }
     stale_files: List[str] = []
+    stale_content_files: List[str] = []
     fold_review_files: List[str] = []
     fold_review_total = 0
     for row in rows:
@@ -71,27 +102,35 @@ def audit_acoustic_evidence(conn, sample_limit: int = 100) -> Dict[str, Any]:
         by_key_conf[key_conf] = by_key_conf.get(key_conf, 0) + 1
         bpm_conf = str(record.get("bpm_confidence") or "LOW")
         by_bpm_conf[bpm_conf] = by_bpm_conf.get(bpm_conf, 0) + 1
-        if version != ACOUSTIC_ANALYZER_VERSION and len(stale_files) < limit:
+        evidence = assess_acoustic_evidence(record, str(record.get("track_content_version") or ""))
+        by_currency[evidence.currency] = by_currency.get(evidence.currency, 0) + 1
+        if evidence.currency == CURRENCY_STALE_ANALYZER and len(stale_files) < limit:
             stale_files.append(str(record.get("file_id") or ""))
+        if evidence.currency == CURRENCY_STALE_CONTENT and len(stale_content_files) < limit:
+            stale_content_files.append(str(record.get("file_id") or ""))
         reason = str(record.get("bpm_reason") or "")
         if "fold unresolved" in reason:
             fold_review_total += 1
             if len(fold_review_files) < limit:
                 fold_review_files.append(str(record.get("file_id") or ""))
 
-    stale_analyses = sum(
-        count for version, count in by_version.items() if version != ACOUSTIC_ANALYZER_VERSION
-    )
+    stale_analyses = sum(1 for record in map(dict, rows) if not analyzer_version_is_current(str(record.get("analyzer_version") or "")))
     payload["analyses"] = {
         "total": len(rows),
         "by_analyzer_version": by_version,
         "by_status": by_status,
         "by_key_confidence": by_key_conf,
         "by_bpm_confidence": by_bpm_conf,
+        "by_currency": by_currency,
         "stale_analyzer_version": stale_analyses,
+        "stale_content_version": by_currency[CURRENCY_STALE_CONTENT],
         "current_analyzer_version": len(rows) - stale_analyses,
+        "current_evidence": by_currency[CURRENCY_CURRENT],
+        "failed_current_version": by_currency[CURRENCY_FAILED],
         "mode_ambiguous_not_persisted": True,
+        "content_version_freshness_assessed": True,
         "stale_sample_file_ids": stale_files,
+        "stale_content_sample_file_ids": stale_content_files,
         "unresolved_fold_total": fold_review_total,
         "unresolved_fold_sample_file_ids": fold_review_files,
     }
@@ -139,8 +178,7 @@ def audit_acoustic_evidence(conn, sample_limit: int = 100) -> Dict[str, Any]:
             meta = json.loads(record.get("smeta") or "{}")
         except (TypeError, ValueError):
             meta = {}
-        version = str((meta or {}).get("analyzer_version") or "").strip()
-        if version == ACOUSTIC_ANALYZER_VERSION:
+        if candidate_analyzer_version_is_current(meta):
             fresh_candidates += 1
         else:
             stale_candidates += 1

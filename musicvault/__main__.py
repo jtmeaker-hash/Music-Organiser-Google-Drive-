@@ -1,5 +1,5 @@
 """
-Package CLI entrypoint for Music Vault Manager v2.0.9.
+Package CLI entrypoint for Music Vault Manager v2.1.0.
 """
 import argparse
 import sys
@@ -14,6 +14,7 @@ from .cli.commands import (
     run_artist_rules,
     run_backup,
     run_benchmark,
+    run_diagnose,
     run_hydrate,
     run_move_execute,
     run_move_plan,
@@ -173,6 +174,25 @@ def build_parser() -> argparse.ArgumentParser:
     val_p.add_argument("--quiet", action="store_true", help="Suppress per-track output (summary and exports unchanged)")
     val_p.add_argument("--export-json", type=str, default="", help="Export validation plan/results to UTF-8 JSON")
     val_p.add_argument("--export-csv", type=str, default="", help="Export per-track validation rows to formula-safe CSV")
+
+    # diagnose (read-only targeted evidence diagnostic; exact stable IDs only, 0 network / 0 writes)
+    dg_p = subparsers.add_parser(
+        "diagnose",
+        help="Read-only targeted diagnostic for exact stable file IDs or exact filename discovery",
+        description=(
+            "Explain persisted validation evidence for only the requested stable Drive file IDs. "
+            "Never schedules research/hydration/acoustic work, never downloads audio, never contacts a "
+            "provider and never mutates the database. Ambiguous names fail safely. This is not a "
+            "validation run and spends no provider quota."
+        ),
+    )
+    dg_p.add_argument("--file-id", action="append", default=[], help="Exact full Drive file ID (repeatable)")
+    dg_p.add_argument("--ids-file", type=str, default="", help="UTF-8 file with one exact file ID per line")
+    dg_p.add_argument("--name", action="append", default=[], help="Exact stored filename or 'Artist - Title' (fails if ambiguous)")
+    dg_p.add_argument("--export-json", type=str, default="", help="Export targeted diagnostic JSON")
+    dg_p.add_argument("--export-csv", type=str, default="", help="Export targeted diagnostic rows to formula-safe CSV")
+    dg_p.add_argument("--verbose", action="store_true", help="Show full Drive file IDs")
+    dg_p.add_argument("--quiet", action="store_true", help="Suppress per-track rendering (exports unchanged)")
 
     # recover-research (dry-run default; requires --apply + verified backup to mutate)
     rc_p = subparsers.add_parser(
@@ -577,6 +597,29 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 export_json=Path(args.export_json) if args.export_json else None,
                 export_csv=Path(args.export_csv) if args.export_csv else None,
             )
+        elif args.command == "diagnose":
+            ids = list(args.file_id or [])
+            if args.ids_file:
+                try:
+                    ids.extend(
+                        line.strip()
+                        for line in Path(args.ids_file).read_text(encoding="utf-8").splitlines()
+                        if line.strip() and not line.strip().startswith("#")
+                    )
+                except OSError as exc:
+                    print(f"[✗] Could not read --ids-file: {exc}")
+                    return 1
+            dg_res = run_diagnose(
+                config,
+                db,
+                file_ids=ids,
+                names=args.name or None,
+                verbose=args.verbose,
+                quiet=args.quiet,
+                export_json=Path(args.export_json) if args.export_json else None,
+                export_csv=Path(args.export_csv) if args.export_csv else None,
+            )
+            return 1 if dg_res.get("mode") == "error" else 0
         elif args.command == "recover-research":
             rec_res = run_recover_research(
                 config,

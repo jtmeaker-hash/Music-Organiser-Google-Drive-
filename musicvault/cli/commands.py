@@ -794,7 +794,12 @@ def defer_reason_code_from_text(text: str) -> str:
 
 def _provider_configuration_state(config: Config) -> Dict[str, Any]:
     """Describe every catalogue provider without contacting it (no network calls)."""
-    from ..core.provider_policy import CAPABILITIES, DEFAULT_ORDER, ProviderPolicy
+    from ..core.provider_policy import (
+        CAPABILITIES,
+        DEFAULT_ORDER,
+        ProviderPolicy,
+        effective_provider_policy,
+    )
 
     policy = None
     policy_error = ""
@@ -831,6 +836,9 @@ def _provider_configuration_state(config: Config) -> Dict[str, Any]:
             entry["offline_only"] = config.get_bool("HDRR_OFFLINE_ONLY", False)
         if fam == "sonovault":
             entry["mode"] = (config.get("SONOVAULT_MODE", "fallback") or "fallback").strip()
+        if fam in ("sonovault", "hdrr", "musicbrainz"):
+            # Configured state alone is not permission: report the effective call scope explicitly.
+            entry["effective"] = effective_provider_policy(config, fam)
         state[fam] = entry
     return {
         "providers": state,
@@ -871,7 +879,7 @@ def run_research_status(
     provider_state = {k: v for k, v in (db.get_all_provider_operational_states() or {}).items()}
 
     payload: Dict[str, Any] = {
-        "schema": "v2.0.9_research_status",
+        "schema": "v2.1.0_research_status",
         "requested_scope": requested_scope,
         "scope": scope,
         "queue": queue,
@@ -886,6 +894,21 @@ def run_research_status(
         validation_plan = plan_validation(db, config, scope="library", sample_limit=max(0, int(samples)))
         payload["validation"] = validation_plan["summary"]
         payload["validation_records"] = validation_plan["records"]
+        # Whole-library, source-only and Vault verdicts stay separate (overlap counted in both roots).
+        verdicts_by_location = validation_plan["summary"].get("verdicts_by_location") or {}
+        payload["validation_scopes"] = {
+            "library": validation_plan["summary"]["verdicts"],
+            "source": {
+                verdict: verdicts_by_location.get("source_only", {}).get(verdict, 0)
+                + verdicts_by_location.get("both", {}).get(verdict, 0)
+                for verdict in validation_plan["summary"]["verdicts"]
+            },
+            "vault": {
+                verdict: verdicts_by_location.get("destination_only", {}).get(verdict, 0)
+                + verdicts_by_location.get("both", {}).get(verdict, 0)
+                for verdict in validation_plan["summary"]["verdicts"]
+            },
+        }
 
     width = min(get_terminal_width(), 78)
     print("\n" + "=" * width)
@@ -956,6 +979,14 @@ def run_research_status(
         )
         if info.get("mode"):
             print(f"      mode={info['mode']} (fallback-only providers run when primaries are incomplete)")
+        effective = info.get("effective") or {}
+        if effective:
+            print(
+                f"      effective={effective.get('effective_state', 'unknown')} "
+                f"fresh_calls={str(effective.get('allows_fresh_calls')).lower()} "
+                f"scope={effective.get('fresh_call_scope', '-')} "
+                f"cache_usable={str(effective.get('cache_evidence_usable')).lower()}"
+            )
     if payload["providers"]["policy_error"]:
         print(f"  [!] Provider policy config invalid: {payload['providers']['policy_error']}")
 
@@ -1009,6 +1040,11 @@ def run_research_status(
         print("  Whole-library independent validation (read-only plan; legacy/manual values are not verification):")
         for line in validation_summary_lines(validation_plan["summary"]):
             print(line)
+        for scope_name, scope_verdicts in (payload.get("validation_scopes") or {}).items():
+            print(
+                f"  {scope_name.capitalize():<12} "
+                + " | ".join(f"{k}={v}" for k, v in scope_verdicts.items())
+            )
         for verdict in ("held_review", "review_partial", "pending"):
             ids = (validation_plan["summary"].get("samples") or {}).get(verdict) or []
             if ids:
@@ -1142,7 +1178,7 @@ def run_validate(
     secrets = config.known_secrets()
     rows = validation_core.validation_export_rows(records, verbose=verbose)
     payload: Dict[str, Any] = {
-        "schema": "v2.0.9_full_library_validation",
+        "schema": "v2.1.0_full_library_validation",
         "validation_version": result["validation_version"],
         "mode": result["mode"],
         "scope": scope,
@@ -1175,6 +1211,139 @@ def run_validate(
         export_safe_csv(export_csv, validation_core.VALIDATION_CSV_FIELDS, rows, secrets)
         print(f"[✓] Exported validation CSV to {export_csv}")
     return result
+
+
+def run_diagnose(
+    config: Config,
+    db: Database,
+    *,
+    file_ids: Optional[List[str]] = None,
+    names: Optional[List[str]] = None,
+    verbose: bool = False,
+    quiet: bool = False,
+    export_json: Optional[Path] = None,
+    export_csv: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Read-only diagnostic for exact stable file IDs (or exact filename discovery).
+
+    Contract: selects only the requested IDs, never schedules research/hydration/acoustic work,
+    never downloads audio, never contacts a provider, never mutates the database, and never expands
+    scope. Ambiguous names and unknown IDs fail safely before any output is exported.
+    """
+    from ..core import validation as validation_core
+    from ..core.progress import render_metadata_line, should_use_color, short_track_name
+
+    all_tracks = db.get_all_tracks(live_only=False)
+    known_ids = {t.file_id for t in all_tracks}
+    requested: List[str] = []
+    for fid in file_ids or []:
+        value = str(fid).strip()
+        if value and value not in requested:
+            requested.append(value)
+
+    resolution_errors: List[str] = []
+    if names:
+        by_name: Dict[str, List[str]] = {}
+        for track in all_tracks:
+            keys = {
+                track.name.strip().casefold(),
+                f"{track.metadata.artist} - {track.metadata.title}".strip(" -\t").casefold(),
+            }
+            for key in keys:
+                if key:
+                    by_name.setdefault(key, [])
+                    if track.file_id not in by_name[key]:
+                        by_name[key].append(track.file_id)
+        for name in names:
+            key = str(name).strip().casefold()
+            matches = by_name.get(key) or []
+            if not matches:
+                resolution_errors.append(f"name_not_found:{name}")
+            elif len(matches) > 1:
+                resolution_errors.append(f"ambiguous_name:{name}:{len(matches)}_matches")
+            else:
+                if matches[0] not in requested:
+                    requested.append(matches[0])
+
+    unknown = [fid for fid in requested if fid not in known_ids]
+    if unknown or resolution_errors or not requested:
+        for message in resolution_errors:
+            print(f"[✗] {message}")
+        for fid in unknown:
+            print(f"[✗] file_id_not_found:{short_file_id(fid, verbose=verbose)}")
+        if not requested:
+            print("[✗] diagnose requires at least one exact --file-id or --name.")
+        print("[i] Nothing was scheduled, contacted or written.")
+        return {
+            "schema": "v2.1.0_targeted_diagnostic",
+            "mode": "error",
+            "errors": resolution_errors + [f"file_id_not_found:{fid}" for fid in unknown],
+            "network_requests": 0,
+            "db_mutations": 0,
+        }
+
+    plan = validation_core.plan_validation(db, config, scope="library", sample_limit=0)
+    by_id = {r["file_id"]: r for r in plan["records"]}
+    records = [by_id[fid] for fid in requested if fid in by_id]
+
+    if not quiet:
+        width = min(get_terminal_width(), 78)
+        print("\n" + "=" * width)
+        print(f"  TARGETED DIAGNOSTIC — v{__version__} (read-only; 0 network calls, 0 DB writes)")
+        print("=" * width)
+        print(f"  Selected:    {len(records)} exact stable file ID(s) of {len(all_tracks)} stored record(s)")
+        color = should_use_color()
+        for idx, rec in enumerate(records, 1):
+            status = rec["verdict"]
+            if rec["verdict_reason"] not in ("core_fields_resolved",):
+                status = f"{status} ({rec['verdict_reason']})"
+            print(f"  [{idx}/{len(records)}] {short_track_name(rec['name'])} -> {status} ({rec['location']})")
+            if not quiet:
+                print(render_metadata_line(validation_core.record_display_fields(rec), color=color))
+            evidence = rec.get("acoustic_evidence") or {}
+            print(
+                f"      acoustic={evidence.get('currency', 'unknown')} "
+                f"analyzer={evidence.get('analyzer_version') or 'none'} "
+                f"(current {evidence.get('current_analyzer_version', '')})"
+            )
+            print(
+                f"      parent_route={str(rec.get('parent_route_eligible')).lower()} "
+                f"({rec.get('parent_route_reason', '')}) | hdrr={ (rec.get('hdrr_lookup') or {}).get('result', 'unknown') }"
+            )
+            actions = rec.get("field_actions") or {}
+            print(
+                "      actions: "
+                + " | ".join(
+                    f"{name}={info.get('action')}({info.get('reason')})"
+                    for name, info in actions.items()
+                )
+            )
+        print()
+
+    rows = validation_core.validation_export_rows(records, verbose=verbose)
+    payload: Dict[str, Any] = {
+        "schema": "v2.1.0_targeted_diagnostic",
+        "mode": "read_only",
+        "validation_version": validation_core.VALIDATION_VERSION,
+        "selection": {"file_ids": requested, "count": len(records)},
+        "network_requests": 0,
+        "db_mutations": 0,
+        "stage_scheduling": "none",
+        "records": records,
+        "summary": plan["summary"],
+        "limitations": [
+            "This command never schedules research, hydration or acoustic work and never contacts a provider.",
+            "Exact stable file IDs only; ambiguous names fail instead of guessing.",
+            "A diagnostic finding is not a verification, a write authorization or a move.",
+        ],
+    }
+    if export_json:
+        export_safe_json(export_json, payload, config.known_secrets())
+        print(f"[✓] Exported targeted diagnostic JSON to {export_json}")
+    if export_csv and rows:
+        export_safe_csv(export_csv, validation_core.VALIDATION_CSV_FIELDS, rows, config.known_secrets())
+        print(f"[✓] Exported targeted diagnostic CSV to {export_csv}")
+    return payload
 
 
 def run_recover_research(
@@ -2222,6 +2391,15 @@ def run_acoustic_audit(
     reanalysis = payload["reanalysis"]
     print(f"\n=== ACOUSTIC EVIDENCE AUDIT (analyzer {payload['analyzer_version']}) ===")
     print(f"  Stored analyses:            {analyses['total']} (current: {analyses['current_analyzer_version']}, stale: {analyses['stale_analyzer_version']})")
+    currency = analyses.get("by_currency") or {}
+    if currency:
+        print(
+            "  Evidence currency:          "
+            + " | ".join(
+                f"{name}={currency.get(name, 0)}"
+                for name in ("current", "stale_analyzer", "stale_content", "failed", "missing")
+            )
+        )
     print(f"  Key confidence:             {analyses['by_key_confidence']}")
     print(f"  BPM confidence:             {analyses['by_bpm_confidence']}")
     print(f"  Acoustic candidates:        {candidates['total']} (current: {candidates['current_analyzer_version']}, stale: {candidates['stale_or_missing_version']})")

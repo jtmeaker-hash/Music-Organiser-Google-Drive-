@@ -1,5 +1,54 @@
 # Changelog
 
+## 2.1.0
+
+Targeted metadata resolution and recovery. The v2.0.9 validation engine is kept; this release fixes
+the acoustic-freshness defect exposed by the first mixed-folder smoke test, adds track-vs-artist
+lookup classification, per-field recovery actions and a read-only targeted diagnostic, and reports
+parent-folder route eligibility separately from full verification. Additive only: no schema bump
+(schema stays 3), no research attempts reset, no evidence discarded, no live provider request, no
+Google Sheet cell and no Drive move in this cycle.
+
+- **Analyzer freshness is now part of current evidence.** A stored analysis is current only when its
+  status is `completed`, its `content_version` matches the file, **and** its `analyzer_version`
+  equals `ACOUSTIC_ANALYZER_VERSION` (2.0.7). Previously the validation planner compared only the file
+  version, so v2.0.6.2/v2.0.6.3 rows were labelled `analysis_current_version` while the audit called
+  them stale. One canonical rule (`musicvault/core/acoustic_evidence.py`) now serves the planner,
+  audit, scan stage plan, candidate write gate and executor. There is no implicit version alias.
+- **Bounded targeted acoustic scheduling, no same-version retry loop.** Missing rows, a changed file
+  version, or a stale analyzer version are eligible for one targeted re-analysis. A current-version
+  decode/permanent failure or a current LOW/insufficient measurement is reported as held
+  (`acoustic_analysis_decode_error`, `acoustic_evidence_insufficient_no_retry`) and is not queued
+  again automatically. Stale acoustic candidates remain blocked from live write previews.
+- **Audio work is no longer starved or over-triggered.** A terminal `no_match` no longer prevents a
+  targeted BPM/key analysis when audio evidence is eligible; a missing genre alone never starts
+  audio analysis. Research is not reset to recover an acoustic field.
+- **HDRR per-lookup classification.** `search_detailed` now records `lookup_result`
+  (`track_exact_hit`, `track_fuzzy_hit`, `artist_only_no_track_match`, `negative_cache_hit`,
+  `no_result`, or a provider error state) and `lookup_provenance` (`cache`/`live`/`unknown`) on the
+  provider outcome and candidate metadata. `validate` exports classify stored HDRR evidence as
+  track-level vs artist-only, explicitly marking unrecorded history instead of inferring it.
+- **Per-field recovery plan.** Every validation record now carries `field_actions` for
+  genre/subgenre/key/BPM: `reuse`, `research_due`, `waiting_provider`, `acoustic_due` or `held` with a
+  reason. A consumed research attempt that stays due reports `pending_after_attempt`, making counter
+  reconciliation explicit instead of inventing a deferral.
+- **Parent-folder route eligibility, reported separately.** An exact recording with a reliable,
+  undisputed parent genre is `parent_route_eligible` even when the subgenre needs review; missing BPM
+  or key does not block it. Two incompatible parent genres hold the route as `parent_genre_disputed`.
+  This is a read-only eligibility flag: it is not verification, not a write authorization and not a
+  move. Summary output reports parent-route eligibility separately from `verified`.
+- **New read-only `musicvault diagnose`.** Accepts exact `--file-id` (repeatable or `--ids-file`),
+  or exact `--name` / `Artist - Title` discovery that fails safely when ambiguous. It selects only
+  those IDs, reports stages, fields, acoustic currency, HDRR lookup, per-field actions and parent-route
+  status, and can export JSON/CSV. It never schedules a stage, downloads audio, contacts a provider or
+  mutates the database; scope never expands.
+- **Additive exports and diagnostics.** `validate` CSV/JSON gains acoustic currency/bits, per-field
+  actions, parent-route fields and HDRR lookup result without changing existing columns.
+  `research-status --scope library` adds separate library/source/Vault verdict totals, and provider
+  entries now show effective state (configured vs disabled/fallback/terms) for SonoVault, HDRR and
+  MusicBrainz. `sonovault-cleanup`/policy gates are unchanged; a disabled provider is reported as
+  unable to make fresh calls, never enabled implicitly.
+
 ## 2.0.9
 
 Full-library independent validation. One shared policy now decides whether every track in both

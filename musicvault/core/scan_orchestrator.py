@@ -25,6 +25,7 @@ from .acoustic import (
     analyze_drive_track_ranged,
     analyze_local_audio_file,
 )
+from .acoustic_evidence import assess_acoustic_evidence
 from .artist_rules import load_artist_rules
 from .hydrator import apply_fallback_identity
 from .matcher import is_valid_bpm, is_valid_camelot, normalize_key_to_camelot
@@ -115,16 +116,8 @@ def build_resumable_scan_plan(
             conn, db, config, scope=scope, folder_id=folder_id, file_ids=file_ids
         )
         acoustic_by_id = {
-            r["file_id"]: (
-                r["status"],
-                r["content_version"],
-                r["bpm_confidence"],
-                r["key_confidence"],
-                r["analyzer_version"] if "analyzer_version" in r.keys() else "1.0",
-            )
-            for r in conn.execute(
-                "SELECT file_id, status, content_version, bpm_confidence, key_confidence, COALESCE(analyzer_version, '1.0') AS analyzer_version FROM acoustic_analyses"
-            ).fetchall()
+            r["file_id"]: dict(r)
+            for r in conn.execute("SELECT * FROM acoustic_analyses").fetchall()
         }
 
         stage_counts = Counter()
@@ -142,16 +135,25 @@ def build_resumable_scan_plan(
                 stage_counts["hydration_pending"] += 1
 
             aa = acoustic_by_id.get(tr.file_id)
-            if aa and aa[0] == "completed" and (not aa[1] or not ver or aa[1] == ver):
+            evidence = assess_acoustic_evidence(aa, ver)
+            if evidence.is_current:
                 stage_counts["acoustic_complete"] += 1
-                if aa[4] != ACOUSTIC_ANALYZER_VERSION:
-                    stage_counts["acoustic_outdated_version"] += 1
-                if aa[2] in ("HIGH", "MEDIUM"):
+                if evidence.bpm_confidence in ("HIGH", "MEDIUM"):
                     stage_counts["acoustic_bpm_promoted"] += 1
-                if aa[3] == "HIGH":
+                if evidence.key_confidence == "HIGH":
                     stage_counts["acoustic_key_promoted"] += 1
-            else:
+            elif evidence.currency == "stale_analyzer":
+                # Stale algorithm evidence is NOT complete and is eligible for targeted reanalysis.
+                stage_counts["acoustic_outdated_version"] += 1
                 stage_counts["acoustic_pending"] += 1
+            elif evidence.currency == "stale_content":
+                stage_counts["acoustic_stale_content"] += 1
+                stage_counts["acoustic_pending"] += 1
+            elif evidence.retryable:
+                stage_counts["acoustic_pending"] += 1
+            else:
+                # Current-version decode/permanent failure: visible, never re-run automatically.
+                stage_counts["acoustic_blocked"] += 1
 
             if not tr.content_stale and tr.research_status in ("success", "partial", "no_match") and not tr.research_incomplete:
                 stage_counts["research_complete"] += 1
@@ -175,6 +177,8 @@ def build_resumable_scan_plan(
                     "completed": stage_counts["acoustic_complete"],
                     "pending": stage_counts["acoustic_pending"],
                     "outdated_version": stage_counts["acoustic_outdated_version"],
+                    "stale_content": stage_counts["acoustic_stale_content"],
+                    "blocked_current_failure": stage_counts["acoustic_blocked"],
                     "bpm_promoted": stage_counts["acoustic_bpm_promoted"],
                     "key_promoted": stage_counts["acoustic_key_promoted"],
                 },

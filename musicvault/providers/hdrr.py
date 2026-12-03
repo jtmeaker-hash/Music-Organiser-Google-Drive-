@@ -1052,6 +1052,8 @@ class HDRRProvider(BaseProvider):
         incomplete_out: Optional[ProviderCallOutcome] = None
         any_request_made = False
         any_cache_hit = False
+        artist_resolved = False
+        negative_cache_used = False
         last_http: Optional[int] = None
 
         for target_art in artist_tokens[:4]:
@@ -1063,7 +1065,10 @@ class HDRRProvider(BaseProvider):
                 incomplete_out = a_out
                 break
             if not artist_row:
+                if a_out.from_cache and a_out.status == ProviderStatus.EMPTY:
+                    negative_cache_used = True
                 continue
+            artist_resolved = True
 
             a_slug = artist_row["artist_slug"]
             cached_tracks = (
@@ -1085,6 +1090,7 @@ class HDRRProvider(BaseProvider):
                     self._record_cache_hit()
                     self.stats["negative_cache_hits"] = int(self.stats.get("negative_cache_hits", 0)) + 1
                     any_cache_hit = True
+                    negative_cache_used = True
                 else:
                     q_out = self._fetch_permitted_html(
                         f"/artists/{urllib.parse.quote(a_slug, safe='')}",
@@ -1129,7 +1135,29 @@ class HDRRProvider(BaseProvider):
                 break
 
         candidates = list(matched_candidates.values())
+        if candidates:
+            lookup_result = (
+                "track_exact_hit"
+                if any(str(c.match_confidence or "") == "exact" for c in candidates)
+                else "track_fuzzy_hit"
+            )
+        elif negative_cache_used and not any_request_made:
+            lookup_result = "negative_cache_hit"
+        elif artist_resolved:
+            lookup_result = "artist_only_no_track_match"
+        else:
+            lookup_result = "no_result"
+        lookup_provenance = "cache" if (any_cache_hit and not any_request_made) else ("live" if any_request_made else "unknown")
+        for cand in candidates:
+            cand.source_metadata = dict(cand.source_metadata or {})
+            cand.source_metadata["lookup_result"] = lookup_result
+            cand.source_metadata["lookup_provenance"] = lookup_provenance
+
         if incomplete_out is not None:
+            incomplete_out.lookup_result = (
+                incomplete_out.lookup_result or f"provider_{getattr(incomplete_out.status, 'value', incomplete_out.status)}"
+            )
+            incomplete_out.lookup_provenance = incomplete_out.lookup_provenance or lookup_provenance
             return candidates, incomplete_out
 
         status = ProviderStatus.OK if candidates else ProviderStatus.EMPTY
@@ -1139,6 +1167,8 @@ class HDRRProvider(BaseProvider):
             http_status=last_http or (200 if (any_cache_hit or candidates) else None),
             from_cache=bool(any_cache_hit and not any_request_made),
             request_made=any_request_made,
+            lookup_result=lookup_result,
+            lookup_provenance=lookup_provenance,
         )
         return candidates, final_out
 

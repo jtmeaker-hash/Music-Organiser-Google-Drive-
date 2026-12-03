@@ -2,6 +2,7 @@
 import json
 from contextlib import closing
 from datetime import datetime, timedelta
+from typing import Any, Dict
 
 from ..db import _utc_iso
 from ..providers.base import canonical_provider_family
@@ -690,3 +691,72 @@ def provider_report(conn, config=None):
         else:
             stats["unavailable_metrics"] = []
     return result
+
+
+def effective_provider_policy(config, family: str) -> Dict[str, Any]:
+    """Read-only configured-vs-effective view of one provider (v2.1.0).
+
+    Never contacts a provider and never enables one. A provider can be configured but still
+    unable to make a fresh call (disabled_by_policy, fallback-only, or terms not cleared);
+    cache evidence may remain inspectable under the existing policy even then.
+    """
+    fam = canonical_provider_family(family)
+    configured = {
+        "sonovault": bool(getattr(config, "sonovault_api_key", "")),
+        "audiometa": bool(getattr(config, "audiometa_api_key", "")),
+        "discogs": bool(getattr(config, "discogs_token", "")),
+        "hdrr": config.get_bool("HDRR_ENABLED", True),
+        "musicbrainz": True,
+        "wikidata": True,
+    }.get(fam, False)
+    try:
+        policy = ProviderPolicy(config)
+    except Exception:
+        return {
+            "family": fam,
+            "configured": configured,
+            "effective_state": "config_error",
+            "allows_fresh_calls": False,
+            "cache_evidence_usable": False,
+            "reason": "provider_policy_config_invalid",
+        }
+    disabled = fam in policy.disabled
+    fallback_only = fam in policy.fallback and not policy.is_required(fam)
+    terms = bool(config.provider_terms_cleared)
+    allows = bool(configured and not disabled and terms)
+    reasons = []
+    if disabled:
+        reasons.append("disabled_by_policy")
+    if fallback_only:
+        reasons.append("fallback_only")
+    if not configured:
+        reasons.append("not_configured")
+    if not terms:
+        reasons.append("provider_terms_not_cleared")
+    if disabled:
+        state = "disabled_by_policy"
+    elif not configured:
+        state = "not_configured"
+    elif not terms:
+        state = "terms_not_cleared"
+    elif fallback_only:
+        state = "fallback_only"
+    else:
+        state = "active"
+    return {
+        "family": fam,
+        "configured": configured,
+        "disabled_by_policy": disabled,
+        "fallback_only": fallback_only,
+        "sonovault_mode": policy.sonovault_mode if fam == "sonovault" else "",
+        "provider_terms_cleared": terms,
+        "allows_fresh_calls": allows,
+        "fresh_call_scope": (
+            "disabled"
+            if (disabled or not configured or not terms)
+            else ("fallback_only" if fallback_only else "primary")
+        ),
+        "cache_evidence_usable": bool(not disabled),
+        "effective_state": state,
+        "reason": ",".join(reasons) or "available",
+    }

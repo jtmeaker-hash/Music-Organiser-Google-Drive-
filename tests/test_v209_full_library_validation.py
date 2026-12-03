@@ -124,7 +124,9 @@ def _researched(db, fid, candidates=None, status="success", version="v1", times=
         db.update_research_result(fid, status, version, candidates=cands, provider_calls={})
 
 
-def _analysis(db, fid, version="v1", status="completed", bpm=160, key="8A"):
+def _analysis(db, fid, version="v1", status="completed", bpm=160, key="8A", analyzer_version=None):
+    from musicvault.core.acoustic import ACOUSTIC_ANALYZER_VERSION
+
     db.save_acoustic_analysis(
         {
             "file_id": fid,
@@ -134,7 +136,7 @@ def _analysis(db, fid, version="v1", status="completed", bpm=160, key="8A"):
             "bpm_confidence": "HIGH" if status == "completed" else "LOW",
             "key": key,
             "key_confidence": "HIGH" if status == "completed" else "LOW",
-            "analyzer_version": "test-1",
+            "analyzer_version": analyzer_version or ACOUSTIC_ANALYZER_VERSION,
         }
     )
 
@@ -379,9 +381,10 @@ def test_missing_conflicting_and_terminal_states_are_distinct(tmp_path):
         V.VERDICT_PENDING,
         V.STAGE_ACOUSTIC,
     )
-    assert (records["no_match"]["verdict"], records["no_match"]["verdict_reason"]) == (
-        V.VERDICT_HELD,
-        "research_no_match",
+    # A terminal no_match does not starve eligible audio work: BPM/key may still be recovered.
+    assert (records["no_match"]["verdict"], records["no_match"]["pending_stage"]) == (
+        V.VERDICT_PENDING,
+        V.STAGE_ACOUSTIC,
     )
     assert records["conflict"]["verdict"] == V.VERDICT_HELD
     assert records["conflict"]["verdict_reason"] == "conflict:subgenre"
@@ -395,10 +398,17 @@ def test_missing_conflicting_and_terminal_states_are_distinct(tmp_path):
     )
     assert (records["insufficient"]["verdict"], records["insufficient"]["verdict_reason"]) == (
         V.VERDICT_HELD,
-        "insufficient_recording_evidence",
+        "acoustic_evidence_insufficient_no_retry",
     )
     assert all(r["verdict"] != V.VERDICT_VERIFIED for r in records.values())
-    assert len({(r["verdict"], r["verdict_reason"]) for r in records.values()}) == len(records)
+    # Two tracks may legitimately share one runnable acoustic stage; terminal/block states stay distinct.
+    assert records["missing_bpm"]["pending_stage"] == records["no_match"]["pending_stage"] == V.STAGE_ACOUSTIC
+    assert {records[k]["verdict_reason"] for k in ("conflict", "exhausted", "blocked", "insufficient")} == {
+        "conflict:subgenre",
+        "research_retry_limit",
+        "research_provider_blocked",
+        "acoustic_evidence_insufficient_no_retry",
+    }
 
     # No routing side effects: membership is untouched by planning, and low-confidence values are
     # never promoted to a ready state.
@@ -642,7 +652,7 @@ def test_deferred_stage_is_not_counted_as_verified_and_exports_redact_secrets(tm
     out = tmp_path / "validation.json"
     export_safe_json(
         out,
-        {"schema": "v2.0.9_full_library_validation", "records": result["records"]},
+        {"schema": "v2.1.0_full_library_validation", "records": result["records"]},
         [secret],
     )
     text = out.read_text(encoding="utf-8")

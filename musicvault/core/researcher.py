@@ -732,6 +732,8 @@ def execute_research_batch(
                     prim_audit: Dict[str, Any] = {
                         "orientation": "primary",
                         "status": prim_out.status.value,
+                        "lookup_result": getattr(prim_out, "lookup_result", ""),
+                        "lookup_provenance": getattr(prim_out, "lookup_provenance", ""),
                         "error_kind": getattr(prim_out, "error_kind", ""),
                         "http": prim_out.http_status,
                         "matches": len(prim_cands),
@@ -773,6 +775,8 @@ def execute_research_batch(
                         alt_audit = {
                             "orientation": "swapped",
                             "status": alt_out.status.value,
+                            "lookup_result": getattr(alt_out, "lookup_result", ""),
+                            "lookup_provenance": getattr(alt_out, "lookup_provenance", ""),
                             "error_kind": getattr(alt_out, "error_kind", ""),
                             "http": alt_out.http_status,
                             "matches": len(alt_cands),
@@ -807,6 +811,8 @@ def execute_research_batch(
 
                     provider_audit[p_name] = {
                         "status": effective_out.status.value,
+                        "lookup_result": getattr(effective_out, "lookup_result", ""),
+                        "lookup_provenance": getattr(effective_out, "lookup_provenance", ""),
                         "error_kind": getattr(effective_out, "error_kind", ""),
                         "http": effective_out.http_status,
                         "matches": len(effective_cands),
