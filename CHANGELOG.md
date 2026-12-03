@@ -1,5 +1,49 @@
 # Changelog
 
+## 2.0.9
+
+Full-library independent validation. One shared policy now decides whether every track in both
+authorized roots is engine-validated, needs another existing stage, or must be held. Additive only:
+an existing v2.0.8 database opens unchanged (schema stays 3), no track evidence is reset, no Google
+Sheet cell or Drive file is written, and every test runs against isolated fixture databases. **No
+production database, Sheet or Drive mutation occurred in this cycle**, and no live provider or
+full-library run was performed.
+
+- **New `musicvault validate` command.** `--scope library|source|vault`, `--limit` (default 10, 0 for
+every pending track), `--dry-run`, `--max-mib`, `--max-file-mib`, `--resume`, `--quiet`, `--verbose`,
+`--export-json`, `--export-csv`. It plans per track and runs only the missing stages in the existing
+implementations — hydration (`hydrate_live_inventory`), provider research (`execute_research_batch`)
+and first-party acoustic analysis (`execute_acoustic_batch`) — then re-plans from persisted evidence.
+A fully populated manual/legacy Vault track is not verified by its own tags or folder: it is queued
+for research and earns `verified` only through the same resolver and HIGH/MEDIUM acceptance rule as
+an equivalent source track.
+- **Mutually exclusive location and validation buckets.** Location: `source_only`, `destination_only`,
+`both` (overlap), `unmapped`, `stale_root` (membership references a root outside this configuration).
+Scope: `included`, `excluded_quarantined`, `excluded_stale`, `excluded_unmapped`,
+`excluded_stale_root`. Verdicts: `verified`, `review_partial`, `held_review`, `pending`, `excluded`.
+Location/scope buckets reconcile to stored records; verdicts reconcile to records in scope. Buckets
+are keyed by stable Drive file ID, never by filename.
+- **Distinct terminal states, no false completion.** `research_no_match`, `research_retry_limit`,
+`research_provider_blocked`, `conflict:<field>`, `insufficient_recording_evidence`,
+`acoustic_decode_error` and `missing_identity_after_*` are separate held reasons. A `no_match` or
+excluded record never contributes to a 100% figure. A copied/imported `success` status with zero
+engine attempts is treated as `no_engine_attempt` and re-queued instead of trusted.
+- **Field-level provenance.** Each core field exports value, confidence, state and provenance
+(`engine_recording_supported`, `engine_acoustic`, `artist_rule`, `embedded_tag_unverified`,
+`engine_low_confidence`, `missing`, `conflict`). Legacy/embedded values remain
+`embedded_tag_unverified` and are never promoted to verified by their presence.
+- **Durable, resumable ledger.** Additive `validation_runs` and `validation_work` tables record
+per-track/per-stage checkpoints (`running`/`ran`/`interrupted`) and the final verdict. `--resume`
+reopens the latest interrupted run for the same scope; a repeated run performs no duplicate work
+because stage need is derived from existing evidence.
+- **Read-only diagnostics extended.** `musicvault research-status --scope library` adds whole-library
+inventory, location, scope, validation, pending-stage, evidence-origin and held-reason counters plus
+review samples; `validate --dry-run` is the same plan with zero network calls and zero writes. Both
+share the acceptance rule with the research export (`_core_fields_readiness` delegates to it).
+- **Reports keep the v2.0.8 progress contract.** `run_validate` prints the existing compact status
+line and, immediately beneath it, `Genre - Subgenre - Key - BPM` from resolved evidence only, with
+`Unknown`/`Conflict` and `~`/`*` markers; deferrals are reported separately from attempts.
+
 ## 2.0.8
 
 Research visibility, additive exports, scope reconciliation and provider-reliability fixes. No schema

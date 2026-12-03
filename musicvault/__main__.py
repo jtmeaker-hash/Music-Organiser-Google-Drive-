@@ -1,5 +1,5 @@
 """
-Package CLI entrypoint for Music Vault Manager v2.0.8.
+Package CLI entrypoint for Music Vault Manager v2.0.9.
 """
 import argparse
 import sys
@@ -31,6 +31,7 @@ from .cli.commands import (
     run_sheets_sync,
     run_sonovault_cleanup,
     run_status,
+    run_validate,
 )
 from .cli.menu import main_menu
 from .cli.wizard import run_setup_wizard
@@ -138,7 +139,40 @@ def build_parser() -> argparse.ArgumentParser:
         default=5,
         help="Read-only sample file IDs per exclusion/ambiguity bucket (default: 5, 0 disables)",
     )
+    rst_p.add_argument(
+        "--scope",
+        choices=("source", "library"),
+        default="source",
+        help="Diagnostics scope: source research only (default) or whole-library independent validation",
+    )
     rst_p.add_argument("--export-json", type=str, default="", help="Export research diagnostics to UTF-8 JSON")
+
+    # validate (shared full-library validation; --dry-run is strictly read-only)
+    val_p = subparsers.add_parser(
+        "validate",
+        help="Validate every track in both authorized roots with the same engine stages",
+        description=(
+            "Plan and run only the missing engine stages (hydration -> research -> acoustic) for tracks in "
+            "the source root and/or the Vault. Existing engine evidence is reused; legacy/manual values are "
+            "never treated as verification. --dry-run makes no network calls and writes nothing. This command "
+            "never moves, renames or deletes Drive files and never writes to Google Sheets."
+        ),
+    )
+    val_p.add_argument("--scope", choices=("library", "source", "vault"), default="library")
+    val_p.add_argument(
+        "--limit",
+        type=int,
+        default=10,
+        help="Maximum tracks to process in this pass (0 = every pending track; default: 10)",
+    )
+    val_p.add_argument("--dry-run", action="store_true", help="Plan only: 0 network calls and 0 writes")
+    val_p.add_argument("--max-mib", type=float, default=32.0, help="Shared byte budget in MiB for hydration/acoustic (default: 32)")
+    val_p.add_argument("--max-file-mib", type=float, default=2.0, help="Per-track ranged MiB cap for hydration (default: 2)")
+    val_p.add_argument("--resume", action="store_true", help="Continue the latest interrupted validation run for this scope")
+    val_p.add_argument("--verbose", action="store_true", help="Include full Drive file IDs in exports")
+    val_p.add_argument("--quiet", action="store_true", help="Suppress per-track output (summary and exports unchanged)")
+    val_p.add_argument("--export-json", type=str, default="", help="Export validation plan/results to UTF-8 JSON")
+    val_p.add_argument("--export-csv", type=str, default="", help="Export per-track validation rows to formula-safe CSV")
 
     # recover-research (dry-run default; requires --apply + verified backup to mutate)
     rc_p = subparsers.add_parser(
@@ -415,6 +449,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 and not (args.command == "replay-research" and not args.apply)
                 and not (args.command == "analyze-acoustic" and args.dry_run)
                 and not (args.command == "sonovault-cleanup" and not args.apply)
+                and not (args.command == "validate" and args.dry_run)
             ):
                 db._ensure_additive_v3_extensions()
             if args.command == "migrate":
@@ -525,6 +560,22 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 verbose=args.verbose,
                 export_json=Path(args.export_json) if args.export_json else None,
                 samples=args.samples,
+                scope=args.scope,
+            )
+        elif args.command == "validate":
+            run_validate(
+                config,
+                db,
+                scope=args.scope,
+                limit=args.limit,
+                dry_run=args.dry_run,
+                max_mib=args.max_mib,
+                max_file_mib=args.max_file_mib,
+                resume=args.resume,
+                verbose=args.verbose,
+                quiet=args.quiet,
+                export_json=Path(args.export_json) if args.export_json else None,
+                export_csv=Path(args.export_csv) if args.export_csv else None,
             )
         elif args.command == "recover-research":
             rec_res = run_recover_research(

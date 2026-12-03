@@ -458,27 +458,14 @@ def _resolution_status(candidates: List[Any]) -> str:
 
 
 def _core_fields_readiness(fields: Dict[str, Any]) -> tuple[bool, str]:
-    """Read-only readiness view of the four core metadata fields (never a write authorization)."""
-    problems: List[str] = []
-    for name in _CORE_DISPLAY_FIELDS:
-        item = fields.get(name)
-        if item is None or not item.value:
-            problems.append(f"{name}:missing")
-            continue
-        if item.state == "conflict":
-            problems.append(f"{name}:conflict")
-            continue
-        if item.state == "provisional":
-            problems.append(f"{name}:provisional_low_confidence")
-            continue
-        if item.state == "retained":
-            problems.append(f"{name}:retained_unverified")
-            continue
-        if name in ("genre", "subgenre") and (item.confidence or "").upper() not in ("HIGH", "MEDIUM"):
-            problems.append(f"{name}:confidence_{item.confidence or 'unknown'}")
-    if problems:
-        return False, ",".join(problems)
-    return True, "all_core_fields_resolved"
+    """Read-only readiness view of the four core metadata fields (never a write authorization).
+
+    Delegates to the shared validation rule so research exports, status and the full-library
+    validation pipeline cannot drift into different acceptance definitions.
+    """
+    from ..core.validation import core_fields_readiness
+
+    return core_fields_readiness(fields)
 
 
 def _research_report_rows(
@@ -864,28 +851,41 @@ def run_research_status(
     verbose: bool = False,
     export_json: Optional[Path] = None,
     samples: int = 5,
+    scope: str = "source",
 ) -> Dict[str, Any]:
     """
     Read-only research and provider diagnostics (zero network calls, zero writes).
 
     Explains inventory scope, provider configuration/availability, cooldowns and retry deadlines,
     the last run's per-provider answers, and why outstanding research work remains.
+
+    ``scope="library"`` additionally reports whole-library independent validation state for both
+    authorized roots (the same read-only plan used by ``musicvault validate --dry-run``).
     """
     from ..core.provider_policy import AUDIT_NAMES
 
+    requested_scope = scope
     scope = db.research_scope_report(sample_limit=max(0, int(samples)))
     queue = db.get_research_queue_diagnostics()
     last_run = db.get_last_research_run_summary()
     provider_state = {k: v for k, v in (db.get_all_provider_operational_states() or {}).items()}
 
     payload: Dict[str, Any] = {
-        "schema": "v2.0.8_research_status",
+        "schema": "v2.0.9_research_status",
+        "requested_scope": requested_scope,
         "scope": scope,
         "queue": queue,
         "last_run": last_run,
         "providers": _provider_configuration_state(config),
         "operational_state": provider_state,
     }
+    validation_plan: Optional[Dict[str, Any]] = None
+    if requested_scope == "library":
+        from ..core.validation import plan_validation
+
+        validation_plan = plan_validation(db, config, scope="library", sample_limit=max(0, int(samples)))
+        payload["validation"] = validation_plan["summary"]
+        payload["validation_records"] = validation_plan["records"]
 
     width = min(get_terminal_width(), 78)
     print("\n" + "=" * width)
@@ -1002,16 +1002,179 @@ def run_research_status(
     print("  Why work remains / what to do:")
     for reason in reasons:
         print(f"    - {config.redact(reason)}")
+    if validation_plan is not None:
+        from ..core.validation import validation_summary_lines
+
+        print("-" * width)
+        print("  Whole-library independent validation (read-only plan; legacy/manual values are not verification):")
+        for line in validation_summary_lines(validation_plan["summary"]):
+            print(line)
+        for verdict in ("held_review", "review_partial", "pending"):
+            ids = (validation_plan["summary"].get("samples") or {}).get(verdict) or []
+            if ids:
+                shown = ", ".join(short_file_id(fid, verbose=verbose) for fid in ids)
+                print(f"      review {verdict} ({len(ids)} shown): {shown}")
     print(
         f"  Scope note:     research covers live source records only; destination records "
         f"({scope['destination_membership_file_ids']}) are inventoried, not re-researched."
     )
+    if validation_plan is not None:
+        print(
+            "  Validation:     both roots are validated by the same engine policy; "
+            "run 'musicvault validate --dry-run' to plan, then a bounded 'musicvault validate' pass."
+        )
     print()
 
     if export_json:
         export_safe_json(export_json, payload, config.known_secrets())
         print(f"[✓] Exported research status JSON to {export_json}")
     return payload
+
+
+def run_validate(
+    config: Config,
+    db: Database,
+    *,
+    scope: str = "library",
+    limit: int = 10,
+    dry_run: bool = False,
+    max_mib: float = 32.0,
+    max_file_mib: float = 2.0,
+    resume: bool = False,
+    verbose: bool = False,
+    quiet: bool = False,
+    export_json: Optional[Path] = None,
+    export_csv: Optional[Path] = None,
+    providers_override: Optional[Dict[str, Any]] = None,
+    drive_override: Optional[Any] = None,
+    stage_runners: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Full-library independent validation using the existing engine stages for every authorized root.
+
+    Read-only when ``dry_run`` (no network, no writes). Otherwise bounded: only tracks whose
+    evidence is missing or insufficient are queued, hydration -> research -> acoustic run in the
+    existing implementations, and no Drive move, rename, deletion or Sheets write is ever performed.
+    """
+    from ..core import validation as validation_core
+    from ..core.progress import render_metadata_line, should_use_color, short_track_name
+
+    color = should_use_color()
+    drive = drive_override
+    if not dry_run and drive is None and stage_runners is None:
+        creds = GoogleAuthManager(config).get_credentials()
+        if not creds:
+            print("[✗] Google authentication is required to inspect Drive audio for validation stages.")
+            return {"mode": "error", "error": "missing_google_credentials"}
+        drive = DriveService(creds)
+
+    with termux_wake_lock():
+        result = validation_core.run_validation(
+            config,
+            db,
+            scope=scope,
+            limit=limit,
+            dry_run=dry_run,
+            max_mib=max_mib,
+            max_file_mib=max_file_mib,
+            resume=resume,
+            drive=drive,
+            providers_override=providers_override,
+            stage_runners=stage_runners,
+        )
+
+    summary = result.get("plan_after") or result["plan_before"]
+    width = min(get_terminal_width(), 78)
+    records = result.get("records") or []
+    if not quiet:
+        print("\n" + "=" * width)
+        print(
+            f"  FULL-LIBRARY VALIDATION — v{__version__} (scope={scope}, mode={result['mode']}, "
+            f"validation={result['validation_version']})"
+        )
+        print("=" * width)
+        for line in validation_core.validation_summary_lines(summary):
+            print(line)
+        print(
+            f"  Batch:       selected={result['batch']['selected']} of "
+            f"pending_total={result['batch']['pending_total']} (limit={limit})"
+        )
+        if result.get("run_id"):
+            print(f"  Run ledger:  validation_runs.run_id={result['run_id']} (continue with --resume)")
+        for stage in validation_core.STAGE_ORDER:
+            stage_info = result["stages"].get(stage)
+            if not stage_info:
+                continue
+            if stage_info.get("skipped"):
+                print(f"  Stage {stage:<9} skipped ({stage_info['skipped']})")
+            else:
+                parts = [
+                    f"{k}={v}"
+                    for k, v in stage_info.items()
+                    if k != "selected" and not isinstance(v, dict)
+                ]
+                print(f"  Stage {stage:<9} selected={stage_info.get('selected', 0)} " + ", ".join(parts))
+                if stage_info.get("deferred_reason_counts"):
+                    print(
+                        "    deferrals: "
+                        + ", ".join(f"{k}={v}" for k, v in sorted(stage_info["deferred_reason_counts"].items()))
+                    )
+        print("-" * width)
+        if not records:
+            print("  No track needs another validation stage in this scope.")
+        elif dry_run:
+            print("  Planned batch (read-only plan; no stage was executed, nothing was written):")
+            for rec in records:
+                print(f"  [plan] {short_track_name(rec['name'])} -> pending:{rec['pending_stage']} ({rec['location']})")
+                print(render_metadata_line(validation_core.record_display_fields(rec), color=color))
+        else:
+            print("  Per-track result (metadata line is resolved evidence, never a candidate guess):")
+            for idx, rec in enumerate(records, 1):
+                status = rec["verdict"]
+                if rec["verdict_reason"] not in ("core_fields_resolved",):
+                    status = f"{status} ({rec['verdict_reason']})"
+                print(f"  [{idx}/{len(records)}] {short_track_name(rec['name'])} -> {status} ({rec['location']})")
+                print(render_metadata_line(validation_core.record_display_fields(rec), color=color))
+            if result.get("interrupted"):
+                print("  [!] Interrupted by user (Ctrl+C). Per-track validation checkpoints saved; re-run with --resume.")
+        print()
+
+    secrets = config.known_secrets()
+    rows = validation_core.validation_export_rows(records, verbose=verbose)
+    payload: Dict[str, Any] = {
+        "schema": "v2.0.9_full_library_validation",
+        "validation_version": result["validation_version"],
+        "mode": result["mode"],
+        "scope": scope,
+        "run_id": result.get("run_id"),
+        "batch": result["batch"],
+        "stages": result["stages"],
+        "plan_before": result["plan_before"],
+        "plan_after": result.get("plan_after"),
+        "records": records,
+        "counting_semantics": {
+            "verdict": (
+                "verified requires engine evidence at the current file version meeting the HIGH/MEDIUM "
+                "acceptance rule; held_review and review_partial are never counted as verified"
+            ),
+            "pending": "a runnable engine stage remains for the track",
+            "pending_stage": "the next stage only; it is not an attempt until the stage runs",
+            "excluded": "quarantined, stale, unmapped or unauthorized-root membership; excluded records are not completion",
+            "legacy_fields": "manual/imported/embedded values are reported as unverified provenance, never as verification",
+        },
+        "limitations": [
+            "No Google Sheets write, Drive move, rename or deletion is performed by this command.",
+            "proposed_destination remains empty: routing previews stay in 'musicvault preview' / 'move-plan'.",
+            "A bounded batch validates only the selected tracks; library completion requires repeated bounded runs.",
+        ],
+    }
+    if export_json:
+        export_safe_json(export_json, payload, secrets)
+        print(f"[✓] Exported validation JSON to {export_json}")
+    if export_csv and rows:
+        export_safe_csv(export_csv, validation_core.VALIDATION_CSV_FIELDS, rows, secrets)
+        print(f"[✓] Exported validation CSV to {export_csv}")
+    return result
 
 
 def run_recover_research(

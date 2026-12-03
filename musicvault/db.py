@@ -494,6 +494,27 @@ class Database:
                 updated_utc TEXT NOT NULL,
                 PRIMARY KEY(run_id, file_id)
             )""",
+            """CREATE TABLE IF NOT EXISTS validation_runs (
+                run_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scope TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'running',
+                selection_json TEXT NOT NULL DEFAULT '{}',
+                summary_json TEXT NOT NULL DEFAULT '{}',
+                started_utc TEXT NOT NULL,
+                updated_utc TEXT NOT NULL
+            )""",
+            """CREATE TABLE IF NOT EXISTS validation_work (
+                run_id INTEGER NOT NULL,
+                file_id TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                status TEXT NOT NULL,
+                detail_json TEXT NOT NULL DEFAULT '{}',
+                updated_utc TEXT NOT NULL,
+                PRIMARY KEY(run_id, file_id, stage)
+            )""",
+            """CREATE INDEX IF NOT EXISTS validation_work_file
+               ON validation_work(file_id, stage)""",
             """CREATE TABLE IF NOT EXISTS acoustic_analyses (
                 file_id TEXT PRIMARY KEY,
                 content_version TEXT NOT NULL DEFAULT '',
@@ -623,6 +644,8 @@ class Database:
                     "replay_runs",
                     "replay_work",
                     "acoustic_analyses",
+                    "validation_runs",
+                    "validation_work",
                 } <= tables
                 if not needed and "process_work" in tables:
                     pw_c = {r["name"] for r in conn.execute("PRAGMA table_info(process_work)").fetchall()}
@@ -4047,4 +4070,112 @@ class Database:
         with self._get_connection() as conn:
             row = conn.execute("SELECT * FROM acoustic_analyses WHERE file_id = ?", (file_id,)).fetchone()
             return dict(row) if row else None
+
+    # ------------------------------------------------------------------------------------
+    # Full-library validation ledger (additive v3 tables; older builds simply ignore them)
+    # ------------------------------------------------------------------------------------
+
+    def start_validation_run(
+        self,
+        *,
+        scope: str,
+        mode: str,
+        selection: Optional[Dict[str, Any]] = None,
+        resume: bool = False,
+    ) -> int:
+        """Open (or re-open) a durable validation run. Additive only; never touches track evidence."""
+        self._ensure_additive_v3_extensions()
+        now = _utc_iso()
+        with self._get_connection() as conn, conn:
+            if resume:
+                row = conn.execute(
+                    """
+                    SELECT run_id FROM validation_runs
+                    WHERE scope = ? AND status IN ('running', 'interrupted')
+                    ORDER BY run_id DESC LIMIT 1
+                    """,
+                    (scope,),
+                ).fetchone()
+                if row is not None:
+                    conn.execute(
+                        "UPDATE validation_runs SET status='running', updated_utc=? WHERE run_id=?",
+                        (now, int(row["run_id"])),
+                    )
+                    return int(row["run_id"])
+            cursor = conn.execute(
+                """
+                INSERT INTO validation_runs(scope, mode, status, selection_json, summary_json, started_utc, updated_utc)
+                VALUES (?, ?, 'running', ?, '{}', ?, ?)
+                """,
+                (scope, mode, json.dumps(selection or {}, sort_keys=True), now, now),
+            )
+            return int(cursor.lastrowid)
+
+    def save_validation_work(
+        self,
+        run_id: int,
+        entries: Any,
+    ) -> None:
+        """Upsert per-track/per-stage validation checkpoints (idempotent, bounded)."""
+        now = _utc_iso()
+        rows = [
+            (
+                int(run_id),
+                str(file_id),
+                str(stage),
+                str(status),
+                json.dumps(detail or {}, sort_keys=True, default=str),
+                now,
+            )
+            for file_id, stage, status, detail in entries
+        ]
+        if not rows:
+            return
+        with self._get_connection() as conn, conn:
+            conn.executemany(
+                """
+                INSERT INTO validation_work(run_id, file_id, stage, status, detail_json, updated_utc)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id, file_id, stage) DO UPDATE SET
+                    status=excluded.status,
+                    detail_json=excluded.detail_json,
+                    updated_utc=excluded.updated_utc
+                """,
+                rows,
+            )
+
+    def finish_validation_run(self, run_id: int, *, status: str, summary: Optional[Dict[str, Any]] = None) -> None:
+        with self._get_connection() as conn, conn:
+            conn.execute(
+                "UPDATE validation_runs SET status=?, summary_json=?, updated_utc=? WHERE run_id=?",
+                (
+                    str(status),
+                    json.dumps(summary or {}, sort_keys=True, default=str),
+                    _utc_iso(),
+                    int(run_id),
+                ),
+            )
+
+    def get_validation_run(self, run_id: int) -> Optional[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            row = conn.execute("SELECT * FROM validation_runs WHERE run_id=?", (int(run_id),)).fetchone()
+            if row is None:
+                return None
+            out = dict(row)
+            out["selection"] = json.loads(out.get("selection_json") or "{}")
+            out["summary"] = json.loads(out.get("summary_json") or "{}")
+            return out
+
+    def get_validation_work(self, run_id: int) -> List[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM validation_work WHERE run_id=? ORDER BY file_id, stage",
+                (int(run_id),),
+            ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["detail"] = json.loads(item.pop("detail_json") or "{}")
+            out.append(item)
+        return out
 

@@ -1,0 +1,920 @@
+"""Shared full-library validation for MusicVault.
+
+Every root is validated by the *same* engine policy: identity, hydration, provider research,
+first-party acoustic analysis, taxonomy and confidence rules. This module never invents a parallel
+classifier for Vault tracks and never treats a populated folder, a manually filled spreadsheet row
+or an imported value as independent corroboration of itself.
+
+Vocabulary
+----------
+location bucket
+    Where a stable Drive file ID is a member: ``source_only``, ``destination_only``, ``both``
+    (overlap) or ``unmapped`` (no membership row). A membership that only references a root which is
+    not part of this configuration is reported as ``stale_root`` instead of being silently counted.
+scope state
+    Whether the record takes part in validation: ``included`` or one of the explicit exclusions
+    (``excluded_quarantined``, ``excluded_stale``, ``excluded_unmapped``, ``excluded_stale_root``).
+verdict
+    ``verified`` (engine evidence meets the current acceptance rules), ``review_partial``,
+    ``held_review`` (terminal reason needs a human/provider change), ``pending`` (a runnable stage
+    remains) or ``excluded``.
+
+All planning is read-only: it reads tracks, root membership, stored candidates and acoustic rows and
+performs no network call, no provider request and no write.
+"""
+from __future__ import annotations
+
+import json
+import time
+from collections import Counter
+from contextlib import closing
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+
+from ..db import Database, _utc_iso
+from ..models import Track
+from .progress import (
+    CONFLICT_LABEL,
+    FIELD_ORDER,
+    STATE_CONFLICT,
+    STATE_MISSING,
+    STATE_PROVISIONAL,
+    STATE_RETAINED,
+    DisplayField,
+    resolve_display_fields,
+)
+
+VALIDATION_VERSION = "v2.0.9"
+
+LOCATION_SOURCE = "source_only"
+LOCATION_DESTINATION = "destination_only"
+LOCATION_BOTH = "both"
+LOCATION_UNMAPPED = "unmapped"
+LOCATION_STALE_ROOT = "stale_root"
+LOCATION_BUCKETS = (LOCATION_SOURCE, LOCATION_DESTINATION, LOCATION_BOTH, LOCATION_UNMAPPED, LOCATION_STALE_ROOT)
+
+SCOPE_INCLUDED = "included"
+SCOPE_QUARANTINED = "excluded_quarantined"
+SCOPE_STALE = "excluded_stale"
+SCOPE_UNMAPPED = "excluded_unmapped"
+SCOPE_STALE_ROOT = "excluded_stale_root"
+SCOPE_STATES = (SCOPE_INCLUDED, SCOPE_QUARANTINED, SCOPE_STALE, SCOPE_UNMAPPED, SCOPE_STALE_ROOT)
+
+STAGE_HYDRATION = "hydration"
+STAGE_RESEARCH = "research"
+STAGE_ACOUSTIC = "acoustic"
+STAGE_ORDER = (STAGE_HYDRATION, STAGE_RESEARCH, STAGE_ACOUSTIC)
+
+VERDICT_VERIFIED = "verified"
+VERDICT_PARTIAL = "review_partial"
+VERDICT_HELD = "held_review"
+VERDICT_PENDING = "pending"
+VERDICT_EXCLUDED = "excluded"
+VERDICT_ORDER = (VERDICT_VERIFIED, VERDICT_PARTIAL, VERDICT_HELD, VERDICT_PENDING, VERDICT_EXCLUDED)
+
+# Research states (derived from persisted evidence, never assumed from a status string alone).
+RESEARCH_COMPLETE = "complete"
+RESEARCH_PENDING = "pending"
+RESEARCH_DEFERRED = "deferred_retry"
+RESEARCH_EXHAUSTED = "exhausted_retry_limit"
+RESEARCH_BLOCKED = "unresolved_blocked"
+RESEARCH_NO_ENGINE_ATTEMPT = "no_engine_attempt"
+
+DEFAULT_MAX_ATTEMPTS = 3
+_TRUSTED_HYDRATION_METHODS = (
+    "embedded_ranged",
+    "embedded_full",
+    "full_download",
+    "preserved_same_version",
+    "combined_header_ranged",
+)
+
+
+# --------------------------------------------------------------------------------------------
+# Small pure predicates
+# --------------------------------------------------------------------------------------------
+
+def _norm_version(track: Track) -> str:
+    return str(track.metadata.version or track.md5 or track.modified_time or "").strip()
+
+
+def _has_identity(track: Track) -> bool:
+    return bool(track.metadata.artist.strip() and track.metadata.title.strip())
+
+
+def _version_matches(stamped: str, version: str) -> bool:
+    stamped = (stamped or "").strip()
+    version = (version or "").strip()
+    return not stamped or not version or stamped == version
+
+
+def hydration_state(track: Track) -> Tuple[str, str]:
+    """Return ``(state, reason)`` for the hydration stage from persisted evidence only."""
+    if track.quarantined:
+        return "excluded", "quarantined"
+    if track.content_stale:
+        return "excluded", "content_stale"
+    ver = _norm_version(track)
+    status = (track.hydration_status or "pending").strip() or "pending"
+    method = (track.hydration_method or "").strip()
+    if status in ("success", "partial") and _version_matches(track.hydration_version, ver):
+        trusted = any(method.startswith(prefix) for prefix in _TRUSTED_HYDRATION_METHODS)
+        return "complete", "trusted_inspection" if trusted else f"status_{status}"
+    if status == "permanent_unsupported":
+        return "unsupported", "permanent_unsupported"
+    if status == "unresolved" and _version_matches(track.hydration_version, ver):
+        # Inspected and genuinely tagless: hydration cannot progress further by retrying.
+        return "insufficient", "inspected_without_identity"
+    if status == "retryable_failure":
+        if track.hydration_attempts >= 4:
+            return "exhausted", "hydration_retry_limit"
+        return "pending", "retryable_failure"
+    if track.hydration_version and not _version_matches(track.hydration_version, ver):
+        return "pending", "version_changed"
+    return "pending", "not_inspected"
+
+
+def research_state(track: Track, now_iso: str = "", max_attempts: int = DEFAULT_MAX_ATTEMPTS) -> Tuple[str, str]:
+    """Return ``(state, reason)`` for the research stage from persisted evidence only."""
+    if track.quarantined:
+        return "excluded", "quarantined"
+    if track.content_stale:
+        return "excluded", "content_stale"
+    status = (track.research_status or "pending").strip() or "pending"
+    ver = _norm_version(track)
+    version_changed = bool(track.research_version and ver and track.research_version != ver)
+    if version_changed:
+        return RESEARCH_PENDING, "version_changed"
+    if status in ("success", "partial", "no_match") and not track.research_incomplete:
+        if track.research_attempts <= 0:
+            # A copied/imported status without any engine attempt is not engine validation.
+            return RESEARCH_NO_ENGINE_ATTEMPT, "status_without_engine_attempt"
+        return RESEARCH_COMPLETE, f"terminal_{status}"
+    if status == "unresolved":
+        return RESEARCH_BLOCKED, "unresolved_provider_block"
+    next_retry = (track.research_next_retry_utc or "").strip()
+    if track.research_attempts >= max_attempts:
+        return RESEARCH_EXHAUSTED, "research_retry_limit"
+    if next_retry and now_iso and next_retry > now_iso:
+        return RESEARCH_DEFERRED, f"retry_after:{next_retry}"
+    if status == "pending" and track.research_attempts == 0 and track.research_last_utc:
+        # A recorded attempt that never advanced the attempt counter still counts as pending work.
+        return RESEARCH_PENDING, "pending_after_attempt"
+    return RESEARCH_PENDING, "due"
+
+
+def acoustic_state(track: Track, analysis: Optional[Dict[str, Any]]) -> Tuple[str, str]:
+    """Return ``(state, reason)`` for the acoustic stage from the persisted analysis row."""
+    if track.quarantined:
+        return "excluded", "quarantined"
+    if track.content_stale:
+        return "excluded", "content_stale"
+    ver = _norm_version(track)
+    if not analysis:
+        return "pending", "not_analyzed"
+    status = str(analysis.get("status") or "")
+    if status != "completed":
+        return "insufficient", f"analysis_{status or 'unknown'}"
+    if not _version_matches(str(analysis.get("content_version") or ""), ver):
+        return "pending", "version_changed"
+    return "complete", "analysis_current_version"
+
+
+def _confidence_accepted(confidence: str) -> bool:
+    return (confidence or "").upper() in ("HIGH", "MEDIUM")
+
+
+def core_fields_readiness(fields: Dict[str, DisplayField]) -> Tuple[bool, str]:
+    """Read-only acceptance rule for the four core fields (shared with research exports).
+
+    Only HIGH/MEDIUM confidence is production-acceptable; retained embedded tags, provisional
+    low-confidence values and conflicts are explicitly not ready. This is a validation view, never
+    a write authorization.
+    """
+    problems: List[str] = []
+    for name in FIELD_ORDER:
+        item = fields.get(name)
+        if item is None or not item.value:
+            problems.append(f"{name}:missing")
+            continue
+        if item.state == STATE_CONFLICT:
+            problems.append(f"{name}:conflict")
+            continue
+        if item.state == STATE_PROVISIONAL:
+            problems.append(f"{name}:provisional_low_confidence")
+            continue
+        if item.state == STATE_RETAINED:
+            problems.append(f"{name}:retained_unverified")
+            continue
+        if name in ("genre", "subgenre") and not _confidence_accepted(item.confidence):
+            problems.append(f"{name}:confidence_{item.confidence or 'unknown'}")
+    if problems:
+        return False, ",".join(problems)
+    return True, "all_core_fields_resolved"
+
+
+def field_provenance(name: str, item: DisplayField, research_done: bool) -> str:
+    """Classify where a resolved value came from without inventing engine support."""
+    if item.state == STATE_CONFLICT:
+        return "conflict"
+    if not item.value:
+        return "missing"
+    reason = (item.reason or "").lower()
+    if item.state == STATE_RETAINED or "embedded tag only" in reason or "retained" in reason:
+        return "embedded_tag_unverified"
+    if item.state == STATE_PROVISIONAL or (item.confidence or "").upper() == "LOW":
+        return "engine_low_confidence" if research_done else "low_confidence_unknown_source"
+    if "local_acoustic" in reason or "acoustic" in reason:
+        return "engine_acoustic"
+    if "artist rule" in reason or "explicit track exception" in reason or "explicit approved" in reason:
+        return "artist_rule"
+    if research_done:
+        return "engine_recording_supported"
+    return "unknown_provenance"
+
+
+# --------------------------------------------------------------------------------------------
+# Inventory / membership reconciliation
+# --------------------------------------------------------------------------------------------
+
+def _membership_map(conn: Any) -> Dict[str, List[Dict[str, Any]]]:
+    rows = conn.execute(
+        "SELECT file_id, role, root_id, parent_id, path_json, ambiguous FROM root_membership"
+    ).fetchall()
+    out: Dict[str, List[Dict[str, Any]]] = {}
+    for r in rows:
+        try:
+            path = json.loads(r["path_json"] or "[]")
+        except (ValueError, TypeError):
+            path = []
+        out.setdefault(str(r["file_id"]), []).append(
+            {
+                "role": str(r["role"] or ""),
+                "root_id": str(r["root_id"] or ""),
+                "parent_id": str(r["parent_id"] or ""),
+                "path": path if isinstance(path, list) else [],
+                "ambiguous": bool(r["ambiguous"]),
+            }
+        )
+    return out
+
+
+def classify_location(
+    memberships: Sequence[Dict[str, Any]],
+    source_root_id: str,
+    vault_root_id: str,
+) -> Tuple[str, str]:
+    """Return ``(location_bucket, current_parent_id)`` for one stable file ID."""
+    authorized = [m for m in memberships if m["root_id"] in (source_root_id, vault_root_id) and m["root_id"]]
+    if not authorized:
+        return (LOCATION_STALE_ROOT if memberships else LOCATION_UNMAPPED), ""
+    roles = {m["role"] for m in authorized}
+    parent = next((m["parent_id"] for m in authorized if m["role"] == "destination"), "") or (
+        authorized[0]["parent_id"] if authorized else ""
+    )
+    if "source" in roles and "destination" in roles:
+        return LOCATION_BOTH, parent
+    if "source" in roles:
+        return LOCATION_SOURCE, parent
+    if "destination" in roles:
+        return LOCATION_DESTINATION, parent
+    # Authorized root but no recognised role label: keep it visible rather than guessing.
+    return LOCATION_UNMAPPED, parent
+
+
+def scope_state_for(track: Track, location: str) -> Tuple[str, str]:
+    if track.quarantined:
+        return SCOPE_QUARANTINED, track.quarantine_reason or "quarantined"
+    if track.content_stale:
+        return SCOPE_STALE, "content_stale"
+    if location == LOCATION_UNMAPPED:
+        return SCOPE_UNMAPPED, "no_root_membership"
+    if location == LOCATION_STALE_ROOT:
+        return SCOPE_STALE_ROOT, "membership_root_not_authorized"
+    return SCOPE_INCLUDED, ""
+
+
+# --------------------------------------------------------------------------------------------
+# Per-track validation
+# --------------------------------------------------------------------------------------------
+
+def _empty_fields(reason: str) -> Dict[str, DisplayField]:
+    return {
+        name: DisplayField(field=name, value="", state=STATE_MISSING, confidence="", reason=reason)
+        for name in FIELD_ORDER
+    }
+
+
+def evaluate_track(
+    track: Track,
+    *,
+    candidates: Sequence[Any],
+    analysis: Optional[Dict[str, Any]],
+    memberships: Sequence[Dict[str, Any]],
+    source_root_id: str,
+    vault_root_id: str,
+    now_iso: str = "",
+    artist_rules: Optional[Iterable[Any]] = None,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+) -> Dict[str, Any]:
+    """Evaluate one track against the shared policy (pure; reads nothing, writes nothing)."""
+    location, current_parent = classify_location(memberships, source_root_id, vault_root_id)
+    scope_state, scope_reason = scope_state_for(track, location)
+    ver = _norm_version(track)
+    hyd_state, hyd_reason = hydration_state(track)
+    res_state, res_reason = research_state(track, now_iso=now_iso, max_attempts=max_attempts)
+    ac_state, ac_reason = acoustic_state(track, analysis)
+    has_identity = _has_identity(track)
+
+    research_done = res_state == RESEARCH_COMPLETE
+    fields = (
+        resolve_display_fields(track.metadata, list(candidates), artist_rules=artist_rules, file_id=track.file_id)
+        if (candidates or research_done)
+        else _empty_fields("engine research not completed")
+    )
+    ready, readiness_reasons = core_fields_readiness(fields)
+    provenance = {name: field_provenance(name, fields[name], research_done) for name in FIELD_ORDER}
+
+    pending_stage = ""
+    verdict = VERDICT_PENDING
+    reason = ""
+    stages: Dict[str, Dict[str, str]] = {
+        STAGE_HYDRATION: {"state": hyd_state, "reason": hyd_reason},
+        STAGE_RESEARCH: {"state": res_state, "reason": res_reason},
+        STAGE_ACOUSTIC: {"state": ac_state, "reason": ac_reason},
+    }
+
+    if scope_state != SCOPE_INCLUDED:
+        verdict, reason = VERDICT_EXCLUDED, scope_reason or scope_state
+    elif not has_identity:
+        if hyd_state == "pending":
+            verdict, pending_stage, reason = VERDICT_PENDING, STAGE_HYDRATION, "identity_missing_needs_inspection"
+        elif hyd_state == "exhausted":
+            verdict, reason = VERDICT_HELD, "hydration_retry_limit"
+        elif hyd_state == "unsupported":
+            verdict, reason = VERDICT_HELD, "hydration_permanently_unsupported"
+        else:
+            verdict, reason = VERDICT_HELD, f"missing_identity_after_{hyd_state}"
+    elif res_state in (RESEARCH_PENDING, RESEARCH_DEFERRED, RESEARCH_NO_ENGINE_ATTEMPT):
+        verdict, pending_stage = VERDICT_PENDING, STAGE_RESEARCH
+        reason = res_reason
+    elif res_state == RESEARCH_EXHAUSTED:
+        verdict, reason = VERDICT_HELD, "research_retry_limit"
+    elif res_state == RESEARCH_BLOCKED:
+        verdict, reason = VERDICT_HELD, "research_provider_blocked"
+    else:
+        # Research is terminal at the current version. Now decide whether evidence is sufficient.
+        unresolved_core = [
+            name
+            for name in ("bpm", "key")
+            if fields[name].state in (STATE_MISSING, STATE_PROVISIONAL, STATE_RETAINED, STATE_CONFLICT)
+            or not _confidence_accepted(fields[name].confidence)
+        ]
+        if (track.research_status or "") == "no_match":
+            # Terminal: no catalogue match means genre/subgenre cannot become engine-verified.
+            verdict, reason = VERDICT_HELD, "research_no_match"
+        elif unresolved_core and ac_state in ("pending",):
+            verdict, pending_stage, reason = VERDICT_PENDING, STAGE_ACOUSTIC, "bpm_key_need_acoustic"
+        elif any(fields[name].state == STATE_CONFLICT for name in FIELD_ORDER):
+            conflicts = ",".join(name for name in FIELD_ORDER if fields[name].state == STATE_CONFLICT)
+            verdict, reason = VERDICT_HELD, f"conflict:{conflicts}"
+        elif ac_state == "insufficient" and (fields["bpm"].value in ("", CONFLICT_LABEL) or fields["key"].value in ("", CONFLICT_LABEL)):
+            verdict, reason = VERDICT_HELD, f"acoustic_{ac_reason}"
+        elif ready:
+            verdict, reason = VERDICT_VERIFIED, "core_fields_resolved"
+        elif any(fields[name].value for name in ("genre", "bpm")):
+            verdict, reason = VERDICT_PARTIAL, readiness_reasons
+        else:
+            verdict, reason = VERDICT_HELD, "insufficient_recording_evidence"
+
+    legacy_fields_present = bool(
+        (track.metadata.embedded_genre or "").strip()
+        or (track.metadata.embedded_bpm or "").strip()
+        or (track.metadata.embedded_key or "").strip()
+    )
+    if research_done and (candidates or analysis):
+        evidence_origin = "engine_supported"
+    elif research_done:
+        evidence_origin = "engine_research_without_candidates"
+    elif legacy_fields_present or track.metadata.artist.strip():
+        evidence_origin = "no_engine_evidence"
+    else:
+        evidence_origin = "unknown_provenance"
+
+    return {
+        "file_id": track.file_id,
+        "name": track.name,
+        "version": ver,
+        "location": location,
+        "current_parent_id": current_parent,
+        "location_ambiguous": bool(track.location_ambiguous or any(m["ambiguous"] for m in memberships)),
+        "scope_state": scope_state,
+        "scope_reason": scope_reason,
+        "included": scope_state == SCOPE_INCLUDED,
+        "is_live_source_record": bool(track.is_live_source),
+        "identity": {
+            "artist": track.metadata.artist,
+            "title": track.metadata.title,
+            "has_identity": has_identity,
+            "identity_origin": track.metadata.identity_origin,
+            "identity_confidence": track.metadata.identity_confidence,
+            "engine_identity_trusted": track.metadata.identity_confidence in ("verified_embedded", "sheet_exact_id"),
+        },
+        "stages": stages,
+        "pending_stage": pending_stage,
+        "research_terminal_status": track.research_status,
+        "research_attempts": track.research_attempts,
+        "research_deferrals": track.research_deferrals,
+        "research_next_retry_utc": track.research_next_retry_utc or None,
+        "acoustic_analyzer_version": (analysis or {}).get("analyzer_version"),
+        "fields": {
+            name: {
+                "value": fields[name].value or None,
+                "confidence": fields[name].confidence or None,
+                "state": fields[name].state,
+                "provenance": provenance[name],
+                "reason": fields[name].reason or None,
+                "hint": fields[name].hint or None,
+            }
+            for name in FIELD_ORDER
+        },
+        "core_fields_ready": bool(ready),
+        "readiness_reasons": readiness_reasons,
+        "legacy_fields_present": legacy_fields_present,
+        "engine_evidence_origin": evidence_origin,
+        "engine_researched": bool(track.research_attempts > 0 and research_done),
+        "engine_acoustic": ac_state == "complete",
+        "verdict": verdict,
+        "verdict_reason": reason,
+        "candidates_count": len(candidates),
+    }
+
+
+# --------------------------------------------------------------------------------------------
+# Library plan
+# --------------------------------------------------------------------------------------------
+
+def _scope_filter(scope: str) -> Tuple[str, ...]:
+    if scope in ("vault", "destination"):
+        return (LOCATION_DESTINATION, LOCATION_BOTH)
+    if scope == "source":
+        return (LOCATION_SOURCE, LOCATION_BOTH)
+    # Library scope is the whole reconciled inventory: unknown/stale-root memberships are reported
+    # explicitly as excluded rather than disappearing from the totals.
+    return (LOCATION_SOURCE, LOCATION_DESTINATION, LOCATION_BOTH, LOCATION_UNMAPPED, LOCATION_STALE_ROOT)
+
+
+def plan_validation(
+    db: Database,
+    config: Any,
+    *,
+    scope: str = "library",
+    artist_rules: Optional[Iterable[Any]] = None,
+    now_utc: Optional[datetime] = None,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    sample_limit: int = 10,
+    tracks: Optional[Sequence[Track]] = None,
+    memberships: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    candidates_map: Optional[Dict[str, List[Any]]] = None,
+    acoustic_map: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Build the read-only full-library validation plan. Zero network calls, zero writes."""
+    now_dt = now_utc or datetime.now(timezone.utc)
+    now_iso = _utc_iso(now_dt)
+    source_root = str(getattr(config, "source_folder_id", "") or "")
+    vault_root = str(getattr(config, "vault_folder_id", "") or "")
+
+    if tracks is None or memberships is None or acoustic_map is None:
+        with closing(db._get_connection()) as conn:
+            all_tracks = list(tracks) if tracks is not None else db.get_all_tracks()
+            if memberships is None:
+                memberships = _membership_map(conn)
+            if acoustic_map is None:
+                acoustic_map = {
+                    str(r["file_id"]): dict(r) for r in conn.execute("SELECT * FROM acoustic_analyses").fetchall()
+                }
+    else:
+        all_tracks = list(tracks)
+
+    if candidates_map is None:
+        candidates_map = db.get_candidates_map([t.file_id for t in all_tracks])
+
+    if artist_rules is None:
+        try:
+            from .artist_rules import load_artist_rules
+
+            artist_rules = load_artist_rules(db=db, config=config, active_only=True)
+        except Exception:
+            artist_rules = []
+
+    wanted_locations = _scope_filter(scope)
+    records: List[Dict[str, Any]] = []
+    location_counts: Counter = Counter()
+    scope_counts: Counter = Counter()
+    verdict_counts: Counter = Counter()
+    verdicts_by_location: Dict[str, Counter] = {bucket: Counter() for bucket in LOCATION_BUCKETS}
+    stage_counts: Counter = Counter()
+    hold_reasons: Counter = Counter()
+    samples: Dict[str, List[str]] = {v: [] for v in VERDICT_ORDER}
+    provenance_counts: Counter = Counter()
+
+    for track in all_tracks:
+        roles = memberships.get(track.file_id, [])
+        record = evaluate_track(
+            track,
+            candidates=candidates_map.get(track.file_id, []),
+            analysis=acoustic_map.get(track.file_id),
+            memberships=roles,
+            source_root_id=source_root,
+            vault_root_id=vault_root,
+            now_iso=now_iso,
+            artist_rules=artist_rules,
+            max_attempts=max_attempts,
+        )
+        location_counts[record["location"]] += 1
+        scope_counts[record["scope_state"]] += 1
+        if record["location"] not in wanted_locations:
+            continue
+        records.append(record)
+        verdict_counts[record["verdict"]] += 1
+        verdicts_by_location[record["location"]][record["verdict"]] += 1
+        provenance_counts[record["engine_evidence_origin"]] += 1
+        if record["pending_stage"]:
+            stage_counts[record["pending_stage"]] += 1
+        if record["verdict"] in (VERDICT_HELD, VERDICT_PARTIAL):
+            hold_reasons[record["verdict_reason"].split(",")[0]] += 1
+        if len(samples[record["verdict"]]) < max(0, int(sample_limit)):
+            samples[record["verdict"]].append(record["file_id"])
+
+    with closing(db._get_connection()) as conn:
+        source_ids = conn.execute(
+            "SELECT COUNT(DISTINCT file_id) FROM root_membership WHERE role='source'"
+        ).fetchone()[0]
+        dest_ids = conn.execute(
+            "SELECT COUNT(DISTINCT file_id) FROM root_membership WHERE role='destination'"
+        ).fetchone()[0]
+        unique_ids = conn.execute("SELECT COUNT(DISTINCT file_id) FROM root_membership").fetchone()[0]
+        overlap_ids = conn.execute(
+            "SELECT COUNT(*) FROM (SELECT file_id FROM root_membership GROUP BY file_id HAVING COUNT(DISTINCT role) > 1)"
+        ).fetchone()[0]
+
+    included_records = [r for r in records if r["included"]]
+    summary = {
+        "validation_version": VALIDATION_VERSION,
+        "scope": scope,
+        "generated_utc": now_iso,
+        "authorized_roots": {"source": source_root, "destination": vault_root},
+        "inventory": {
+            "stored_records": len(all_tracks),
+            "unique_library_file_ids": int(unique_ids),
+            "source_membership_file_ids": int(source_ids),
+            "destination_membership_file_ids": int(dest_ids),
+            "overlapping_root_file_ids": int(overlap_ids),
+        },
+        "location": {bucket: int(location_counts.get(bucket, 0)) for bucket in LOCATION_BUCKETS},
+        "scope_states": {state: int(scope_counts.get(state, 0)) for state in SCOPE_STATES},
+        "records_in_scope": len(records),
+        "included_records": len(included_records),
+        "verdicts": {v: int(verdict_counts.get(v, 0)) for v in VERDICT_ORDER},
+        "verdicts_by_location": {
+            bucket: {v: int(verdicts_by_location[bucket].get(v, 0)) for v in VERDICT_ORDER}
+            for bucket in LOCATION_BUCKETS
+        },
+        "pending_stages": {stage: int(stage_counts.get(stage, 0)) for stage in STAGE_ORDER},
+        "hold_reasons": dict(hold_reasons.most_common()),
+        "evidence_origin": dict(provenance_counts),
+        "samples": samples,
+        "reconciles": (
+            sum(verdict_counts.values()) == len(records)
+            and sum(location_counts.values()) == len(all_tracks)
+            and sum(scope_counts.values()) == len(all_tracks)
+        ),
+    }
+    return {"summary": summary, "records": records}
+
+
+# --------------------------------------------------------------------------------------------
+# Bounded execution
+# --------------------------------------------------------------------------------------------
+
+def _default_stage_runners(
+    config: Any,
+    db: Database,
+    drive: Any,
+    providers_override: Optional[Dict[str, Any]],
+    max_mib: float,
+    max_file_mib: float,
+) -> Dict[str, Callable[[List[Track]], Dict[str, Any]]]:
+    def _hydrate(tracks: List[Track]) -> Dict[str, Any]:
+        from .hydrator import hydrate_live_inventory
+
+        summary = hydrate_live_inventory(
+            db=db,
+            drive_service=drive,
+            limit=len(tracks),
+            max_mib=max_mib,
+            max_file_ranged_mib=max_file_mib,
+            selected_tracks=tracks,
+            secret_values=config.known_secrets(),
+        )
+        return {"attempted": summary.attempted, "bytes": summary.bytes_transferred}
+
+    def _research(tracks: List[Track]) -> Dict[str, Any]:
+        from .researcher import execute_research_batch
+
+        summary = execute_research_batch(
+            config=config,
+            db=db,
+            limit=max(1, len(tracks)),
+            providers_override=providers_override,
+            selected_tracks=tracks,
+        )
+        return {
+            "attempted": summary.attempted,
+            "attempts_consumed": summary.attempts_consumed,
+            "attempted_with_deferral": summary.attempted_with_deferral,
+            "deferred_without_attempt": summary.deferred_without_attempt,
+            "completed": summary.completed_tracks,
+            "no_match": summary.no_match,
+            "match_verified": summary.matched_verified,
+            "match_review_only": summary.matched_review_only,
+            "deferred_reason_counts": dict(summary.deferred_reason_counts),
+        }
+
+    def _acoustic(tracks: List[Track]) -> Dict[str, Any]:
+        from .scan_orchestrator import execute_acoustic_batch
+
+        summary = execute_acoustic_batch(
+            config,
+            db,
+            drive,
+            scope="all",
+            file_ids=[t.file_id for t in tracks],
+            limit=len(tracks),
+            max_mib=max_mib,
+            max_file_mib=max_file_mib,
+        )
+        return {
+            "attempted": summary["attempted"],
+            "promoted": summary["candidates_promoted"],
+            "bytes": summary["bytes_transferred"],
+        }
+
+    return {STAGE_HYDRATION: _hydrate, STAGE_RESEARCH: _research, STAGE_ACOUSTIC: _acoustic}
+
+
+def run_validation(
+    config: Any,
+    db: Database,
+    *,
+    scope: str = "library",
+    limit: int = 10,
+    dry_run: bool = False,
+    max_mib: float = 32.0,
+    max_file_mib: float = 2.0,
+    resume: bool = False,
+    drive: Any = None,
+    providers_override: Optional[Dict[str, Any]] = None,
+    stage_runners: Optional[Dict[str, Callable[[List[Track]], Dict[str, Any]]]] = None,
+    now_utc: Optional[datetime] = None,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+) -> Dict[str, Any]:
+    """Plan and (unless ``dry_run``) execute only the missing stages for a bounded track batch.
+
+    Execution order is hydration -> research -> acoustic. Each stage is followed by a fresh
+    evidence-based re-plan, so a track that no longer needs a stage is not touched. All progress is
+    persisted in ``validation_runs`` / ``validation_work`` (additive tables) and in the existing
+    per-stage tables, which makes a re-run idempotent and interruption-safe.
+    """
+    started = time.monotonic()
+    plan = plan_validation(db, config, scope=scope, now_utc=now_utc, max_attempts=max_attempts)
+    pending = [r for r in plan["records"] if r["verdict"] == VERDICT_PENDING]
+    batch_ids = [r["file_id"] for r in pending[: max(0, int(limit)) if int(limit) > 0 else len(pending)]]
+
+    result: Dict[str, Any] = {
+        "validation_version": VALIDATION_VERSION,
+        "scope": scope,
+        "mode": "dry_run" if dry_run else "applied_checkpointed",
+        "run_id": None,
+        "limit": int(limit),
+        "plan_before": plan["summary"],
+        "batch": {"selected": len(batch_ids), "file_ids": batch_ids, "pending_total": len(pending)},
+        "stages": {},
+        "records": [],
+        "elapsed_seconds": 0.0,
+    }
+    if dry_run:
+        batch_set = set(batch_ids)
+        result["records"] = [r for r in plan["records"] if r["file_id"] in batch_set]
+        result["plan_after"] = plan["summary"]
+        result["elapsed_seconds"] = round(time.monotonic() - started, 3)
+        return result
+
+    run_id = db.start_validation_run(
+        scope=scope,
+        mode="applied_checkpointed",
+        selection={"limit": int(limit), "resume": bool(resume)},
+        resume=bool(resume),
+    )
+    result["run_id"] = run_id
+    runners = stage_runners or _default_stage_runners(
+        config, db, drive, providers_override, max_mib, max_file_mib
+    )
+
+    current = plan
+    interrupted = False
+    try:
+        for stage in STAGE_ORDER:
+            by_id = {t.file_id: t for t in db.get_all_tracks()}
+            stage_tracks = [
+                by_id[fid]
+                for fid in batch_ids
+                if any(r["file_id"] == fid and r["pending_stage"] == stage for r in current["records"])
+                and fid in by_id
+                and not by_id[fid].quarantined
+            ]
+            if not stage_tracks:
+                result["stages"][stage] = {"selected": 0, "skipped": "no_track_needs_stage"}
+                continue
+            db.save_validation_work(run_id, [(t.file_id, stage, "running", {}) for t in stage_tracks])
+            try:
+                stage_summary = runners[stage](stage_tracks)
+                result["stages"][stage] = {"selected": len(stage_tracks), **(stage_summary or {})}
+                db.save_validation_work(
+                    run_id,
+                    [(t.file_id, stage, "ran", dict(stage_summary or {})) for t in stage_tracks],
+                )
+            except KeyboardInterrupt:
+                db.save_validation_work(run_id, [(t.file_id, stage, "interrupted", {}) for t in stage_tracks])
+                raise
+            current = plan_validation(db, config, scope=scope, max_attempts=max_attempts)
+    except KeyboardInterrupt:
+        interrupted = True
+    finally:
+        final = plan_validation(db, config, scope=scope, max_attempts=max_attempts)
+        batch_set = set(batch_ids)
+        batch_records = [r for r in final["records"] if r["file_id"] in batch_set]
+        result["records"] = batch_records
+        result["plan_after"] = final["summary"]
+        db.save_validation_work(
+            run_id,
+            [
+                (r["file_id"], "verdict", r["verdict"], {"reason": r["verdict_reason"], "pending_stage": r["pending_stage"]})
+                for r in batch_records
+            ],
+        )
+        result["elapsed_seconds"] = round(time.monotonic() - started, 3)
+        db.finish_validation_run(
+            run_id,
+            status="interrupted" if interrupted else "completed",
+            summary={
+                "scope": scope,
+                "selected": len(batch_ids),
+                "verdicts": dict(Counter(r["verdict"] for r in batch_records)),
+                "elapsed_seconds": result["elapsed_seconds"],
+            },
+        )
+    if interrupted:
+        result["interrupted"] = True
+    return result
+
+
+# --------------------------------------------------------------------------------------------
+# Reporting helpers
+# --------------------------------------------------------------------------------------------
+
+def validation_summary_lines(summary: Dict[str, Any]) -> List[str]:
+    """Compact read-only lines for status output (no fake completion)."""
+    inv = summary["inventory"]
+    lines = [
+        (
+            f"  Inventory:   stored_records={inv['stored_records']} | "
+            f"unique_library_file_ids={inv['unique_library_file_ids']} = "
+            f"source {inv['source_membership_file_ids']} + destination "
+            f"{inv['destination_membership_file_ids']} - overlap {inv['overlapping_root_file_ids']}"
+        ),
+        "  Location:    " + " | ".join(f"{k}={v}" for k, v in summary["location"].items()),
+        "  Scope:       " + " | ".join(f"{k}={v}" for k, v in summary["scope_states"].items()),
+        "  Validation:  " + " | ".join(f"{k}={v}" for k, v in summary["verdicts"].items()),
+        "  Pending:     " + " | ".join(f"{k}={v}" for k, v in summary["pending_stages"].items()),
+    ]
+    if summary.get("hold_reasons"):
+        lines.append(
+            "  Held/review: " + " | ".join(f"{k}={v}" for k, v in list(summary["hold_reasons"].items())[:8])
+        )
+    if summary.get("evidence_origin"):
+        lines.append("  Evidence:    " + " | ".join(f"{k}={v}" for k, v in summary["evidence_origin"].items()))
+    return lines
+
+
+def record_display_fields(record: Dict[str, Any]) -> Dict[str, DisplayField]:
+    """Rebuild DisplayField objects from a validation record for progress-line rendering."""
+    out: Dict[str, DisplayField] = {}
+    for name in FIELD_ORDER:
+        info = (record.get("fields") or {}).get(name) or {}
+        out[name] = DisplayField(
+            field=name,
+            value=str(info.get("value") or ""),
+            confidence=str(info.get("confidence") or ""),
+            state=str(info.get("state") or STATE_MISSING),
+            reason=str(info.get("reason") or ""),
+            hint=str(info.get("hint") or ""),
+        )
+    return out
+
+
+def validation_export_rows(records: Iterable[Dict[str, Any]], verbose: bool = False) -> List[Dict[str, Any]]:
+    """Flatten validation records into formula-safe CSV rows (stable IDs, explicit provenance)."""
+    from ..cli.formatting import short_file_id
+
+    rows: List[Dict[str, Any]] = []
+    for r in records:
+        row: Dict[str, Any] = {
+            "file_id": short_file_id(r["file_id"], verbose=verbose),
+            "name": r["name"],
+            "location": r["location"],
+            "scope_state": r["scope_state"],
+            "included": r["included"],
+            "verdict": r["verdict"],
+            "verdict_reason": r["verdict_reason"],
+            "pending_stage": r["pending_stage"],
+            "research_terminal_status": r["research_terminal_status"],
+            "research_attempts": r["research_attempts"],
+            "research_deferrals": r["research_deferrals"],
+            "research_next_retry_utc": r["research_next_retry_utc"] or "",
+            "hydration_state": r["stages"][STAGE_HYDRATION]["state"],
+            "hydration_reason": r["stages"][STAGE_HYDRATION]["reason"],
+            "acoustic_state": r["stages"][STAGE_ACOUSTIC]["state"],
+            "acoustic_reason": r["stages"][STAGE_ACOUSTIC]["reason"],
+            "acoustic_analyzer_version": r.get("acoustic_analyzer_version") or "",
+            "core_fields_ready": r["core_fields_ready"],
+            "readiness_reasons": r["readiness_reasons"],
+            "legacy_fields_present": r["legacy_fields_present"],
+            "engine_evidence_origin": r["engine_evidence_origin"],
+            "engine_researched": r["engine_researched"],
+            "engine_acoustic": r["engine_acoustic"],
+            "current_parent_id": r["current_parent_id"],
+            "location_ambiguous": r["location_ambiguous"],
+            "candidates_count": r["candidates_count"],
+            "proposed_destination": "",
+        }
+        for name in FIELD_ORDER:
+            info = r["fields"][name]
+            row[name] = info["value"] or ""
+            row[f"{name}_confidence"] = info["confidence"] or ""
+            row[f"{name}_state"] = info["state"]
+            row[f"{name}_provenance"] = info["provenance"]
+            row[f"{name}_reason"] = info["reason"] or ""
+        rows.append(row)
+    return rows
+
+
+VALIDATION_CSV_FIELDS = [
+    "file_id",
+    "name",
+    "location",
+    "scope_state",
+    "included",
+    "verdict",
+    "verdict_reason",
+    "pending_stage",
+    "research_terminal_status",
+    "research_attempts",
+    "research_deferrals",
+    "research_next_retry_utc",
+    "hydration_state",
+    "hydration_reason",
+    "acoustic_state",
+    "acoustic_reason",
+    "acoustic_analyzer_version",
+    "core_fields_ready",
+    "readiness_reasons",
+    "legacy_fields_present",
+    "engine_evidence_origin",
+    "engine_researched",
+    "engine_acoustic",
+    "current_parent_id",
+    "location_ambiguous",
+    "candidates_count",
+    "proposed_destination",
+    "genre",
+    "genre_confidence",
+    "genre_state",
+    "genre_provenance",
+    "genre_reason",
+    "subgenre",
+    "subgenre_confidence",
+    "subgenre_state",
+    "subgenre_provenance",
+    "subgenre_reason",
+    "key",
+    "key_confidence",
+    "key_state",
+    "key_provenance",
+    "key_reason",
+    "bpm",
+    "bpm_confidence",
+    "bpm_state",
+    "bpm_provenance",
+    "bpm_reason",
+]
