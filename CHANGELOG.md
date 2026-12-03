@@ -40,6 +40,35 @@ read-only; no production DB, Drive or Sheets mutation was performed in this cycl
   `tests/test_v207_sheets_pilot.py` (10), `tests/test_v207_cli_wiring.py` (8); the pre-existing
   `tests/test_v207_drive_moves.py` (25) covers the mocked Drive API surface.
 
+### 2.0.7 safety patch — apply/rollback lifecycle, preflight, reconciliation
+
+Fixes the reported apply → rollback → re-apply defect and adds the read-only readiness tooling needed
+before a production pilot. No schema bump, no version bump, no live mutation.
+
+- The durable Sheets apply marker is now a lifecycle (`in_progress`, `applied`, `rollback_in_progress`,
+  `rolled_back`, `rolled_back_unverified`, `rollback_partial`, `rollback_failed`) keyed on the content
+  digest, with a per-preview `approval_id` as execution identity. A verified rollback releases the
+  content for a **fresh** approval; the consumed approval is refused, and a regenerated preview cannot
+  duplicate an apply that still stands. v2.0.7 markers without a state are read as `applied`, so
+  upgrading cannot replay a write.
+- Crash safety: intent is journalled before the remote mutation. A retry reconciles the target cells —
+  all approved values → `applied_verified_recovered`, a partial write resumes only the missing cells
+  (`applied_verified_recovered_partial`), anything else fails closed for review. Nothing is replayed
+  blindly.
+- Rollback is verified and idempotent, refuses to overwrite intervening manual edits unless
+  `--accept-manual-edit-overwrite` is given after review, and reports
+  `rolled_back_unverified` / `rolled_back_verification_mismatch` instead of false success.
+- New read-only `musicvault preflight`: workspace/config/DB integrity, lock and scan state, storage,
+  backups, remote target ids, inventory and distinct file IDs, hydration/research, stale acoustic
+  evidence, conflicts, eligible/held Sheets rows (≤25) and Drive items (≤10), plus every apply marker
+  and move journal by state. Uninspected sections report `not_checked`, never zero. `--pilot-dir`
+  compares an isolated pilot database's marker ids with the current one. Always zero writes.
+- New read-only `musicvault reconcile-pilot`: merges a Sheets write manifest and a Drive move journal
+  into per-file `sheets_state`/`drive_state`/`organised`/`next_action` rows. Fully organised requires
+  both verified outcomes; nothing is retried or compensated.
+- Tests: `tests/test_v207_apply_lifecycle.py` (11) and
+  `tests/test_v207_preflight_and_reconcile.py` (9); full suite 300 passed, 0 failed, 0 skipped.
+
 ## 2.0.6.4
 
 Offline verification, routing diagnostics, resume reporting, and the approved classification,

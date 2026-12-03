@@ -1063,6 +1063,7 @@ def run_sheets_sync(
     approved_preview_path: Optional[Path] = None,
     confirm_sha256: str = "",
     rollback_manifest_id: str = "",
+    accept_manual_edit_overwrite: bool = False,
     verbose: bool = False,
     max_row_updates: int = 25,
     sheets_override: Optional[Any] = None,
@@ -1094,7 +1095,13 @@ def run_sheets_sync(
         ctrl_sh = controlled_sheets_override or ControlledSheetsService(creds)
 
     if rollback_manifest_id.strip():
-        res = rollback_sheets_manifest(config, db, ctrl_sh, rollback_manifest_id.strip())
+        res = rollback_sheets_manifest(
+            config,
+            db,
+            ctrl_sh,
+            rollback_manifest_id.strip(),
+            allow_manual_edit_overwrite=accept_manual_edit_overwrite,
+        )
         print(f"[✓] Rolled back Google Sheets manifest '{rollback_manifest_id}': {res}")
         return res
 
@@ -1716,3 +1723,184 @@ def run_move_rollback(
     else:
         print("  [!] No --export-json given: rollback plan not saved.")
     return plan
+
+
+def run_preflight(
+    config: Config,
+    db: Database,
+    *,
+    pilot_dir: Optional[Path] = None,
+    sample_limit: int = 50,
+    remote: bool = False,
+    export_json: Optional[Path] = None,
+    drive_override: Optional[Any] = None,
+    sheets_override: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Read-only production pilot preflight.
+
+    Verifies the local workspace, database integrity, remote target ids, pilot artifacts and current
+    evidence counts. Performs no Sheets/Drive mutation and no database write. Remote checks are opt-in
+    (`--remote`) and read-only.
+    """
+    from ..core.preflight import build_pilot_preflight
+
+    drive = drive_override
+    sheets = sheets_override
+    if remote and (drive is None or sheets is None):
+        creds = GoogleAuthManager(config).get_credentials()
+        if not creds:
+            raise RuntimeError("Google authentication is required for --remote preflight checks.")
+        drive = drive or DriveService(creds)
+        sheets = sheets or SheetsService(creds)
+
+    payload = build_pilot_preflight(
+        config,
+        db,
+        drive=drive,
+        sheets=sheets,
+        pilot_dir=pilot_dir,
+        sample_limit=sample_limit,
+    )
+    env = payload["environment"]
+    verdict = payload["verdict"]
+    remote_targets = payload["remote_targets"]
+    print("\n=== PRODUCTION PILOT PREFLIGHT (read-only) ===")
+    print(
+        f"  Config dir / DB:            {env['config_dir']} | {env['db_path']} "
+        f"({'present' if env['db_exists'] else 'MISSING'})"
+    )
+    print(
+        f"  DB integrity / storage:     {env['database_integrity'].get('status')} | "
+        f"{env['storage_free_mib']} MiB free | lock_file={env['database_lock_file_present']}"
+    )
+    print(
+        f"  Remote targets:             SHEET_ID={remote_targets.get('spreadsheet_id')} | "
+        f"SOURCE={remote_targets.get('source_folder', {}).get('id')} | "
+        f"VAULT={remote_targets.get('vault_folder', {}).get('id')}"
+    )
+    inv = payload["inventory"]
+    if inv.get("status") == "checked":
+        print(
+            f"  Inventory:                  live_source={inv.get('live_source_tracks', 0)} "
+            f"destination={inv.get('destination_tracks', 0)} "
+            f"unique_membership={inv.get('unique_library_tracks', 0)} "
+            f"distinct_ids={inv.get('unique_file_ids', {}).get('total_distinct', 'not_measured')} "
+            f"quarantined={inv.get('quarantined_records', 0)}"
+        )
+        print(
+            f"  Hydration / research:       {inv.get('hydration_status_counts', {})} | "
+            f"{inv.get('research_status_counts', {})}"
+        )
+        print(f"  Review conflicts:           {inv.get('unresolved_conflicts', 0)}")
+    else:
+        print(f"  Inventory:                  NOT CHECKED ({inv.get('detail', inv.get('status'))})")
+    ac = payload["acoustic"]
+    if ac.get("status") == "checked":
+        print(
+            f"  Acoustic:                   analyses={ac['analyses']['total']} "
+            f"stale={ac['analyses']['stale_analyzer_version']} "
+            f"stale_candidates={ac['candidates']['stale_or_missing_version']} "
+            f"unresolved_fold={ac['analyses'].get('unresolved_fold_total', 0)}"
+        )
+    else:
+        print("  Acoustic:                   NOT CHECKED")
+    sp = payload["sheets_pilot"]
+    if sp.get("status") == "checked":
+        print(
+            f"  Sheets pilot (read-only):   eligible={sp.get('eligible_row_updates')} "
+            f"planned={sp.get('planned_row_updates')} deferred={sp.get('deferred_row_updates')} "
+            f"held={sp.get('held', {})}"
+        )
+    else:
+        print(f"  Sheets pilot:               {str(sp.get('status')).upper()} ({sp.get('reason', sp.get('detail', ''))})")
+    dp = payload["drive_pilot"]
+    if dp.get("status") == "checked":
+        print(
+            f"  Drive pilot (read-only):    executable={dp['counts'].get('executable_items')} "
+            f"already_correct={dp['counts'].get('already_correct')} holds={dp['counts'].get('holds')} "
+            f"{dp.get('holds_by_reason', {})}"
+        )
+    else:
+        print(f"  Drive pilot:                {str(dp.get('status')).upper()} ({dp.get('reason', dp.get('detail', ''))})")
+    dur = payload["durability"]
+    backups = dur["backups"]
+    markers = dur["markers_and_journals"]
+    print(
+        f"  Backups:                    last_verified={'yes' if backups['last_backup_exists'] else 'NO'} "
+        f"files_in_config_dir={backups['backup_files_in_config_dir']}"
+    )
+    if markers.get("status") == "checked":
+        print(
+            f"  Apply markers / journals:   {markers['sheets_apply_markers']['by_state']} | "
+            f"drive_journals={markers['drive_move_journals']['total']}"
+        )
+    else:
+        print("  Apply markers / journals:   NOT CHECKED")
+    pilot_check = dur.get("pilot_workspace_check", {})
+    if pilot_check.get("status") == "checked":
+        print(
+            f"  Pilot DB comparison:        pilot_markers={pilot_check['pilot_markers']} "
+            f"missing_here={len(pilot_check['missing_in_current_workspace'])}"
+        )
+    print(f"  Read-only planning ready:   {'YES' if verdict['read_only_planning_ready'] else 'NO'}")
+    print("  Live writes enabled:        NO (preflight never executes)")
+    if verdict["blocking_issues"]:
+        print(f"  Blocking:                   {verdict['blocking_issues']}")
+    if verdict["warnings"]:
+        print(f"  Warnings:                   {verdict['warnings']}")
+    if verdict["not_checked"]:
+        print(f"  Not checked:                {verdict['not_checked']}")
+    print()
+    if export_json:
+        export_safe_json(export_json, payload, config.known_secrets())
+        print(f"[\u2713] Exported preflight JSON to {export_json}")
+    return payload
+
+
+def run_pilot_reconcile(
+    config: Config,
+    db: Database,
+    *,
+    sheets_manifest_id: str = "",
+    drive_journal_id: str = "",
+    export_json: Optional[Path] = None,
+    export_csv: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Read-only per-file reconciliation of a Sheets apply and a Drive move journal.
+
+    Nothing is retried, moved or compensated: each file gets an explicit state and next action, and is
+    only marked fully organised when both remote outcomes are verified.
+    """
+    from ..core.pilot_reconcile import reconcile_pilot
+
+    if not sheets_manifest_id.strip() and not drive_journal_id.strip():
+        raise RuntimeError("reconcile-pilot requires --sheets-manifest and/or --drive-journal.")
+
+    payload = reconcile_pilot(
+        db,
+        sheets_manifest_id=sheets_manifest_id.strip(),
+        drive_journal_id=drive_journal_id.strip(),
+    )
+    totals = payload["totals"]
+    print("\n=== PILOT RECONCILIATION (read-only) ===")
+    print(f"  Sheets artifact:            {payload['sheets'].get('status')} {payload['sheets'].get('manifest_id', '')}")
+    print(f"  Drive journal:              {payload['drive'].get('status')} {payload['drive'].get('journal_id', '')}")
+    print(f"  Files / organised:          {totals['files']} / {totals['organised']} (not organised: {totals['not_organised']})")
+    print(f"  Sheets states:              {totals['sheets_states']}")
+    print(f"  Drive states:               {totals['drive_states']}")
+    print(f"  Next actions:               {totals['next_actions']}\n")
+
+    secrets = config.known_secrets()
+    if export_json:
+        export_safe_json(export_json, payload, secrets)
+        print(f"[\u2713] Exported reconciliation JSON to {export_json}")
+    if export_csv:
+        fields = [
+            "file_id", "name", "sheets_state", "drive_state", "organised",
+            "next_action", "sheets_row_num", "drive_detail",
+        ]
+        export_safe_csv(export_csv, fields, payload["rows"], secrets)
+        print(f"[\u2713] Exported reconciliation CSV to {export_csv}")
+    return payload

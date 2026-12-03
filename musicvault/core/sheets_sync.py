@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import stat
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
@@ -59,6 +60,22 @@ def _utc_iso() -> str:
 
 # A live Tracks write is bounded to a reviewed pilot subset, never a whole-sheet rewrite.
 PILOT_MAX_ROW_UPDATES = 25
+
+# Durable apply/rollback lifecycle states. A content digest identifies the approved writes; an
+# approval id identifies one generation of that preview, so a consumed approval cannot be replayed
+# while a fresh approval may legitimately re-apply identical content after a verified rollback.
+APPLY_MARKER_KIND = "sheets_tracks_apply_marker"
+APPLY_MARKER_PREFIX = "sheets_apply_"
+
+APPLY_STATE_IN_PROGRESS = "in_progress"
+APPLY_STATE_APPLIED = "applied"
+APPLY_STATE_ROLLBACK_IN_PROGRESS = "rollback_in_progress"
+APPLY_STATE_ROLLED_BACK = "rolled_back"
+APPLY_STATE_ROLLED_BACK_UNVERIFIED = "rolled_back_unverified"
+APPLY_STATE_ROLLBACK_PARTIAL = "rollback_partial"
+APPLY_STATE_ROLLBACK_FAILED = "rollback_failed"
+
+_APPLY_HISTORY_LIMIT = 20
 
 
 def _acoustic_evidence_is_current(candidate: Candidate) -> bool:
@@ -174,6 +191,8 @@ def build_tracks_write_preview(
             "schema_error": sheet_index.schema_error,
             "spreadsheet_id": config.sheet_id,
             "generated_utc": _utc_iso(),
+            "approval_id": uuid.uuid4().hex,
+            "approval_created_utc": _utc_iso(),
             "forced_drive_dry_run": True,
             "preview_sha256": _compute_preview_sha256(config.sheet_id, []),
             "summary": {"eligible_row_updates": 0, "eligible_cell_writes": 0},
@@ -462,6 +481,8 @@ def build_tracks_write_preview(
         "schema_error": "",
         "spreadsheet_id": config.sheet_id,
         "generated_utc": _utc_iso(),
+        "approval_id": uuid.uuid4().hex,
+        "approval_created_utc": _utc_iso(),
         "provider_terms_cleared": terms_cleared,
         "cleared_providers": sorted(cleared_fams),
         "licensing_audit": licensing_audit,
@@ -570,6 +591,201 @@ def sync_artist_rules_to_sheet(
     }
 
 
+# --- Durable apply/rollback lifecycle ----------------------------------------------------------
+#
+# One marker per *content digest* records the approval/execution lifecycle, because the content SHA is
+# what a human approves while an approval id identifies one specific generation of that preview. The
+# marker keeps every historical approval and state so a consumed approval can never be replayed, while
+# a genuinely fresh preview may legitimately re-apply identical content after a verified rollback.
+# No schema change is needed: the lifecycle is a field inside the stored JSON payload.
+
+def apply_marker_id(preview_sha256: str) -> str:
+    """Stable marker id for a content digest (unchanged from v2.0.7 for existing databases)."""
+    return f"{APPLY_MARKER_PREFIX}{str(preview_sha256 or '')[:16]}"
+
+
+def apply_record_state(record: Optional[Dict[str, Any]]) -> str:
+    """Normalise a stored marker to a lifecycle state. v2.0.7 markers predate the `state` field."""
+    if not record or record.get("kind") != APPLY_MARKER_KIND:
+        return ""
+    return str(record.get("state") or "").strip() or APPLY_STATE_APPLIED
+
+
+def _apply_cells(
+    row_updates: Iterable[Dict[str, Any]], header_writes: Optional[Iterable[Dict[str, Any]]]
+) -> List[Dict[str, Any]]:
+    """Flatten an approved preview into the exact cells a write or rollback touches."""
+    cells: List[Dict[str, Any]] = []
+    for hw in header_writes or []:
+        cells.append({
+            "range": str(hw["range"]),
+            "row_num": 0,
+            "col_index_0": int(hw["col_index_0"]),
+            "before": str(hw.get("before", "")),
+            "after": str(hw.get("after", "")),
+            "kind": "header",
+        })
+    for item in row_updates or []:
+        for cw in item.get("cell_writes") or []:
+            cells.append({
+                "range": str(cw["range"]),
+                "row_num": int(item["row_num"]),
+                "col_index_0": int(cw["col_index_0"]),
+                "before": str(cw.get("before", "")),
+                "after": str(cw.get("after", "")),
+                "kind": "cell",
+            })
+    return cells
+
+
+def _read_single_cells(
+    controlled_sheets: Any, spreadsheet_id: str, ranges: Iterable[str]
+) -> Tuple[Optional[Dict[str, str]], str]:
+    """
+    Strict single-cell read-back used to *verify* a write.
+
+    Returns `(values_by_range, "")`, or `(None, reason)` when the client cannot answer one cell at a
+    time. An empty result for a single-cell range means an empty cell, not an unavailable read.
+    """
+    range_list = list(ranges)
+    if not range_list:
+        return {}, ""
+    try:
+        if hasattr(controlled_sheets, "batch_read_values"):
+            raw = controlled_sheets.batch_read_values(spreadsheet_id, range_list)
+        elif hasattr(controlled_sheets, "read_values"):
+            raw = [controlled_sheets.read_values(spreadsheet_id, rng) for rng in range_list]
+        else:
+            return None, "service does not expose a read-back method"
+        if not isinstance(raw, list) or len(raw) != len(range_list):
+            return None, "read-back returned an unexpected number of ranges"
+        values: Dict[str, str] = {}
+        for rng, chunk in zip(range_list, raw):
+            if not isinstance(chunk, list):
+                return None, f"read-back for {rng} was not a list"
+            if not chunk:
+                values[rng] = ""
+            elif len(chunk) == 1 and isinstance(chunk[0], list) and len(chunk[0]) == 1:
+                cell = chunk[0][0]
+                values[rng] = "" if cell is None else str(cell)
+            else:
+                return None, f"read-back for {rng} did not return exactly one cell"
+        return values, ""
+    except Exception as exc:  # pragma: no cover - transport failure path
+        return None, str(exc)
+
+
+def _read_cells_for_guard(
+    controlled_sheets: Any, spreadsheet_id: str, cells: List[Dict[str, Any]]
+) -> Tuple[Optional[Dict[str, str]], str]:
+    """
+    Read current cell values for crash reconciliation and rollback/manual-edit protection.
+
+    Strict single-cell reads are preferred. When the client cannot answer a single cell, the target
+    rows are read and the column is extracted, because deciding whether a human edited a cell must not
+    silently degrade to "unknown". Returns `(values_by_range, "")` or `(None, reason)`.
+    """
+    values, read_err = _read_single_cells(controlled_sheets, spreadsheet_id, [c["range"] for c in cells])
+    if values is not None:
+        return values, ""
+    # Header cells carry row_num 0 and live on row 1.
+    rows = sorted({1 if int(c["row_num"]) <= 0 else int(c["row_num"]) for c in cells})
+    if not rows:
+        return None, read_err
+    try:
+        row_ranges = [f"Tracks!A{r}:AA{r}" for r in rows]
+        if hasattr(controlled_sheets, "batch_read_values"):
+            raw = controlled_sheets.batch_read_values(spreadsheet_id, row_ranges)
+        elif hasattr(controlled_sheets, "read_values"):
+            raw = [controlled_sheets.read_values(spreadsheet_id, rng) for rng in row_ranges]
+        else:
+            return None, read_err
+        if not isinstance(raw, list) or len(raw) != len(rows):
+            return None, read_err
+        by_row: Dict[int, List[Any]] = {}
+        for r_num, chunk in zip(rows, raw):
+            if not isinstance(chunk, list) or not chunk:
+                return None, read_err
+            row_vals = chunk[0] if isinstance(chunk[0], list) else chunk
+            if not isinstance(row_vals, list):
+                return None, read_err
+            by_row[r_num] = row_vals
+        out: Dict[str, str] = {}
+        for c in cells:
+            row_num = int(c["row_num"])
+            r_num, idx = (1 if row_num <= 0 else row_num), int(c["col_index_0"])
+            row_vals = by_row[r_num]
+            if idx >= len(row_vals):
+                return None, read_err
+            cell = row_vals[idx]
+            out[c["range"]] = "" if cell is None else str(cell)
+        return out, ""
+    except Exception as exc:  # pragma: no cover - transport failure path
+        return None, str(exc)
+
+
+def _reconcile_apply_cells(
+    controlled_sheets: Any, spreadsheet_id: str, cells: List[Dict[str, Any]]
+) -> Dict[str, Any]:
+    """
+    Classify what an interrupted apply actually did, without writing anything.
+
+    `complete` (every cell is at its approved value), `pending` (nothing was written), `partial`
+    (some cells were written; `pending_cells` may be resumed) or `unknown` (drift or unreadable).
+    """
+    observed, err = _read_cells_for_guard(controlled_sheets, spreadsheet_id, cells)
+    if observed is None:
+        return {"status": "unknown", "detail": err or "read-back unavailable", "pending_cells": [], "observed": {}}
+    pending: List[Dict[str, Any]] = []
+    drifted: List[Dict[str, Any]] = []
+    for c in cells:
+        cur = observed.get(c["range"], "")
+        if cur == str(c["after"]):
+            continue
+        if cur == str(c["before"]):
+            pending.append(c)
+        else:
+            drifted.append({"range": c["range"], "expected": [str(c["before"]), str(c["after"])], "found": cur})
+    if drifted:
+        return {
+            "status": "unknown",
+            "detail": f"{len(drifted)} cell(s) changed outside this approval",
+            "pending_cells": [],
+            "observed": observed,
+            "drifted_cells": drifted[:20],
+        }
+    if not pending:
+        return {"status": "complete", "detail": "all approved cells already match", "pending_cells": [], "observed": observed}
+    if len(pending) == len(cells):
+        return {"status": "pending", "detail": "no approved cell was written yet", "pending_cells": pending, "observed": observed}
+    return {
+        "status": "partial",
+        "detail": f"{len(cells) - len(pending)} cell(s) already written",
+        "pending_cells": pending,
+        "observed": observed,
+    }
+
+
+def _verify_applied_cells(
+    controlled_sheets: Any, spreadsheet_id: str, cells: List[Dict[str, Any]]
+) -> Dict[str, Any]:
+    """Before/after verification of every approved cell (single-cell reads only)."""
+    values, err = _read_single_cells(controlled_sheets, spreadsheet_id, [c["range"] for c in cells])
+    if values is None:
+        return {"status": "unavailable", "error": err, "verified_cells": 0, "mismatched_cells": []}
+    mismatched = [
+        {"range": c["range"], "expected": str(c["after"]), "found": values.get(c["range"], "")}
+        for c in cells
+        if values.get(c["range"], "") != str(c["after"])
+    ]
+    return {
+        "status": "verified" if not mismatched else "mismatch",
+        "verified_cells": len(cells) - len(mismatched),
+        "mismatched_count": len(mismatched),
+        "mismatched_cells": mismatched[:20],
+    }
+
+
 def execute_approved_tracks_writes(
     config: Config,
     db: Database,
@@ -582,6 +798,10 @@ def execute_approved_tracks_writes(
     """
     Execute controlled `Tracks` cell updates ONLY after explicit user approval of `preview_sha256`
     and live optimistic concurrency verification against current `Tracks` row values.
+
+    The durable marker is a lifecycle, not a boolean: `in_progress` is recorded before the remote
+    mutation so a crash is reconciled instead of replayed, `applied` keeps the read-back verdict, and
+    a verified `rolled_back` releases the content for a *fresh* approval while refusing the consumed one.
     """
     expected_sha = str(preview_payload.get("preview_sha256") or "").strip()
     given_sha = str(confirm_preview_sha256 or "").strip()
@@ -611,29 +831,154 @@ def execute_approved_tracks_writes(
             f"Refusing live Tracks write: approved preview has {len(row_updates)} rows, limit is {row_limit}."
         )
 
-    # Restart safety: the same approved preview is applied at most once. A repeated invocation
-    # (for example after a lost response) returns the recorded result instead of writing again.
-    apply_marker = f"sheets_apply_{expected_sha[:16]}"
-    prior_apply = db.get_rollback_manifest(apply_marker) or {}
-    if prior_apply.get("kind") == "sheets_tracks_apply_marker":
-        prior_verification = dict(prior_apply.get("verification") or {})
-        prior_verification_status = str(prior_verification.get("status") or "")
-        already_status = (
-            "already_applied_verified"
-            if prior_verification_status == "verified"
-            else "already_applied_verification_mismatch"
-            if prior_verification_status == "mismatch"
-            else "already_applied"
-        )
-        return {
-            "manifest_id": str(prior_apply.get("manifest_id") or ""),
-            "rows_updated": 0,
-            "cells_updated": 0,
-            "status": already_status,
-            "verification": prior_verification,
-        }
+    all_cells = _apply_cells(row_updates, header_writes)
+    approval_id = str(preview_payload.get("approval_id") or "").strip() or f"legacy-{expected_sha[:16]}"
+    apply_marker = apply_marker_id(expected_sha)
+    record = db.get_rollback_manifest(apply_marker) or {}
+    state = apply_record_state(record)
+    current_approval = str(record.get("current_approval_id") or "")
+    history = list(record.get("history") or [])
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    manifest_id = f"sheets_tracks_{ts}"
+    workspace = {"config_dir": str(config.config_dir), "db_path": str(config.db_path)}
 
-    # Pre-flight optimistic concurrency check: re-fetch every target row live and verify Drive ID + before values!
+    def _save_marker(new_state: str, **extra: Any) -> None:
+        nonlocal history
+        entry: Dict[str, Any] = {"state": new_state, "utc": _utc_iso(), "approval_id": approval_id}
+        if extra.get("note"):
+            entry["note"] = str(extra["note"])
+        history = (history + [entry])[-_APPLY_HISTORY_LIMIT:]
+        payload = {
+            "kind": APPLY_MARKER_KIND,
+            "state": new_state,
+            "preview_sha256": expected_sha,
+            "approval_id": approval_id,
+            "current_approval_id": approval_id,
+            "manifest_id": manifest_id,
+            "spreadsheet_id": spreadsheet_id,
+            "workspace": workspace,
+            "cells": all_cells,
+            "history": history,
+            "updated_utc": _utc_iso(),
+            **extra,
+        }
+        db.save_rollback_manifest(apply_marker, new_state, payload)
+
+    if state in (APPLY_STATE_ROLLBACK_IN_PROGRESS, APPLY_STATE_ROLLBACK_FAILED, APPLY_STATE_ROLLBACK_PARTIAL):
+        raise RuntimeError(
+            f"Refusing live Tracks write: the rollback for this exact content is in state '{state}'. "
+            "Finish or reconcile that rollback before applying again."
+        )
+    if state == APPLY_STATE_ROLLED_BACK_UNVERIFIED:
+        raise RuntimeError(
+            "Refusing live Tracks write: this content was rolled back but the rollback could not be verified. "
+            "Verify the affected cells manually (or re-run the rollback) before applying again."
+        )
+
+    resume_pending: Optional[List[Dict[str, Any]]] = None
+    recovered_from = ""
+
+    if state == APPLY_STATE_APPLIED:
+        prior_verification = dict(record.get("verification") or {})
+        if current_approval == approval_id:
+            prior_verification_status = str(prior_verification.get("status") or "")
+            already_status = (
+                "already_applied_verified"
+                if prior_verification_status == "verified"
+                else "already_applied_verification_mismatch"
+                if prior_verification_status == "mismatch"
+                else "already_applied"
+            )
+            return {
+                "manifest_id": str(record.get("manifest_id") or ""),
+                "rows_updated": 0,
+                "cells_updated": 0,
+                "status": already_status,
+                "verification": prior_verification,
+                "approval_id": approval_id,
+                "apply_state": state,
+            }
+        raise RuntimeError(
+            "Refusing live Tracks write: this exact content was already applied under a different approval "
+            f"({current_approval or 'legacy marker'}). A regenerated preview cannot replay it; roll back that "
+            "apply first, then approve a fresh preview."
+        )
+
+    if state == APPLY_STATE_ROLLED_BACK:
+        prior_verification_status = str((record.get("verification") or {}).get("status") or "")
+        if prior_verification_status != "verified":
+            raise RuntimeError(
+                "Refusing live Tracks write: the rollback of this content was not verified; reconcile the sheet manually."
+            )
+        if current_approval == approval_id:
+            raise RuntimeError(
+                "Refusing live Tracks write: this approval was already applied and rolled back. "
+                "Generate a fresh preview (new approval id) and approve it explicitly."
+            )
+        # A fresh approval of identical content after a verified rollback is a legitimate re-apply.
+    elif state == APPLY_STATE_IN_PROGRESS:
+        if current_approval != approval_id:
+            raise RuntimeError(
+                "Refusing live Tracks write: an earlier attempt for this exact content is unresolved "
+                f"({current_approval or 'unknown approval'}). Re-run with that original approval to reconcile it."
+            )
+        reconciled = _reconcile_apply_cells(controlled_sheets, spreadsheet_id, all_cells)
+        if reconciled["status"] == "unknown":
+            raise RuntimeError(
+                "Refusing live Tracks write: the earlier attempt cannot be reconciled "
+                f"({reconciled['detail']}). Inspect the sheet and roll back that apply before retrying."
+            )
+        if reconciled["status"] == "complete":
+            verification = {
+                "status": "verified",
+                "verified_cells": len(all_cells),
+                "mismatched_count": 0,
+                "mismatched_cells": [],
+                "recovered": True,
+            }
+            db.save_rollback_manifest(
+                manifest_id,
+                "applied",
+                {
+                    "manifest_id": manifest_id,
+                    "kind": "tracks_approved_write",
+                    "spreadsheet_id": spreadsheet_id,
+                    "preview_sha256": expected_sha,
+                    "header_writes": header_writes,
+                    "row_updates": row_updates,
+                    "live_before_rows": [],
+                    "created_utc": _utc_iso(),
+                    "apply_marker": apply_marker,
+                    "approval_id": approval_id,
+                    "verification": verification,
+                    "recovered_from_in_progress": True,
+                },
+            )
+            _save_marker(
+                APPLY_STATE_APPLIED,
+                verification=verification,
+                applied_utc=_utc_iso(),
+                recovered_from="in_progress",
+                note="recovered: the approved cells were already at their approved values",
+            )
+            return {
+                "manifest_id": manifest_id,
+                "rows_updated": 0,
+                "cells_updated": 0,
+                "status": "applied_verified_recovered",
+                "verification": verification,
+                "approval_id": approval_id,
+                "apply_state": APPLY_STATE_APPLIED,
+            }
+        if reconciled["status"] == "partial":
+            resume_pending = list(reconciled["pending_cells"])
+            recovered_from = "partial_write"
+
+    pending_ranges = {c["range"] for c in resume_pending} if resume_pending is not None else None
+
+    # Pre-flight optimistic concurrency check: re-fetch every target row live and verify Drive ID +
+    # before values. When resuming a partial write, already-written cells must still hold their
+    # approved value and are not rewritten.
     live_before_rows: List[Dict[str, Any]] = []
     batch_data: List[Dict[str, Any]] = []
 
@@ -643,8 +988,17 @@ def execute_approved_tracks_writes(
         for hw in header_writes:
             c_idx = int(hw["col_index_0"])
             cur_v = str(h1_row[c_idx]) if c_idx < len(h1_row) else ""
+            if pending_ranges is not None and hw["range"] not in pending_ranges:
+                if cur_v != str(hw["after"]):
+                    raise RuntimeError(
+                        f"Pre-flight Drift Detected at {hw['range']}: expected resumed value "
+                        f"'{hw['after']}', found '{cur_v}'"
+                    )
+                continue
             if cur_v and cur_v != hw["before"] and cur_v != hw["after"]:
                 raise RuntimeError(f"Pre-flight Drift Detected at {hw['range']}: expected '{hw['before']}', found '{cur_v}'")
+            if cur_v == str(hw["after"]):
+                continue
             batch_data.append({"range": hw["range"], "values": [[str(hw["after"])]]})
 
     range_specs: List[str] = []
@@ -672,15 +1026,22 @@ def execute_approved_tracks_writes(
         for cw in item["cell_writes"]:
             c_idx = int(cw["col_index_0"])
             cur_cell = str(live_r[c_idx]) if c_idx < len(live_r) else ""
+            if pending_ranges is not None and cw["range"] not in pending_ranges:
+                if cur_cell != str(cw["after"]):
+                    raise RuntimeError(
+                        f"Pre-flight Drift Detected at {cw['range']}: expected resumed value "
+                        f"'{cw['after']}', found '{cur_cell}'"
+                    )
+                continue
             if cur_cell != str(cw["before"]):
+                if cur_cell == str(cw["after"]):
+                    continue
                 raise RuntimeError(
                     f"Pre-flight Drift Detected at {cw['range']}: expected '{cw['before']}', found '{cur_cell}'. Aborting."
                 )
             batch_data.append({"range": cw["range"], "values": [[str(cw["after"])]]})
         live_before_rows.append({"row_num": r_num, "file_id": fid, "values": live_r})
 
-    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    manifest_id = f"sheets_tracks_{ts}"
     b_dir = backup_dir or (config.config_dir / "sheets_write_backups")
     b_dir.mkdir(parents=True, exist_ok=True)
     try:
@@ -693,6 +1054,8 @@ def execute_approved_tracks_writes(
         "kind": "tracks_approved_write",
         "spreadsheet_id": spreadsheet_id,
         "preview_sha256": expected_sha,
+        "approval_id": approval_id,
+        "apply_marker": apply_marker,
         "header_writes": header_writes,
         "row_updates": row_updates,
         "live_before_rows": live_before_rows,
@@ -716,48 +1079,18 @@ def execute_approved_tracks_writes(
         if prior_col_count is not None:
             manifest_payload["prior_column_count"] = prior_col_count
 
-    controlled_sheets.batch_write_values_raw(spreadsheet_id, batch_data)
+    # Intent is durable before the remote mutation: a crash after this point is reconciled from the
+    # cells themselves instead of replaying the approval.
+    _save_marker(
+        APPLY_STATE_IN_PROGRESS,
+        started_utc=_utc_iso(),
+        pending_cell_count=len(batch_data),
+        recovered_from=recovered_from or None,
+    )
+    if batch_data:
+        controlled_sheets.batch_write_values_raw(spreadsheet_id, batch_data)
 
-    # Before/after verification: read the written cells back and compare with what was approved.
-    # A mismatch is reported, never silently retried, because the write already happened.
-    verification: Dict[str, Any] = {"status": "unavailable", "verified_cells": 0, "mismatched_cells": []}
-    readback = None
-    try:
-        ranges = [entry["range"] for entry in batch_data]
-        if hasattr(controlled_sheets, "batch_read_values"):
-            raw_readback = controlled_sheets.batch_read_values(spreadsheet_id, ranges)
-        elif hasattr(controlled_sheets, "read_values"):
-            raw_readback = [controlled_sheets.read_values(spreadsheet_id, rng) for rng in ranges]
-        else:
-            raw_readback = None
-        # Single-cell readback only: a service that returns a whole grid for a cell range cannot
-        # verify the write, so verification is reported unavailable rather than falsely failing.
-        if (
-            raw_readback is not None
-            and len(raw_readback) == len(batch_data)
-            and all(
-                isinstance(v, list) and len(v) == 1 and isinstance(v[0], list) and len(v[0]) == 1
-                for v in raw_readback
-            )
-        ):
-            readback = raw_readback
-    except Exception as exc:  # pragma: no cover - transport failure path
-        verification = {"status": "unavailable", "error": config.redact(exc), "verified_cells": 0, "mismatched_cells": []}
-        readback = None
-    if readback is not None:
-        mismatched: List[Dict[str, Any]] = []
-        for entry, values in zip(batch_data, readback):
-            expected_value = str(entry["values"][0][0])
-            found = str(values[0][0]) if (values and values[0]) else ""
-            if found != expected_value:
-                mismatched.append({"range": entry["range"], "expected": expected_value, "found": found})
-        verification = {
-            "status": "verified" if not mismatched else "mismatch",
-            "verified_cells": len(batch_data) - len(mismatched),
-            "mismatched_count": len(mismatched),
-            "mismatched_cells": mismatched[:20],
-        }
-
+    verification = _verify_applied_cells(controlled_sheets, spreadsheet_id, all_cells)
     apply_status = (
         "applied_verified"
         if verification.get("status") == "verified"
@@ -765,19 +1098,17 @@ def execute_approved_tracks_writes(
         if verification.get("status") == "mismatch"
         else "applied"
     )
+    if recovered_from == "partial_write" and apply_status == "applied_verified":
+        apply_status = "applied_verified_recovered_partial"
+
     db.save_rollback_manifest(
         manifest_id, "applied", {**manifest_payload, "backup_file": str(backup_file), "verification": verification}
     )
-    db.save_rollback_manifest(
-        apply_marker,
-        "applied",
-        {
-            "kind": "sheets_tracks_apply_marker",
-            "manifest_id": manifest_id,
-            "preview_sha256": expected_sha,
-            "verification": verification,
-            "applied_utc": _utc_iso(),
-        },
+    _save_marker(
+        APPLY_STATE_APPLIED,
+        verification=verification,
+        applied_utc=_utc_iso(),
+        recovered_from=recovered_from or None,
     )
 
     return {
@@ -787,6 +1118,8 @@ def execute_approved_tracks_writes(
         "backup_file": str(backup_file),
         "status": apply_status,
         "verification": verification,
+        "approval_id": approval_id,
+        "apply_state": APPLY_STATE_APPLIED,
     }
 
 
@@ -795,8 +1128,15 @@ def rollback_sheets_manifest(
     db: Database,
     controlled_sheets: Any,
     manifest_id: str,
+    allow_manual_edit_overwrite: bool = False,
 ) -> Dict[str, Any]:
-    """Deterministically restore pre-write Google Sheets cells from a saved `rollback_manifests` entry."""
+    """
+    Deterministically restore pre-write Google Sheets cells from a saved `rollback_manifests` entry.
+
+    The rollback is verified and recorded in the same marker lifecycle as the apply. Cells that a human
+    edited after the apply are never overwritten unless the caller explicitly accepts that; an
+    unverifiable rollback is reported as unverified rather than success.
+    """
     manifest = db.get_rollback_manifest(manifest_id)
     if not manifest:
         raise RuntimeError(f"Rollback manifest '{manifest_id}' not found in database.")
@@ -819,18 +1159,168 @@ def rollback_sheets_manifest(
         end_col = _col_letter(max_cols)
         controlled_sheets.write_values_raw(spreadsheet_id, f"'{tab_name}'!A1:{end_col}{max_rows}", restored)
         db.save_rollback_manifest(manifest_id, "rolled_back", manifest)
-        return {"manifest_id": manifest_id, "kind": kind, "status": "rolled_back", "rows_restored": max_rows}
+        return {
+            "manifest_id": manifest_id,
+            "kind": kind,
+            "status": "rolled_back",
+            "state": APPLY_STATE_ROLLED_BACK,
+            "rows_restored": max_rows,
+        }
 
     if kind == "tracks_approved_write":
-        batch_restore: List[Dict[str, Any]] = []
-        for hw in (manifest.get("header_writes") or []):
-            batch_restore.append({"range": hw["range"], "values": [[str(hw.get("before", ""))]]})
-        for item in (manifest.get("row_updates") or []):
-            for cw in (item.get("cell_writes") or []):
-                batch_restore.append({"range": cw["range"], "values": [[str(cw.get("before", ""))]]})
-        if batch_restore:
-            controlled_sheets.batch_write_values_raw(spreadsheet_id, batch_restore)
-        db.save_rollback_manifest(manifest_id, "rolled_back", manifest)
-        return {"manifest_id": manifest_id, "kind": kind, "status": "rolled_back", "cells_restored": len(batch_restore)}
+        preview_sha = str(manifest.get("preview_sha256") or "")
+        apply_marker = str(manifest.get("apply_marker") or "").strip() or apply_marker_id(preview_sha)
+        record = db.get_rollback_manifest(apply_marker) or {}
+        state = apply_record_state(record)
+        approval_id = str(record.get("current_approval_id") or manifest.get("approval_id") or "")
+        history = list(record.get("history") or [])
+        cells = _apply_cells(manifest.get("row_updates") or [], manifest.get("header_writes") or [])
+        if not cells:
+            return {"manifest_id": manifest_id, "kind": kind, "status": "noop_no_cells"}
+
+        prior_verification = dict(record.get("verification") or {})
+        if state == APPLY_STATE_ROLLED_BACK and str(prior_verification.get("status") or "") == "verified":
+            return {
+                "manifest_id": manifest_id,
+                "kind": kind,
+                "status": "already_rolled_back",
+                "state": state,
+                "cells_restored": 0,
+                "verification": prior_verification,
+            }
+
+        def _save_marker(new_state: str, **extra: Any) -> None:
+            nonlocal history
+            history = (history + [{"state": new_state, "utc": _utc_iso(), "approval_id": approval_id}])[
+                -_APPLY_HISTORY_LIMIT:
+            ]
+            payload = {
+                "kind": APPLY_MARKER_KIND,
+                "state": new_state,
+                "preview_sha256": preview_sha,
+                "approval_id": approval_id,
+                "current_approval_id": approval_id,
+                "manifest_id": str(record.get("manifest_id") or manifest_id),
+                "spreadsheet_id": spreadsheet_id,
+                "workspace": record.get("workspace")
+                or {"config_dir": str(config.config_dir), "db_path": str(config.db_path)},
+                "cells": cells,
+                "history": history,
+                "updated_utc": _utc_iso(),
+                **extra,
+            }
+            db.save_rollback_manifest(apply_marker, new_state, payload)
+
+        current, read_err = _read_cells_for_guard(controlled_sheets, spreadsheet_id, cells)
+        if current is None:
+            raise RuntimeError(
+                "Refusing Sheets rollback: the current cell values cannot be read, so intervening manual "
+                f"edits cannot be ruled out ({read_err}). Nothing was written."
+            )
+
+        to_restore: List[Dict[str, Any]] = []
+        already_restored: List[str] = []
+        manual_edits: List[Dict[str, Any]] = []
+        for c in cells:
+            cur = current.get(c["range"], "")
+            if cur == str(c["before"]):
+                already_restored.append(c["range"])
+            elif cur == str(c["after"]):
+                to_restore.append(c)
+            else:
+                manual_edits.append({
+                    "range": c["range"],
+                    "current": cur,
+                    "applied_value": str(c["after"]),
+                    "pre_write_value": str(c["before"]),
+                })
+
+        if manual_edits and not allow_manual_edit_overwrite:
+            raise RuntimeError(
+                f"Refusing Sheets rollback: {len(manual_edits)} cell(s) were edited after the apply "
+                f"(for example {manual_edits[0]['range']}: {manual_edits[0]['current']!r}). "
+                "Review those edits; if they should be discarded, re-run with "
+                "--accept-manual-edit-overwrite. Nothing was written."
+            )
+
+        batch_restore = [
+            {"range": c["range"], "values": [[str(c["before"])]]} for c in to_restore
+        ] + [
+            {"range": m["range"], "values": [[m["pre_write_value"]]]} for m in manual_edits
+        ]
+
+        _save_marker(
+            APPLY_STATE_ROLLBACK_IN_PROGRESS,
+            started_utc=_utc_iso(),
+            rolling_back_from=state or "unknown",
+        )
+        try:
+            if batch_restore:
+                controlled_sheets.batch_write_values_raw(spreadsheet_id, batch_restore)
+        except Exception as exc:
+            error = config.redact(exc)
+            _save_marker(APPLY_STATE_ROLLBACK_FAILED, rollback_error=error)
+            db.save_rollback_manifest(manifest_id, "rollback_failed", {**manifest, "rollback_error": error})
+            raise RuntimeError(f"Sheets rollback failed while restoring cells: {error}") from exc
+
+        restored_values, verify_err = _read_cells_for_guard(controlled_sheets, spreadsheet_id, cells)
+        if restored_values is None:
+            verification = {
+                "status": "unavailable",
+                "error": verify_err,
+                "verified_cells": 0,
+                "mismatched_cells": [],
+            }
+            _save_marker(APPLY_STATE_ROLLED_BACK_UNVERIFIED, verification=verification, rolled_back_utc=_utc_iso())
+            db.save_rollback_manifest(manifest_id, "rolled_back_unverified", {**manifest, "verification": verification})
+            return {
+                "manifest_id": manifest_id,
+                "kind": kind,
+                "status": "rolled_back_unverified",
+                "state": APPLY_STATE_ROLLED_BACK_UNVERIFIED,
+                "cells_restored": len(batch_restore),
+                "verification": verification,
+                "note": "Cells were restored but could not be read back; verify them manually before re-applying.",
+            }
+
+        mismatched = [
+            {"range": c["range"], "expected": str(c["before"]), "found": restored_values.get(c["range"], "")}
+            for c in cells
+            if restored_values.get(c["range"], "") != str(c["before"])
+        ]
+        verification = {
+            "status": "verified" if not mismatched else "mismatch",
+            "verified_cells": len(cells) - len(mismatched),
+            "mismatched_count": len(mismatched),
+            "mismatched_cells": mismatched[:20],
+        }
+        if mismatched:
+            _save_marker(APPLY_STATE_ROLLBACK_PARTIAL, verification=verification)
+            db.save_rollback_manifest(manifest_id, "rollback_partial", {**manifest, "verification": verification})
+            return {
+                "manifest_id": manifest_id,
+                "kind": kind,
+                "status": "rolled_back_verification_mismatch",
+                "state": APPLY_STATE_ROLLBACK_PARTIAL,
+                "cells_restored": len(batch_restore),
+                "verification": verification,
+            }
+
+        _save_marker(
+            APPLY_STATE_ROLLED_BACK,
+            verification=verification,
+            rolled_back_utc=_utc_iso(),
+            rollback_verified=True,
+        )
+        db.save_rollback_manifest(manifest_id, "rolled_back", {**manifest, "verification": verification})
+        return {
+            "manifest_id": manifest_id,
+            "kind": kind,
+            "status": "rolled_back",
+            "state": APPLY_STATE_ROLLED_BACK,
+            "cells_restored": len(batch_restore),
+            "cells_already_restored": len(already_restored),
+            "verification": verification,
+        }
 
     raise RuntimeError(f"Unsupported rollback manifest kind: {kind}")

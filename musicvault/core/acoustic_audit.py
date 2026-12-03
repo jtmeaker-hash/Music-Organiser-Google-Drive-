@@ -60,6 +60,7 @@ def audit_acoustic_evidence(conn, sample_limit: int = 100) -> Dict[str, Any]:
     by_bpm_conf: Dict[str, int] = {}
     stale_files: List[str] = []
     fold_review_files: List[str] = []
+    fold_review_total = 0
     for row in rows:
         record = dict(row)
         version = str(record.get("analyzer_version") or "").strip() or "missing"
@@ -73,8 +74,10 @@ def audit_acoustic_evidence(conn, sample_limit: int = 100) -> Dict[str, Any]:
         if version != ACOUSTIC_ANALYZER_VERSION and len(stale_files) < limit:
             stale_files.append(str(record.get("file_id") or ""))
         reason = str(record.get("bpm_reason") or "")
-        if "fold unresolved" in reason and len(fold_review_files) < limit:
-            fold_review_files.append(str(record.get("file_id") or ""))
+        if "fold unresolved" in reason:
+            fold_review_total += 1
+            if len(fold_review_files) < limit:
+                fold_review_files.append(str(record.get("file_id") or ""))
 
     stale_analyses = sum(
         count for version, count in by_version.items() if version != ACOUSTIC_ANALYZER_VERSION
@@ -89,6 +92,7 @@ def audit_acoustic_evidence(conn, sample_limit: int = 100) -> Dict[str, Any]:
         "current_analyzer_version": len(rows) - stale_analyses,
         "mode_ambiguous_not_persisted": True,
         "stale_sample_file_ids": stale_files,
+        "unresolved_fold_total": fold_review_total,
         "unresolved_fold_sample_file_ids": fold_review_files,
     }
 

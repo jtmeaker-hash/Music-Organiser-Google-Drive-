@@ -11,6 +11,8 @@ Branch: `freebuff/v2064-dev` (no reset, no force push, no production mutation in
 | Sheets bounded pilot (10–25 rows) | Done | Mocked Sheets: pass | **NOT RUN** (no writes authorized) |
 | Drive move plan + execution + rollback | Done (new module) | Mocked Drive: pass | **NOT RUN** (no moves authorized) |
 | Offline replay accounting | Existing, extended | Existing suite: pass | **NOT RUN** (snapshot not reachable) |
+| Sheets apply/rollback lifecycle (patch) | Done | Mocked Sheets: pass | **NOT RUN** (no writes authorized) |
+| Read-only preflight + pilot reconciliation (patch) | Done | Fixture DB + mocked clients: pass | **NOT RUN** (no production DB/credentials here) |
 
 This release is **implementation- and test-ready**. It is **not** production-verified: the real
 library snapshot, real audio and Google credentials are not available to this environment, and the
@@ -115,10 +117,104 @@ musicvault move-execute  --plan PATH --confirm-sha256 SHA [--max-items N] [--jou
 musicvault move-rollback --manifest JOURNAL_ID [--export-json PATH]
 musicvault move-rollback --plan PATH --confirm-sha256 SHA
 musicvault sheets-sync   [--max-row-updates N] [--approved-preview PATH] [--confirm-sha256 SHA]
+                         [--rollback-manifest ID] [--accept-manual-edit-overwrite]
+musicvault preflight     [--pilot-dir PATH] [--sample-limit N] [--remote] [--export-json PATH]
+musicvault reconcile-pilot [--sheets-manifest ID] [--drive-journal ID]
+                           [--export-json PATH] [--export-csv PATH]
 ```
 
 Defaults: plan/execute limit 10, Sheets row limit 25, everything read-only unless the exact approved
 artifact and digest are supplied. Sheets approval never authorizes Drive moves, and vice versa.
+
+### 2.8 Sheets apply/rollback lifecycle (safety patch on 2.0.7)
+
+`musicvault/core/sheets_sync.py`
+
+The v2.0.7 apply marker was keyed only on the content digest, so this sequence was possible:
+apply → verified rollback → apply again → `already_applied`, with no way to legitimately re-apply.
+The marker is now a durable lifecycle keyed on the same content digest, while each generated preview
+carries its own `approval_id` (execution identity) that is deliberately excluded from the digest.
+
+| Durable state | Meaning |
+| --- | --- |
+| *(no marker)* | never attempted |
+| `in_progress` | intent recorded before the remote mutation; outcome uncertain until reconciled |
+| `applied` | mutation returned; `verification.status` is `verified`, `mismatch` or `unavailable` |
+| `rollback_in_progress` | restore request issued; re-running rollback reclassifies from live cells |
+| `rolled_back` | restore verified; a *fresh* approval may apply identical content again |
+| `rolled_back_unverified` | restored but read-back failed; blocks re-apply until verified manually |
+| `rollback_partial` | read-back differs from the pre-write values; blocks re-apply |
+| `rollback_failed` | restore request failed; retry the rollback, then re-apply |
+
+Rules now enforced:
+
+* Repeating a standing, verified apply with the **same** approval is a no-op (`already_applied_verified`).
+* The same content digest under a **different** approval is refused while the apply stands: a regenerated
+  preview cannot duplicate it.
+* The **original approval** cannot be replayed after rollback (`already applied and rolled back`).
+* A **fresh** preview (new `approval_id`) may apply identical content after a verified rollback.
+* A crash after the remote write is reconciled by reading the target cells: all approved values →
+  `applied_verified_recovered`; all pre-write values → the write is retried safely; a mix → only the
+  missing cells are resumed (`applied_verified_recovered_partial`); any other value → fail closed and
+  require review. Intent is journalled before the mutation, so nothing is replayed blindly.
+* Rollback never overwrites an intervening manual edit unless `--accept-manual-edit-overwrite` is given
+  after review; unreadable pre-rollback state fails closed (nothing is written).
+* Historical markers and a bounded transition history are retained; the marker is never deleted.
+* Process-level protection is unchanged: the CLI holds the database lock for the whole command, so two
+  invocations cannot interleave.
+
+Limitation to know before approving: Tracks review-provenance cells contain a `reviewed_utc`
+timestamp, so **regenerating** a preview of unchanged inputs normally produces a different digest (and
+a different approval). The optimistic per-cell drift check, not only the digest, is what prevents a
+duplicate write in that case.
+
+### 2.9 Read-only production pilot preflight
+
+`musicvault/core/preflight.py` + `musicvault preflight`
+
+Local checks (no network, no write): config directory and DB paths, file size, `PRAGMA quick_check`,
+database lock file, `.env`/token/client-secrets presence (never contents), free storage, recent scan
+runs and whether one is `in_progress`, inventory counts and distinct file IDs by scope, hydration and
+research status counts, unresolved conflicts, stale acoustic evidence and unresolved folds, existing
+backups, and every Sheets apply marker / Drive journal by state.
+
+Remote checks are opt-in (`--remote`) and read-only: source/Vault folder reachability, the Tracks
+preview counts (up to 25 rows) and the Drive move plan (up to 10 items), including holds and reasons.
+The report clearly names the configured `SHEET_ID`, `SOURCE_FOLDER_ID` and `VAULT_FOLDER_ID`, because
+an isolated database does **not** isolate Google resources. It always states
+`mutations_performed: false` and `live_writes_enabled: false`.
+
+Sections that could not be inspected are reported as `not_checked` with a reason; they are never
+rendered as zero. `verdict.blocking_issues`, `warnings` and `not_checked` are explicit.
+
+Durability: apply markers and Drive journals live in `rollback_manifests` inside one database, plus
+optional journal file copies. `preflight --pilot-dir PATH` compares an isolated pilot database's marker
+ids with the current database and lists ids missing here. Moving pilot results back is a reviewed row
+import (see 5.C2); never copy the whole isolated database over production.
+
+Bypass resistance if a pilot's markers never reach production: a duplicate sheet write still fails the
+per-cell drift check because the recorded pre-write values no longer match, and an already-moved Drive
+file no longer appears in the source folder listing, so it cannot be planned a second time. The
+remaining risk is reporting/audit visibility, not a duplicate mutation.
+
+### 2.10 Pilot reconciliation
+
+`musicvault/core/pilot_reconcile.py` + `musicvault reconcile-pilot`
+
+Sheets and Drive are not a shared transaction, so the pilot can end in a mixed state. This read-only
+command merges one Sheets write manifest (and its apply marker) with one Drive move journal into one
+row per file:
+
+```
+file_id | sheets_state | drive_state | organised | next_action
+```
+
+`organised` is true only when the sheet write is `applied_verified` **and** the drive state is `moved`
+or `already_correct`. Mixed cases get deterministic next actions (`await_sheets_write`,
+`await_drive_move`, `verify_or_repair_sheets`, `inspect_drive_state`,
+`review_drive_failure_and_replan`, `sheets_rolled_back`). Nothing is retried, moved or compensated.
+A move that succeeded but whose journal write failed remains `in_progress`/unknown and is reported
+for inspection instead of being labelled organised.
 
 ## 3. Preserved state and reanalysis scope
 
@@ -131,6 +227,11 @@ artifact and digest are supplied. Sheets approval never authorizes Drive moves, 
   file-scoped batches (see 5.2).
 * Verified catalogue data and manually reviewed fields are never overwritten because acoustic
   evidence is stale.
+* Apply markers and Drive move journals are rows in the existing `rollback_manifests` table. They are
+  retained in place (never deleted, never bulk-rewritten) and now carry an explicit lifecycle state,
+  approval id and workspace fingerprint. No schema migration and no version bump were needed.
+* Nothing in this patch writes to Google during preflight, planning, reconciliation or audit; the only
+  mutation paths remain an approved Sheets apply and an approved Drive move execution.
 
 ## 4. Test evidence (what actually ran)
 
@@ -145,14 +246,17 @@ HOME=$TMP_CI_HOME MUSICVAULT_CONFIG_DIR=$TMP_CI_HOME/.config/musicvault \
 | Module | Tests | Nature |
 | --- | --- | --- |
 | `tests/test_v207_acoustic_and_stale_evidence.py` | 10 | Synthetic DSP fixtures + fixture SQLite DB |
-| `tests/test_v207_sheets_pilot.py` | 10 | In-memory Sheets fake; no network |
+| `tests/test_v207_sheets_pilot.py` | 6 | In-memory Sheets fake; no network |
 | `tests/test_v207_cli_wiring.py` | 8 | CLI parser + fake Drive API |
 | `tests/test_v207_drive_moves.py` | 25 | Fake Drive API (built earlier in this cycle) |
+| `tests/test_v207_apply_lifecycle.py` | 11 | Apply/crash/rollback state machine, in-memory Sheets fake |
+| `tests/test_v207_preflight_and_reconcile.py` | 9 | Fixture DB, isolated pilot DB, fake clients |
 | Rest of the suite | pre-existing | Existing mocked/fixture coverage |
 
-The whole suite is green (see section 9 for the exact count of the final run). **Real audio was not
-available**, so no accuracy, precision, octave-error or abstention figure is claimed; the synthetic
-results are guard-behaviour evidence only.
+Final run: **300 passed, 0 failed, 0 skipped in 98.37s** (baseline was 280 passed; +20 new tests).
+**Real audio was not available**, so no accuracy, precision, octave-error or abstention figure is
+claimed; the synthetic results are guard-behaviour evidence only. No live Sheets or Drive call was
+made by any test.
 
 CLI help for every new/changed command was executed and matches section 2.7.
 
@@ -172,6 +276,9 @@ git pull --ff-only origin freebuff/v2064-dev
 python3 -m pip install -e . --upgrade        # or your existing install step
 musicvault --version                          # expect 2.0.7
 musicvault acoustic-audit --help
+musicvault preflight --help
+musicvault reconcile-pilot --help
+musicvault sheets-sync --help | grep -A3 manual-edit
 ```
 
 ### B. Isolated replay, audit and bounded real-audio check (no writes, no moves)
@@ -206,6 +313,33 @@ musicvault acoustic-audit --export-json ~/mv_isolated/acoustic_audit.json
 musicvault replay-research --offline --scope all --apply --create-backup --batch-size 100
 ```
 
+### B2. Read-only production pilot preflight (no writes, no moves)
+
+Run this on the database you actually intend to pilot from. It performs no mutation and, without
+`--remote`, no network call.
+
+```bash
+export MUSICVAULT_CONFIG_DIR=$HOME/mv_isolated          # or ~/.config/musicvault for production
+musicvault preflight --export-json ~/mv_isolated/preflight.json
+
+# Also verify the remote targets and compute the two bounded plans (still read-only):
+musicvault preflight --remote --export-json ~/mv_isolated/preflight_remote.json
+python3 - <<'PY'
+import json, os
+p = json.load(open(os.path.expanduser("~/mv_isolated/preflight_remote.json")))
+print("targets:", p["remote_targets"])
+print("sheets:", {k: v for k, v in p["sheets_pilot"].items() if k != "deferred_row_nums"})
+print("drive:", p["drive_pilot"].get("counts"), p["drive_pilot"].get("holds_by_reason"))
+print("verdict:", p["verdict"])
+PY
+```
+
+Read `verdict.blocking_issues`, `warnings` and `not_checked` before continuing. `not_checked` means the
+section was **not inspected** (for example no credentials); it never means zero eligible work. Confirm
+that `remote_targets.spreadsheet_id`, `source_folder.id` and `vault_folder.id` are the production
+targets you expect: an isolated database still points at the real Google resources named in its config.
+`mutations_performed` and `live_writes_enabled` are always false here.
+
 Bounded real-audio validation (20–30 tracks: euphoric hardstyle, rawstyle, happy hardcore,
 uptempo/Frenchcore plus a small non-hardstyle control; include halftime-prone kicks, breakdowns,
 extended harmonies and older/slower material). Run in file-scoped batches so the download budget is
@@ -223,6 +357,26 @@ For each track compare against a user-reviewed reference (trusted Rekordbox resu
 listening/catalogue evidence). Record: exact key match, relative-key-only match, integer BPM error,
 octave errors, abstentions, incorrect MEDIUM/HIGH acceptances, sample size. If Rekordbox data is not
 available for a track, mark it unverified instead of assuming it is ground truth.
+
+**Pre-registered acceptance criteria (decide before running; apply to the verified subset only):**
+
+| Measure | Required |
+| --- | --- |
+| Exact key match | ≥ 85% |
+| Relative major/minor only (same Camelot number) | reported separately, never counted as exact; must remain MEDIUM with the ambiguity marker |
+| Confidently wrong key (MEDIUM/HIGH, different Camelot number than verified) | ≤ 5% of accepted key outputs |
+| Key abstentions (LOW/blank) | ≤ 20% |
+| Integer BPM exact | ≥ 80% |
+| BPM within ±1 | ≥ 90% |
+| Octave errors | ≤ 10% |
+| Confidently wrong BPM (MEDIUM/HIGH, off by > 2) | ≤ 5% of accepted BPM outputs |
+| Guard invariants | 0 LOW-confidence values written; 0 stale-analyzer values written; every accepted acoustic value carries the current `analyzer_version` |
+
+Tracks without a credible reference are **excluded from the denominators and counted as unverified**.
+Do not drop failures from the sample to meet a threshold. Any failed criterion means **NO-GO** for the
+live Sheets/Drive pilots until the batch is re-analysed or the cause is understood. These are proposed
+acceptance thresholds for this pilot, not measured accuracy; a synthetic fixture passing is only
+evidence that the guard behaves, never that real-world key/BPM is accurate.
 
 ### C. Sheets pilot (10–25 reviewed tracks) — generate, do not execute here
 
@@ -254,13 +408,66 @@ musicvault sheets-sync --apply-tracks \
   --max-row-updates 25
 ```
 
-The run prints `status` (`applied_verified` / `applied_verification_mismatch` / `applied`), the
-manifest ID, and the verification counts. Do not re-run to "fix" a mismatch: inspect
-`verification.mismatched_cells` in the backup/manifest first. Rollback, if needed:
+The run prints `status`, the manifest ID and the verification counts. Possible statuses:
+`applied_verified`, `applied_verification_mismatch`, `applied` (read-back unavailable),
+`applied_verified_recovered` / `applied_verified_recovered_partial` (a crash was reconciled from the
+cells), or `already_applied*` (this approval already stands; nothing was written).
+
+* Do not re-run to "fix" a mismatch: inspect `verification.mismatched_cells` in the manifest/backup.
+* Do not regenerate a preview to "fix" an apply either: a different approval for content that still
+  stands is refused (`already applied under a different approval`). Roll back first if the write was
+  wrong.
+* Keep the approved preview JSON. It is the approval artifact; the same file is safe to re-run and is
+  the only way to resume an interrupted attempt.
+
+Rollback (uses the manifest ID printed by the apply):
 
 ```bash
 musicvault sheets-sync --rollback-manifest sheets_tracks_<timestamp>
 ```
+
+Expected results: `rolled_back` + `verification.status=verified` (safe to re-apply with a **fresh**
+preview), `already_rolled_back` (idempotent no-op), `rolled_back_unverified` (read-back failed; verify
+manually — re-apply is blocked), `rolled_back_verification_mismatch` (partial; inspect and resolve),
+or a refusal listing cells edited after the apply. Only after an explicit review of those edits:
+
+```bash
+musicvault sheets-sync --rollback-manifest sheets_tracks_<timestamp> --accept-manual-edit-overwrite
+```
+
+After a verified rollback, re-applying requires a **new** preview and its approval; the original
+approval is refused (`already applied and rolled back`). This is intentional: approval identity is not
+the content digest. Apply markers are retained in `rollback_manifests` for audit.
+
+### C2. Reconcile, retain journals, resume without a full scan
+
+After a Sheets apply and a Drive execution (or after a sheet-only step), reconcile per file:
+
+```bash
+musicvault reconcile-pilot \
+  --sheets-manifest sheets_tracks_<timestamp> \
+  --drive-journal drive_move_<sha12> \
+  --export-json ~/mv_isolated/reconcile.json \
+  --export-csv  ~/mv_isolated/reconcile.csv
+```
+
+A file is `organised: true` only when the sheet is `applied_verified` and the file is `moved` or
+`already_correct`. Every other row carries a deterministic `next_action`. Nothing is retried or
+compensated automatically; replan from current evidence.
+
+Journal retention and safe restore:
+
+* Keep `rollback_manifests` rows (and any `--journal` file copies) until the pilot is accepted and a
+  fresh verified backup exists. They are the only record of original parents and pre-write cells.
+* To restore: `sheets-sync --rollback-manifest …` for the sheet, and the separately approved
+  `move-rollback` plan for Drive. Never restore by copying an old database over the live one.
+* If a pilot ran against an isolated database and must be recorded in production, import only the
+  relevant `rollback_manifests` rows (reviewed SQL `INSERT OR IGNORE` of the marker/manifest rows),
+  never the whole database. Even without the import, an already-applied sheet cell fails the next
+  preview's per-cell drift check, so it cannot be written twice.
+* Resume without a full scan: `preflight`, `acoustic-audit`, `sheets-sync`, `move-plan` and
+  `reconcile-pilot` read existing state only. Re-run file-scoped `analyze-acoustic` batches or a
+  bounded `process --resume`; no `scan` and no cache invalidation are required.
 
 ### D. Drive pilot (5–10 strongly evidenced tracks) — generate, do not execute here
 
@@ -288,7 +495,13 @@ musicvault move-execute --plan ~/mv_isolated/move_plan.json \
 ```
 
 Check the journaled per-file states (`moved`, `already_correct`, `conflict`, `failed`,
-`unknown_needs_reconcile`). Rollback is a separate review:
+`unknown_needs_reconcile`) and then reconcile the sheet and the moves per file
+(`reconcile-pilot`, section C2). A file is not fully organised until both sides verify. A move that
+returned a transport error but whose read-back confirmed the destination is journalled as `moved`;
+a move whose journal write failed stays `in_progress`/unknown and must be inspected (not retried
+blindly). The journal (`drive_move_<sha12>`) is durable in the database; keep the file copy too.
+
+Rollback is a separate review:
 
 ```bash
 musicvault move-rollback --manifest drive_move_<sha12> --export-json ~/mv_isolated/move_rollback.json
@@ -296,14 +509,24 @@ musicvault move-rollback --manifest drive_move_<sha12> --export-json ~/mv_isolat
 musicvault move-rollback --plan ~/mv_isolated/move_rollback.json --confirm-sha256 <rollback_sha256>
 ```
 
-### E. After verified pilot results only
+### E. After verified pilot results only (guarded scale-up)
 
-Use the same two commands with larger, still explicit batches (`--max-row-updates 50` … `100`,
-`move-plan --max-items 10` per plan for Drive). For each batch: regenerate the preview, confirm the
-digest changed, review, execute, verify. Hold conflicts and low-confidence tracks for human review;
-do not block clean tracks behind them. Sheets and Drive are not atomic together — after moves, the
-verified file locations and the sheet state are reconciled on the next preview, and partial states
-remain recoverable from the journals.
+The pilot caps are unchanged and remain the gate: 25 Tracks rows per approved apply and 10 Drive
+items per approved plan. For a 50–100 row rollout, the current CLI supports it in two different ways:
+
+* **Sheets:** `--max-row-updates` is a flag, not a hard clamp, so `sheets-sync --max-row-updates 100`
+  produces a 100-row approved artifact. This is a deliberate scale-up, not a bypass: the artifact must
+  still be saved, reviewed and confirmed by its exact digest, and execution refuses a plan wider than
+  the limit it was approved with. Keep to 25 until the pilot verifies.
+* **Drive:** the 10-item cap is hard in `build_move_plan` and `execute_move_plan`. A 50–100 item
+  rollout therefore requires 5–10 separately generated, reviewed and approved plans; there is no
+  flag that widens a single plan.
+
+For each batch: regenerate the preview, confirm the digest, review, execute, verify, then run
+`reconcile-pilot`. Hold conflicts and low-confidence tracks for human review; do not block clean
+tracks behind them. Sheets and Drive are not atomic together — after moves, the verified file
+locations and the sheet state are reconciled per file, and partial states remain recoverable from the
+journals.
 
 ### F. Prove production was untouched
 
@@ -320,9 +543,12 @@ rm -rf ~/mv_isolated
 | Acoustic reliability on real audio | Implemented, synthetic pass | **NOT RUN / NO-GO** until the 20–30 track check is reported |
 | Sheets pilot readiness (bounded preview) | Implemented, mocked pass | Generate + review locally |
 | Move execution readiness | Implemented, mocked pass | Generate + review locally |
+| Read-only preflight (workspace, evidence, artifact durability) | Implemented, suite pass | **GO for read-only validation** after a local run |
+| Sheets apply/rollback lifecycle (patch) | Implemented, mocked pass | Local dry run required; live **NO-GO** |
+| Pilot reconciliation (Sheets × Drive) | Implemented, fixture pass | Available after a live pilot |
 | Live Sheets verification | Not executed (no authorization) | **NO-GO** |
 | Live Drive verification | Not executed (no authorization) | **NO-GO** |
-| Full rollout | Not attempted | **NO-GO** until both pilots verify |
+| Full rollout (50–100 rows / >10 moves) | Not attempted; caps unchanged | **NO-GO** until both pilots verify |
 
 ## 7. Blockers / limitations
 
@@ -333,24 +559,54 @@ rm -rf ~/mv_isolated
 3. Accuracy figures for real audio remain uncalibrated in this release; acoustic output stays
    review-gated for the pilot until the bounded check is reported.
 4. Sheets read-back verification is `unavailable` for any client that cannot return single-cell
-   reads; the write still happens and the status says so.
+   reads; the write still happens and the status says so. Rollback in that case is
+   `rolled_back_unverified` and blocks re-apply until a human verifies the cells.
 5. Sheets and Drive execution are independent atomic units; there is no cross-system transaction.
+   `reconcile-pilot` reports the per-file truth but never retries or compensates.
+6. A Tracks preview includes `reviewed_utc` in its review-provenance cells, so regenerating a preview
+   of unchanged inputs normally changes the digest and therefore the approval. The per-cell drift
+   check (not only the digest) prevents a duplicate write in that case.
+7. The Drive cap is hard at 10 items per plan; the 50–100 item rollout needs multiple separately
+   approved plans. The Sheets 25-row cap is the default, and exceeding it requires the explicit
+   `--max-row-updates` flag. Neither is changed by this patch.
+8. Google account identity cannot be checked by this client (no account endpoint); preflight reports
+   `account_identity: not_checked` and the operator must confirm the signed-in account in the browser.
 
 ## 8. Files changed
 
 * `musicvault/core/acoustic.py` — version 2.0.7, presence rule, mode-ambiguity marker, provenance.
 * `musicvault/core/acoustic_audit.py` — new read-only audit.
-* `musicvault/core/sheets_sync.py` — pilot row bound, stale-acoustic exclusion, apply marker,
-  read-back verification, `already_applied*` statuses.
+* `musicvault/core/sheets_sync.py` — pilot row bound, stale-acoustic exclusion, durable
+  apply/rollback lifecycle (`in_progress`/`applied`/`rolled_back*`/`rollback_*`), approval ids,
+  crash reconciliation, verified rollback with manual-edit protection, read-back verification.
+* `musicvault/core/preflight.py` — new read-only production pilot preflight.
+* `musicvault/core/pilot_reconcile.py` — new read-only Sheets × Drive per-file reconciliation.
 * `musicvault/core/drive_moves.py` — new plan/execute/rollback (created earlier in this cycle).
 * `musicvault/services/drive.py` — real `move_file` behind `allow_live_writes`, `list_audio_children`.
 * `musicvault/core/coverage.py` — `acoustic_evidence_stale` state/detail/flag + CSV columns.
 * `musicvault/cli/commands.py` — `run_acoustic_audit`, `run_move_plan`, `run_move_execute`,
-  `run_move_rollback`, `max_row_updates` plumbing.
-* `musicvault/__main__.py` — new subcommands and `--max-row-updates`; `__version__ = 2.0.7`.
-* Tests: `tests/test_v207_acoustic_and_stale_evidence.py`, `tests/test_v207_sheets_pilot.py`,
-  `tests/test_v207_cli_wiring.py`, `tests/test_v207_drive_moves.py`; version assertions updated.
+  `run_move_rollback`, `run_preflight`, `run_pilot_reconcile`, `max_row_updates` and
+  `accept_manual_edit_overwrite` plumbing.
+* `musicvault/__main__.py` — new subcommands (`preflight`, `reconcile-pilot`) and
+  `--max-row-updates` / `--accept-manual-edit-overwrite`; `__version__ = 2.0.7` (no bump).
+* Tests: `tests/test_v207_apply_lifecycle.py` (10), `tests/test_v207_preflight_and_reconcile.py` (8),
+  plus the existing v2.0.7 suites; version assertions unchanged.
 * Docs: this file, `CHANGELOG.md`.
 
 Backward compatibility: no schema migration, no removed CLI flags, no changed preview JSON keys
-except additive fields. `sheets-sync` still defaults to a read-only preview; `move-*` are new.
+except additive fields (`approval_id`, `approval_created_utc`). Existing v2.0.7 apply markers without
+`state` are treated as `applied`, so upgrading cannot replay a previous write. `sheets-sync` still
+defaults to a read-only preview; `preflight` and `reconcile-pilot` are new and read-only.
+
+## 9. Final verification run
+
+* Branch: `freebuff/v2064-dev`; baseline before this patch: `a70585f`.
+* Full suite: 300 passed, 0 failed, 0 skipped (98.37s), isolated `HOME` as in section 4.
+* No production database, real audio, Google credentials, live Sheets write or live Drive move was
+  used. Every live gate above remains **NO-GO**.
+
+## 10. Stop condition
+
+Code, tests and documentation only. Live writes are not enabled by this work; no production rollout
+is authorized. The next action is local read-only execution of section 5 (preflight → audio check →
+separately approved Sheets pilot → separately approved Drive pilot).

@@ -18,6 +18,8 @@ from .cli.commands import (
     run_move_execute,
     run_move_plan,
     run_move_rollback,
+    run_pilot_reconcile,
+    run_preflight,
     run_preview,
     run_recover_research,
     run_replay_research,
@@ -159,6 +161,34 @@ def build_parser() -> argparse.ArgumentParser:
     pv_p.add_argument("--export-json", type=str, default="", help="Export preview report to UTF-8 JSON")
     pv_p.add_argument("--export-csv", type=str, default="", help="Export preview report to formula-safe UTF-8 CSV")
 
+    # preflight / reconcile-pilot (read-only production pilot readiness and reconciliation)
+    pf_p = subparsers.add_parser(
+        "preflight",
+        help="Read-only production pilot preflight (workspace, evidence, artifacts; 0 writes)",
+    )
+    pf_p.add_argument(
+        "--pilot-dir",
+        type=str,
+        default="",
+        help="Optional isolated pilot config dir whose apply markers/journals are compared (read-only)",
+    )
+    pf_p.add_argument("--sample-limit", type=int, default=50, help="Maximum sample rows per section (default: 50)")
+    pf_p.add_argument(
+        "--remote",
+        action="store_true",
+        help="Also run read-only Google checks (folder ids, Tracks preview, move plan); still 0 writes",
+    )
+    pf_p.add_argument("--export-json", type=str, default="", help="Export the preflight report to UTF-8 JSON")
+
+    rcp = subparsers.add_parser(
+        "reconcile-pilot",
+        help="Read-only per-file reconciliation of a Sheets apply and a Drive move journal",
+    )
+    rcp.add_argument("--sheets-manifest", type=str, default="", help="Sheets Tracks write manifest ID")
+    rcp.add_argument("--drive-journal", type=str, default="", help="Drive move journal manifest ID")
+    rcp.add_argument("--export-json", type=str, default="", help="Export reconciliation rows to UTF-8 JSON")
+    rcp.add_argument("--export-csv", type=str, default="", help="Export reconciliation rows to safe UTF-8 CSV")
+
     # acoustic-audit (read-only stale acoustic evidence audit)
     aa_audit = subparsers.add_parser(
         "acoustic-audit",
@@ -219,6 +249,11 @@ def build_parser() -> argparse.ArgumentParser:
     ss_p.add_argument("--approved-preview", type=str, default="", help="Path to approved write-preview JSON file")
     ss_p.add_argument("--confirm-sha256", type=str, default="", help="Explicit preview_sha256 confirmation required for --apply-tracks")
     ss_p.add_argument("--rollback-manifest", type=str, default="", help="Restore pre-write Google Sheets cells from a saved rollback manifest ID")
+    ss_p.add_argument(
+        "--accept-manual-edit-overwrite",
+        action="store_true",
+        help="Allow a rollback to discard cell edits made after the apply (explicit review required)",
+    )
     ss_p.add_argument("--max-row-updates", type=int, default=25, help="Maximum Tracks rows in one approved write (pilot bound, default: 25)")
     ss_p.add_argument("--verbose", action="store_true", help="Show unmasked Drive IDs in console/exports")
 
@@ -292,6 +327,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     try:
+        if args.command == "preflight" and not Path(config.db_path).exists():
+            # Preflight is strictly read-only: report a missing workspace instead of initialising a
+            # new schema (opening a sqlite connection would create the file).
+            with database_lock(config.db_path):
+                return dispatch(args, config, Database(config.db_path, initialize=False))
         if args.command == "process" and args.dry_run:
             with TemporaryDirectory(prefix="musicvault-dry-run-") as directory:
                 target = Path(directory) / "library.db"
@@ -497,8 +537,27 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 approved_preview_path=Path(args.approved_preview) if args.approved_preview else None,
                 confirm_sha256=args.confirm_sha256,
                 rollback_manifest_id=args.rollback_manifest,
+                accept_manual_edit_overwrite=args.accept_manual_edit_overwrite,
                 verbose=args.verbose,
                 max_row_updates=args.max_row_updates,
+            )
+        elif args.command == "preflight":
+            run_preflight(
+                config,
+                db,
+                pilot_dir=Path(args.pilot_dir) if args.pilot_dir else None,
+                sample_limit=args.sample_limit,
+                remote=args.remote,
+                export_json=Path(args.export_json) if args.export_json else None,
+            )
+        elif args.command == "reconcile-pilot":
+            run_pilot_reconcile(
+                config,
+                db,
+                sheets_manifest_id=args.sheets_manifest,
+                drive_journal_id=args.drive_journal,
+                export_json=Path(args.export_json) if args.export_json else None,
+                export_csv=Path(args.export_csv) if args.export_csv else None,
             )
         elif args.command == "acoustic-audit":
             run_acoustic_audit(
