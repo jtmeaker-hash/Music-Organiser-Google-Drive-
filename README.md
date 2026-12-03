@@ -34,14 +34,24 @@ These commands check the local setup and show the current plan. The validation d
 3. Use `move-plan` and `sheets-sync` for previews. File moves and approval-gated Sheet updates use separate, explicitly approved operations. Validation itself does neither.
 4. Keep OAuth tokens, API keys, configuration secrets, and live database backups out of Git.
 
-## Current development focus
+## Known issues in v2.0.9
 
-The v2.0.9 trial confirmed that research can run across both folders. Reliable subgenre resolution, recovery of missing fields, and acoustic reanalysis scheduling are still being tested. The goal is a repeatable workflow that sorts confidently matched tracks and leaves a clear review list for the rest.
+- **Subgenre and routing:** The first ten-track Termux trial matched all ten recordings, but none passed full metadata verification. All ten lacked a verified subgenre. HDRR can yield artist-level hints that need independent recording-level support. A parent-folder routing preview is a separate check; the trial did not test or authorize moves.
+- **Acoustic scheduling:** Older analyses were marked current in the trial, so the validator did not schedule new acoustic work even though four keys were still missing. The earlier reference pilot also showed that musical-key accuracy needs more work.
+- **Incomplete metadata after research:** Nine tracks moved to partial review and one stayed pending. Terminal research does not guarantee the missing fields are resolved or that another recovery step is queued.
+- **Provider diagnostics:** The trial export could not tell whether individual provider results were fresh, cached, or held during resolution. Do not infer provider reliability from a single batch.
+- **Rollout:** This is a small-batch development build. Full-library reliability and the one-button workflow are not yet verified.
 
 See the [changelog](https://github.com/jtmeaker-hash/Music-Organiser-Google-Drive-/blob/b0bc79a1bd2dc0475fe9fbfe97c072e3397037ac/CHANGELOG.md) for version history.
 
 ## Data sources and acknowledgements
 
-MusicVault uses external music metadata providers to help identify recordings and evaluate track metadata. Provider availability and permitted uses vary.
+MusicVault uses these data sources where configured and permitted. A listed provider is not necessarily enabled, and catalogue data may be incomplete.
 
-- [GetSongBPM](https://getsongbpm.com/) is credited for BPM and musical-key metadata in the original project.
+- [MusicBrainz](https://musicbrainz.org/doc/MusicBrainz_API): recording and release metadata.
+- [Discogs](https://www.discogs.com/developers): releases, styles, genres and labels.
+- [Hard Dance Release Radar (HDRR)](https://www.hdrr.info/): hard-dance release references and classification hints.
+- [AudioMeta](https://audiometa.io/): track metadata, BPM and musical key.
+- [SonoVault](https://sonovault.now/): track metadata and audio features, subject to configuration and provider policy.
+- [Wikidata](https://www.wikidata.org/wiki/Wikidata:Data_access): supplementary catalogue and genre context.
+- [GetSongBPM](https://getsongbpm.com/): BPM and musical-key metadata credit from the original project.
