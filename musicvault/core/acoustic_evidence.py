@@ -41,6 +41,11 @@ ACTION_HOLD = "held"
 
 ANALYZER_COMPATIBILITY_RULE = "exact_analyzer_version"
 
+# Executor outcome reasons (shared by the planner/reporting and the batch executor).
+REASON_CURRENT_EVIDENCE = "existing_current_evidence"
+REASON_CURRENT_FAILURE = "current_version_failure"
+REASON_FORCED = "forced_reanalysis"
+
 
 def content_version_matches(stamped: str, content_version: str) -> bool:
     """Same compatibility rule used by the executor and the audit: empty stamps are unknown, not stale."""
@@ -161,6 +166,22 @@ def acoustic_field_action(evidence: AcousticEvidence, field_resolved: bool) -> T
     if evidence.currency == CURRENCY_CURRENT:
         return ACTION_HOLD, "acoustic_evidence_insufficient_no_retry"
     return ACTION_HOLD, evidence.reason or "acoustic_evidence_unusable"
+
+
+def acoustic_work_gate(evidence: AcousticEvidence, *, force: bool = False) -> Tuple[bool, str]:
+    """Single executor gate derived from the canonical currency rule.
+
+    Returns ``(eligible, reason)``. Eligible evidence is retryable (missing / stale analyzer /
+    stale content). Current evidence is skipped, and a current-version failure is skipped with its
+    status so a repeated analysis at the same analyzer version can never spin.
+    """
+    if force:
+        return True, REASON_FORCED
+    if evidence.retryable:
+        return True, evidence.reason
+    if evidence.currency == CURRENCY_CURRENT:
+        return False, REASON_CURRENT_EVIDENCE
+    return False, f"{REASON_CURRENT_FAILURE}:{evidence.status or 'unknown'}"
 
 
 def acoustic_stage_state(evidence: AcousticEvidence) -> Tuple[str, str]:

@@ -1,5 +1,51 @@
 # Changelog
 
+## 2.1.2
+
+Targeted repair of the acoustic executor after the v2.1.1 exact-ID pilot showed
+`selected=1, attempted=0, bytes=0` with an empty acoustic skip reason. Schema stays 3; the change is
+code-only and additive. No production database, Drive file, Sheet cell, provider request or audio
+download was touched during development. **396 tests pass** with ffmpeg present.
+
+- **Root cause (planner/executor divergence).** The validation planner scheduled stale-analyzer
+evidence for a bounded re-analysis (`analyzer_version_stale:2.0.6.2->2.0.7`), but
+`execute_acoustic_batch` selected work with a legacy SQL filter that treated *any* completed row at
+the current content version as "already analysed", regardless of `analyzer_version`. The stage queue
+was therefore empty while the planner reported the track as pending, so the stage returned
+`selected=1, attempted=0, bytes=0` and no ID-level reason. No range request was made, so the byte
+budget and file size were never exercised on that run.
+- **One eligibility rule.** Selection now uses `acoustic_evidence.acoustic_work_gate` (the same
+canonical currency rule as the planner): missing, stale-analyzer and stale-content evidence is due;
+current evidence is skipped (`existing_current_evidence`); a current-version failure is held
+(`current_version_failure:<status>`) and is not retried automatically. The `limit` is applied after
+eligibility, and `--reanalyze-outdated`/`only_missing_acoustic` use the same gate instead of a
+version-blind `NOT EXISTS` subquery.
+- **Per-ID execution telemetry.** Every requested/planned ID now reports `attempted`, `skipped` or
+`deferred` with an explicit reason (`existing_current_evidence`, `current_version_failure:*`,
+`missing_audio_source`, `total_byte_budget_exhausted`, `run_limit_reached`), plus known file size,
+`size_over_per_file_cap`, analyzer/confidence before and after, evidence currency after, bytes and
+budget remaining. Aggregate counters (`requested/planned/eligible/attempted/completed/failed/
+skipped/deferred`) must reconcile; a no-op is printed and exported as such, never as an empty skip.
+- **Byte allowances exported.** The validation run and every acoustic stage now report configured and
+effective `--max-mib`/`--max-file-mib` caps, bytes used, remaining budget and any single-request
+overrun; the plan/CSV rows carry `file_size_bytes` and `size_known` so a live pilot can be diagnosed
+without guessing the Drive size.
+- **Evidence handling.** A stale completed row is superseded by exactly one current-analyzer analysis.
+A completed but non-promotable (LOW) re-analysis marks any prior `local_acoustic` candidate
+`is_stale=1` (retained for audit, never promoted) instead of deleting it; acquisition/decode failures
+leave prior acoustic candidates untouched. Research attempts, other providers' candidates and the
+rest of the library are untouched.
+- **Contract changes.** A stale-analyzer completed row is now reanalysed by a normal `validate` run
+without `--reanalyze-outdated` (the old skip was the defect), and a current-version `decode_error`
+row is held instead of silently retried; `--force` remains the explicit operator override. Two
+assertions in the v2.0.6 orchestration test that encoded the legacy behaviour were updated.
+- **Tests.** New `tests/test_v212_acoustic_executor.py` reproduces the 2.0.6.2 -> 2.0.7 case through
+the real `run_validate` CLI function and the real executor with a temporary database and a ranged
+in-memory Drive double, and covers current evidence, current-version failure, missing/changed
+content, source and Vault tracks, unknown/out-of-scope IDs, per-file and total byte limits, missing
+size and missing audio source, 4-selected/0-attempted reason reconciliation, idempotence and no
+unrelated work.
+
 ## 2.1.1
 
 Targeted completion check on top of v2.1.0. The v2.1.0 engine is unchanged: this patch closes the

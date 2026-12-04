@@ -309,7 +309,7 @@ def run_process(
                 )
                 acoustic_attempted = ac_res["attempted"]
                 result["acoustic_summary"] = {
-                    k: v for k, v in ac_res.items() if k != "results"
+                    k: v for k, v in ac_res.items() if k not in ("results", "per_file")
                 }
 
         _save(conn, run_id, "research", state)

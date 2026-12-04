@@ -1179,20 +1179,89 @@ def run_validate(
             stage_info = result["stages"].get(stage)
             if not stage_info:
                 continue
-            if stage_info.get("skipped"):
+            if stage_info.get("skipped") and stage_info.get("planned_count") is None:
                 print(f"  Stage {stage:<9} skipped ({stage_info['skipped']})")
             else:
+                keep = (
+                    "planned_count",
+                    "eligible_count",
+                    "attempted",
+                    "completed",
+                    "failed",
+                    "skipped",
+                    "deferred",
+                    "promoted",
+                    "bytes",
+                    "bpm_promoted",
+                    "key_promoted",
+                    "candidates_promoted",
+                    "hydrated_tracks",
+                    "cached_hydration_reused",
+                    "no_match",
+                    "match_verified",
+                    "match_review_only",
+                    "attempts_consumed",
+                    "deferred_without_attempt",
+                    "attempted_with_deferral",
+                )
                 parts = [
-                    f"{k}={v}"
-                    for k, v in stage_info.items()
-                    if k != "selected" and not isinstance(v, dict)
+                    f"{key}={stage_info[key]}"
+                    for key in keep
+                    if key in stage_info and not isinstance(stage_info[key], (dict, list))
                 ]
                 print(f"  Stage {stage:<9} selected={stage_info.get('selected', 0)} " + ", ".join(parts))
+                if stage_info.get("skip_reason_counts"):
+                    print(
+                        "    reasons:   "
+                        + ", ".join(f"{k}={v}" for k, v in sorted(stage_info["skip_reason_counts"].items()))
+                    )
+                if stage_info.get("budget"):
+                    sb = stage_info["budget"]
+                    over = int(sb.get("over_cap_bytes") or 0)
+                    print(
+                        f"    bytes:     used={sb.get('bytes_used', 0)} "
+                        f"remaining={sb.get('remaining_bytes', 0)} of cap {sb.get('total_cap_bytes', 0)}"
+                        + (f" (overrun {over} B in the last bounded request)" if over else "")
+                    )
                 if stage_info.get("deferred_reason_counts"):
                     print(
                         "    deferrals: "
                         + ", ".join(f"{k}={v}" for k, v in sorted(stage_info["deferred_reason_counts"].items()))
                     )
+        execution = result.get("execution") or {}
+        exec_totals = execution.get("totals") or {}
+        if exec_totals:
+            print(
+                f"  Execution:   requested={exec_totals.get('requested', 0)} "
+                f"planned={exec_totals.get('planned', 0)} eligible={exec_totals.get('eligible', 0)} "
+                f"attempted={exec_totals.get('attempted', 0)} completed={exec_totals.get('completed', 0)} "
+                f"failed={exec_totals.get('failed', 0)} skipped={exec_totals.get('skipped', 0)} "
+                f"deferred={exec_totals.get('deferred', 0)}"
+            )
+        unattempted = execution.get("unattempted") or []
+        if unattempted:
+            print("  Unattempted: every selected ID that did not run reports why")
+            for item in unattempted:
+                ident = (
+                    short_file_id(item.get("file_id") or "", verbose=verbose)
+                    if item.get("file_id")
+                    else "(unreported)"
+                )
+                print(f"    - {ident} [{item.get('stage')}] {item.get('outcome')}: {item.get('reason')}")
+        if execution.get("no_op_stages"):
+            print(
+                "  No-op:       0 attempted in "
+                + ", ".join(execution["no_op_stages"])
+                + "; every selected ID has an explicit reason above."
+            )
+        budget = result.get("budget") or {}
+        if budget:
+            print(
+                f"  Byte budget: total={budget.get('max_mib')} MiB "
+                f"(effective cap {budget.get('total_cap_bytes')} B) | "
+                f"per-file={budget.get('max_file_mib')} MiB "
+                f"(effective cap {budget.get('per_file_cap_bytes')} B)"
+            )
         print("-" * width)
         if not records:
             print("  No track needs another validation stage in this scope.")
@@ -1215,6 +1284,17 @@ def run_validate(
 
     secrets = config.known_secrets()
     rows = validation_core.validation_export_rows(records, verbose=verbose)
+    execution_payload = result.get("execution") or {}
+    if execution_payload and not verbose:
+        execution_payload = {
+            **execution_payload,
+            "unattempted": [
+                {**item, "file_id": short_file_id(item.get("file_id"))}
+                if item.get("file_id")
+                else item
+                for item in execution_payload.get("unattempted") or []
+            ],
+        }
     payload: Dict[str, Any] = {
         "schema": "v2.1.0_full_library_validation",
         "validation_version": result["validation_version"],
@@ -1223,6 +1303,8 @@ def run_validate(
         "run_id": result.get("run_id"),
         "selection": (result.get("plan_before") or {}).get("selection"),
         "batch": result["batch"],
+        "budget": result.get("budget"),
+        "execution": execution_payload,
         "aggregate": result.get("aggregate"),
         "stages": result["stages"],
         "plan_before": result["plan_before"],
@@ -2365,6 +2447,17 @@ def run_analyze_acoustic(
     hyd_kib = summary.get("hydration_bytes", 0) / 1024.0
     print(f"\n=== FIRST-PARTY LOCAL ACOUSTIC ANALYSIS ({summary['mode'].upper()} | v={summary.get('analyzer_version','')}) ===")
     print(f"  Tracks attempted:     {summary['attempted']} / {summary['selected_count']} (promoted={summary['candidates_promoted']})")
+    print(
+        f"  Planned/eligible:     planned={summary.get('planned_count', 0)} | "
+        f"eligible={summary.get('eligible_count', 0)} | completed={summary.get('completed', 0)} | "
+        f"failed={summary.get('failed', 0)} | skipped={summary.get('skipped', 0)} | "
+        f"deferred={summary.get('deferred', 0)}"
+    )
+    skip_reasons = summary.get("skip_reason_counts") or {}
+    if skip_reasons:
+        print("  Reasons:              " + ", ".join(f"{k}={v}" for k, v in sorted(skip_reasons.items())))
+    if summary.get("planned_count") and not summary.get("attempted"):
+        print("  No-op:                every planned ID is skipped or deferred with an explicit reason above.")
     print(
         f"  Header hydration:     hydrated={summary.get('hydrated_tracks', 0)} | cached_reused={summary.get('cached_hydration_reused', 0)} | "
         f"header_data={hyd_kib:.1f} KiB"

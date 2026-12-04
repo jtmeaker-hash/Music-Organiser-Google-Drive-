@@ -5,6 +5,12 @@ Prepares MusicVault for unified multi-stage resumable orchestration:
   `inventory -> hydrate -> acoustic -> research -> preview`
 while supporting bounded single-folder (`--folder-id`) validation with strict byte budgets,
 zero full-library hydration, and zero Google Drive file moves.
+
+v2.1.2: selection and execution share the canonical acoustic evidence rule
+(`acoustic_evidence.assess_acoustic_evidence`). A stored row is reusable only when it is
+``completed`` at the current content version AND the exact current analyzer version; a stale
+completed row is *not* "already analysed" and must reach the analyzer exactly once. Every planned ID
+is reported with an explicit outcome (attempted / skipped / deferred) and reason.
 """
 from __future__ import annotations
 
@@ -25,11 +31,31 @@ from .acoustic import (
     analyze_drive_track_ranged,
     analyze_local_audio_file,
 )
-from .acoustic_evidence import assess_acoustic_evidence
+from .acoustic_evidence import (
+    CURRENCY_CURRENT,
+    REASON_CURRENT_EVIDENCE,
+    REASON_CURRENT_FAILURE,
+    REASON_FORCED,
+    acoustic_work_gate,
+    assess_acoustic_evidence,
+)
 from .artist_rules import load_artist_rules
 from .hydrator import apply_fallback_identity
 from .matcher import is_valid_bpm, is_valid_camelot, normalize_key_to_camelot
 from .rules import build_track_proposal
+
+OUTCOME_ATTEMPTED = "attempted"
+OUTCOME_SKIPPED = "skipped"
+OUTCOME_DEFERRED = "deferred"
+
+REASON_MISSING_SOURCE = "missing_audio_source"
+REASON_BUDGET = "total_byte_budget_exhausted"
+REASON_RUN_LIMIT = "run_limit_reached"
+
+
+def _track_version(track: Track) -> str:
+    """Current content version stamp used by every acoustic decision (same rule as the planner)."""
+    return track.metadata.version or track.md5 or track.modified_time or ""
 
 
 def select_tracks_for_orchestration(
@@ -44,7 +70,13 @@ def select_tracks_for_orchestration(
     only_missing_acoustic: bool = False,
     min_analyzer_version: str = "",
 ) -> List[Track]:
-    """Select non-quarantined tracks deterministically by scope, single folder_id, or explicit file_ids."""
+    """Select non-quarantined tracks deterministically by scope, single folder_id, or explicit file_ids.
+
+    The acoustic filters now use the canonical evidence rule in Python instead of a SQL
+    ``NOT EXISTS(completed row)`` shortcut, which treated a stale-analyzer row as already done.
+    ``limit`` is applied *after* eligibility filtering, so a bounded run never reports an empty
+    queue while eligible IDs exist further down the list.
+    """
     where_parts = ["COALESCE(t.quarantined, 0) = 0"]
     params: List[Any] = []
 
@@ -74,28 +106,37 @@ def select_tracks_for_orchestration(
         where_parts.append(f"t.file_id IN ({','.join('?' for _ in clean_ids)})")
         params.extend(clean_ids)
 
-    if min_analyzer_version:
-        where_parts.append(
-            "NOT EXISTS ("
-            "SELECT 1 FROM acoustic_analyses aa WHERE aa.file_id = t.file_id "
-            "AND aa.status = 'completed' "
-            "AND (aa.content_version = '' OR t.version = '' OR aa.content_version = t.version) "
-            "AND COALESCE(aa.analyzer_version, '1.0') = ?)"
-        )
-        params.append(str(min_analyzer_version))
-    elif only_missing_acoustic:
-        where_parts.append(
-            "NOT EXISTS ("
-            "SELECT 1 FROM acoustic_analyses aa WHERE aa.file_id = t.file_id "
-            "AND aa.status = 'completed' "
-            "AND (aa.content_version = '' OR t.version = '' OR aa.content_version = t.version))"
-        )
-
     sql = f"SELECT t.* FROM tracks t WHERE {' AND '.join(where_parts)} ORDER BY t.name ASC, t.file_id ASC"
     rows = conn.execute(sql, tuple(params)).fetchall()
+    tracks = [db._row_to_track(r) for r in rows]
+
+    if min_analyzer_version or only_missing_acoustic:
+        acoustic_map = {
+            str(r["file_id"]): dict(r)
+            for r in conn.execute("SELECT * FROM acoustic_analyses").fetchall()
+        }
+        wanted_version = str(min_analyzer_version or "").strip()
+        filtered: List[Track] = []
+        for track in tracks:
+            evidence = assess_acoustic_evidence(acoustic_map.get(track.file_id), _track_version(track))
+            if wanted_version:
+                already_current = (
+                    evidence.status == "completed"
+                    and evidence.content_version_matches
+                    and (evidence.analyzer_version or "").strip() == wanted_version
+                )
+                if already_current:
+                    continue
+            elif not evidence.retryable:
+                # Missing/stale evidence is due; a current completed row or a current-version
+                # failure is explicit evidence and is never re-run automatically.
+                continue
+            filtered.append(track)
+        tracks = filtered
+
     if limit and limit > 0:
-        rows = rows[: int(limit)]
-    return [db._row_to_track(r) for r in rows]
+        tracks = tracks[: int(limit)]
+    return tracks
 
 
 def build_resumable_scan_plan(
@@ -122,7 +163,7 @@ def build_resumable_scan_plan(
 
         stage_counts = Counter()
         for tr in tracks:
-            ver = tr.metadata.version or tr.md5 or tr.modified_time or ""
+            ver = _track_version(tr)
             stage_counts["inventory_ready"] += 1
             hyd_ok = bool(
                 not tr.content_stale
@@ -214,11 +255,14 @@ def execute_acoustic_batch(
     Execute bounded, resumable first-party local acoustic BPM + Camelot key analysis,
     optionally paired with bounded `64–128 KiB` header hydration in a single shared Range session:
     - Never performs full-library hydration or Drive moves.
-    - `reanalyze_outdated=True` requires explicit `--folder-id` or `--file-id` scoping (unless `force=True`)
-      and revisits ONLY tracks analyzed under an older `analyzer_version` without breaking normal idempotency!
+    - Eligibility uses the canonical acoustic evidence rule (missing, stale analyzer or stale
+      content -> one bounded reanalysis; current evidence and current-version failures -> skip).
+    - `reanalyze_outdated=True` requires explicit `--folder-id` or `--file-id` scoping (unless `force=True`).
     - Reuses cached hydration metadata when already hydrated at the current file version (`0` extra requests).
     - Separates reliable independent catalogue corroboration (`HIGH_LOCKED` eligible) from unverified
       embedded tags (normalized to Camelot, provenance recorded, disagreements flagged, never auto-locked!).
+    - Reports every planned ID with an explicit outcome and reason (attempted / skipped / deferred),
+      plus configured and effective byte allowances and actual transferred bytes.
     """
     if reanalyze_outdated and not force and not folder_id and not file_ids:
         raise ValueError(
@@ -240,28 +284,72 @@ def execute_acoustic_batch(
     active_rules = load_artist_rules(db=db, config=config, active_only=True)
 
     with closing(db._get_connection()) as conn:
-        queue = select_tracks_for_orchestration(
-            conn,
-            db,
-            config,
-            scope=scope,
-            folder_id=folder_id,
-            file_ids=file_ids,
-            limit=limit,
-            only_missing_acoustic=(not force and not reanalyze_outdated),
-            min_analyzer_version=ACOUSTIC_ANALYZER_VERSION if (reanalyze_outdated and not force) else "",
+        planned = select_tracks_for_orchestration(
+            conn, db, config, scope=scope, folder_id=folder_id, file_ids=file_ids, limit=0
         )
+        acoustic_map = {
+            str(r["file_id"]): dict(r)
+            for r in conn.execute("SELECT * FROM acoustic_analyses").fetchall()
+        }
 
     stats = Counter()
     results_out: List[Dict[str, Any]] = []
+    per_file: List[Dict[str, Any]] = []
+    eligible: List[Tuple[Track, Dict[str, Any]]] = []
     paused_budget = False
 
-    for idx, tr in enumerate(queue, 1):
-        if budget.exhausted and not (local_files_by_id and tr.file_id in local_files_by_id):
-            paused_budget = True
-            break
+    for tr in planned:
+        ver = _track_version(tr)
+        evidence = assess_acoustic_evidence(acoustic_map.get(tr.file_id), ver)
+        is_eligible, reason = acoustic_work_gate(evidence, force=force)
+        entry: Dict[str, Any] = {
+            "file_id": tr.file_id,
+            "name": tr.name,
+            "content_version": ver,
+            "size_bytes": int(tr.size or 0),
+            "size_known": bool(tr.size and int(tr.size) > 0),
+            "size_over_per_file_cap": bool(tr.size and int(tr.size) > per_file_cap),
+            "analyzer_before": evidence.analyzer_version if evidence.present else "",
+            "evidence_status_before": evidence.status,
+            "evidence_currency_before": evidence.currency,
+            "evidence_retryable_before": bool(evidence.retryable),
+            "bpm_confidence_before": evidence.bpm_confidence,
+            "key_confidence_before": evidence.key_confidence,
+            "outcome": OUTCOME_DEFERRED if is_eligible else OUTCOME_SKIPPED,
+            "reason": reason,
+            "status": "",
+            "bytes": 0,
+            "analyzer_after": "",
+            "evidence_currency_after": "",
+            "bpm_candidate": None,
+            "key_candidate": None,
+            "bpm_confidence_after": "",
+            "key_confidence_after": "",
+            "decode_method": "",
+            "budget_remaining_before": budget.remaining_bytes,
+        }
+        per_file.append(entry)
+        if is_eligible:
+            eligible.append((tr, entry))
 
-        ver = tr.metadata.version or tr.md5 or tr.modified_time or ""
+    queue = eligible[: int(limit)] if limit and int(limit) > 0 else list(eligible)
+    for _tr, entry in eligible[len(queue) :]:
+        entry["outcome"] = OUTCOME_DEFERRED
+        entry["reason"] = REASON_RUN_LIMIT
+
+    for idx, (tr, entry) in enumerate(queue, 1):
+        local_path = (local_files_by_id or {}).get(tr.file_id)
+        if budget.exhausted and local_path is None:
+            paused_budget = True
+            entry["outcome"] = OUTCOME_DEFERRED
+            entry["reason"] = REASON_BUDGET
+            continue
+        if local_path is None and drive_service is None:
+            entry["outcome"] = OUTCOME_SKIPPED
+            entry["reason"] = REASON_MISSING_SOURCE
+            continue
+
+        ver = _track_version(tr)
         already_hydrated = bool(
             not tr.content_stale
             and tr.hydration_status in ("success", "partial", "unresolved")
@@ -309,12 +397,13 @@ def execute_acoustic_batch(
             if is_valid_camelot(nk):
                 emb_key_hint = nk
 
+        started_used = int(budget.bytes_used)
         try:
-            if local_files_by_id and tr.file_id in local_files_by_id:
-                lf = local_files_by_id[tr.file_id]
+            if local_path is not None:
                 if do_hydrate_hdr:
                     from .audio import extract_embedded_tags_from_stream
-                    with lf.open("rb") as lfh:
+
+                    with local_path.open("rb") as lfh:
                         l_meta, l_rec = extract_embedded_tags_from_stream(lfh, filename=tr.name, version_id=ver)
                     if l_rec:
                         fin_m, h_stat, h_suf = apply_fallback_identity(
@@ -339,7 +428,7 @@ def execute_acoustic_batch(
                             if is_valid_camelot(nk2):
                                 emb_key_hint = nk2
                 res = analyze_local_audio_file(
-                    lf,
+                    local_path,
                     file_id=tr.file_id,
                     content_version=ver,
                     parent_genre=parent_g,
@@ -380,16 +469,16 @@ def execute_acoustic_batch(
                     tr.hydration_status = h_stat
                     tr.hydration_version = ver
                     stats["hydrated_tracks"] += 1
-            else:
-                res = AcousticAnalysisResult(
-                    file_id=tr.file_id,
-                    content_version=ver,
-                    status="decode_error",
-                    error_text="No Drive service or local file provided",
-                )
+            else:  # pragma: no cover - guarded by the precheck above
+                entry["outcome"] = OUTCOME_SKIPPED
+                entry["reason"] = REASON_MISSING_SOURCE
+                continue
         except BudgetExceededError:
             paused_budget = True
-            break
+            entry["outcome"] = OUTCOME_DEFERRED
+            entry["reason"] = REASON_BUDGET
+            entry["bytes"] = max(0, int(budget.bytes_used) - started_used)
+            continue
         except HydrationTransportError as exc:
             res = AcousticAnalysisResult(
                 file_id=tr.file_id,
@@ -405,19 +494,17 @@ def execute_acoustic_batch(
             if cand is not None:
                 db._merge_candidates_conn(conn, tr.file_id, ver, [cand], _utc_iso())
                 stats["candidates_promoted"] += 1
-            else:
-                # Ensure no outdated prior `local_acoustic` candidate remains active if reanalysis downgraded to LOW!
+            elif res.status == "completed":
+                # A completed current-analyzer result that is not promotable (LOW) must not leave an
+                # older `local_acoustic` candidate looking current. It is retained for audit as
+                # stale (never promoted) instead of deleted; acquisition/decode failures leave prior
+                # candidates untouched because they are not a measurement downgrade.
                 conn.execute(
                     """
-                    DELETE FROM candidate_provenance WHERE candidate_id IN (
-                        SELECT id FROM candidates WHERE file_id = ? AND lower(COALESCE(source_family, provider)) LIKE '%acoustic%'
-                    )
+                    UPDATE candidates SET is_stale = 1, updated_utc = ?
+                    WHERE file_id = ? AND lower(COALESCE(source_family, provider)) LIKE '%acoustic%'
                     """,
-                    (tr.file_id,),
-                )
-                conn.execute(
-                    "DELETE FROM candidates WHERE file_id = ? AND lower(COALESCE(source_family, provider)) LIKE '%acoustic%'",
-                    (tr.file_id,),
+                    (_utc_iso(), tr.file_id),
                 )
 
         stats["attempted"] += 1
@@ -426,16 +513,58 @@ def execute_acoustic_batch(
         stats[f"status:{res.status}"] += 1
         stats[f"bpm:{res.bpm_confidence}"] += 1
         stats[f"key:{res.key_confidence}"] += 1
+        if res.status == "completed":
+            stats["completed"] += 1
         if res.octave_corrected:
             stats["octave_corrected"] += 1
         if res.bpm_disagreement:
             stats["bpm_disagreements"] += 1
         if res.key_disagreement:
             stats["key_disagreements"] += 1
+        entry.update(
+            outcome=OUTCOME_ATTEMPTED,
+            status=res.status,
+            bytes=int(res.bytes_transferred or 0),
+            analyzer_after=res.analyzer_version,
+            evidence_currency_after=assess_acoustic_evidence(res_dict, ver).currency,
+            bpm_candidate=res.bpm,
+            key_candidate=res.key,
+            bpm_confidence_after=res.bpm_confidence,
+            key_confidence_after=res.key_confidence,
+            decode_method=res.decode_method,
+        )
         results_out.append({"name": tr.name, **res_dict})
 
         if progress_callback:
             progress_callback(idx, len(queue), tr, res)
+
+    # Every planned ID has an outcome; an eligible ID that never reached the analyzer is deferred.
+    for _tr, entry in queue:
+        if entry["outcome"] not in (OUTCOME_ATTEMPTED, OUTCOME_SKIPPED, OUTCOME_DEFERRED):
+            entry["outcome"] = OUTCOME_DEFERRED
+            entry["reason"] = entry["reason"] or REASON_BUDGET
+
+    attempted_entries = [e for e in per_file if e["outcome"] == OUTCOME_ATTEMPTED]
+    skipped_entries = [e for e in per_file if e["outcome"] == OUTCOME_SKIPPED]
+    deferred_entries = [e for e in per_file if e["outcome"] == OUTCOME_DEFERRED]
+    reason_counts = Counter(
+        str(e["reason"])
+        for e in per_file
+        if e["outcome"] in (OUTCOME_SKIPPED, OUTCOME_DEFERRED)
+    )
+    failed_count = max(0, stats["attempted"] - stats["completed"])
+    # Exact reconciliation: every planned ID is attempted, skipped or deferred; the selected queue
+    # contains no ID that was dropped without an outcome.
+    queued_ids = {tr.file_id for tr, _entry in queue}
+    queued_skipped = len([e for e in skipped_entries if e["file_id"] in queued_ids])
+    queued_deferred = len([e for e in deferred_entries if e["file_id"] in queued_ids])
+    reconciles = bool(
+        len(per_file) == len(attempted_entries) + len(skipped_entries) + len(deferred_entries)
+        and len(planned) == len(per_file)
+        # An eligible ID is attempted, deferred by budget/limit, or skipped for a missing dependency.
+        and len(eligible) == len(attempted_entries) + len(deferred_entries) + queued_skipped
+        and len(queue) == stats["attempted"] + queued_skipped + queued_deferred
+    )
 
     elapsed_s = round(time.monotonic() - t0, 3)
     return {
@@ -443,7 +572,20 @@ def execute_acoustic_batch(
         "folder_id": folder_id,
         "analyzer_version": ACOUSTIC_ANALYZER_VERSION,
         "selected_count": len(queue),
+        "requested_count": len(file_ids) if file_ids else len(per_file),
+        "planned_count": len(per_file),
+        "eligible_count": len(eligible),
         "attempted": stats["attempted"],
+        "completed": stats["completed"],
+        "failed": failed_count,
+        "skipped": len(skipped_entries),
+        "deferred": len(deferred_entries),
+        "outcome_counts": {
+            OUTCOME_ATTEMPTED: len(attempted_entries),
+            OUTCOME_SKIPPED: len(skipped_entries),
+            OUTCOME_DEFERRED: len(deferred_entries),
+        },
+        "skip_reason_counts": dict(reason_counts),
         "candidates_promoted": stats["candidates_promoted"],
         "hydrated_tracks": stats["hydrated_tracks"],
         "cached_hydration_reused": stats["cached_hydration_reused"],
@@ -465,6 +607,21 @@ def execute_acoustic_batch(
         "paused_budget_exhausted": paused_budget,
         "bytes_transferred": budget.bytes_used,
         "byte_budget_cap": budget_cap,
+        "budget": {
+            "max_mib": float(max_mib),
+            "max_file_mib": float(max_file_mib),
+            "total_cap_bytes": budget_cap,
+            "per_file_cap_bytes": per_file_cap,
+            "header_cap_bytes": hdr_cap_bytes,
+            "bytes_used": budget.bytes_used,
+            "remaining_bytes": budget.remaining_bytes,
+            "exhausted": budget.exhausted,
+            # A single already-started bounded request can finish past the cap; report the overrun
+            # instead of implying the allowance was never exceeded.
+            "over_cap_bytes": max(0, int(budget.bytes_used) - budget_cap),
+        },
+        "per_file": per_file,
+        "reconciles": reconciles,
         "external_provider_http_requests": 0,
         "elapsed_seconds": elapsed_s,
         "avg_ms_per_track": round((elapsed_s * 1000.0) / stats["attempted"], 1) if stats["attempted"] else 0.0,

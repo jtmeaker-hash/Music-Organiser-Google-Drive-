@@ -770,9 +770,21 @@ def test_v206_combined_hydration_key_policy_disagreements_and_versioned_reanalys
             "2026-12-02T00:00:00Z",
         )
 
-    # Without --reanalyze-outdated, normal idempotency STILL skips `f_agree`!
+    # v2.1.2: the normal path uses the canonical evidence rule, so a stale-analyzer completed row is
+    # NOT "already analysed": it is reanalyzed exactly once without --reanalyze-outdated, and the
+    # following run is idle again. (v2.1.1 skipped it silently, which is the defect v2.1.2 fixes.)
     run_norm = execute_acoustic_batch(cfg, db, mem_drive, scope="destination", folder_id="hs_folder", limit=10)
-    assert run_norm["attempted"] == 0
+    assert run_norm["attempted"] == 1
+    assert run_norm["per_file"][0]["evidence_currency_before"] == "stale_analyzer"
+    assert db.get_acoustic_analysis("f_agree")["analyzer_version"] == ACOUSTIC_ANALYZER_VERSION
+    run_norm_idle = execute_acoustic_batch(
+        cfg, db, mem_drive, scope="destination", folder_id="hs_folder", limit=10
+    )
+    assert run_norm_idle["attempted"] == 0
+
+    # Re-stamp the row as stale to exercise the explicit --reanalyze-outdated path below.
+    with db._get_connection() as conn, conn:
+        conn.execute("UPDATE acoustic_analyses SET analyzer_version = '1.0' WHERE file_id = 'f_agree'")
 
     # Unscoped --reanalyze-outdated raises ValueError to prevent accidental full-library reanalysis
     with pytest.raises(ValueError, match="requires explicit --folder-id"):
@@ -797,7 +809,9 @@ def test_v206_combined_hydration_key_policy_disagreements_and_versioned_reanalys
     )
     assert run_re2["attempted"] == 0
 
-    # 4. Transient Range transport failure recovery: fails cleanly to decode_error and recovers on retry!
+    # 4. A Range transport failure persists an explicit decode_error row. Under the canonical
+    #    v2.1.2 rule that is a current-version failure: it is held (never retried automatically on
+    #    the same bytes/analyzer), and only an explicit operator override re-attempts it.
     class FlakyDrive:
         def open_range_reader(self, *args, **kwargs):
             raise HydrationTransportError("Simulated transient HTTP 503 on Range request")
@@ -809,9 +823,14 @@ def test_v206_combined_hydration_key_policy_disagreements_and_versioned_reanalys
     )
     assert run_fail["attempted"] == 1
     assert db.get_acoustic_analysis("f_outside")["status"] == "decode_error"
-    # Retry with healthy drive recovers automatically because status != 'completed'!
-    run_recover = execute_acoustic_batch(
+    run_held = execute_acoustic_batch(
         cfg, db, mem_drive, scope="destination", folder_id="other_folder", limit=5
+    )
+    assert run_held["attempted"] == 0
+    assert run_held["per_file"][0]["reason"] == "current_version_failure:decode_error"
+    # --force is the explicit, bounded operator override for a held current-version failure.
+    run_recover = execute_acoustic_batch(
+        cfg, db, mem_drive, scope="destination", folder_id="other_folder", limit=5, force=True
     )
     assert run_recover["attempted"] == 1
     assert db.get_acoustic_analysis("f_outside")["status"] == "completed"

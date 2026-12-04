@@ -1,5 +1,5 @@
 """
-Package CLI entrypoint for Music Vault Manager v2.1.1.
+Package CLI entrypoint for Music Vault Manager v2.1.2.
 """
 import argparse
 import sys
@@ -168,7 +168,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     val_p.add_argument("--dry-run", action="store_true", help="Plan only: 0 network calls and 0 writes")
     val_p.add_argument("--max-mib", type=float, default=32.0, help="Shared byte budget in MiB for hydration/acoustic (default: 32)")
-    val_p.add_argument("--max-file-mib", type=float, default=2.0, help="Per-track ranged MiB cap for hydration (default: 2)")
+    val_p.add_argument(
+        "--max-file-mib",
+        type=float,
+        default=2.0,
+        help="Per-track ranged MiB cap shared by hydration and acoustic windows (default: 2)",
+    )
     val_p.add_argument("--resume", action="store_true", help="Continue the latest interrupted validation run for this scope")
     val_p.add_argument("--verbose", action="store_true", help="Include full Drive file IDs in exports")
     val_p.add_argument("--quiet", action="store_true", help="Suppress per-track output (summary and exports unchanged)")

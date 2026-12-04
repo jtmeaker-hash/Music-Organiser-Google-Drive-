@@ -40,6 +40,7 @@ from .acoustic_evidence import (
     AcousticEvidence,
     acoustic_field_action,
     acoustic_stage_state,
+    acoustic_work_gate,
     assess_acoustic_evidence,
 )
 from .progress import (
@@ -736,6 +737,8 @@ def evaluate_track(
         "file_id": track.file_id,
         "name": track.name,
         "version": ver,
+        "file_size_bytes": int(track.size or 0),
+        "size_known": bool(track.size and int(track.size) > 0),
         "location": location,
         "current_parent_id": current_parent,
         "location_ambiguous": bool(track.location_ambiguous or any(m["ambiguous"] for m in memberships)),
@@ -759,6 +762,8 @@ def evaluate_track(
         "research_next_retry_utc": track.research_next_retry_utc or None,
         "acoustic_analyzer_version": (analysis or {}).get("analyzer_version"),
         "acoustic_evidence": evidence.to_dict(),
+        "acoustic_execution_eligible": bool(acoustic_work_gate(evidence)[0]),
+        "acoustic_execution_reason": acoustic_work_gate(evidence)[1],
         "field_actions": actions,
         "parent_route_eligible": bool(parent_route_ok),
         "parent_route_reason": parent_route_reason,
@@ -1067,13 +1072,122 @@ def _default_stage_runners(
             max_mib=max_mib,
             max_file_mib=max_file_mib,
         )
-        return {
-            "attempted": summary["attempted"],
-            "promoted": summary["candidates_promoted"],
-            "bytes": summary["bytes_transferred"],
+        # Keep the executor's per-ID outcomes and reasons: a selected ID that never reached the
+        # analyzer must never be reported as an empty skip.
+        passthrough = {
+            k: v for k, v in summary.items() if k not in ("results",)
         }
+        passthrough["promoted"] = summary["candidates_promoted"]
+        passthrough["bytes"] = summary["bytes_transferred"]
+        return passthrough
 
     return {STAGE_HYDRATION: _hydrate, STAGE_RESEARCH: _research, STAGE_ACOUSTIC: _acoustic}
+
+
+def _as_int(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def unattempted_stage_entries(stage_info: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Explicit per-ID reasons for tracks a stage selected but did not attempt."""
+    entries: List[Dict[str, Any]] = []
+    for item in stage_info.get("per_file") or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("outcome") in ("skipped", "deferred"):
+            entries.append(
+                {
+                    "file_id": str(item.get("file_id") or ""),
+                    "name": str(item.get("name") or ""),
+                    "outcome": str(item.get("outcome") or ""),
+                    "reason": str(item.get("reason") or "unspecified"),
+                }
+            )
+    return entries
+
+
+def build_execution_summary(stages: Dict[str, Any]) -> Dict[str, Any]:
+    """Aggregate requested/planned/eligible/attempted/completed/failed/skipped/deferred counters.
+
+    Only a stage that reports per-ID telemetry can prove every selected ID is accounted for; stages
+    that do not are listed explicitly instead of being guessed at.
+    """
+    totals = {
+        "requested": 0,
+        "planned": 0,
+        "eligible": 0,
+        "attempted": 0,
+        "completed": 0,
+        "failed": 0,
+        "skipped": 0,
+        "deferred": 0,
+    }
+    per_stage: Dict[str, Dict[str, Any]] = {}
+    with_detail: List[str] = []
+    without_detail: List[str] = []
+    unattempted: List[Dict[str, Any]] = []
+    no_op: List[str] = []
+    reconciles = True
+    for stage, info in (stages or {}).items():
+        if not isinstance(info, dict):
+            continue
+        selected = _as_int(info.get("selected"))
+        attempted = _as_int(info.get("attempted"))
+        if info.get("planned_count") is not None:
+            requested = _as_int(info.get("requested_count")) or _as_int(info.get("planned_count"))
+            planned = _as_int(info.get("planned_count"))
+            eligible = _as_int(info.get("eligible_count"))
+            completed = _as_int(info.get("completed"))
+            skipped = _as_int(info.get("skipped"))
+            deferred = _as_int(info.get("deferred"))
+            with_detail.append(str(stage))
+            if info.get("reconciles") is False:
+                reconciles = False
+            for entry in info.get("unattempted") or []:
+                unattempted.append({**entry, "stage": str(stage)})
+        else:
+            requested = selected
+            planned = selected
+            eligible = selected
+            completed = attempted
+            skipped = 0
+            deferred = max(0, selected - attempted)
+            without_detail.append(str(stage))
+        failed = max(0, attempted - completed)
+        totals["requested"] += requested
+        totals["planned"] += planned
+        totals["eligible"] += eligible
+        totals["attempted"] += attempted
+        totals["completed"] += completed
+        totals["failed"] += failed
+        totals["skipped"] += skipped
+        totals["deferred"] += deferred
+        per_stage[str(stage)] = {
+            "selected": selected,
+            "requested": requested,
+            "planned": planned,
+            "eligible": eligible,
+            "attempted": attempted,
+            "completed": completed,
+            "failed": failed,
+            "skipped": skipped,
+            "deferred": deferred,
+            "per_id_telemetry": info.get("planned_count") is not None,
+        }
+        if selected and not attempted:
+            no_op.append(str(stage))
+    return {
+        "totals": totals,
+        "stages": per_stage,
+        "unattempted": unattempted,
+        "no_op_stages": no_op,
+        "stages_with_per_id_telemetry": with_detail,
+        "stages_without_per_id_telemetry": without_detail,
+        "reconciles": reconciles,
+    }
 
 
 def run_validation(
@@ -1116,7 +1230,18 @@ def run_validation(
         "selection": plan["summary"].get("selection"),
         "plan_before": plan["summary"],
         "batch": {"selected": len(batch_ids), "file_ids": batch_ids, "pending_total": len(pending)},
+        "budget": {
+            "max_mib": float(max_mib),
+            "max_file_mib": float(max_file_mib),
+            "total_cap_bytes": max(65536, int(float(max_mib) * 1024 * 1024)),
+            "per_file_cap_bytes": max(131072, int(float(max_file_mib) * 1024 * 1024)),
+            "note": (
+                "Configured per-run total and per-file ranged byte allowances for the hydration "
+                "and acoustic stages; a stage reports its own effective allowances and bytes used."
+            ),
+        },
         "stages": {},
+        "execution": {},
         "records": [],
         "elapsed_seconds": 0.0,
     }
@@ -1155,11 +1280,18 @@ def run_validation(
                 continue
             db.save_validation_work(run_id, [(t.file_id, stage, "running", {}) for t in stage_tracks])
             try:
-                stage_summary = runners[stage](stage_tracks)
-                result["stages"][stage] = {"selected": len(stage_tracks), **(stage_summary or {})}
+                stage_summary = dict(runners[stage](stage_tracks) or {})
+                attempted_count = _as_int(stage_summary.get("attempted"))
+                stage_info: Dict[str, Any] = {"selected": len(stage_tracks), **stage_summary}
+                stage_info["unattempted_count"] = max(0, len(stage_tracks) - attempted_count)
+                stage_info["unattempted_ids_reported"] = stage_summary.get("planned_count") is not None
+                unattempted = unattempted_stage_entries(stage_info)
+                if unattempted:
+                    stage_info["unattempted"] = unattempted
+                result["stages"][stage] = stage_info
                 db.save_validation_work(
                     run_id,
-                    [(t.file_id, stage, "ran", dict(stage_summary or {})) for t in stage_tracks],
+                    [(t.file_id, stage, "ran", dict(stage_summary)) for t in stage_tracks],
                 )
             except KeyboardInterrupt:
                 db.save_validation_work(run_id, [(t.file_id, stage, "interrupted", {}) for t in stage_tracks])
@@ -1178,6 +1310,15 @@ def run_validation(
         result["records"] = batch_records
         result["plan_after"] = final["summary"]
         result["aggregate"] = aggregate_stage_counters(result.get("stages") or {})
+        result["execution"] = build_execution_summary(result.get("stages") or {})
+        acoustic_per_file = {
+            str(entry.get("file_id") or ""): entry
+            for entry in ((result["stages"].get(STAGE_ACOUSTIC) or {}).get("per_file") or [])
+        }
+        for rec in batch_records:
+            execution = acoustic_per_file.get(rec["file_id"])
+            if execution:
+                rec["acoustic_execution"] = execution
         db.save_validation_work(
             run_id,
             [
@@ -1214,7 +1355,20 @@ def aggregate_stage_counters(stages: Dict[str, Any]) -> Dict[str, Any]:
     provider_outcomes: Dict[str, Dict[str, int]] = {}
     deferrals: Dict[str, int] = {}
     per_stage: Dict[str, Dict[str, Any]] = {}
-    totals = {"attempted": 0, "bytes_transferred": 0, "provider_calls": 0, "provider_cache_hits": 0, "deferrals": 0}
+    totals = {
+        "attempted": 0,
+        "bytes_transferred": 0,
+        "provider_calls": 0,
+        "provider_cache_hits": 0,
+        "deferrals": 0,
+        "requested": 0,
+        "planned": 0,
+        "eligible": 0,
+        "completed": 0,
+        "failed": 0,
+        "skipped": 0,
+        "deferred": 0,
+    }
     telemetry_seen = False
     for stage, info in (stages or {}).items():
         if not isinstance(info, dict):
@@ -1223,6 +1377,13 @@ def aggregate_stage_counters(stages: Dict[str, Any]) -> Dict[str, Any]:
         byte_count = int(info.get("bytes") or 0)
         totals["attempted"] += attempted
         totals["bytes_transferred"] += byte_count
+        totals["requested"] += _as_int(info.get("requested_count"))
+        totals["planned"] += _as_int(info.get("planned_count"))
+        totals["eligible"] += _as_int(info.get("eligible_count"))
+        totals["completed"] += _as_int(info.get("completed"))
+        totals["failed"] += _as_int(info.get("failed"))
+        totals["skipped"] += _as_int(info.get("skipped"))
+        totals["deferred"] += _as_int(info.get("deferred"))
         stage_out: Dict[str, Any] = {
             "selected": int(info.get("selected") or 0),
             "attempted": attempted,
@@ -1344,6 +1505,21 @@ def validation_export_rows(records: Iterable[Dict[str, Any]], verbose: bool = Fa
             "acoustic_content_current": (r.get("acoustic_evidence") or {}).get("content_version_matches"),
             "acoustic_analyzer_current": (r.get("acoustic_evidence") or {}).get("analyzer_version_matches"),
             "acoustic_retryable": (r.get("acoustic_evidence") or {}).get("retryable"),
+            "file_size_bytes": r.get("file_size_bytes", 0),
+            "size_known": r.get("size_known", False),
+            "acoustic_execution_eligible": r.get("acoustic_execution_eligible"),
+            "acoustic_execution_reason": r.get("acoustic_execution_reason") or "",
+            "acoustic_outcome": (r.get("acoustic_execution") or {}).get("outcome") or "",
+            "acoustic_attempt_reason": (r.get("acoustic_execution") or {}).get("reason") or "",
+            "acoustic_status_after": (r.get("acoustic_execution") or {}).get("status") or "",
+            "acoustic_bytes_transferred": (r.get("acoustic_execution") or {}).get("bytes", 0),
+            "acoustic_analyzer_before": (r.get("acoustic_execution") or {}).get("analyzer_before") or "",
+            "acoustic_analyzer_after": (r.get("acoustic_execution") or {}).get("analyzer_after") or "",
+            "acoustic_currency_after": (r.get("acoustic_execution") or {}).get("evidence_currency_after") or "",
+            "acoustic_bpm_candidate": (r.get("acoustic_execution") or {}).get("bpm_candidate"),
+            "acoustic_key_candidate": (r.get("acoustic_execution") or {}).get("key_candidate") or "",
+            "acoustic_bpm_confidence_after": (r.get("acoustic_execution") or {}).get("bpm_confidence_after") or "",
+            "acoustic_key_confidence_after": (r.get("acoustic_execution") or {}).get("key_confidence_after") or "",
             "hdrr_lookup_result": (r.get("hdrr_lookup") or {}).get("result") or "",
             "hdrr_lookup_provenance": (r.get("hdrr_lookup") or {}).get("provenance") or "",
             "hdrr_lookup_invoked": (r.get("hdrr_lookup") or {}).get("invoked"),
@@ -1456,4 +1632,19 @@ VALIDATION_CSV_FIELDS = [
     "bpm_state",
     "bpm_provenance",
     "bpm_reason",
+    "file_size_bytes",
+    "size_known",
+    "acoustic_execution_eligible",
+    "acoustic_execution_reason",
+    "acoustic_outcome",
+    "acoustic_attempt_reason",
+    "acoustic_status_after",
+    "acoustic_bytes_transferred",
+    "acoustic_analyzer_before",
+    "acoustic_analyzer_after",
+    "acoustic_currency_after",
+    "acoustic_bpm_candidate",
+    "acoustic_key_candidate",
+    "acoustic_bpm_confidence_after",
+    "acoustic_key_confidence_after",
 ]
