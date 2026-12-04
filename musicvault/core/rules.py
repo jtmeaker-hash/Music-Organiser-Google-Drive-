@@ -358,6 +358,7 @@ def evaluate_hdrr_subgenre_policy(
     proposed_subgenre: str,
     query_meta: Optional[Dict[str, str]] = None,
     policy: Optional[Dict[str, Any]] = None,
+    parent_trusted: bool = True,
 ) -> Dict[str, Any]:
     """Apply the configurable HDRR-first subgenre policy for harder dance styles.
 
@@ -404,6 +405,7 @@ def evaluate_hdrr_subgenre_policy(
         "suggested_provenance": "",
         "suggested_source_url": "",
         "suggested_raw_labels": [],
+        "parent_trusted": bool(parent_trusted),
     }
     if mode == "off":
         result["reason"] = "HDRR subgenre policy disabled (HDRR_SUBGENRE_MODE=off)"
@@ -469,6 +471,16 @@ def evaluate_hdrr_subgenre_policy(
             )
         )
         result["lookup_provenance"] = str(s_meta.get("lookup_provenance") or "")
+    if not parent_trusted:
+        # A provisional/legacy cell (or an embedded tag) is not an accepted parent. It may be named
+        # in the explanation, but it must never make HDRR eligibility look satisfied.
+        result["identity_provenance"] = "exact_track_page"
+        result["reason"] = (
+            "no accepted parent genre; "
+            + (f"the provisional value {parent_genre!r} is not recording evidence" if parent_genre else "none is available")
+            + "; HDRR cannot authorize a subgenre on its own"
+        )
+        return result
     if chosen is None:
         result["identity_provenance"] = "exact_track_page"
         if suggestion_sub:
@@ -1035,6 +1047,8 @@ def build_track_proposal(
         "title": meta.title or "",
         "identity_origin": meta.identity_origin or "",
         "identity_confidence": meta.identity_confidence or "",
+        # Used only for the documented edition-hint duration tolerance; never for acceptance.
+        "duration": str(meta.duration or ""),
     }
 
     # Exclude artist-derived, unknown-provenance, fuzzy, and version-incompatible candidates from
@@ -1250,6 +1264,13 @@ def build_track_proposal(
                 user_confirmed_fields.add("subgenre")
                 override_fields.add("subgenre")
 
+    # A parent is *trusted* only when recording-specific evidence resolved it or an explicit rule /
+    # user lock supplied it. A provisional value carried over from an embedded tag or a legacy cell
+    # must not be reported or used as an accepted parent.
+    parent_trusted = bool(prop_genre) and (
+        genre_resolution.get("state") == GENRE_RESOLVED or "genre" in override_fields
+    )
+
     # HDRR-first subgenre policy for the configured hard-dance domain. Evaluated after explicit
     # artist/track overrides (those stay authoritative) and before field confidence, so exactly one
     # decision object carries the suggestion and its provenance.
@@ -1260,6 +1281,7 @@ def build_track_proposal(
         proposed_subgenre=prop_sub,
         query_meta=query_meta,
         policy=hdrr_policy,
+        parent_trusted=parent_trusted,
     )
     if (
         hdrr_subgenre_policy.get("selected")
@@ -1357,8 +1379,15 @@ def build_track_proposal(
         elif prop_genre == "Drum & Bass" and 75 <= prop_bpm <= 98:
             tempo_hint = f"Check half/double-time ({prop_bpm * 2:g} BPM)"
 
+    # Labelled parent hints (never accepted values, never move authorization).
+    from .genre_hints import build_parent_hints
+
+    parent_hints = build_parent_hints(candidates, query_meta, genre_resolution)
+
     hint_genre = ""
     if not prop_genre and not rule_eval["hdrr_rule_conflict"]:
+        hint_genre = str((parent_hints.get("primary_suggestion") or {}).get("parent") or "")
+    if not hint_genre and not prop_genre and not rule_eval["hdrr_rule_conflict"]:
         hint_genre = next((h["genre"] for h in non_promotion_hints if h["genre"]), "")
     hint_sub = g_info["subgenre"] if not prop_sub else ""
     if not hint_sub and not prop_sub and not rule_eval["hdrr_rule_conflict"]:
@@ -1418,6 +1447,9 @@ def build_track_proposal(
         "genre_hint": hint_genre,
         "subgenre": prop_sub,
         "subgenre_hint": hint_sub,
+        "accepted_parent": prop_genre if parent_trusted else "",
+        "accepted_parent_trusted": bool(parent_trusted),
+        "parent_hints": parent_hints,
         "genre_resolution": genre_resolution,
         "genre_policy_version": genre_resolution.get("policy", ""),
         "bpm_confidence": bpm_conf,

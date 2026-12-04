@@ -1,5 +1,46 @@
 # Changelog
 
+## 2.1.5
+
+Practical organisation and manual-classification release. Schema stays **3**, the acoustic analyzer
+stays **2.0.7** (no DSP change), and no provider request, audio download, full scan, migration,
+Drive/Sheet write or production data change was performed during development. **518 tests pass, 0
+failed, 0 skipped.**
+
+- **P0 — a provisional value is not an accepted parent.** The resolver previously fell back to an
+  embedded/artist hint when no recording-specific parent resolved, so a LOW `Hardcore` value could be
+  treated as accepted by the HDRR policy while `genre_resolution` said no recording evidence. A
+  parent is now trusted only when recording evidence resolved it or an explicit rule/user lock
+  supplied it; `accepted_parent` and `accepted_parent_trusted` are exported, and HDRR cannot select a
+  subgenre from a provisional value. The reason names the provisional value explicitly.
+- **P0 — labelled parent hints.** New `parent_hints` (independent source families, no double-counting
+  of multi-label releases; broad `Hardcore` beside specific `Happy Hardcore` explained as a
+  compatible umbrella without changing the taxonomy; House/Electro remains unresolved). Genuine
+  independent conflicts stay conflicts and are never tie-broken. Unselected HDRR suggestions expose
+  raw label, canonical subgenre/parent, provenance, identity provenance and source URL. Every hint
+  carries `move_authorized=false` and never raises a field confidence.
+- **P0 — documented edition tolerance.** A same-work catalogue entry with only a benign duration
+  difference (`max(2 s, 2%)`) may contribute a genre hint; it never transfers BPM/key and never
+  authorizes identity. 216.83 s vs 271 s and 166 s vs 191 s remain rejected.
+- **P1 — safe additive Sheet setup.** `musicvault sheet-setup` reads the real numeric Tracks
+  `sheetId` from metadata (never placeholder 0), resolves owned headers by text, appends only missing
+  headers after the last occupied column, holds on duplicates/data below/stale state, and writes only
+  missing header cells after an exact-fingerprint, switch-and-journal-gated approval. The second run
+  is an idempotent no-op. Exact-ID reconciliation remains read-only and reports net gaps rather than
+  expecting rows to add.
+- **P2 — unified manual parent + subgenre classification.** `musicvault manual-classify` previews
+  explicit `User Genre`/`User Subgenre` intent atomically: blank means no change, unknown or
+  incompatible values are holds, a parent change that would orphan an accepted/locked subgenre is a
+  hold unless the same row supplies a compatible subgenre, and out-of-scope/duplicate/missing rows are
+  holds. Apply persists only `USER_LOCKED` genre/subgenre decisions in one transaction with a journal
+  and identity/version binding; it never writes a Sheet cell, creates a folder or moves a file.
+  Destination previews show `Vault/<Parent>/` and `Vault/<Parent>/<Subgenre>/` but authorize no move.
+- **P3 — menu.** Read-only `G` (manual classification preview), `I` (ID-set reconciliation) and `T`
+  (safe column setup preview), with an honest write-gate header and no automatic apply.
+- **Tests/docs.** +42 offline regressions, `docs/HANDOVER_v2.1.5.md`, `docs/WORKFLOW_v2.1.5.md`;
+  version 2.1.5. Live Sheet setup, manual locks and relocation remain **NOT RUN** until separately
+  approved on the device.
+
 ## 2.1.4
 
 Resolver-parity and routing/UX release. Schema stays **3**, the acoustic analyzer stays **2.0.7**

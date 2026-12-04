@@ -844,6 +844,9 @@ def evaluate_track(
         # --- one authoritative decision object, shared by preview/diagnose/coverage/sheet preview ---
         "decision_policy": str((proposal.get("genre_policy_version") or "") or ""),
         "genre_resolution": proposal.get("genre_resolution") or {},
+        "accepted_parent": str(proposal.get("accepted_parent") or ""),
+        "accepted_parent_trusted": bool(proposal.get("accepted_parent_trusted")),
+        "parent_hints": proposal.get("parent_hints") or {},
         "evidence_used": evidence_bundle["used"],
         "evidence_rejected": evidence_bundle["rejected"],
         "hdrr_subgenre_policy": proposal.get("hdrr_subgenre_policy") or {},

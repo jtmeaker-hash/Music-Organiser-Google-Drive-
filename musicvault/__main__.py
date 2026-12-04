@@ -1,5 +1,5 @@
 """
-Package CLI entrypoint for Music Vault Manager v2.1.4.
+Package CLI entrypoint for Music Vault Manager v2.1.5.
 """
 import argparse
 import sys
@@ -21,6 +21,7 @@ from .cli.commands import (
     run_move_plan,
     run_move_repair_membership,
     run_move_rollback,
+    run_manual_classify,
     run_pilot_reconcile,
     run_reconcile_id_sets,
     run_preflight,
@@ -34,6 +35,7 @@ from .cli.commands import (
     run_research,
     run_research_status,
     run_scan,
+    run_sheet_setup,
     run_sheets_sync,
     run_sonovault_cleanup,
     run_status,
@@ -312,6 +314,41 @@ def build_parser() -> argparse.ArgumentParser:
     sgs_p.add_argument("--journal", type=str, default="", help="UTF-8 JSONL journal path (required to apply)")
     sgs_p.add_argument("--export-json", type=str, default="", help="Export the preview/apply report to UTF-8 JSON")
     sgs_p.add_argument("--validation-json", type=str, default="", help="Write the dropdown batchUpdate template")
+
+    # manual-classify (unified explicit User Genre + User Subgenre preview/apply)
+    mc_p = subparsers.add_parser(
+        "manual-classify",
+        help="Preview explicit User Genre and User Subgenre selections from Tracks (read-only by default)",
+        description=(
+            "Validate an explicit parent genre and/or subgenre from the additive user columns in one "
+            "row, atomically. A parent change that would contradict an existing locked subgenre is a "
+            "hold unless the same row supplies a compatible subgenre. Blank cells are never read as "
+            "an unlock. --apply requires the exact preview hash, SUBGENRE_SYNC_APPLY_ENABLED=true, "
+            "DRY_RUN=false and a journal; it persists only USER_LOCKED decisions, writes no Sheet "
+            "cell and moves no file."
+        ),
+    )
+    mc_p.add_argument("--apply", action="store_true", help="Persist previewed classifications as USER_LOCKED decisions")
+    mc_p.add_argument("--approval-hash", type=str, default="", help="Exact preview hash printed by the preview")
+    mc_p.add_argument("--journal", type=str, default="", help="UTF-8 JSONL journal path (required to apply)")
+    mc_p.add_argument("--export-json", type=str, default="", help="Export the preview/apply report to UTF-8 JSON")
+
+    # sheet-setup (idempotent additive column installation; real numeric sheet id; preview default)
+    ss_p = subparsers.add_parser(
+        "sheet-setup",
+        help="Preview or apply the additive manual-classification Tracks columns (idempotent; real sheetId)",
+        description=(
+            "Read the actual numeric Tracks sheetId from spreadsheet metadata, locate owned headers "
+            "by text, and append only missing headers after the last occupied column. Refuses "
+            "duplicate/ambiguous headers, data below a target column, a stale header snapshot or a "
+            "missing sheetId. --apply requires the exact fingerprint, SHEET_SETUP_APPLY_ENABLED=true, "
+            "DRY_RUN=false and a journal; it writes only the missing header cells."
+        ),
+    )
+    ss_p.add_argument("--apply", action="store_true", help="Write the previewed missing header cells")
+    ss_p.add_argument("--approval-hash", type=str, default="", help="Exact preview fingerprint")
+    ss_p.add_argument("--journal", type=str, default="", help="UTF-8 JSONL journal path (required to apply)")
+    ss_p.add_argument("--export-json", type=str, default="", help="Export the setup preview/apply report to UTF-8 JSON")
 
     # review-export / review-score (blank-label human validation workflow; offline, no writes)
     rve_p = subparsers.add_parser(
@@ -866,6 +903,29 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 validation_json=Path(args.validation_json) if args.validation_json else None,
             )
             if args.apply and not (sgs_res.get("apply") or {}).get("applied"):
+                return 1
+            return 0
+        elif args.command == "manual-classify":
+            mc_res = run_manual_classify(
+                config,
+                db,
+                apply=args.apply,
+                approval_hash=args.approval_hash,
+                journal_path=Path(args.journal) if args.journal else None,
+                export_json=Path(args.export_json) if args.export_json else None,
+            )
+            if args.apply and not (mc_res.get("apply") or {}).get("applied"):
+                return 1
+            return 0
+        elif args.command == "sheet-setup":
+            ss_res = run_sheet_setup(
+                config,
+                apply=args.apply,
+                approval_hash=args.approval_hash,
+                journal_path=Path(args.journal) if args.journal else None,
+                export_json=Path(args.export_json) if args.export_json else None,
+            )
+            if args.apply and not (ss_res.get("apply") or {}).get("applied"):
                 return 1
             return 0
         elif args.command == "review-export":

@@ -12,9 +12,12 @@ from .commands import (
     run_benchmark,
     run_hydrate,
     run_preview,
+    run_manual_classify,
+    run_reconcile_id_sets,
     run_recover_research,
     run_research,
     run_scan,
+    run_sheet_setup,
     run_status,
     run_subgenre_sync,
 )
@@ -45,7 +48,12 @@ def main_menu(config: Config, db: Database) -> None:
                 f"{inv['quarantined_records']} quarantined"
             )
             print(f"  Providers: SonoVault:{sono_st} | AudioMeta:{am_st} | Discogs:{dc_st}")
-            print(f"  Safety:    DRY-RUN ENFORCED (Cloud writes disabled in v{__version__})")
+            write_gate = (
+                "preview only"
+                if getattr(config, "dry_run", True)
+                else "writes require an exact approved hash + journal"
+            )
+            print(f"  Safety:    {write_gate} | no automatic apply on menu launch")
             print("-" * width)
             print("  1. Run 10-Track Control Benchmark (Isolated Fixture)")
             print("  2. Run 50-Track Benchmark Check (Isolated Fixture)")
@@ -58,10 +66,13 @@ def main_menu(config: Config, db: Database) -> None:
             print("  9. Create Verified SQLite Database Backup")
             print("  R. Preview Selective Research Recovery (Dry-Run)")
             print("  U. Preview Manual Subgenre Sync & Dropdown (Read-Only)")
+            print("  G. Preview Manual Genre + Subgenre Classification (Read-Only)")
+            print("  I. Reconcile Local vs Tracks Drive IDs (Read-Only)")
+            print("  T. Preview Safe Tracks Column Setup (Read-Only)")
             print("  0. Exit")
             print("=" * width)
 
-            choice = input("Select an option [0-9, R, U]: ").strip().lower()
+            choice = input("Select an option [0-9, R, U, G, I, T]: ").strip().lower()
 
             if choice == "1":
                 run_benchmark(config, db, sample_size=10)
@@ -99,12 +110,30 @@ def main_menu(config: Config, db: Database) -> None:
                 except Exception as exc:
                     print(f"[!] Subgenre sync preview failed: {config.redact(exc)}")
                 input("\nPress ENTER to return to menu...")
+            elif choice in ("g", "genre", "manual-classify"):
+                try:
+                    run_manual_classify(config, db)
+                except Exception as exc:
+                    print(f"[!] Manual classification preview failed: {config.redact(exc)}")
+                input("\nPress ENTER to return to menu...")
+            elif choice in ("i", "ids", "reconcile-id-sets"):
+                try:
+                    run_reconcile_id_sets(config, db, sample_limit=25)
+                except Exception as exc:
+                    print(f"[!] ID-set reconciliation failed: {config.redact(exc)}")
+                input("\nPress ENTER to return to menu...")
+            elif choice in ("t", "setup", "sheet-setup"):
+                try:
+                    run_sheet_setup(config)
+                except Exception as exc:
+                    print(f"[!] Tracks column setup preview failed: {config.redact(exc)}")
+                input("\nPress ENTER to return to menu...")
             elif choice in ("0", "q", "exit"):
                 print("\nExiting Music Vault Manager. Goodbye!\n")
                 break
             else:
                 print(
-                    f"[!] Invalid option. Enter 0-9 or R (note: live write/move toggles are unavailable in read-only v{__version__})."
+                    f"[!] Invalid option. Enter 0-9, R, U, G, I or T (writes still need a separate approved command in v{__version__})."
                 )
         except (KeyboardInterrupt, EOFError):
             print("\n[i] Interrupted cleanly. Checkpoints preserved. Goodbye!\n")
