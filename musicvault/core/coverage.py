@@ -209,7 +209,22 @@ def decisions(track, candidates, manual, artist_rules=None, save_medium=True):
             raw_prop_val = proposal[field]
             value = format_display_bpm(raw_prop_val) if field == "bpm" else str(raw_prop_val or "")
             confidence, reason = field_decision(candidates, field, proposal)
-            if raw_prop_val == "CONFLICT" or "disagreement" in reason or "contradictory" in reason or "conflicting" in reason and raw_prop_val not in ("", None):
+            # A recording-specific parent conflict is a genuine conflict even though the proposal is
+            # blank (v2.1.3 leaves the field unresolved instead of tie-breaking one parent).
+            resolution = proposal.get("genre_resolution") or {}
+            parent_conflict = (
+                field in ("genre", "subgenre")
+                and isinstance(resolution, dict)
+                and resolution.get("state") == "parent_conflict"
+            )
+            if (
+                raw_prop_val == "CONFLICT"
+                or parent_conflict
+                or (
+                    ("disagreement" in reason or "contradictory" in reason or "conflicting" in reason)
+                    and raw_prop_val not in ("", None)
+                )
+            ):
                 state = "conflicting"
                 value = ""
             elif confidence == "HIGH" and value:

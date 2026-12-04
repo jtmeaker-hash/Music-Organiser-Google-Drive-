@@ -94,6 +94,111 @@ def classify_candidate_genre_provenance(candidate: Candidate) -> str:
     return "unknown_provenance"
 
 
+# v2.1.3 recording-specific parent-genre resolution policy.
+#
+# A release entry can carry several style tags (Happy Hardcore + Hardcore + Electronic). The old
+# resolver collapsed this to a single parent by lexicographic tie-break, which produced an arbitrary
+# "Hardcore" proposal for a track whose accepted recording evidence named two different parents.
+# This policy never invents an order: one recording-supported parent resolves, several distinct
+# parents stay unresolved with the conflict named, and no hint (HDRR artist profile, label, embedded
+# tag) can veto or manufacture a recording-supported parent.
+GENRE_POLICY_VERSION = "v2.1.3"
+GENRE_POLICY_LEGACY = "legacy_v212"
+GENRE_RESOLVED = "resolved"
+GENRE_PARENT_CONFLICT = "parent_conflict"
+GENRE_NO_RECORDING_EVIDENCE = "no_recording_specific_genre"
+
+
+def recording_specific_parents(
+    candidates: List[Candidate], query_meta: Optional[Dict[str, str]] = None
+) -> Dict[str, Set[str]]:
+    """Map each recording-supported parent genre to the independent source families asserting it.
+
+    Only recording-specific provenance counts. Artist-derived (HDRR artist profile, Wikidata),
+    unknown-provenance, fuzzy/unverified and version-incompatible candidates are excluded here and
+    reported separately as hints, so a weak hint can neither veto nor create a parent proposal.
+    """
+    parents: Dict[str, Set[str]] = {}
+    for c in candidates:
+        if classify_candidate_genre_provenance(c) != "recording_specific":
+            continue
+        if is_fuzzy_or_unverified_match(c):
+            continue
+        if not _candidate_version_compatible(query_meta, c):
+            continue
+        fam = c.source_family or canonical_provider_family(c.provider)
+        for g in c.genre or []:
+            if not isinstance(g, str):
+                continue
+            parent = canonical_genre(g)
+            if parent:
+                parents.setdefault(parent, set()).add(fam)
+    return parents
+
+
+def resolve_recording_parent_genre(
+    candidates: List[Candidate],
+    query_meta: Optional[Dict[str, str]] = None,
+    *,
+    legacy: bool = False,
+) -> Dict[str, Any]:
+    """Resolve one parent genre from recording-specific evidence, or report why it is unresolved.
+
+    Returns a JSON-serializable decision record:
+      * ``state == resolved``: exactly one parent is supported by recording evidence;
+      * ``state == parent_conflict``: several distinct parents are supported (genuine cross-parent
+        disagreement, e.g. Happy Hardcore vs Hardcore, or House vs Electro); the parent is left blank
+        rather than tie-broken;
+      * ``state == no_recording_specific_genre``: nothing recording-specific supports a parent.
+
+    ``legacy=True`` reproduces the v2.1.2 behaviour (weighted votes with a lexical tie-break) so an
+    offline preview can show before/after decisions without rewriting history.
+    """
+    parents = recording_specific_parents(candidates, query_meta)
+    detail = {name: sorted(fams) for name, fams in sorted(parents.items())}
+    if legacy:
+        return {
+            "policy": GENRE_POLICY_LEGACY,
+            "state": "legacy_weighted",
+            "genre": "",
+            "parents": detail,
+            "families": sorted({f for fams in parents.values() for f in fams}),
+            "reason": "legacy weighted resolver (lexical tie-break; retained for before/after preview only)",
+        }
+    if len(parents) == 1:
+        genre = next(iter(parents))
+        return {
+            "policy": GENRE_POLICY_VERSION,
+            "state": GENRE_RESOLVED,
+            "genre": genre,
+            "parents": detail,
+            "families": sorted(parents[genre]),
+            "reason": f"recording-specific catalogue evidence supports parent genre {genre}",
+        }
+    if len(parents) > 1:
+        names = sorted(parents)
+        return {
+            "policy": GENRE_POLICY_VERSION,
+            "state": GENRE_PARENT_CONFLICT,
+            "genre": "",
+            "parents": detail,
+            "families": sorted({f for fams in parents.values() for f in fams}),
+            "reason": (
+                "recording-specific evidence names multiple parent genres ("
+                + ", ".join(names)
+                + "); parent unresolved, release-level multi-genre tags are not independent confirmation"
+            ),
+        }
+    return {
+        "policy": GENRE_POLICY_VERSION,
+        "state": GENRE_NO_RECORDING_EVIDENCE,
+        "genre": "",
+        "parents": {},
+        "families": [],
+        "reason": "no recording-specific genre evidence",
+    }
+
+
 def _candidate_version_compatible(query_meta: Optional[Dict[str, str]], candidate: Candidate) -> bool:
     """Verify exact version/edition compatibility between track identity and candidate title."""
     if not query_meta:
@@ -512,6 +617,7 @@ def build_track_proposal(
     candidates: List[Candidate],
     artist_rules: Optional[List[ArtistRule]] = None,
     file_id: str = "",
+    genre_policy: str = GENRE_POLICY_VERSION,
 ) -> Dict[str, Any]:
     """
     Build unified metadata proposal from recording-supported provider candidates, HDRR artist-derived
@@ -539,7 +645,19 @@ def build_track_proposal(
         and _candidate_version_compatible(query_meta, c)
     ]
     g_info = classify_track_genres(meta, recording_specific_cands, enable_subgenres=True)
-    prop_genre = g_info["genre"]
+    genre_resolution = resolve_recording_parent_genre(
+        recording_specific_cands,
+        query_meta,
+        legacy=(genre_policy == GENRE_POLICY_LEGACY),
+    )
+    if genre_resolution["state"] == GENRE_RESOLVED:
+        prop_genre = str(genre_resolution.get("genre") or "")
+    elif genre_resolution["state"] == GENRE_PARENT_CONFLICT:
+        # Several distinct parents are genuinely asserted by recording evidence: keep the field
+        # unresolved instead of letting a lexical tie-break pick one.
+        prop_genre = ""
+    else:
+        prop_genre = g_info["genre"]
 
     hdrr_raw_genres: List[str] = []
     hdrr_normalized: List[Dict[str, str]] = []
@@ -608,7 +726,12 @@ def build_track_proposal(
         )
     else:
         prop_sub = ""
-        if hdrr_normalized:
+        if genre_resolution["state"] == GENRE_PARENT_CONFLICT:
+            sub_conf = (
+                "subgenre requires a resolved parent genre; recording evidence disagrees at parent level"
+            )
+            genre_resolution["subgenre_reason"] = sub_conf
+        elif hdrr_normalized:
             sub_conf = "HDRR artist-derived hint only (requires independent confirmation)"
         elif any(h["reason"] == "unknown_genre_provenance_hint_only" and h["subgenre"] for h in non_promotion_hints):
             sub_conf = "unknown-provenance subgenre hint only (requires verified recording source)"
@@ -817,6 +940,8 @@ def build_track_proposal(
         "genre_hint": hint_genre,
         "subgenre": prop_sub,
         "subgenre_hint": hint_sub,
+        "genre_resolution": genre_resolution,
+        "genre_policy_version": genre_resolution.get("policy", ""),
         "bpm_confidence": bpm_conf,
         "key_confidence": key_conf,
         "genre_confidence": g_info["genre_confidence"],
@@ -846,8 +971,19 @@ def build_track_proposal(
     return proposal_out
 
 
-def _non_promoted_genre_reason(candidates: List[Candidate], query_meta: Optional[Dict[str, str]]) -> str:
+def _non_promoted_genre_reason(
+    candidates: List[Candidate],
+    query_meta: Optional[Dict[str, str]],
+    policy: str = GENRE_POLICY_VERSION,
+) -> str:
     """Explain why non-empty candidate genre/subgenre evidence remained LOW instead of promoting."""
+    parents = recording_specific_parents(candidates, query_meta)
+    if policy != GENRE_POLICY_LEGACY and len(parents) > 1:
+        return (
+            "recording-specific evidence names multiple parent genres ("
+            + ", ".join(sorted(parents))
+            + "); parent unresolved, release-level multi-genre tags are not independent confirmation"
+        )
     has_hdrr = False
     has_track_level_fuzzy = False
     has_artist_derived = False
@@ -888,6 +1024,15 @@ def _non_promoted_genre_reason(candidates: List[Candidate], query_meta: Optional
     return ""
 
 
+def _proposal_policy(proposed_value: Any) -> str:
+    """Policy version recorded on a proposal, so previews can reproduce the legacy decision path."""
+    if isinstance(proposed_value, dict):
+        policy = str(proposed_value.get("genre_policy_version") or "").strip()
+        if policy:
+            return policy
+    return GENRE_POLICY_VERSION
+
+
 def field_decision(candidates: List[Candidate], field: str, proposed_value: Any) -> Tuple[str, str]:
     """
     Decide confidence level (HIGH / MEDIUM / LOW) and reason for a specific field.
@@ -904,6 +1049,15 @@ def field_decision(candidates: List[Candidate], field: str, proposed_value: Any)
 
     if val in ("", "CONFLICT", None):
         if field in ("genre", "subgenre") and val != "CONFLICT":
+            resolution = (
+                proposed_value.get("genre_resolution") if isinstance(proposed_value, dict) else None
+            )
+            if isinstance(resolution, dict) and resolution.get("state") == GENRE_PARENT_CONFLICT:
+                # Name the real recording-evidence conflict; a weak hint must never be reported as
+                # the reason an accepted catalogue candidate did not promote.
+                reason = resolution.get("reason" if field == "genre" else "subgenre_reason")
+                if reason:
+                    return ("LOW", str(reason))
             np_rsn = _non_promoted_genre_reason(candidates, query_meta)
             if np_rsn:
                 return ("LOW", np_rsn)
@@ -982,7 +1136,7 @@ def field_decision(candidates: List[Candidate], field: str, proposed_value: Any)
         if not matched_genres:
             if rule_eval.get("hdrr_rule_conflict"):
                 return ("LOW", "; ".join(rule_eval["conflict_reasons"]))
-            np_rsn = _non_promoted_genre_reason(candidates, query_meta)
+            np_rsn = _non_promoted_genre_reason(candidates, query_meta, policy=_proposal_policy(proposed_value))
             if np_rsn:
                 return ("LOW", np_rsn)
             return ("LOW", "genre weighted inference; review required")
@@ -1004,8 +1158,14 @@ def field_decision(candidates: List[Candidate], field: str, proposed_value: Any)
             ):
                 continue
             g_prov = classify_candidate_genre_provenance(c)
-            # Artist-derived / unknown-provenance / fuzzy cannot veto >=2 independent recording-verified sources
+            # Hints (HDRR artist profile, Wikidata, unknown provenance) and fuzzy matches are not
+            # independent track-level opposition: only another recording-specific source can veto
+            # accepted recording evidence (v2.1.3). This is what previously turned a weak HDRR
+            # artist hint into a "cross-source disagreement" against a valid SonoVault parent.
+            # The legacy path keeps the old rule so `resolve-preview` can show the real before/after.
             if g_prov != "recording_specific" or is_fuzzy_or_unverified_match(c):
+                if _proposal_policy(proposed_value) != GENRE_POLICY_LEGACY:
+                    continue
                 if indep_count >= 2 or rule_eval.get("hdrr_rule_conflict") or g_prov == "unknown_provenance":
                     continue
                 if is_fuzzy_or_unverified_match(c) and v_low not in ("isrc supported", "duration supported"):
@@ -1050,7 +1210,7 @@ def field_decision(candidates: List[Candidate], field: str, proposed_value: Any)
         if not matched_subs:
             if rule_eval.get("hdrr_rule_conflict"):
                 return ("LOW", "; ".join(rule_eval["conflict_reasons"]))
-            np_rsn = _non_promoted_genre_reason(candidates, query_meta)
+            np_rsn = _non_promoted_genre_reason(candidates, query_meta, policy=_proposal_policy(proposed_value))
             if np_rsn:
                 return ("LOW", np_rsn.replace("classification", "subgenre"))
             return ("LOW", "subgenre artist/label inference; review required")
@@ -1067,6 +1227,8 @@ def field_decision(candidates: List[Candidate], field: str, proposed_value: Any)
                 continue
             g_prov = classify_candidate_genre_provenance(c)
             if g_prov != "recording_specific" or is_fuzzy_or_unverified_match(c):
+                if _proposal_policy(proposed_value) != GENRE_POLICY_LEGACY:
+                    continue
                 if indep_count >= 2 or rule_eval.get("hdrr_rule_conflict") or g_prov == "unknown_provenance" or is_fuzzy_or_unverified_match(c):
                     continue
             for g in (c.genre or []):

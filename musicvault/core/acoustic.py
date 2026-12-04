@@ -231,6 +231,15 @@ class AcousticAnalysisResult:
         ver = self.content_version or track.metadata.version or track.md5 or track.modified_time or ""
         v_status = "ISRC supported" if (track.metadata.isrc or "").strip() else "Duration supported"
         artists = [track.metadata.artist] if track.metadata.artist else []
+        # Local measurements belong to this file content, but their identity labels are only as good
+        # as the hydration that produced them. Record which one was used instead of silently
+        # stamping a filename-derived title as if it were a hydrated identity (v2.1.3).
+        identity_origin = (track.metadata.identity_origin or "").strip()
+        identity_trusted = bool(
+            (track.metadata.artist or "").strip()
+            and (track.metadata.title or "").strip()
+            and identity_origin in ("embedded", "sheet_exact_id")
+        )
         return Candidate(
             provider="Local Acoustic DSP",
             title=track.metadata.title or track.name,
@@ -261,11 +270,18 @@ class AcousticAnalysisResult:
                 "alternate_tempos": list(self.alternate_tempos),
                 "raw_key": self.raw_key,
                 "key_confidence": self.key_confidence,
+                "key_reason": self.key_reason,
                 "key_mode_ambiguous": self.key_mode_ambiguous,
                 "key_correlation": round(self.key_correlation, 4),
                 "key_margin": round(self.key_margin, 4),
                 "analyzer_version": self.analyzer_version,
                 "decode_method": self.decode_method,
+                "content_version": ver,
+                "identity_origin": identity_origin,
+                "identity_trusted": identity_trusted,
+                "identity_source": (
+                    "hydrated_metadata" if identity_trusted else "filename_or_partial_identity"
+                ),
             },
         )
 

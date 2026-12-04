@@ -627,6 +627,38 @@ def _empty_fields(reason: str) -> Dict[str, DisplayField]:
     }
 
 
+def _acoustic_raw_prediction(analysis: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Expose the stored raw acoustic measurement separately from accepted metadata.
+
+    A LOW key stays a raw prediction: exporting it must never look like an accepted field value. Every
+    value here is read from the stored row; nothing is reconstructed when it was not persisted.
+    """
+    if not analysis:
+        return {"available": False, "accepted_by_engine": False}
+    return {
+        "available": True,
+        "accepted_by_engine": False,
+        "acceptance": "raw_prediction_only; field acceptance is decided separately",
+        "raw_key": analysis.get("raw_key") or "",
+        "key": analysis.get("key") or "",
+        "key_confidence": analysis.get("key_confidence") or "",
+        "key_reason": analysis.get("key_reason") or "",
+        "key_correlation": analysis.get("key_correlation"),
+        "key_margin": analysis.get("key_margin"),
+        "raw_bpm": analysis.get("raw_bpm"),
+        "bpm": analysis.get("bpm"),
+        "bpm_confidence": analysis.get("bpm_confidence") or "",
+        "bpm_reason": analysis.get("bpm_reason") or "",
+        "windows_analyzed": analysis.get("windows_analyzed"),
+        "seconds_analyzed": analysis.get("seconds_analyzed"),
+        "decode_method": analysis.get("decode_method") or "",
+        "bytes_transferred": analysis.get("bytes_transferred"),
+        "analysis_ms": analysis.get("analysis_ms"),
+        "analyzer_version": analysis.get("analyzer_version") or "",
+        "content_version": analysis.get("content_version") or "",
+    }
+
+
 def evaluate_track(
     track: Track,
     *,
@@ -761,7 +793,7 @@ def evaluate_track(
         "research_deferrals": track.research_deferrals,
         "research_next_retry_utc": track.research_next_retry_utc or None,
         "acoustic_analyzer_version": (analysis or {}).get("analyzer_version"),
-        "acoustic_evidence": evidence.to_dict(),
+        "acoustic_evidence": {**evidence.to_dict(), "raw_prediction": _acoustic_raw_prediction(analysis)},
         "acoustic_execution_eligible": bool(acoustic_work_gate(evidence)[0]),
         "acoustic_execution_reason": acoustic_work_gate(evidence)[1],
         "field_actions": actions,
@@ -1505,6 +1537,16 @@ def validation_export_rows(records: Iterable[Dict[str, Any]], verbose: bool = Fa
             "acoustic_content_current": (r.get("acoustic_evidence") or {}).get("content_version_matches"),
             "acoustic_analyzer_current": (r.get("acoustic_evidence") or {}).get("analyzer_version_matches"),
             "acoustic_retryable": (r.get("acoustic_evidence") or {}).get("retryable"),
+            "acoustic_raw_key": ((r.get("acoustic_evidence") or {}).get("raw_prediction") or {}).get("raw_key") or "",
+            "acoustic_predicted_key": ((r.get("acoustic_evidence") or {}).get("raw_prediction") or {}).get("key") or "",
+            "acoustic_key_confidence": ((r.get("acoustic_evidence") or {}).get("raw_prediction") or {}).get("key_confidence") or "",
+            "acoustic_key_reason": ((r.get("acoustic_evidence") or {}).get("raw_prediction") or {}).get("key_reason") or "",
+            "acoustic_key_correlation": ((r.get("acoustic_evidence") or {}).get("raw_prediction") or {}).get("key_correlation"),
+            "acoustic_key_margin": ((r.get("acoustic_evidence") or {}).get("raw_prediction") or {}).get("key_margin"),
+            "acoustic_windows_analyzed": ((r.get("acoustic_evidence") or {}).get("raw_prediction") or {}).get("windows_analyzed"),
+            "acoustic_decode_method": ((r.get("acoustic_evidence") or {}).get("raw_prediction") or {}).get("decode_method") or "",
+            "acoustic_accepted_key": (r.get("fields") or {}).get("key", {}).get("value") or "",
+            "acoustic_accepted_key_confidence": (r.get("fields") or {}).get("key", {}).get("confidence") or "",
             "file_size_bytes": r.get("file_size_bytes", 0),
             "size_known": r.get("size_known", False),
             "acoustic_execution_eligible": r.get("acoustic_execution_eligible"),
@@ -1587,6 +1629,16 @@ VALIDATION_CSV_FIELDS = [
     "acoustic_content_current",
     "acoustic_analyzer_current",
     "acoustic_retryable",
+    "acoustic_raw_key",
+    "acoustic_predicted_key",
+    "acoustic_key_confidence",
+    "acoustic_key_reason",
+    "acoustic_key_correlation",
+    "acoustic_key_margin",
+    "acoustic_windows_analyzed",
+    "acoustic_decode_method",
+    "acoustic_accepted_key",
+    "acoustic_accepted_key_confidence",
     "hdrr_lookup_result",
     "hdrr_lookup_provenance",
     "hdrr_lookup_invoked",

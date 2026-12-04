@@ -3044,3 +3044,273 @@ def run_move_repair_membership(
     else:
         print("  Mode:                       APPLIED (local membership only; no Drive move repeated)\n")
     return payload
+
+
+def run_benchmark_key(
+    config: Config,
+    *,
+    labels_path: Path,
+    measurements_path: Path,
+    export_json: Optional[Path] = None,
+    export_csv: Optional[Path] = None,
+    quiet: bool = False,
+) -> Dict[str, Any]:
+    """Score existing raw acoustic measurements against independent reference labels (offline)."""
+    import csv
+
+    from ..core.key_benchmark import extract_measurements, parse_label_rows, score_benchmark
+
+    label_rows: List[Dict[str, Any]] = []
+    measurements_payload: Dict[str, Any] = {}
+    errors: List[str] = []
+    try:
+        with Path(labels_path).open("r", encoding="utf-8-sig", newline="") as fh:
+            label_rows = [dict(row) for row in csv.DictReader(fh)]
+    except OSError as exc:
+        errors.append(f"labels_unreadable:{exc}")
+    try:
+        raw = json.loads(Path(measurements_path).read_text(encoding="utf-8"))
+        measurements_payload = raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError) as exc:
+        errors.append(f"measurements_unreadable:{exc}")
+
+    if errors:
+        for message in errors:
+            print(f"[✗] {message}")
+        print("[i] Nothing was scored, contacted or written.")
+        return {"schema": "v2.1.3_key_benchmark", "mode": "error", "errors": errors}
+
+    labels, problems = parse_label_rows(label_rows)
+    measurements = extract_measurements(measurements_payload)
+    report = score_benchmark(labels, measurements, problems)
+    report["mode"] = "offline_scoring"
+    report["inputs"] = {"labels": str(labels_path), "measurements": str(measurements_path)}
+    report["network_requests"] = 0
+    report["db_mutations"] = 0
+    report["audio_bytes_downloaded"] = 0
+
+    key = report["key"]
+    bpm = report["bpm"]
+    prov = report["label_provenance"]
+
+    def _pct(num: Optional[int], den: Optional[int]) -> str:
+        if not den:
+            return "unmeasured"
+        return f"{num}/{den} ({(num or 0) / den * 100:.1f}%)"
+
+    if not quiet:
+        print("\n=== KEY / BPM BENCHMARK (offline scoring; 0 network, 0 audio, 0 DB writes) ===")
+        print(f"  Labels:            {report['labels']} (provenance declared: {'yes' if prov['declared'] else 'NO'})")
+        if prov["sources"]:
+            print(f"  Label sources:     {', '.join(prov['sources'])}")
+        print(f"  Measured:          {_pct(report['measured'], report['labels'])} coverage")
+        print(f"  Key (raw exact):   {_pct(key['raw_exact'], key['raw_measured'])}")
+        print(
+            f"  Key (accepted):    {_pct(key['accepted_exact'], key['accepted_measured'])} "
+            f"| wrong_accepted={key['wrong_accepted']} | unresolved={key['unresolved']}"
+        )
+        relations = key["relations"]
+        print(
+            "  Error patterns:    "
+            f"relative={relations.get('relative_major_minor', 0)} | "
+            f"parallel={relations.get('parallel_major_minor', 0)} | "
+            f"other={relations.get('other', 0)}"
+        )
+        print(
+            f"  BPM:               exact={bpm['exact']} | within_1={bpm['within_1']} | "
+            f"octave_errors={bpm['octave_errors']}"
+        )
+        print(f"  Bytes / runtime:   {report['bytes_transferred']} bytes | {report['analysis_ms']:.0f} ms")
+        if report["missing_or_not_completed"]:
+            print(f"  Missing/incomplete: {', '.join(report['missing_or_not_completed'])}")
+        for problem in report["label_problems"]:
+            print(f"  [!] label {problem}")
+        if not prov["declared"]:
+            print("  [!] label_source is missing for at least one reference: accuracy is provisional, not verified.")
+        print("  [i] Accuracy is only as independent as the supplied labels; predictions and provider tags are not ground truth.\n")
+
+    secrets = config.known_secrets()
+    if export_json:
+        export_safe_json(export_json, report, secrets)
+        print(f"[✓] Exported benchmark report JSON to {export_json}")
+    if export_csv and report["rows"]:
+        cols = [
+            "file_id", "expected_key", "predicted_key", "key_relation", "key_confidence",
+            "accepted_key", "accepted_key_confidence", "expected_bpm", "measured_bpm",
+            "bpm_relation", "analyzer_version",
+        ]
+        export_safe_csv(export_csv, cols, report["rows"], secrets)
+        print(f"[✓] Exported benchmark rows CSV to {export_csv}")
+    return report
+
+
+def run_resolve_preview(
+    config: Config,
+    db: Database,
+    *,
+    file_ids: Optional[List[str]] = None,
+    limit: int = 0,
+    verbose: bool = False,
+    export_json: Optional[Path] = None,
+    export_csv: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Read-only before/after metadata resolution preview for explicit exact file IDs.
+
+    "Before" is the v2.1.2 weighted resolver re-run over the same stored candidates; "after" is the
+    v2.1.3 recording-specific parent policy. No provider call, no audio read, no DB write and no
+    re-research is needed to see the effect of a resolver change.
+    """
+    from ..core.genre import canonical_genre
+    from ..core.rules import (
+        GENRE_POLICY_LEGACY,
+        GENRE_POLICY_VERSION,
+        build_track_proposal,
+        field_decision,
+    )
+    from ..providers.base import canonical_provider_family
+
+    all_tracks = db.get_all_tracks(live_only=False)
+    by_id = {t.file_id: t for t in all_tracks}
+    requested: List[str] = []
+    for fid in file_ids or []:
+        value = str(fid).strip()
+        if value and value not in requested:
+            requested.append(value)
+    unknown = [fid for fid in requested if fid not in by_id]
+    if not requested or unknown:
+        for fid in unknown:
+            print(f"[✗] file_id_not_found:{short_file_id(fid, verbose=verbose)}")
+        if not requested:
+            print("[✗] resolve-preview requires at least one exact --file-id.")
+        print("[i] Nothing was scheduled, contacted or written.")
+        return {
+            "schema": "v2.1.3_resolve_preview",
+            "mode": "error",
+            "errors": [f"file_id_not_found:{fid}" for fid in unknown] or ["no_file_ids"],
+            "network_requests": 0,
+            "db_mutations": 0,
+        }
+
+    if limit and int(limit) > 0:
+        requested = requested[: int(limit)]
+    disabled = {
+        canonical_provider_family(x.strip())
+        for x in (config.get("DISABLED_RESEARCH_PROVIDERS", "") or "").split(",")
+        if x.strip()
+    }
+    rules = load_artist_rules(db=db, config=config)
+    records: List[Dict[str, Any]] = []
+    csv_rows: List[Dict[str, Any]] = []
+
+    print("\n=== OFFLINE METADATA RESOLUTION PREVIEW (read-only; 0 network, 0 audio, 0 DB writes) ===")
+    print(f"  Policy: {GENRE_POLICY_LEGACY} (before) -> {GENRE_POLICY_VERSION} (after)\n")
+    for idx, fid in enumerate(requested, 1):
+        track = by_id[fid]
+        candidates = [
+            c
+            for c in db.get_candidates(fid, include_stale=False)
+            if canonical_provider_family(c.source_family or c.provider) not in disabled
+        ]
+        before = build_track_proposal(
+            track.metadata, candidates, artist_rules=rules, file_id=fid, genre_policy=GENRE_POLICY_LEGACY
+        )
+        after = build_track_proposal(track.metadata, candidates, artist_rules=rules, file_id=fid)
+        fields: Dict[str, Any] = {}
+        for name in ("bpm", "key", "genre", "subgenre"):
+            b_level, b_reason = field_decision(candidates, name, before)
+            a_level, a_reason = field_decision(candidates, name, after)
+            fields[name] = {
+                "before_value": before.get(name),
+                "before_confidence": b_level,
+                "before_reason": b_reason,
+                "after_value": after.get(name),
+                "after_confidence": a_level,
+                "after_reason": a_reason,
+                "changed": (before.get(name) != after.get(name)) or (b_level, b_reason) != (a_level, a_reason),
+            }
+            csv_rows.append(
+                {
+                    "file_id": short_file_id(fid, verbose=verbose),
+                    "name": track.name,
+                    "field": name,
+                    **{k: v for k, v in fields[name].items() if k != "changed"},
+                    "changed": fields[name]["changed"],
+                }
+            )
+        analysis = db.get_acoustic_analysis(fid) or {}
+        used = [
+            {
+                "provider": c.provider,
+                "source_family": canonical_provider_family(c.source_family or c.provider),
+                "verification": c.verification,
+                "genres": list(c.genre or []),
+                "normalized_parents": sorted(
+                    {canonical_genre(g) for g in (c.genre or []) if canonical_genre(g)}
+                ),
+            }
+            for c in candidates
+            if (c.genre or [])
+            and str(c.genre_evidence_kind or "").strip().lower() in ("recording_specific", "")
+            and (c.verification or "") in ("ISRC supported", "Duration supported")
+        ]
+        changed = [name for name, info in fields.items() if info["changed"]]
+        records.append(
+            {
+                "file_id": fid,
+                "name": track.name,
+                "content_version": track.metadata.version,
+                "genre_resolution": after.get("genre_resolution"),
+                "fields": fields,
+                "changed_fields": changed,
+                "evidence_used": used,
+                "evidence_rejected": list(after.get("non_promotion_hints") or []),
+                "acoustic_raw": {
+                    "raw_key": analysis.get("raw_key") or "",
+                    "key": analysis.get("key") or "",
+                    "key_confidence": analysis.get("key_confidence") or "",
+                    "key_reason": analysis.get("key_reason") or "",
+                    "analyzer_version": analysis.get("analyzer_version") or "",
+                    "content_version": analysis.get("content_version") or "",
+                },
+                "writes_performed": False,
+            }
+        )
+        print(f"  [{idx}/{len(requested)}] {track.name}")
+        for name in ("genre", "subgenre", "bpm", "key"):
+            info = fields[name]
+            marker = "*" if info["changed"] else " "
+            print(
+                f"      {marker} {name:8s} {str(info['before_value']) or '-':12s} {info['before_confidence']:6s}"
+                f" -> {str(info['after_value']) or '-':12s} {info['after_confidence']:6s}"
+            )
+            if info["changed"]:
+                print(f"        after reason: {info['after_reason']}")
+    print("\n  [i] Preview only: no Sheet values, candidates, acoustic rows or research state were changed.\n")
+
+    payload: Dict[str, Any] = {
+        "schema": "v2.1.3_resolve_preview",
+        "mode": "read_only",
+        "policy_before": GENRE_POLICY_LEGACY,
+        "policy_after": GENRE_POLICY_VERSION,
+        "network_requests": 0,
+        "db_mutations": 0,
+        "audio_bytes_downloaded": 0,
+        "selection": {"file_ids": requested, "count": len(records)},
+        "records": records,
+        "limitations": [
+            "Preview only; applying a resolver change still requires the existing authorized write paths.",
+            "Before-decisions re-run the v2.1.2 weighted resolver over currently stored candidates.",
+            "No provider, audio or research request is made; missing evidence is not re-fetched.",
+        ],
+    }
+    if export_json:
+        export_safe_json(export_json, payload, config.known_secrets())
+        print(f"[✓] Exported resolution preview JSON to {export_json}")
+    if export_csv and csv_rows:
+        cols = [
+            "file_id", "name", "field", "before_value", "before_confidence", "before_reason",
+            "after_value", "after_confidence", "after_reason", "changed",
+        ]
+        export_safe_csv(export_csv, cols, csv_rows, config.known_secrets())
+        print(f"[✓] Exported resolution preview CSV to {export_csv}")
+    return payload

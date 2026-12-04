@@ -1,5 +1,5 @@
 """
-Package CLI entrypoint for Music Vault Manager v2.1.2.
+Package CLI entrypoint for Music Vault Manager v2.1.3.
 """
 import argparse
 import sys
@@ -11,6 +11,7 @@ from . import __version__
 from .cli.commands import (
     run_acoustic_audit,
     run_analyze_acoustic,
+    run_benchmark_key,
     run_artist_rules,
     run_backup,
     run_benchmark,
@@ -26,6 +27,7 @@ from .cli.commands import (
     run_preview,
     run_recover_research,
     run_replay_research,
+    run_resolve_preview,
     run_research,
     run_research_status,
     run_scan,
@@ -200,6 +202,50 @@ def build_parser() -> argparse.ArgumentParser:
     dg_p.add_argument("--export-csv", type=str, default="", help="Export targeted diagnostic rows to formula-safe CSV")
     dg_p.add_argument("--verbose", action="store_true", help="Show full Drive file IDs")
     dg_p.add_argument("--quiet", action="store_true", help="Suppress per-track rendering (exports unchanged)")
+
+    # benchmark-key (offline scoring of existing measurements against independent reference labels)
+    bkk_p = subparsers.add_parser(
+        "benchmark-key",
+        help="Score existing raw key/BPM measurements against independent reference labels (offline)",
+        description=(
+            "Compare already-produced measurements (an analyze-acoustic or validate --export-json file) "
+            "with user-supplied independent reference labels. Offline scoring only: no audio, no network, "
+            "no database writes and no tuning. Predictions and provider tags are never used as ground "
+            "truth, and accuracy is flagged provisional when a label_source is not declared."
+        ),
+    )
+    bkk_p.add_argument(
+        "--labels",
+        type=str,
+        required=True,
+        help="Reference CSV: file_id,expected_key[,expected_bpm,label_source,edition,notes]",
+    )
+    bkk_p.add_argument(
+        "--measurements",
+        type=str,
+        required=True,
+        help="Existing analyze-acoustic or validate/diagnose --export-json file to score",
+    )
+    bkk_p.add_argument("--export-json", type=str, default="", help="Export the full benchmark report to UTF-8 JSON")
+    bkk_p.add_argument("--export-csv", type=str, default="", help="Export per-reference rows to formula-safe CSV")
+    bkk_p.add_argument("--quiet", action="store_true", help="Suppress terminal summary (exports unchanged)")
+
+    # resolve-preview (offline before/after resolver decision preview; exact IDs only)
+    rsv_p = subparsers.add_parser(
+        "resolve-preview",
+        help="Read-only before/after metadata resolution preview for exact IDs (0 network/writes/audio)",
+        description=(
+            "Re-evaluate stored candidates for the requested exact file IDs under the v2.1.2 and v2.1.3 "
+            "genre policies and report both decisions with reasons. Reads the local database only: no "
+            "provider request, no audio download, no re-research and no database write."
+        ),
+    )
+    rsv_p.add_argument("--file-id", action="append", default=[], help="Exact full Drive file ID (repeatable)")
+    rsv_p.add_argument("--ids-file", type=str, default="", help="UTF-8 file with one exact file ID per line")
+    rsv_p.add_argument("--limit", type=int, default=0, help="Maximum IDs to preview (0 for all; default: 0)")
+    rsv_p.add_argument("--verbose", action="store_true", help="Show full Drive file IDs")
+    rsv_p.add_argument("--export-json", type=str, default="", help="Export the before/after preview to UTF-8 JSON")
+    rsv_p.add_argument("--export-csv", type=str, default="", help="Export per-field before/after rows to safe CSV")
 
     # recover-research (dry-run default; requires --apply + verified backup to mutate)
     rc_p = subparsers.add_parser(
@@ -640,6 +686,38 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 export_csv=Path(args.export_csv) if args.export_csv else None,
             )
             return 1 if dg_res.get("mode") == "error" else 0
+        elif args.command == "benchmark-key":
+            bk_res = run_benchmark_key(
+                config,
+                labels_path=Path(args.labels),
+                measurements_path=Path(args.measurements),
+                export_json=Path(args.export_json) if args.export_json else None,
+                export_csv=Path(args.export_csv) if args.export_csv else None,
+                quiet=args.quiet,
+            )
+            return 1 if bk_res.get("mode") == "error" else 0
+        elif args.command == "resolve-preview":
+            rsv_ids = list(args.file_id or [])
+            if args.ids_file:
+                try:
+                    rsv_ids.extend(
+                        line.strip()
+                        for line in Path(args.ids_file).read_text(encoding="utf-8").splitlines()
+                        if line.strip() and not line.strip().startswith("#")
+                    )
+                except OSError as exc:
+                    print(f"[✗] Could not read --ids-file: {exc}")
+                    return 1
+            rsv_res = run_resolve_preview(
+                config,
+                db,
+                file_ids=rsv_ids,
+                limit=args.limit,
+                verbose=args.verbose,
+                export_json=Path(args.export_json) if args.export_json else None,
+                export_csv=Path(args.export_csv) if args.export_csv else None,
+            )
+            return 1 if rsv_res.get("mode") == "error" else 0
         elif args.command == "recover-research":
             rec_res = run_recover_research(
                 config,

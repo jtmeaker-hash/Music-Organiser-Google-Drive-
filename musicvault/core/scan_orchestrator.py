@@ -326,7 +326,10 @@ def execute_acoustic_batch(
             "bpm_confidence_after": "",
             "key_confidence_after": "",
             "decode_method": "",
-            "budget_remaining_before": budget.remaining_bytes,
+            # Remaining allowance is snapshotted again immediately before each attempt, so the value
+            # reflects the sequential budget the executor actually charged (v2.1.3).
+            "budget_remaining_at_plan": budget.remaining_bytes,
+            "budget_remaining_before": None,
         }
         per_file.append(entry)
         if is_eligible:
@@ -343,6 +346,7 @@ def execute_acoustic_batch(
             paused_budget = True
             entry["outcome"] = OUTCOME_DEFERRED
             entry["reason"] = REASON_BUDGET
+            entry["budget_remaining_before"] = budget.remaining_bytes
             continue
         if local_path is None and drive_service is None:
             entry["outcome"] = OUTCOME_SKIPPED
@@ -397,6 +401,7 @@ def execute_acoustic_batch(
             if is_valid_camelot(nk):
                 emb_key_hint = nk
 
+        entry["budget_remaining_before"] = budget.remaining_bytes
         started_used = int(budget.bytes_used)
         try:
             if local_path is not None:

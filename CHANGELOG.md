@@ -1,5 +1,54 @@
 # Changelog
 
+## 2.1.3
+
+Metadata-quality release: trustworthy genre reconciliation, visible raw acoustic evidence, and an
+offline key/BPM benchmark harness. Schema stays 3, the acoustic analyzer stays **2.0.7** (no DSP
+change was justified without matched reference audio), and no migration, provider call, audio
+download, Drive/Sheet write or production data change was performed during development. **420 tests
+pass** (396 baseline + 24 new).
+
+- **Recording-specific parent-genre resolution (root cause).** The v2.1.2 resolver summed weight per
+parent genre and broke ties lexicographically, so a release entry tagged
+`Happy Hardcore / Hardcore / Electronic` produced an arbitrary `Hardcore` proposal, and `_non_promoted_genre_reason`
+reported the weak HDRR artist hint as the reason instead of the real recording-evidence conflict.
+The resolver now resolves exactly one parent supported by recording-specific evidence, leaves
+several genuinely different parents unresolved with the conflict named
+(`parent_conflict`, "multiple parent genres (Happy Hardcore, Hardcore)"), and never lets an
+artist-derived, unknown-provenance or fuzzy hint veto accepted recording evidence. Repeated
+Discogs entries remain one source family.
+- **HDRR hint vs accepted parent.** A weak HDRR artist-profile genre (even with ISRC-supported
+identity) no longer turns an accepted single-family parent into a "cross-source disagreement"; the
+parent stays MEDIUM and the hint is retained as a separate non-promotion hint. Track identity
+acceptance and genre provenance remain separate decisions.
+- **Raw LOW acoustic evidence is visible, never accepted.** The stored `acoustic_analyses` row
+(`raw_key`, Camelot `key`, confidence, reason, correlation, margin, windows, decode method,
+analyzer/content version) is now exported as `acoustic_evidence.raw_prediction` and as
+`acoustic_raw_key`/`acoustic_predicted_key`/`acoustic_key_*` CSV columns, separately from
+`acoustic_accepted_key`. LOW keys that previously appeared only in execution output
+(Alaguan 8A, Dr. Rude 12B, Home 8B in the supplied diagnostics) are now diagnosable. No schema
+change was needed: the values were already persisted.
+- **Offline benchmark harness.** New `musicvault benchmark-key --labels expected.csv --measurements run.json`
+scores existing measurements against independent reference labels: coverage, raw and accepted exact
+accuracy, wrong-accepted count, unresolved count, relative/parallel/other error patterns, BPM
+exact/within-1/octave errors, bytes and runtime. It refuses duplicate/blank labels, flags an
+undeclared `label_source`, and never tunes or invents labels. Accuracy is **unverified** until real
+reference audio and labels are supplied.
+- **Read-only resolution preview.** New `musicvault resolve-preview --file-id ...` re-runs the stored
+candidates under the v2.1.2 and v2.1.3 policies and reports before/after value, confidence, reason,
+evidence used/rejected and raw acoustic prediction. Zero provider calls, zero audio bytes, zero DB
+writes; applying a change still requires the existing authorized write paths.
+- **Sequential budget telemetry.** `budget_remaining_before` is now snapshotted immediately before
+each attempt (the planning-time value is `budget_remaining_at_plan`), so run-5 entries report
+134217728, 123784192, 113350656 instead of three copies of the cap. The single-request overrun is
+bounded by one range chunk and still reported as `over_cap_bytes`; the per-file cap is enforced
+during the stream (HTTP 200/oversized bodies abort, not counted).
+- **Local acoustic identity provenance.** A local acoustic candidate now records
+`identity_origin`, `identity_trusted` and `identity_source` (`hydrated_metadata` vs
+`filename_or_partial_identity`) plus `key_reason`, so a filename-derived title/empty artist is
+explainable rather than silently mismatched. Identity checks for external candidates are unchanged
+and stale/mismatched evidence is still never promoted.
+
 ## 2.1.2
 
 Targeted repair of the acoustic executor after the v2.1.1 exact-ID pilot showed

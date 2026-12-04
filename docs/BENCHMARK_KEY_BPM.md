@@ -1,8 +1,35 @@
 # Bounded BPM / Key Benchmark Plan
 
-**Status:** plan only. This benchmark has **not** been run in the development cycle. The previous
-user-reference pilot measured **5/16 correct keys and 16/16 BPM**. Key accuracy is therefore still
-unproven; no algorithm was changed to fit that small set.
+**Status:** plan + offline scoring harness (v2.1.3). The reference **audio and independent labels are
+not present in the development workspace**, so the benchmark has still **not** been run there and key
+accuracy remains unproven. The previous user-reference pilot reportedly measured **5/16 correct keys
+and 16/16 BPM**; its exact IDs and label provenance must be recovered and verified before those
+numbers are treated as evidence. No algorithm was changed to fit that small set, and v2.1.3 does not
+change the analyzer (still 2.0.7).
+
+## Offline scoring (v2.1.3)
+
+`benchmark-key` scores measurements that already exist. It never downloads audio, contacts a provider
+or writes to the database, and it never tunes a threshold.
+
+```bash
+musicvault benchmark-key --labels expected.csv --measurements /tmp/key_bench_run1.json \
+  --export-json /tmp/key_bench_report.json --export-csv /tmp/key_bench_rows.csv
+```
+
+`expected.csv` must carry `file_id,expected_key` and should carry `expected_bpm` and `label_source`
+(where the reference came from). Missing `label_source` marks the accuracy provisional. The
+measurements file is any `analyze-acoustic --export-json`, or a `validate`/`diagnose` export whose
+records contain `acoustic_evidence.raw_prediction`.
+
+Output: coverage, raw exact key accuracy, accepted exact accuracy (only when an export supplies an
+accepted key), wrong-accepted count, unresolved count, `relative_major_minor` /
+`parallel_major_minor` / `other` error patterns, BPM exact / within-1 / octave errors, bytes and
+runtime. A provider tag or a MusicVault prediction is never accepted as ground truth.
+
+The `analyze-acoustic ... --dry-run` run below (16 MiB/file, 160 MiB total) produces the measurements;
+scoring them is then pure offline. If the 16-ID manifest is unavailable, score only the three known
+references and report a 3-track diagnostic.
 
 ## Purpose
 

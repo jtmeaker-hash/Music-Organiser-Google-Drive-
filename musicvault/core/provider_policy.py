@@ -249,9 +249,14 @@ class ProviderPolicy:
             val = proposed.get(field, "")
             level, reason = field_decision(candidates, field, proposed)
             rsn_low = (reason or "").lower()
-            already_conflicting = (val == "CONFLICT") or (
-                bool(val)
-                and any(tok in rsn_low for tok in ("contradictory", "conflicting", "disagreement"))
+            resolution = proposed.get("genre_resolution") or {}
+            already_conflicting = (
+                (val == "CONFLICT")
+                or (isinstance(resolution, dict) and resolution.get("state") == "parent_conflict")
+                or (
+                    bool(val)
+                    and any(tok in rsn_low for tok in ("contradictory", "conflicting", "disagreement"))
+                )
             )
             if already_conflicting:
                 continue
