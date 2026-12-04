@@ -28,6 +28,7 @@ from .cli.commands import (
     run_recover_research,
     run_replay_research,
     run_resolve_preview,
+    run_resolver_parity,
     run_research,
     run_research_status,
     run_scan,
@@ -246,6 +247,24 @@ def build_parser() -> argparse.ArgumentParser:
     rsv_p.add_argument("--verbose", action="store_true", help="Show full Drive file IDs")
     rsv_p.add_argument("--export-json", type=str, default="", help="Export the before/after preview to UTF-8 JSON")
     rsv_p.add_argument("--export-csv", type=str, default="", help="Export per-field before/after rows to safe CSV")
+    rsv_p.add_argument("--quiet", action="store_true", help="Suppress terminal rendering (exports unchanged)")
+
+    # resolver-parity (offline proof that preview and diagnose agree on the same snapshot)
+    par_p = subparsers.add_parser(
+        "resolver-parity",
+        help="Compare resolve-preview and diagnose field-by-field for exact IDs (0 network/writes/audio)",
+        description=(
+            "Run both read-only resolution surfaces over the same stored snapshot and compare every "
+            "field (value, confidence, reason), the parent resolution and the accepted/rejected "
+            "evidence fingerprints. Operational gates are reported separately. Never contacts a "
+            "provider, downloads audio or writes to the database."
+        ),
+    )
+    par_p.add_argument("--file-id", action="append", default=[], help="Exact full Drive file ID (repeatable)")
+    par_p.add_argument("--ids-file", type=str, default="", help="UTF-8 file with one exact file ID per line")
+    par_p.add_argument("--export-json", type=str, default="", help="Export the parity report to UTF-8 JSON")
+    par_p.add_argument("--export-csv", type=str, default="", help="Export per-field parity rows to safe CSV")
+    par_p.add_argument("--quiet", action="store_true", help="Suppress terminal summary (exports unchanged)")
 
     # recover-research (dry-run default; requires --apply + verified backup to mutate)
     rc_p = subparsers.add_parser(
@@ -716,8 +735,32 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 verbose=args.verbose,
                 export_json=Path(args.export_json) if args.export_json else None,
                 export_csv=Path(args.export_csv) if args.export_csv else None,
+                quiet=args.quiet,
             )
             return 1 if rsv_res.get("mode") == "error" else 0
+        elif args.command == "resolver-parity":
+            par_ids = list(args.file_id or [])
+            if args.ids_file:
+                try:
+                    par_ids.extend(
+                        line.strip()
+                        for line in Path(args.ids_file).read_text(encoding="utf-8").splitlines()
+                        if line.strip() and not line.strip().startswith("#")
+                    )
+                except OSError as exc:
+                    print(f"[✗] Could not read --ids-file: {exc}")
+                    return 1
+            par_res = run_resolver_parity(
+                config,
+                db,
+                file_ids=par_ids,
+                export_json=Path(args.export_json) if args.export_json else None,
+                export_csv=Path(args.export_csv) if args.export_csv else None,
+                quiet=args.quiet,
+            )
+            if par_res.get("mode") == "error":
+                return 1
+            return 0 if par_res.get("parity") else 1
         elif args.command == "recover-research":
             rec_res = run_recover_research(
                 config,

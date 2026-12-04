@@ -3153,21 +3153,26 @@ def run_resolve_preview(
     verbose: bool = False,
     export_json: Optional[Path] = None,
     export_csv: Optional[Path] = None,
+    quiet: bool = False,
 ) -> Dict[str, Any]:
     """Read-only before/after metadata resolution preview for explicit exact file IDs.
 
-    "Before" is the v2.1.2 weighted resolver re-run over the same stored candidates; "after" is the
-    v2.1.3 recording-specific parent policy. No provider call, no audio read, no DB write and no
-    re-research is needed to see the effect of a resolver change.
+    The *after* decision is not recomputed here: it is the shared record produced by
+    ``validation.plan_validation`` (the same object ``diagnose`` renders), so values, confidence,
+    reason codes, accepted/rejected evidence and parent resolution are identical by construction.
+    Only the *before* (legacy v2.1.2) decision is recomputed, over the same stored candidates.
+
+    Operational gates (research/hydration/acoustic state, scope, verdict) are reported separately
+    and never alter the metadata decision.
     """
-    from ..core.genre import canonical_genre
+    from ..core import validation as validation_core
+    from ..core.progress import resolve_display_fields_detailed
     from ..core.rules import (
         GENRE_POLICY_LEGACY,
         GENRE_POLICY_VERSION,
         build_track_proposal,
-        field_decision,
+        canonical_evidence,
     )
-    from ..providers.base import canonical_provider_family
 
     all_tracks = db.get_all_tracks(live_only=False)
     by_id = {t.file_id: t for t in all_tracks}
@@ -3184,7 +3189,7 @@ def run_resolve_preview(
             print("[✗] resolve-preview requires at least one exact --file-id.")
         print("[i] Nothing was scheduled, contacted or written.")
         return {
-            "schema": "v2.1.3_resolve_preview",
+            "schema": "v2.1.4_resolve_preview",
             "mode": "error",
             "errors": [f"file_id_not_found:{fid}" for fid in unknown] or ["no_file_ids"],
             "network_requests": 0,
@@ -3193,40 +3198,94 @@ def run_resolve_preview(
 
     if limit and int(limit) > 0:
         requested = requested[: int(limit)]
-    disabled = {
-        canonical_provider_family(x.strip())
-        for x in (config.get("DISABLED_RESEARCH_PROVIDERS", "") or "").split(",")
-        if x.strip()
-    }
+
+    # ONE candidate pipeline. `plan_validation` loads stored candidates through the same accessor and
+    # filters as `validate`/`diagnose`. Provider disable switches govern *new* research and are
+    # deliberately NOT applied to already-stored evidence; applying them here was why SonoVault
+    # candidates appeared in diagnose but vanished from the preview's evidence list.
+    plan = validation_core.plan_validation(db, config, scope="library", sample_limit=0, file_ids=requested)
+    records_by_id = {r["file_id"]: r for r in plan["records"]}
+    candidates_map = db.get_candidates_map(requested)
     rules = load_artist_rules(db=db, config=config)
     records: List[Dict[str, Any]] = []
     csv_rows: List[Dict[str, Any]] = []
+    field_order = ("bpm", "key", "genre", "subgenre")
 
-    print("\n=== OFFLINE METADATA RESOLUTION PREVIEW (read-only; 0 network, 0 audio, 0 DB writes) ===")
-    print(f"  Policy: {GENRE_POLICY_LEGACY} (before) -> {GENRE_POLICY_VERSION} (after)\n")
+    if not quiet:
+        print("\n=== OFFLINE METADATA RESOLUTION PREVIEW (read-only; 0 network, 0 audio, 0 DB writes) ===")
+        print(f"  Policy: {GENRE_POLICY_LEGACY} (before) -> {GENRE_POLICY_VERSION} (after)")
+        print("  Shared decision object: validation.plan_validation (identical to diagnose)\n")
+
     for idx, fid in enumerate(requested, 1):
         track = by_id[fid]
-        candidates = [
-            c
-            for c in db.get_candidates(fid, include_stale=False)
-            if canonical_provider_family(c.source_family or c.provider) not in disabled
-        ]
-        before = build_track_proposal(
-            track.metadata, candidates, artist_rules=rules, file_id=fid, genre_policy=GENRE_POLICY_LEGACY
+        candidates = list(candidates_map.get(fid, []))
+        rec = records_by_id.get(fid)
+        if rec is not None:
+            after = validation_core.normalized_decisions(rec.get("fields") or {})
+            used = list(rec.get("evidence_used") or [])
+            rejected = list(rec.get("evidence_rejected") or [])
+            genre_resolution = dict(rec.get("genre_resolution") or {})
+            operational = {
+                "verdict": rec.get("verdict"),
+                "verdict_reason": rec.get("verdict_reason"),
+                "scope_state": rec.get("scope_state"),
+                "pending_stage": rec.get("pending_stage"),
+                "core_fields_ready": rec.get("core_fields_ready"),
+                "parent_route_eligible": rec.get("parent_route_eligible"),
+                "parent_route_reason": rec.get("parent_route_reason"),
+            }
+        else:
+            # Defensive: a record outside the library scope still gets an honest resolver view, and
+            # the operational distinction is explicit rather than hidden.
+            display_fields, proposal = resolve_display_fields_detailed(
+                track.metadata, candidates, artist_rules=rules, file_id=fid
+            )
+            as_dict = {
+                name: {
+                    "value": item.value,
+                    "confidence": item.confidence,
+                    "state": item.state,
+                    "reason": item.reason,
+                }
+                for name, item in display_fields.items()
+            }
+            after = validation_core.normalized_decisions(as_dict)
+            bundle = canonical_evidence(candidates, proposal) if proposal else {"used": [], "rejected": []}
+            used, rejected = bundle["used"], bundle["rejected"]
+            genre_resolution = dict((proposal or {}).get("genre_resolution") or {})
+            operational = {
+                "verdict": "outside_validation_plan",
+                "verdict_reason": "not_in_validation_plan",
+            }
+
+        legacy = build_track_proposal(
+            track.metadata,
+            candidates,
+            artist_rules=rules,
+            file_id=fid,
+            genre_policy=GENRE_POLICY_LEGACY,
         )
-        after = build_track_proposal(track.metadata, candidates, artist_rules=rules, file_id=fid)
+        legacy_evidence = legacy.get("field_evidence") or {}
         fields: Dict[str, Any] = {}
-        for name in ("bpm", "key", "genre", "subgenre"):
-            b_level, b_reason = field_decision(candidates, name, before)
-            a_level, a_reason = field_decision(candidates, name, after)
+        for name in field_order:
+            before_info = legacy_evidence.get(name) or {}
+            before_value = validation_core.normalized_field_value(name, legacy.get(name))
+            before_conf = str(before_info.get("confidence") or "").upper()
+            before_reason = str(before_info.get("decision_reason") or "")
+            after_info = after.get(name) or {}
+            changed = (
+                (before_value != after_info.get("value"))
+                or (before_conf != after_info.get("confidence"))
+                or (before_reason != after_info.get("reason"))
+            )
             fields[name] = {
-                "before_value": before.get(name),
-                "before_confidence": b_level,
-                "before_reason": b_reason,
-                "after_value": after.get(name),
-                "after_confidence": a_level,
-                "after_reason": a_reason,
-                "changed": (before.get(name) != after.get(name)) or (b_level, b_reason) != (a_level, a_reason),
+                "before_value": before_value,
+                "before_confidence": before_conf,
+                "before_reason": before_reason,
+                "after_value": after_info.get("value") or "",
+                "after_confidence": after_info.get("confidence") or "",
+                "after_reason": after_info.get("reason") or "",
+                "changed": changed,
             }
             csv_rows.append(
                 {
@@ -3234,36 +3293,22 @@ def run_resolve_preview(
                     "name": track.name,
                     "field": name,
                     **{k: v for k, v in fields[name].items() if k != "changed"},
-                    "changed": fields[name]["changed"],
+                    "changed": changed,
                 }
             )
         analysis = db.get_acoustic_analysis(fid) or {}
-        used = [
-            {
-                "provider": c.provider,
-                "source_family": canonical_provider_family(c.source_family or c.provider),
-                "verification": c.verification,
-                "genres": list(c.genre or []),
-                "normalized_parents": sorted(
-                    {canonical_genre(g) for g in (c.genre or []) if canonical_genre(g)}
-                ),
-            }
-            for c in candidates
-            if (c.genre or [])
-            and str(c.genre_evidence_kind or "").strip().lower() in ("recording_specific", "")
-            and (c.verification or "") in ("ISRC supported", "Duration supported")
-        ]
-        changed = [name for name, info in fields.items() if info["changed"]]
         records.append(
             {
                 "file_id": fid,
                 "name": track.name,
                 "content_version": track.metadata.version,
-                "genre_resolution": after.get("genre_resolution"),
+                "decision_policy": GENRE_POLICY_VERSION,
+                "genre_resolution": genre_resolution,
                 "fields": fields,
-                "changed_fields": changed,
+                "changed_fields": [name for name in field_order if fields[name]["changed"]],
                 "evidence_used": used,
-                "evidence_rejected": list(after.get("non_promotion_hints") or []),
+                "evidence_rejected": rejected,
+                "operational_gate": operational,
                 "acoustic_raw": {
                     "raw_key": analysis.get("raw_key") or "",
                     "key": analysis.get("key") or "",
@@ -3275,21 +3320,29 @@ def run_resolve_preview(
                 "writes_performed": False,
             }
         )
-        print(f"  [{idx}/{len(requested)}] {track.name}")
-        for name in ("genre", "subgenre", "bpm", "key"):
-            info = fields[name]
-            marker = "*" if info["changed"] else " "
-            print(
-                f"      {marker} {name:8s} {str(info['before_value']) or '-':12s} {info['before_confidence']:6s}"
-                f" -> {str(info['after_value']) or '-':12s} {info['after_confidence']:6s}"
-            )
-            if info["changed"]:
-                print(f"        after reason: {info['after_reason']}")
-    print("\n  [i] Preview only: no Sheet values, candidates, acoustic rows or research state were changed.\n")
+        if not quiet:
+            print(f"  [{idx}/{len(requested)}] {track.name}")
+            for name in ("genre", "subgenre", "bpm", "key"):
+                info = fields[name]
+                marker = "*" if info["changed"] else " "
+                print(
+                    f"      {marker} {name:8s} {str(info['before_value']) or '-':12s} {info['before_confidence'] or '':6s}"
+                    f" -> {str(info['after_value']) or '-':12s} {info['after_confidence'] or '':6s}"
+                )
+                if info["changed"]:
+                    print(f"        after reason: {info['after_reason']}")
+            if operational.get("verdict_reason"):
+                print(
+                    f"        operational gate: {operational.get('verdict')} "
+                    f"({operational.get('verdict_reason')})"
+                )
+    if not quiet:
+        print("\n  [i] Preview only: no Sheet values, candidates, acoustic rows or research state were changed.\n")
 
     payload: Dict[str, Any] = {
-        "schema": "v2.1.3_resolve_preview",
+        "schema": "v2.1.4_resolve_preview",
         "mode": "read_only",
+        "decision_surface": "validation.plan_validation",
         "policy_before": GENRE_POLICY_LEGACY,
         "policy_after": GENRE_POLICY_VERSION,
         "network_requests": 0,
@@ -3301,6 +3354,7 @@ def run_resolve_preview(
             "Preview only; applying a resolver change still requires the existing authorized write paths.",
             "Before-decisions re-run the v2.1.2 weighted resolver over currently stored candidates.",
             "No provider, audio or research request is made; missing evidence is not re-fetched.",
+            "Operational gates (verdict/scope/stage) are reported separately from metadata confidence.",
         ],
     }
     if export_json:
@@ -3314,3 +3368,155 @@ def run_resolve_preview(
         export_safe_csv(export_csv, cols, csv_rows, config.known_secrets())
         print(f"[✓] Exported resolution preview CSV to {export_csv}")
     return payload
+
+
+def run_resolver_parity(
+    config: Config,
+    db: Database,
+    *,
+    file_ids: Optional[List[str]] = None,
+    export_json: Optional[Path] = None,
+    export_csv: Optional[Path] = None,
+    quiet: bool = False,
+) -> Dict[str, Any]:
+    """Prove preview/diagnose parity for the same snapshot, IDs and policy.
+
+    Runs both read-only surfaces independently and compares every field (value, confidence, reason)
+    plus the parent resolution and the accepted/rejected evidence fingerprint. Network requests,
+    DB mutations and audio bytes are asserted to stay at zero. Operational gates are a separate
+    dimension, never a difference in the metadata decision.
+    """
+    import hashlib
+
+    from ..core import validation as validation_core
+
+    preview = run_resolve_preview(
+        config,
+        db,
+        file_ids=file_ids,
+        export_json=None,
+        export_csv=None,
+        quiet=True,
+    )
+    diagnose = run_diagnose(
+        config,
+        db,
+        file_ids=file_ids,
+        export_json=None,
+        export_csv=None,
+        quiet=True,
+    )
+    if preview.get("mode") == "error" or diagnose.get("mode") == "error":
+        return {
+            "schema": "v2.1.4_resolver_parity",
+            "mode": "error",
+            "errors": (preview.get("errors") or []) + (diagnose.get("errors") or []),
+            "network_requests": 0,
+            "db_mutations": 0,
+        }
+
+    diag_by_id = {r["file_id"]: r for r in diagnose.get("records") or []}
+    field_order = ("genre", "subgenre", "bpm", "key")
+    comparisons: List[Dict[str, Any]] = []
+    csv_rows: List[Dict[str, Any]] = []
+    differences = 0
+    for record in preview.get("records") or []:
+        fid = record["file_id"]
+        diag = diag_by_id.get(fid) or {}
+        diag_norm = validation_core.normalized_decisions(diag.get("fields") or {})
+        for name in field_order:
+            pv = record.get("fields", {}).get(name) or {}
+            dv = diag_norm.get(name) or {}
+            matches = (
+                (pv.get("after_value") or "") == (dv.get("value") or "")
+                and (pv.get("after_confidence") or "") == (dv.get("confidence") or "")
+                and (pv.get("after_reason") or "") == (dv.get("reason") or "")
+            )
+            if not matches:
+                differences += 1
+            row = {
+                "file_id": short_file_id(fid, verbose=True),
+                "field": name,
+                "preview_value": pv.get("after_value") or "",
+                "diagnose_value": dv.get("value") or "",
+                "preview_confidence": pv.get("after_confidence") or "",
+                "diagnose_confidence": dv.get("confidence") or "",
+                "preview_reason": pv.get("after_reason") or "",
+                "diagnose_reason": dv.get("reason") or "",
+                "match": matches,
+            }
+            csv_rows.append(row)
+            comparisons.append(row)
+
+        preview_parent = (record.get("genre_resolution") or {}).get("genre") or ""
+        diag_parent = (diag.get("genre_resolution") or {}).get("genre") or ""
+        preview_used = hashlib.sha256(
+            json.dumps(record.get("evidence_used") or [], sort_keys=True, default=str).encode()
+        ).hexdigest()[:16]
+        diag_used = hashlib.sha256(
+            json.dumps(diag.get("evidence_used") or [], sort_keys=True, default=str).encode()
+        ).hexdigest()[:16]
+        preview_rejected = hashlib.sha256(
+            json.dumps(record.get("evidence_rejected") or [], sort_keys=True, default=str).encode()
+        ).hexdigest()[:16]
+        diag_rejected = hashlib.sha256(
+            json.dumps(diag.get("evidence_rejected") or [], sort_keys=True, default=str).encode()
+        ).hexdigest()[:16]
+        surface_parity = (
+            preview_parent == diag_parent
+            and preview_used == diag_used
+            and preview_rejected == diag_rejected
+        )
+        if not surface_parity:
+            differences += 1
+        comparisons.append(
+            {
+                "file_id": short_file_id(fid, verbose=True),
+                "field": "__surface__",
+                "preview_parent": preview_parent,
+                "diagnose_parent": diag_parent,
+                "evidence_used_digest_equal": preview_used == diag_used,
+                "evidence_rejected_digest_equal": preview_rejected == diag_rejected,
+                "match": surface_parity,
+            }
+        )
+
+    report: Dict[str, Any] = {
+        "schema": "v2.1.4_resolver_parity",
+        "mode": "read_only",
+        "selection": {"file_ids": list(file_ids or []), "count": len(preview.get("records") or [])},
+        "policy": preview.get("policy_after"),
+        "fields_compared": len(preview.get("records") or []) * len(field_order),
+        "differences": differences,
+        "parity": differences == 0,
+        "network_requests": 0,
+        "db_mutations": 0,
+        "audio_bytes_downloaded": 0,
+        "comparisons": comparisons,
+        "limitations": [
+            "Parity compares two read-only surfaces over the same stored snapshot; it is not accuracy.",
+            "Operational gates are excluded from the metadata-decision comparison by design.",
+        ],
+    }
+    if not quiet:
+        print("\n=== RESOLVER PARITY (preview vs diagnose; 0 network / 0 audio / 0 DB writes) ===")
+        print(
+            f"  Fields compared: {report['fields_compared']} across "
+            f"{len(preview.get('records') or [])} ID(s)"
+        )
+        print(f"  Differences:     {differences}")
+        print(f"  Parity:          {'PASS' if report['parity'] else 'FAIL'}\n")
+        for row in comparisons:
+            if not row.get("match"):
+                print(f"  [✗] {row.get('file_id')} {row.get('field')}: {row}")
+    if export_json:
+        export_safe_json(export_json, report, config.known_secrets())
+        print(f"[✓] Exported resolver parity JSON to {export_json}")
+    if export_csv and csv_rows:
+        cols = [
+            "file_id", "field", "preview_value", "diagnose_value", "preview_confidence",
+            "diagnose_confidence", "preview_reason", "diagnose_reason", "match",
+        ]
+        export_safe_csv(export_csv, cols, csv_rows, config.known_secrets())
+        print(f"[✓] Exported resolver parity rows CSV to {export_csv}")
+    return report

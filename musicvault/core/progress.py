@@ -9,7 +9,7 @@ Everything in this module is pure with respect to persistence and the network:
 A display failure degrades to `Unknown` for that field instead of interrupting a research run.
 """
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from ..models import Candidate, TrackMetadata
 from .matcher import format_display_bpm, is_valid_camelot, normalize_key_to_camelot
@@ -186,7 +186,37 @@ def resolve_display_fields(
         )
     except Exception as exc:  # display must never break research
         return unknown_fields(f"resolver_error: {type(exc).__name__}")
+    return display_fields_from_proposal(proposal)
 
+
+def resolve_display_fields_detailed(
+    meta: Optional[TrackMetadata],
+    candidates: Sequence[Candidate],
+    artist_rules: Optional[Iterable[Any]] = None,
+    file_id: str = "",
+) -> Tuple[Dict[str, DisplayField], Dict[str, Any]]:
+    """Resolve display fields **and** return the authoritative proposal that produced them.
+
+    Read-only surfaces that used to rebuild their own evidence lists (``resolve-preview``) can
+    consume this instead, so field values, confidence, reasons and the accepted/rejected evidence
+    description all come from one decision object.
+    """
+    if meta is None:
+        return unknown_fields("no track metadata"), {}
+    try:
+        proposal = build_track_proposal(
+            meta,
+            list(candidates or []),
+            artist_rules=list(artist_rules) if artist_rules is not None else None,
+            file_id=file_id,
+        )
+    except Exception as exc:  # display must never break research
+        return unknown_fields(f"resolver_error: {type(exc).__name__}"), {}
+    return display_fields_from_proposal(proposal), proposal
+
+
+def display_fields_from_proposal(proposal: Dict[str, Any]) -> Dict[str, DisplayField]:
+    """Render one authoritative proposal as display fields (pure; no I/O)."""
     evidence = proposal.get("field_evidence") or {}
     out: Dict[str, DisplayField] = {}
     for name in FIELD_ORDER:

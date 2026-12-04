@@ -72,6 +72,51 @@ def is_fuzzy_or_unverified_match(candidate: Candidate) -> bool:
     return bool(mk.startswith("fuzzy") or mk in _FUZZY_OR_UNVERIFIED_MATCH_KINDS)
 
 
+RECORDING_IDENTITY_ACCEPTED = frozenset({"ISRC supported", "Duration supported"})
+
+
+def candidate_identity_rejected(candidate: Candidate) -> bool:
+    """True when a stored candidate's recording identity is rejected or unverified.
+
+    This is the single identity gate shared by the parent-genre vote, per-field evidence and the
+    read-only evidence description. A stored candidate carrying ``Duration conflict`` / ``ISRC
+    conflict`` / ``Identity mismatch`` / text-only verification must stay *visible* but may never
+    cast an accepted vote: that is what previously let a duration-conflicted Discogs entry resolve
+    a parent genre while the same entry was reported as rejected evidence.
+
+    HDRR never supplies ISRC or duration, so an exact track-page match whose genre is HDRR's own
+    track-level catalogue genre is treated as recording identity evidence here. Its artist profile
+    and fuzzy pages are not.
+    """
+    status = str(getattr(candidate, "verification", "") or "").strip()
+    low = status.casefold()
+    if not status:
+        return True
+    if "conflict" in low or "mismatch" in low or "review" in low:
+        return True
+    fam = candidate.source_family or canonical_provider_family(candidate.provider)
+    metadata = candidate.source_metadata or {}
+    # HDRR never supplies ISRC or duration. An exact track page whose genre is HDRR's own
+    # track-level catalogue genre is recording identity evidence even though the stored
+    # verification says "Text only"; its artist profile / fuzzy page is not.
+    if (
+        fam == "hdrr"
+        and str(candidate.match_confidence or "") == "exact"
+        and str(metadata.get("genre_provenance_status") or "") == "track_level_catalogue_genre"
+    ):
+        return False
+    if "text only" in low or "title-only" in low or "inferred" in low:
+        return True
+    if status in RECORDING_IDENTITY_ACCEPTED:
+        return False
+    return True
+
+
+def candidate_identity_accepted(candidate: Candidate) -> bool:
+    """Inverse of :func:`candidate_identity_rejected` (named for readability at call sites)."""
+    return not candidate_identity_rejected(candidate)
+
+
 def classify_candidate_genre_provenance(candidate: Candidate) -> str:
     """
     Classify genre provenance of a candidate distinctly from recording identity confidence:
@@ -121,6 +166,10 @@ def recording_specific_parents(
     parents: Dict[str, Set[str]] = {}
     for c in candidates:
         if classify_candidate_genre_provenance(c) != "recording_specific":
+            continue
+        if candidate_identity_rejected(c):
+            # Identity-rejected candidates stay visible in the evidence description but never
+            # cast a parent-genre vote.
             continue
         if is_fuzzy_or_unverified_match(c):
             continue
@@ -263,7 +312,102 @@ def enrich_candidate_evidence_metadata(
         },
         "evidence_origin": ev_origin,
         "isrc": candidate.isrc or "",
+        "title": candidate.title or "",
+        "artists": list(candidate.artists or []),
+        "identity_accepted": candidate_identity_accepted(candidate),
+        "identity_reasons": (["identity_rejected"] if candidate_identity_rejected(candidate) else [])
+        + (
+            [f"match_{m_conf}"]
+            if is_fuzzy_or_unverified_match(candidate)
+            else []
+        )
+        + ([] if _candidate_version_compatible(query_meta, candidate) else ["edition_incompatible"]),
     }
+
+
+def canonical_evidence(
+    candidates: List[Candidate],
+    proposal: Dict[str, Any],
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Describe accepted vs rejected evidence from the authoritative proposal.
+
+    Every read-only surface (``resolve-preview``, ``diagnose``, coverage exports and sheet previews)
+    must describe the same stored candidates the same way. Deriving this list ad hoc in each command
+    is what produced "resolved from Discogs" alongside an empty ``evidence_used`` list.
+
+    Accepted entries are candidates whose recording identity is accepted, whose edition is
+    compatible, that carry recording-specific provenance and that supplied a value the proposal
+    actually used. Rejected entries keep identity-rejected, fuzzy, edition-incompatible,
+    artist-derived and unknown-provenance candidates visible with the reason they could not vote.
+    """
+    records = proposal.get("candidate_evidence")
+    if not isinstance(records, list):
+        records = [
+            enrich_candidate_evidence_metadata(c, query_meta=proposal.get("_query_meta"))
+            for c in candidates
+        ]
+    resolution = proposal.get("genre_resolution") or {}
+    accepted_parents = set((resolution.get("parents") or {}).keys())
+    resolved_parent = str(proposal.get("genre") or "")
+    accepted: List[Dict[str, Any]] = []
+    rejected: List[Dict[str, Any]] = []
+    seen: Set[Tuple[str, str, str]] = set()
+    for ev in records:
+        taxonomy = ev.get("normalized_taxonomy") or {}
+        parents = [p for p in (taxonomy.get("genres") or []) if p]
+        subgenres = [s for s in (taxonomy.get("subgenres") or []) if s]
+        base = {
+            "provider": ev.get("provider", ""),
+            "source_family": ev.get("source_family", ""),
+            "title": ev.get("title", ""),
+            "artists": list(ev.get("artists") or []),
+            "url": ev.get("url", ""),
+            "raw_labels": list(ev.get("raw_labels") or []),
+            "normalized_parents": parents,
+            "normalized_subgenres": subgenres,
+            "identity_verification": ev.get("identity_verification", ""),
+            "identity_accepted": bool(ev.get("identity_accepted")),
+            "identity_reasons": list(ev.get("identity_reasons") or []),
+            "match_confidence": ev.get("match_confidence", ""),
+            "genre_provenance": ev.get("genre_provenance", ""),
+            "version_compatible": bool(ev.get("version_compatible", True)),
+            "evidence_origin": ev.get("evidence_origin", ""),
+        }
+        reason = ""
+        if not base["identity_accepted"]:
+            reason = "identity_rejected"
+        elif not base["version_compatible"]:
+            reason = "edition_incompatible"
+        elif is_fuzzy_or_unverified_match_for_record(ev):
+            reason = "fuzzy_or_unverified_match_hint_only"
+        elif base["genre_provenance"] == "artist_derived":
+            reason = "artist_derived_provenance_hint_only"
+        elif base["genre_provenance"] == "unknown_provenance":
+            reason = "unknown_genre_provenance_hint_only"
+        elif not parents and not subgenres:
+            reason = "no_taxonomy_value"
+        if reason:
+            key = (base["source_family"], base["title"], reason)
+            if key not in seen:
+                seen.add(key)
+                rejected.append({**base, "reason": reason})
+            continue
+        contributed_parents = sorted(p for p in parents if p in accepted_parents)
+        accepted.append(
+            {
+                **base,
+                "contributed_parents": contributed_parents,
+                "contributed_parent": bool(contributed_parents),
+                "resolved_parent": resolved_parent,
+            }
+        )
+    return {"used": accepted, "rejected": rejected}
+
+
+def is_fuzzy_or_unverified_match_for_record(record: Dict[str, Any]) -> bool:
+    """Match-confidence gate for an already-enriched evidence record (no Candidate needed)."""
+    mk = str(record.get("match_confidence") or "").strip().lower()
+    return bool(mk.startswith("fuzzy") or mk in _FUZZY_OR_UNVERIFIED_MATCH_KINDS)
 
 
 def independent_genre_family_count(families: Set[str]) -> int:
@@ -641,6 +785,7 @@ def build_track_proposal(
         c
         for c in candidates
         if classify_candidate_genre_provenance(c) == "recording_specific"
+        and not candidate_identity_rejected(c)
         and not is_fuzzy_or_unverified_match(c)
         and _candidate_version_compatible(query_meta, c)
     ]

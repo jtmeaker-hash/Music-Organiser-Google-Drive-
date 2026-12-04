@@ -52,6 +52,7 @@ from .progress import (
     STATE_RETAINED,
     DisplayField,
     resolve_display_fields,
+    resolve_display_fields_detailed,
 )
 
 VALIDATION_VERSION = "v2.1.0"
@@ -682,11 +683,18 @@ def evaluate_track(
     has_identity = _has_identity(track)
 
     research_done = res_state == RESEARCH_COMPLETE
-    fields = (
-        resolve_display_fields(track.metadata, list(candidates), artist_rules=artist_rules, file_id=track.file_id)
-        if (candidates or research_done)
-        else _empty_fields("engine research not completed")
-    )
+    if candidates or research_done:
+        fields, proposal = resolve_display_fields_detailed(
+            track.metadata, list(candidates), artist_rules=artist_rules, file_id=track.file_id
+        )
+    else:
+        fields, proposal = _empty_fields("engine research not completed"), {}
+    if proposal:
+        from .rules import canonical_evidence
+
+        evidence_bundle = canonical_evidence(list(candidates), proposal)
+    else:
+        evidence_bundle = {"used": [], "rejected": []}
     ready, readiness_reasons = core_fields_readiness(fields)
     provenance = {name: field_provenance(name, fields[name], research_done) for name in FIELD_ORDER}
     actions = field_action_plan(fields, res_state, evidence)
@@ -824,6 +832,15 @@ def evaluate_track(
         "verdict": verdict,
         "verdict_reason": reason,
         "candidates_count": len(candidates),
+        # --- one authoritative decision object, shared by preview/diagnose/coverage/sheet preview ---
+        "decision_policy": str((proposal.get("genre_policy_version") or "") or ""),
+        "genre_resolution": proposal.get("genre_resolution") or {},
+        "evidence_used": evidence_bundle["used"],
+        "evidence_rejected": evidence_bundle["rejected"],
+        "hdrr_subgenre_policy": proposal.get("hdrr_subgenre_policy") or {},
+        "non_promotion_hints": list(proposal.get("non_promotion_hints") or []),
+        "artist_rule_override_fields": list(proposal.get("artist_rule_override_fields") or []),
+        "recording_identity_confidence": str(proposal.get("recording_identity_confidence") or ""),
     }
 
 
@@ -1491,6 +1508,42 @@ def validation_summary_lines(summary: Dict[str, Any]) -> List[str]:
             )
         )
     return lines
+
+
+def normalized_field_value(name: str, raw: Any) -> str:
+    """Normalize one field value for cross-surface comparison (empty == missing, integer BPM).
+
+    Parity is asserted on *normalized* values: ``None`` and ``""`` are the same absence, ``150.0``
+    and ``150`` are the same tempo, and surrounding whitespace is irrelevant. Conflict stays a
+    distinct value (``CONFLICT``) because it is a real decision, not a missing one.
+    """
+    if raw is None:
+        return ""
+    text = str(raw).strip()
+    if not text:
+        return ""
+    if text.upper() in ("CONFLICT", "CONFLICTING"):
+        return CONFLICT_LABEL.upper()
+    if name == "bpm":
+        try:
+            return str(int(round(float(text))))
+        except (TypeError, ValueError):
+            return text
+    return text
+
+
+def normalized_decisions(fields: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, str]]:
+    """Normalize a record's ``fields`` block for parity checks (value + confidence + reason)."""
+    out: Dict[str, Dict[str, str]] = {}
+    for name in FIELD_ORDER:
+        info = fields.get(name) or {}
+        out[name] = {
+            "value": normalized_field_value(name, info.get("value")),
+            "confidence": str(info.get("confidence") or "").upper(),
+            "state": str(info.get("state") or ""),
+            "reason": str(info.get("reason") or ""),
+        }
+    return out
 
 
 def record_display_fields(record: Dict[str, Any]) -> Dict[str, DisplayField]:
