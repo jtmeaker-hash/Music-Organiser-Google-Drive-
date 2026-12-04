@@ -202,6 +202,20 @@ SUBGENRE_PARENT: Dict[str, str] = {
     'Pop Rap': 'Hip-Hop',
 }
 
+# --- HDRR preferred-subgenre domain (v2.1.4 P1) -------------------------------------------
+# Hard-dance parents where the library owner reports HDRR agreement around 9/10 in their own
+# listening/classification checks (user feedback, not an independently measured benchmark).
+# HDRR is never globally preferred for House, Drum & Bass or unrelated music.
+HARD_DANCE_PARENT_GENRES: frozenset = frozenset({"Hardstyle", "Hardcore", "Happy Hardcore"})
+
+# Configured specific subgenres inside that domain (bare parent tags are not a subgenre claim).
+HARD_DANCE_SUBGENRES: frozenset = frozenset(
+    sub for sub, parent in SUBGENRE_PARENT.items() if parent in HARD_DANCE_PARENT_GENRES
+)
+
+HDRR_SUBGENRE_MODES = ("off", "suggest", "hold")
+DEFAULT_HDRR_SUBGENRE_MODE = "suggest"
+
 _SUBGENRE_ALIASES: Dict[str, str] = {
     **{norm(k): k for k in SUBGENRE_PARENT},
     'euphorichardstyle': 'Euphoric',

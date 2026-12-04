@@ -1,5 +1,39 @@
 # Changelog
 
+## 2.1.4
+
+Resolver-parity and routing/UX release. Schema stays **3**, the acoustic analyzer stays **2.0.7**
+(no DSP change), and no provider request, audio download, full scan, migration, Drive/Sheet write or
+production data change was performed during development. **453 tests pass**; three baseline tests
+that hardcode `/usr/local/bin/ffmpeg` cannot run in the development container (see the handover).
+
+- **P0 — one resolver decision object.** `resolve-preview` used to apply the research-provider
+  disable list to *stored* evidence and rebuild its own evidence list, so SonoVault candidates showed
+  in `diagnose` but vanished from preview, and "resolved from Discogs" appeared beside an empty
+  `evidence_used`. It now consumes the same `validation.plan_validation` record as `diagnose`; only
+  the legacy *before* decision is recomputed. New `musicvault resolver-parity` compares every field,
+  confidence, reason, parent resolution and evidence fingerprint and exits non-zero on any drift.
+- **P0 — identity-rejected candidates cannot vote.** A stored `Duration conflict` / `ISRC conflict` /
+  `Identity mismatch` candidate is still shown in `evidence_rejected`, but is excluded from the
+  parent-genre vote and per-field acceptance. This is the shared gate used by parent resolution,
+  field evidence, coverage and sheet previews.
+- **P1 — HDRR-first subgenre policy (hard dance only).** A new configurable policy
+  (`HDRR_SUBGENRE_MODE=off|suggest|hold`, default `suggest`; `HDRR_ARTIST_EXCEPTIONS`) may stage a
+  MEDIUM preferred subgenre only when all gates pass: exact HDRR track page, accepted and compatible
+  hard-dance parent, specific configured subgenre, no material conflict, no artist exception.
+  Artist-derived provenance is reported as such; a missing response is never guessed. Artist-only,
+  fuzzy, ambiguous and conflicting cases stay LOW/review. No write is authorized by a suggestion.
+- **P1 — labelled review workflow.** `review-export` writes blank-label rows joined by stable Drive
+  ID (prediction, confidence, identity/genre provenance, source); `review-score` reports coverage,
+  abstentions, exact and parent-level agreement, stratified by exact-track artist-derived /
+  recording-specific / artist-only. Blank labels are never imputed.
+- **P4 — consolidated resumable entrypoint.** `musicvault run` reuses the existing stage
+  orchestration (inventory → hydrate → acoustic → research → preview) with resume and the bounded
+  acoustic stage on by default, and no automatic apply. `status` now distinguishes live engine jobs
+  from tmux sessions by inspecting argv, and reports `unknown` (never a false "idle") when procfs is
+  unreadable.
+- **Version:** 2.1.4. No schema or migration change; rollback is a branch/commit revert.
+
 ## 2.1.3
 
 Metadata-quality release: trustworthy genre reconciliation, visible raw acoustic evidence, and an

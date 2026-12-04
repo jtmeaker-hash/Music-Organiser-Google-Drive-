@@ -167,9 +167,15 @@ def _resolve_col_provenance(candidates, field, proposal, parent_g, q_meta):
     return []
 
 
-def decisions(track, candidates, manual, artist_rules=None, save_medium=True):
+def decisions(track, candidates, manual, artist_rules=None, save_medium=True, hdrr_policy=None):
     """Return a field view from a materialized track and permitted candidates."""
-    proposal = build_track_proposal(track.metadata, candidates, artist_rules=artist_rules, file_id=track.file_id)
+    proposal = build_track_proposal(
+        track.metadata,
+        candidates,
+        artist_rules=artist_rules,
+        file_id=track.file_id,
+        hdrr_policy=hdrr_policy,
+    )
     q_meta = proposal.get("_query_meta")
     verified = [
         c
@@ -375,7 +381,7 @@ def _signature(result, field, save_medium=True):
     return (entry["state"], entry["confidence"], entry["value"]) if _is_accepted_proposal_entry(entry, save_medium=save_medium) else ()
 
 
-def attribution(track, candidates, manual, baseline, artist_rules=None, save_medium=True):
+def attribution(track, candidates, manual, baseline, artist_rules=None, save_medium=True, hdrr_policy=None):
     """Counterfactual attribution across accepted HIGH/MEDIUM provider proposals (zero provider client calls)."""
     result = {}
     families = {_family(item) for item in candidates}
@@ -386,6 +392,7 @@ def attribution(track, candidates, manual, baseline, artist_rules=None, save_med
             manual,
             artist_rules=artist_rules,
             save_medium=save_medium,
+            hdrr_policy=hdrr_policy,
         )
         accepted = []
         for field in ATTRIBUTED:
@@ -602,8 +609,15 @@ def _track_report(conn, db, row, config, sheet_info, folders, location_verified,
             manual.setdefault(field, (old[col].strip(), lock))
 
     save_medium = config.save_medium
+    from .rules import hdrr_policy_from_config
+
     field_data, tempo_hint = decisions(
-        track, candidates, manual, artist_rules=artist_rules, save_medium=save_medium
+        track,
+        candidates,
+        manual,
+        artist_rules=artist_rules,
+        save_medium=save_medium,
+        hdrr_policy=hdrr_policy_from_config(config),
     )
     parent_g = canonical_genre(field_data["genre"]["value"])
     double_check_flags = list(sem["row_flags"])

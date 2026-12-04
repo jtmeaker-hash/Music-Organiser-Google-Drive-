@@ -47,6 +47,7 @@ from .rules import (
     STATE_COL,
     build_track_proposal,
     candidate_field_values,
+    hdrr_policy_from_config,
     evaluate_cleared_field_sufficiency,
     field_decision,
     parse_lock_states,
@@ -378,7 +379,11 @@ def build_tracks_write_preview(
         cands = [c for c in all_cands if _acoustic_evidence_is_current(c)]
         counts["stale_acoustic_candidates_skipped"] += len(all_cands) - len(cands)
         proposal = build_track_proposal(
-            tr.metadata, cands, artist_rules=active_rules, file_id=fid
+            tr.metadata,
+            cands,
+            artist_rules=active_rules,
+            file_id=fid,
+            hdrr_policy=hdrr_policy_from_config(config),
         )
         new_canon_row, f_decisions, changed_fields = planned_row(
             candidates=cands,

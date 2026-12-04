@@ -671,6 +671,7 @@ def evaluate_track(
     now_iso: str = "",
     artist_rules: Optional[Iterable[Any]] = None,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    hdrr_policy: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Evaluate one track against the shared policy (pure; reads nothing, writes nothing)."""
     location, current_parent = classify_location(memberships, source_root_id, vault_root_id)
@@ -685,7 +686,11 @@ def evaluate_track(
     research_done = res_state == RESEARCH_COMPLETE
     if candidates or research_done:
         fields, proposal = resolve_display_fields_detailed(
-            track.metadata, list(candidates), artist_rules=artist_rules, file_id=track.file_id
+            track.metadata,
+            list(candidates),
+            artist_rules=artist_rules,
+            file_id=track.file_id,
+            hdrr_policy=hdrr_policy,
         )
     else:
         fields, proposal = _empty_fields("engine research not completed"), {}
@@ -872,6 +877,7 @@ def plan_validation(
     candidates_map: Optional[Dict[str, List[Any]]] = None,
     acoustic_map: Optional[Dict[str, Dict[str, Any]]] = None,
     file_ids: Optional[Sequence[str]] = None,
+    hdrr_policy: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build the read-only validation plan. Zero network calls, zero writes.
 
@@ -921,6 +927,11 @@ def plan_validation(
         except Exception:
             artist_rules = []
 
+    if hdrr_policy is None:
+        from .rules import hdrr_policy_from_config
+
+        hdrr_policy = hdrr_policy_from_config(config)
+
     wanted_locations = _scope_filter(scope)
     records: List[Dict[str, Any]] = []
     location_counts: Counter = Counter()
@@ -948,6 +959,7 @@ def plan_validation(
             now_iso=now_iso,
             artist_rules=artist_rules,
             max_attempts=max_attempts,
+            hdrr_policy=hdrr_policy,
         )
         location_counts[record["location"]] += 1
         scope_counts[record["scope_state"]] += 1

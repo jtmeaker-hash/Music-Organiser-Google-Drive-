@@ -161,6 +161,9 @@ def build_move_plan(
     vault_folders = drive.get_children_folders(vault_folder_id) or {}
     tracks = {t.file_id: t for t in db.get_all_tracks(live_only=False)}
     disabled = _disabled_families(config)
+    from .rules import hdrr_policy_from_config
+
+    hdrr_policy = hdrr_policy_from_config(config)
 
     items: List[Dict[str, Any]] = []
     already_correct: List[Dict[str, Any]] = []
@@ -191,7 +194,9 @@ def build_move_plan(
             and c.content_version in ("", track.metadata.version)
             and canonical_provider_family(c.source_family or c.provider) not in disabled
         ]
-        field_data, _tempo_hint = coverage_decisions(track, candidates, {})
+        field_data, _tempo_hint = coverage_decisions(
+            track, candidates, {}, hdrr_policy=hdrr_policy
+        )
         genre = field_data["genre"]
 
         if genre.get("state") == "conflicting" or genre.get("conflict") or genre.get("artist_rule_conflicts"):

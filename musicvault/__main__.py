@@ -29,6 +29,8 @@ from .cli.commands import (
     run_replay_research,
     run_resolve_preview,
     run_resolver_parity,
+    run_review_export,
+    run_review_score,
     run_research,
     run_research_status,
     run_scan,
@@ -103,6 +105,31 @@ def build_parser() -> argparse.ArgumentParser:
     process.add_argument("--verbose", action="store_true", help="Include full file IDs in local exports")
     process.add_argument("--export-json", default="")
     process.add_argument("--export-csv", default="")
+
+    # run (consolidated resumable pipeline; same orchestration as `process`, friendlier defaults)
+    run_p = subparsers.add_parser(
+        "run",
+        help="Resumable pipeline: inventory -> hydrate -> acoustic -> research -> preview",
+        description=(
+            "One resumable entrypoint over the existing stage orchestration. Resumes by default, "
+            "reuses current evidence instead of redoing it, keeps parent routing eligible while a "
+            "missing subgenre never stalls the pipeline, and never applies anything: an approved "
+            "apply stays a separate explicit command."
+        ),
+    )
+    run_p.add_argument("--scope", choices=("source", "destination", "all"), default="all")
+    run_p.add_argument("--limit", type=int, default=0, help="Maximum tracks this pass (0 for all)")
+    run_p.add_argument("--batch-size", type=int, default=10)
+    run_p.add_argument("--fresh", dest="fresh", action="store_true", help="Start a new run instead of resuming")
+    run_p.add_argument("--no-acoustic", action="store_true", help="Skip the bounded local acoustic BPM/key stage")
+    run_p.add_argument("--max-acoustic-mib", type=float, default=64.0)
+    run_p.add_argument("--file-id", action="append", default=[], help="Restrict to exact file IDs (repeatable)")
+    run_p.add_argument("--folder-id", default="", help="Restrict to a single Drive folder ID")
+    run_p.add_argument("--inventory-only", action="store_true")
+    run_p.add_argument("--dry-run", action="store_true", help="Analyze a disposable DB snapshot; no live writes")
+    run_p.add_argument("--verbose", action="store_true")
+    run_p.add_argument("--export-json", default="")
+    run_p.add_argument("--export-csv", default="")
 
     # hydrate
     hy_p = subparsers.add_parser("hydrate", help="Hydrate audio tags & duration via bounded HTTP Range reads")
@@ -265,6 +292,39 @@ def build_parser() -> argparse.ArgumentParser:
     par_p.add_argument("--export-json", type=str, default="", help="Export the parity report to UTF-8 JSON")
     par_p.add_argument("--export-csv", type=str, default="", help="Export per-field parity rows to safe CSV")
     par_p.add_argument("--quiet", action="store_true", help="Suppress terminal summary (exports unchanged)")
+
+    # review-export / review-score (blank-label human validation workflow; offline, no writes)
+    rve_p = subparsers.add_parser(
+        "review-export",
+        help="Export blank-label subgenre review rows for owner validation (read-only)",
+        description=(
+            "Write one row per included track with the predicted parent/subgenre, confidence, "
+            "provenance, identity provenance and source. The user_confirmed_* columns are left "
+            "blank so labels come from the owner's own listening, never from provider tags or "
+            "engine guesses. No Sheet/Drive write and no provider call."
+        ),
+    )
+    rve_p.add_argument("--scope", choices=["library", "source", "destination"], default="library")
+    rve_p.add_argument("--file-id", action="append", default=[], help="Exact full Drive file ID (repeatable)")
+    rve_p.add_argument("--limit", type=int, default=0, help="Maximum rows (0 for all; default: 0)")
+    rve_p.add_argument("--export-csv", type=str, default="", help="Write the blank-label review CSV here")
+    rve_p.add_argument("--export-json", type=str, default="", help="Also export the rows as JSON")
+    rve_p.add_argument("--quiet", action="store_true", help="Suppress terminal summary")
+
+    rvs_p = subparsers.add_parser(
+        "review-score",
+        help="Score a filled review CSV (exact + parent agreement, stratified, offline)",
+        description=(
+            "Read a filled review-export CSV and report coverage, abstentions, exact subgenre "
+            "agreement and parent-level agreement separately, stratified by exact-track "
+            "artist-derived, exact-track recording-specific and artist-only/other provenance. "
+            "Blank labels are counted as unlabelled, never as correct."
+        ),
+    )
+    rvs_p.add_argument("--labels", type=str, required=True, help="Filled review CSV (review-export output)")
+    rvs_p.add_argument("--export-json", type=str, default="", help="Export the review score report to UTF-8 JSON")
+    rvs_p.add_argument("--export-csv", type=str, default="", help="Export stratum summary rows to safe CSV")
+    rvs_p.add_argument("--quiet", action="store_true", help="Suppress terminal summary")
 
     # recover-research (dry-run default; requires --apply + verified backup to mutate)
     rc_p = subparsers.add_parser(
@@ -506,6 +566,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             parser.error("--provider requires --resume")
         if args.dry_run and args.resume:
             parser.error("--dry-run starts a disposable run")
+    if args.command == "run":
+        if args.limit < 0 or args.batch_size < 1:
+            parser.error("run requires a non-negative limit and a positive batch size")
+        if args.max_acoustic_mib <= 0:
+            parser.error("run requires a positive --max-acoustic-mib")
     config = Config()
 
     if args.command == "setup":
@@ -518,7 +583,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             # new schema (opening a sqlite connection would create the file).
             with database_lock(config.db_path):
                 return dispatch(args, config, Database(config.db_path, initialize=False))
-        if args.command == "process" and args.dry_run:
+        if args.command in ("process", "run") and args.dry_run:
             with TemporaryDirectory(prefix="musicvault-dry-run-") as directory:
                 target = Path(directory) / "library.db"
                 snapshot_database(config.db_path, target)
@@ -595,6 +660,15 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
             print(f"Cleared the confirmed reset for {family} ({requeued} blocked track(s) re-opened).")
             return 0
         elif args.command == "process":
+            return run_process_cli(args, config, db)
+        elif args.command == "run":
+            # Friendly defaults over the SAME orchestration. Resume and the bounded acoustic stage
+            # are on; nothing is applied and an approved apply remains a separate command.
+            args.acoustic = not args.no_acoustic
+            args.resume = not args.fresh
+            args.cooldown = 0.0
+            args.concurrency = 1
+            args.provider = ""
             return run_process_cli(args, config, db)
         elif args.command == "status":
             run_status(
@@ -761,6 +835,28 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
             if par_res.get("mode") == "error":
                 return 1
             return 0 if par_res.get("parity") else 1
+        elif args.command == "review-export":
+            rve_ids = list(args.file_id or [])
+            rve_res = run_review_export(
+                config,
+                db,
+                scope=args.scope,
+                file_ids=rve_ids,
+                limit=args.limit,
+                export_csv=Path(args.export_csv) if args.export_csv else None,
+                export_json=Path(args.export_json) if args.export_json else None,
+                quiet=args.quiet,
+            )
+            return 0 if rve_res.get("mode") != "error" else 1
+        elif args.command == "review-score":
+            rvs_res = run_review_score(
+                config,
+                labels_path=Path(args.labels),
+                export_json=Path(args.export_json) if args.export_json else None,
+                export_csv=Path(args.export_csv) if args.export_csv else None,
+                quiet=args.quiet,
+            )
+            return 0 if rvs_res.get("mode") != "error" else 1
         elif args.command == "recover-research":
             rec_res = run_recover_research(
                 config,

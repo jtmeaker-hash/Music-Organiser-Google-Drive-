@@ -1,16 +1,159 @@
 """Run the read-only library pipeline with durable local checkpoints."""
 import json
+import os
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from typing import Any, Dict
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
 
 from ..db import _utc_iso
 from .hydrator import hydrate_live_inventory
 from .inventory import scan_root
 from .provider_policy import MAX_ENRICHMENT_ATTEMPTS
 from .researcher import build_research_providers, execute_research_batch
+
+
+# Subcommands that represent real, long-running engine work. Short read-only commands are not jobs.
+ENGINE_SUBCOMMANDS = frozenset(
+    {
+        "run",
+        "process",
+        "scan",
+        "hydrate",
+        "research",
+        "analyze-acoustic",
+        "validate",
+        "preview",
+        "move-plan",
+        "move-execute",
+        "move-rollback",
+        "sheets-sync",
+        "replay-research",
+        "recover-research",
+    }
+)
+QUICK_SUBCOMMANDS = frozenset(
+    {
+        "status",
+        "diagnose",
+        "resolve-preview",
+        "resolver-parity",
+        "review-export",
+        "review-score",
+        "benchmark-key",
+        "benchmark",
+        "--help",
+        "--version",
+    }
+)
+_TMUX_EXECUTABLES = frozenset({"tmux", "tmux: server", "screen"})
+_SHELL_EXECUTABLES = frozenset({"bash", "sh", "zsh", "dash", "fish", "login", "sshd", "su", "sudo", "env"})
+
+
+def read_process_table(proc_root: str = "/proc") -> List[Dict[str, Any]]:
+    """Read ``pid`` + ``argv`` from a procfs tree. Raises ``OSError`` when it is not readable.
+
+    Debian proot / restricted containers may deny access. Callers must treat that as *unknown*,
+    never as "no jobs running".
+    """
+    root = Path(proc_root)
+    rows: List[Dict[str, Any]] = []
+    for entry in root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        argv = [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+        if argv:
+            rows.append({"pid": int(entry.name), "argv": argv})
+    return rows
+
+
+def _musicvault_argv(argv: List[str]) -> Optional[List[str]]:
+    """Return the musicvault argv tail for an engine invocation, or None."""
+    if not argv:
+        return None
+    exe = os.path.basename(argv[0])
+    if exe in _TMUX_EXECUTABLES or exe in _SHELL_EXECUTABLES:
+        return None
+    if exe.startswith("tmux"):
+        return None
+    if exe == "musicvault":
+        return argv[1:]
+    if exe.startswith("python"):
+        for index, token in enumerate(argv[:-1]):
+            if token == "-m" and argv[index + 1] == "musicvault":
+                return argv[index + 2 :]
+            if token.endswith("musicvault/__main__.py") or token.endswith("musicvault" + os.sep + "__main__.py"):
+                return argv[index + 1 :]
+    return None
+
+
+def _tmux_session_name(argv: List[str]) -> str:
+    exe = os.path.basename(argv[0]) if argv else ""
+    if exe not in _TMUX_EXECUTABLES and not exe.startswith("tmux"):
+        return ""
+    for index, token in enumerate(argv):
+        if token in ("-s", "--session") and index + 1 < len(argv):
+            return argv[index + 1]
+        if token.startswith("--session="):
+            return token.split("=", 1)[1]
+    return ""
+
+
+def detect_engine_jobs(reader: Callable[[], List[Dict[str, Any]]] = read_process_table) -> Dict[str, Any]:
+    """Distinguish live engine jobs from tmux sessions and shells.
+
+    ``pgrep -af musicvault`` matches ``tmux new-session -s musicvault_prod`` long after a scan has
+    finished. This inspects argv instead: a tmux client/server command line is reported as a tmux
+    session, and only an actual pipeline subcommand counts as an engine job. If procfs cannot be
+    read (Debian proot, access denied) the result is ``unknown`` instead of a false "idle".
+    """
+    try:
+        table = reader()
+    except OSError as exc:
+        return {
+            "available": False,
+            "status": "unknown",
+            "engine_jobs": [],
+            "tmux_sessions": [],
+            "reason": f"process table not readable: {type(exc).__name__}",
+        }
+    jobs: List[Dict[str, Any]] = []
+    sessions: List[Dict[str, Any]] = []
+    for row in table:
+        argv = list(row.get("argv") or [])
+        session = _tmux_session_name(argv)
+        if session:
+            sessions.append({"pid": row.get("pid"), "session": session})
+            continue
+        tail = _musicvault_argv(argv)
+        if not tail:
+            continue
+        subcommand = next((token for token in tail if not token.startswith("-")), "")
+        if subcommand in QUICK_SUBCOMMANDS or not tail:
+            continue
+        if subcommand in ENGINE_SUBCOMMANDS:
+            jobs.append(
+                {
+                    "pid": row.get("pid"),
+                    "subcommand": subcommand,
+                    "argv": " ".join(tail)[:200],
+                }
+            )
+    return {
+        "available": True,
+        "status": "active" if jobs else "idle",
+        "engine_jobs": jobs,
+        "engine_job_count": len(jobs),
+        "tmux_sessions": sessions,
+        "tmux_session_count": len(sessions),
+        "reason": "" if jobs else "no live engine subcommand found (tmux sessions are not engine jobs)",
+    }
 
 
 def inventory_counts(conn, source_id, destination_id):

@@ -62,7 +62,10 @@ def run_status(
     """
     Read-only local status & diagnostic report (ZERO network calls).
     """
+    from ..core.process import detect_engine_jobs
+
     env_info = detect_environment()
+    engine = detect_engine_jobs()
     db_ok, db_msg = db.verify_integrity()
     inv = db.get_inventory_summary()
 
@@ -91,6 +94,7 @@ def run_status(
             "provider_terms_cleared": config.provider_terms_cleared,
             "cloud_writes_enabled": False,
         },
+        "engine_jobs": engine,
         "credentials_configured": {
             "sonovault": bool(config.sonovault_api_key),
             "audiometa": bool(config.audiometa_api_key),
@@ -111,6 +115,13 @@ def run_status(
     print("=" * width)
     print(f"  Runtime:        {env_info.distro_name} [{env_info.runtime}]")
     print(f"  Tmux session:   {'Active' if env_info.in_tmux else ('Installed (not active)' if env_info.tmux_available else 'Not installed')}")
+    if engine.get("available"):
+        print(
+            f"  Engine jobs:    {engine.get('engine_job_count', 0)} active | "
+            f"tmux sessions: {engine.get('tmux_session_count', 0)} (tmux is not an engine job)"
+        )
+    else:
+        print(f"  Engine jobs:    Unknown ({engine.get('reason', 'process table unavailable')})")
     wl_acq = "Yes" if env_info.wake_lock_acquired is True else ("Failed" if env_info.wake_lock_acquired is False else "Not attempted in this process")
     print(f"  Wake-lock:      binary={'Detected' if env_info.wake_lock_detected else 'Absent'} | acquired={wl_acq}")
     print(f"  Safety gates:   DRY_RUN=True (enforced; .env={config.dry_run}) | Writes=DISABLED")
@@ -3264,6 +3275,7 @@ def run_resolve_preview(
             artist_rules=rules,
             file_id=fid,
             genre_policy=GENRE_POLICY_LEGACY,
+            hdrr_policy={"mode": "off"},
         )
         legacy_evidence = legacy.get("field_evidence") or {}
         fields: Dict[str, Any] = {}
@@ -3519,4 +3531,119 @@ def run_resolver_parity(
         ]
         export_safe_csv(export_csv, cols, csv_rows, config.known_secrets())
         print(f"[✓] Exported resolver parity rows CSV to {export_csv}")
+    return report
+
+def run_review_export(
+    config: Config,
+    db: Database,
+    *,
+    scope: str = "library",
+    file_ids: Optional[List[str]] = None,
+    limit: int = 0,
+    export_csv: Optional[Path] = None,
+    export_json: Optional[Path] = None,
+    quiet: bool = False,
+) -> Dict[str, Any]:
+    """Export blank-label review rows for human validation (read-only).
+
+    The stable Drive file ID is the join key. Predictions, provenance and the source URL are
+    reported; ``user_confirmed_*`` cells are left blank so the owner can fill them from their own
+    listening. Nothing is written to Sheets or Drive.
+    """
+    from ..core import validation as validation_core
+    from ..core.review import REVIEW_COLUMNS, build_review_rows, write_review_csv
+
+    plan = validation_core.plan_validation(
+        db, config, scope=scope, sample_limit=0, file_ids=file_ids or None
+    )
+    records = [r for r in plan["records"] if r.get("included")]
+    if not records:
+        print("[i] No included records matched; nothing exported.")
+        return {"schema": "v2.1.4_review_export", "mode": "empty", "rows": 0, "db_mutations": 0}
+    if limit and int(limit) > 0:
+        records = records[: int(limit)]
+    rows = build_review_rows(records)
+    payload: Dict[str, Any] = {
+        "schema": "v2.1.4_review_export",
+        "mode": "read_only",
+        "scope": scope,
+        "rows": len(rows),
+        "columns": REVIEW_COLUMNS,
+        "network_requests": 0,
+        "db_mutations": 0,
+        "rows_data": rows,
+        "limitations": [
+            "Blank user_confirmed_* columns are intentional: labels must come from the owner.",
+            "A prediction is not a verification and this export authorizes no write.",
+        ],
+    }
+    if export_csv:
+        write_review_csv(export_csv, rows)
+        print(f"[✓] Exported {len(rows)} blank-label review row(s) to {export_csv}")
+    if export_json:
+        export_safe_json(export_json, payload, config.known_secrets())
+        print(f"[✓] Exported review export JSON to {export_json}")
+    if not quiet:
+        print(f"  Rows: {len(rows)} (scope={scope}); fill user_confirmed_subgenre from your own judgement.")
+    return payload
+
+
+def run_review_score(
+    config: Config,
+    *,
+    labels_path: Path,
+    export_json: Optional[Path] = None,
+    export_csv: Optional[Path] = None,
+    quiet: bool = False,
+) -> Dict[str, Any]:
+    """Score a filled review CSV, stratifying exact-track provenance and parent-level agreement."""
+    from ..core.review import read_review_rows, score_review_rows
+
+    try:
+        rows = read_review_rows(labels_path)
+    except OSError as exc:
+        print(f"[✗] Could not read --labels: {exc}")
+        return {"schema": "v2.1.4_review_score", "mode": "error", "error": str(exc)}
+    report = {
+        "schema": "v2.1.4_review_score",
+        "mode": "read_only",
+        "labels_file": str(labels_path),
+        "network_requests": 0,
+        "db_mutations": 0,
+        **score_review_rows(rows),
+    }
+    if not quiet:
+        overall = report["overall"]
+        print("\n=== LABELLED SUBGENRE REVIEW (offline scoring) ===")
+        print(f"  Rows: {report['rows']} | labelled: {report['labelled_rows']} (coverage {report['coverage']:.0%})")
+        print(
+            "  Exact: "
+            f"{overall['exact_correct']} correct / {overall['exact_errors']} error"
+            f" / {overall['abstentions']} abstention"
+        )
+        print(
+            "  Parent: "
+            f"{overall['parent_correct']} correct / {overall['parent_errors']} error"
+        )
+        for name, bucket in report["by_stratum"].items():
+            print(
+                f"  [{name}] rows={bucket['rows']} labelled={bucket['labelled']} "
+                f"exact={bucket['exact_correct']}/{bucket['exact_correct'] + bucket['exact_errors']} "
+                f"parent={bucket['parent_correct']}/{bucket['parent_correct'] + bucket['parent_errors']}"
+            )
+        if report["duplicate_file_ids"]:
+            print(f"  [!] Duplicate file IDs: {', '.join(report['duplicate_file_ids'][:5])}")
+        print()
+    if export_json:
+        export_safe_json(export_json, report, config.known_secrets())
+        print(f"[✓] Exported review score JSON to {export_json}")
+    if export_csv:
+        cols = [
+            "stratum", "rows", "labelled", "coverage", "exact_correct", "exact_errors",
+            "parent_correct", "parent_errors", "abstentions", "exact_accuracy", "parent_accuracy",
+        ]
+        strata_rows = [{"stratum": name, **bucket} for name, bucket in report["by_stratum"].items()]
+        strata_rows.append({"stratum": "overall", **report["overall"]})
+        export_safe_csv(export_csv, cols, strata_rows, config.known_secrets())
+        print(f"[✓] Exported review score CSV to {export_csv}")
     return report

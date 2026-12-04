@@ -17,7 +17,10 @@ from .artist_rules import (
     evaluate_artist_rules,
 )
 from .genre import (
+    DEFAULT_HDRR_SUBGENRE_MODE,
     GENERIC_TAGS,
+    HARD_DANCE_PARENT_GENRES,
+    HDRR_SUBGENRE_MODES,
     SUBGENRE_PARENT,
     canonical_genre,
     canonical_subgenre,
@@ -35,6 +38,7 @@ from .matcher import (
     match_track,
     norm,
     normalize_key_to_camelot,
+    parse_artists,
     versions_compatible,
 )
 
@@ -99,10 +103,13 @@ def candidate_identity_rejected(candidate: Candidate) -> bool:
     # HDRR never supplies ISRC or duration. An exact track page whose genre is HDRR's own
     # track-level catalogue genre is recording identity evidence even though the stored
     # verification says "Text only"; its artist profile / fuzzy page is not.
+    # Track-page *identity* and *genre provenance* are separate dimensions. An exact HDRR track page
+    # verifies identity even when its genre is artist-derived; a fuzzy page or artist-only lookup
+    # does not. Rejecting the candidate here would also hide honest evidence.
     if (
         fam == "hdrr"
         and str(candidate.match_confidence or "") == "exact"
-        and str(metadata.get("genre_provenance_status") or "") == "track_level_catalogue_genre"
+        and str(metadata.get("genre_provenance_status") or "") != "track_level_fuzzy_match_hold"
     ):
         return False
     if "text only" in low or "title-only" in low or "inferred" in low:
@@ -325,6 +332,202 @@ def enrich_candidate_evidence_metadata(
     }
 
 
+DEFAULT_HDRR_SUBGENRE_POLICY: Dict[str, Any] = {
+    "mode": DEFAULT_HDRR_SUBGENRE_MODE,
+    "artist_exceptions": (),
+}
+
+
+def hdrr_policy_from_config(config: Any) -> Dict[str, Any]:
+    """Read the configurable HDRR subgenre policy once, so every surface resolves it identically."""
+    mode = str(config.get("HDRR_SUBGENRE_MODE", DEFAULT_HDRR_SUBGENRE_MODE) or "").strip().lower()
+    if mode not in HDRR_SUBGENRE_MODES:
+        mode = DEFAULT_HDRR_SUBGENRE_MODE
+    raw_exceptions = str(config.get("HDRR_ARTIST_EXCEPTIONS", "") or "")
+    return {
+        "mode": mode,
+        "artist_exceptions": [x.strip() for x in raw_exceptions.split(",") if x.strip()],
+    }
+
+
+def evaluate_hdrr_subgenre_policy(
+    *,
+    meta: TrackMetadata,
+    candidates: List[Candidate],
+    parent_genre: str,
+    proposed_subgenre: str,
+    query_meta: Optional[Dict[str, str]] = None,
+    policy: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Apply the configurable HDRR-first subgenre policy for harder dance styles.
+
+    HDRR is preferred only inside :data:`HARD_DANCE_PARENT_GENRES`. A MEDIUM preferred-subgenre
+    promotion needs **all** of: an exact HDRR track page, a configured specific subgenre whose
+    taxonomy parent equals the accepted parent, an accepted parent, no material subgenre conflict
+    from recording evidence, and no per-artist advisory exception. Artist-derived provenance is
+    reported honestly and allowed under this policy, but never silently relabelled as
+    recording-specific; recording-specific evidence keeps its normal, stronger path.
+
+    Artist-only lookups, fuzzy/ambiguous pages, absent responses and conflicts stay LOW/review.
+    A missing HDRR response is never converted into a guessed genre.
+    """
+    cfg = dict(DEFAULT_HDRR_SUBGENRE_POLICY)
+    if isinstance(policy, dict):
+        cfg.update(policy)
+    mode = str(cfg.get("mode") or DEFAULT_HDRR_SUBGENRE_MODE).strip().lower()
+    if mode not in HDRR_SUBGENRE_MODES:
+        mode = DEFAULT_HDRR_SUBGENRE_MODE
+    exceptions = [str(x).strip() for x in (cfg.get("artist_exceptions") or []) if str(x).strip()]
+
+    result: Dict[str, Any] = {
+        "mode": mode,
+        "enabled": mode != "off",
+        "eligible": False,
+        "selected": False,
+        "subgenre": "",
+        "parent": parent_genre,
+        "provenance": "",
+        "identity_provenance": "not_invoked",
+        "genre_provenance_status": "",
+        "identity_reasons": [],
+        "confidence_policy": "",
+        "raw_labels": [],
+        "source_url": "",
+        "reason": "",
+        "conflict_reason": "",
+        "artist_exception": "",
+        "lookup_provenance": "",
+        "from_cache": False,
+        "request_made": False,
+    }
+    if mode == "off":
+        result["reason"] = "HDRR subgenre policy disabled (HDRR_SUBGENRE_MODE=off)"
+        return result
+
+    hdrr = [
+        c
+        for c in candidates
+        if (c.source_family or canonical_provider_family(c.provider)) == "hdrr"
+    ]
+    if not hdrr:
+        result["identity_provenance"] = "no_stored_match"
+        result["reason"] = (
+            "no stored HDRR evidence; a missing response is never converted into a genre"
+        )
+        return result
+
+    exact = [c for c in hdrr if str(c.match_confidence or "") == "exact"]
+    if not exact:
+        result["identity_provenance"] = (
+            "ambiguous_or_no_match"
+            if any(str(c.match_confidence or "").startswith("fuzzy") for c in hdrr)
+            else "artist_only"
+        )
+        result["reason"] = "HDRR identity is not an exact track page; suggestion held for review"
+        return result
+
+    chosen: Optional[Candidate] = None
+    chosen_sub = ""
+    for candidate in exact:
+        metadata = candidate.source_metadata or {}
+        if str(metadata.get("genre_provenance_status") or "") == "track_level_fuzzy_match_hold":
+            continue
+        if not _candidate_version_compatible(query_meta, candidate):
+            continue
+        for raw in list(candidate.genre or []) + list(candidate.raw_source_genre or []):
+            sub = canonical_subgenre(str(raw))
+            if sub and SUBGENRE_PARENT.get(sub) == parent_genre:
+                chosen, chosen_sub = candidate, sub
+                break
+        if chosen is not None:
+            break
+    if chosen is None:
+        result["identity_provenance"] = "exact_track_page"
+        result["reason"] = (
+            "exact HDRR track page carries no configured specific subgenre under the accepted parent"
+        )
+        return result
+
+    metadata = chosen.source_metadata or {}
+    result["provenance"] = classify_candidate_genre_provenance(chosen)
+    result["identity_provenance"] = "exact_track_page"
+    result["genre_provenance_status"] = str(metadata.get("genre_provenance_status") or "")
+    result["identity_reasons"] = ["exact_track_page", result["provenance"]]
+    result["raw_labels"] = list(
+        dict.fromkeys(
+            str(g).strip()
+            for g in list(chosen.raw_source_genre or []) + list(chosen.genre or [])
+            if str(g).strip()
+        )
+    )
+    result["source_url"] = chosen.url or ""
+    result["lookup_provenance"] = str(metadata.get("lookup_provenance") or "")
+    result["from_cache"] = bool(metadata.get("from_cache"))
+    result["request_made"] = bool(metadata.get("request_made"))
+    result["subgenre"] = chosen_sub
+
+    if not parent_genre:
+        result["reason"] = "no accepted parent genre; HDRR cannot authorize a subgenre on its own"
+        return result
+    if canonical_genre(parent_genre) not in HARD_DANCE_PARENT_GENRES:
+        result["reason"] = (
+            f"parent {parent_genre} is outside the configured hard-dance HDRR domain"
+        )
+        return result
+    if proposed_subgenre == "CONFLICT":
+        result["conflict_reason"] = (
+            "recording evidence disagrees on subgenre; HDRR does not arbitrate a conflict"
+        )
+        result["reason"] = result["conflict_reason"]
+        return result
+    if proposed_subgenre:
+        result["reason"] = "recording-supported subgenre already accepted; HDRR suggestion not needed"
+        return result
+
+    parsed = set(parse_artists(meta.artist or ""))
+    exception_by_norm = {norm(x): x for x in exceptions}
+    for artist in parsed:
+        if artist in exception_by_norm:
+            name = exception_by_norm[artist]
+            result["artist_exception"] = name
+            result["reason"] = (
+                f"artist advisory exception '{name}' prevents an automatic HDRR subgenre"
+            )
+            return result
+
+    competing = sorted(
+        {
+            value
+            for value, _family, _verification in candidate_field_values(
+                candidates, "subgenre", parent_genre=parent_genre, query_meta=query_meta
+            )
+            if value != chosen_sub
+        }
+    )
+    if competing:
+        result["conflict_reason"] = (
+            "recording-supported subgenre disagrees (" + ", ".join(competing) + ")"
+        )
+        result["reason"] = result["conflict_reason"]
+        return result
+
+    result["eligible"] = True
+    if mode == "hold":
+        result["confidence_policy"] = "LOW"
+        result["reason"] = "HDRR preferred subgenre held for review (HDRR_SUBGENRE_MODE=hold)"
+        return result
+    result["selected"] = True
+    result["confidence_policy"] = "MEDIUM"
+    provenance_label = (
+        "recording-specific" if result["provenance"] == "recording_specific" else "artist-derived"
+    )
+    result["reason"] = (
+        "HDRR preferred subgenre policy: exact track page, "
+        f"{provenance_label} classification, parent {parent_genre} accepted, no material conflict"
+    )
+    return result
+
+
 def canonical_evidence(
     candidates: List[Candidate],
     proposal: Dict[str, Any],
@@ -386,6 +589,14 @@ def canonical_evidence(
             reason = "unknown_genre_provenance_hint_only"
         elif not parents and not subgenres:
             reason = "no_taxonomy_value"
+        policy = proposal.get("hdrr_subgenre_policy") or {}
+        policy_sub = str(policy.get("subgenre") or "")
+        policy_applies = bool(
+            policy.get("selected") and base["source_family"] == "hdrr" and policy_sub in subgenres
+        )
+        if policy_applies:
+            # Accepted under the explicit HDRR preferred-subgenre policy, not as a parent vote.
+            reason = ""
         if reason:
             key = (base["source_family"], base["title"], reason)
             if key not in seen:
@@ -398,6 +609,8 @@ def canonical_evidence(
                 **base,
                 "contributed_parents": contributed_parents,
                 "contributed_parent": bool(contributed_parents),
+                "contributed_subgenre": policy_sub if policy_applies else "",
+                "accepted_via": "hdrr_preferred_subgenre" if policy_applies else "recording_specific",
                 "resolved_parent": resolved_parent,
             }
         )
@@ -762,6 +975,7 @@ def build_track_proposal(
     artist_rules: Optional[List[ArtistRule]] = None,
     file_id: str = "",
     genre_policy: str = GENRE_POLICY_VERSION,
+    hdrr_policy: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Build unified metadata proposal from recording-supported provider candidates, HDRR artist-derived
@@ -960,6 +1174,25 @@ def build_track_proposal(
             file_id=file_id,
         )
 
+    # HDRR-first subgenre policy for the configured hard-dance domain. Evaluated after explicit
+    # artist/track overrides (those stay authoritative) and before field confidence, so exactly one
+    # decision object carries the suggestion and its provenance.
+    hdrr_subgenre_policy = evaluate_hdrr_subgenre_policy(
+        meta=meta,
+        candidates=candidates,
+        parent_genre=prop_genre,
+        proposed_subgenre=prop_sub,
+        query_meta=query_meta,
+        policy=hdrr_policy,
+    )
+    if (
+        hdrr_subgenre_policy.get("selected")
+        and not prop_sub
+        and "subgenre" not in override_fields
+    ):
+        prop_sub = str(hdrr_subgenre_policy.get("subgenre") or "")
+        sub_conf = str(hdrr_subgenre_policy.get("reason") or "")
+
     bpm_info = cluster_bpm_candidates(
         candidates, meta=meta, parent_genre=prop_genre, subgenre=prop_sub, query_meta=query_meta
     )
@@ -1096,6 +1329,7 @@ def build_track_proposal(
         "tempo_hint": tempo_hint,
         "hdrr_raw_genres": hdrr_raw_genres,
         "hdrr_normalized": hdrr_normalized,
+        "hdrr_subgenre_policy": hdrr_subgenre_policy,
         "non_promotion_hints": non_promotion_hints,
         "recording_identity_confidence": rec_id_conf,
         "recording_identity_sources": sorted({ev["source_family"] for ev in rec_verified_ev}),
@@ -1349,6 +1583,17 @@ def field_decision(candidates: List[Candidate], field: str, proposed_value: Any)
             g_lvl, _ = field_decision(candidates, "genre", proposed_value)
             if g_lvl == "LOW":
                 return ("LOW", "parent genre unresolved; subgenre held for review")
+            hdrr_policy = proposed_value.get("hdrr_subgenre_policy") or {}
+            if (
+                hdrr_policy.get("selected")
+                and canonical_subgenre(str(val)) == hdrr_policy.get("subgenre")
+            ):
+                # Eligible only under the explicit policy gates (exact page, accepted parent,
+                # specific classification, no material conflict, no artist exception).
+                return (
+                    "MEDIUM",
+                    str(hdrr_policy.get("reason") or "HDRR preferred subgenre policy"),
+                )
         matched_subs = candidate_field_values(candidates, "subgenre", parent_genre=parent_g, query_meta=query_meta)
         if "subgenre" in override_fields and (not matched_subs or canon_sub not in {x[0] for x in matched_subs}):
             return ("MEDIUM", "explicit approved artist rule / track exception")
