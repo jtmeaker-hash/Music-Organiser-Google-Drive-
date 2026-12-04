@@ -543,6 +543,8 @@ def field_provenance(name: str, item: DisplayField, research_done: bool) -> str:
     if not item.value:
         return "missing"
     reason = (item.reason or "").lower()
+    if "user confirmed" in reason:
+        return "user_confirmed"
     if item.state == STATE_RETAINED or "embedded tag only" in reason or "retained" in reason:
         return "embedded_tag_unverified"
     if item.state == STATE_PROVISIONAL or (item.confidence or "").upper() == "LOW":
@@ -672,6 +674,7 @@ def evaluate_track(
     artist_rules: Optional[Iterable[Any]] = None,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     hdrr_policy: Optional[Dict[str, Any]] = None,
+    user_overrides: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """Evaluate one track against the shared policy (pure; reads nothing, writes nothing)."""
     location, current_parent = classify_location(memberships, source_root_id, vault_root_id)
@@ -691,6 +694,7 @@ def evaluate_track(
             artist_rules=artist_rules,
             file_id=track.file_id,
             hdrr_policy=hdrr_policy,
+            user_overrides=user_overrides,
         )
     else:
         fields, proposal = _empty_fields("engine research not completed"), {}
@@ -845,6 +849,8 @@ def evaluate_track(
         "hdrr_subgenre_policy": proposal.get("hdrr_subgenre_policy") or {},
         "non_promotion_hints": list(proposal.get("non_promotion_hints") or []),
         "artist_rule_override_fields": list(proposal.get("artist_rule_override_fields") or []),
+        "user_confirmed_fields": list(proposal.get("user_confirmed_fields") or []),
+        "user_override_conflicts": list(proposal.get("user_override_conflicts") or []),
         "recording_identity_confidence": str(proposal.get("recording_identity_confidence") or ""),
     }
 
@@ -932,6 +938,19 @@ def plan_validation(
 
         hdrr_policy = hdrr_policy_from_config(config)
 
+    # Durable user-confirmed sheet selections are locks, never suggestions. Load them once so every
+    # read-only surface renders the same locked value and future scans cannot overwrite it.
+    user_overrides_by_file: Dict[str, Dict[str, str]] = {}
+    with closing(db._get_connection()) as conn:
+        for row in conn.execute(
+            "SELECT file_id, field_name, value FROM field_decisions WHERE state='USER_LOCKED'"
+        ).fetchall():
+            value = str(row["value"] or "").strip()
+            if value:
+                user_overrides_by_file.setdefault(str(row["file_id"]), {})[
+                    str(row["field_name"])
+                ] = value
+
     wanted_locations = _scope_filter(scope)
     records: List[Dict[str, Any]] = []
     location_counts: Counter = Counter()
@@ -953,6 +972,7 @@ def plan_validation(
             track,
             candidates=candidates_map.get(track.file_id, []),
             analysis=acoustic_map.get(track.file_id),
+            user_overrides=user_overrides_by_file.get(track.file_id),
             memberships=roles,
             source_root_id=source_root,
             vault_root_id=vault_root,

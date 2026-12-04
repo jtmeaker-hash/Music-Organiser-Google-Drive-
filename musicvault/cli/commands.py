@@ -2976,6 +2976,122 @@ def run_pilot_reconcile(
     return payload
 
 
+def run_subgenre_sync(
+    config: Config,
+    db: Database,
+    *,
+    apply: bool = False,
+    approval_hash: str = "",
+    export_json: Optional[Path] = None,
+    journal_path: Optional[Path] = None,
+    validation_json: Optional[Path] = None,
+    sheets_override: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Preview (default) or apply explicit user subgenre selections from the Tracks sheet.
+
+    Reads the sheet and the local decision store only. The preview performs no write; an apply is
+    refused unless it carries the exact preview hash, the deployment switch is enabled and a journal
+    path is available. Tracks cell writes are never attempted here, so a partial remote write is
+    impossible and the report says so explicitly.
+    """
+    from ..core.subgenre_sync import (
+        apply_subgenre_sync,
+        build_subgenre_validation_request,
+        plan_subgenre_sync,
+    )
+    from ..services.sheets import SheetsService, _col_letter, validate_and_index_tracks_sheet
+
+    ro_sh = sheets_override
+    if ro_sh is None:
+        creds = GoogleAuthManager(config).get_credentials()
+        if not creds:
+            raise RuntimeError("Google authentication is required for subgenre-sync.")
+        ro_sh = SheetsService(creds)
+
+    header_row = ro_sh.fetch_header_row(config.sheet_id, "Tracks!1:1")
+    last_col = _col_letter(max(27, len(header_row)))
+    raw_rows = ro_sh.fetch_master_rows(config.sheet_id, f"Tracks!A2:{last_col}")
+    index = validate_and_index_tracks_sheet(header_row, raw_rows)
+    if not index.schema_valid:
+        raise RuntimeError(f"Tracks schema is not sync-compatible: {index.schema_error}")
+
+    plan = plan_subgenre_sync(
+        db,
+        config,
+        headers=header_row,
+        data_rows=raw_rows,
+        unique_rows_by_id=index.unique_rows_by_id,
+        duplicate_ids=index.duplicate_ids,
+        missing_id_rows=index.missing_id_rows,
+    )
+    print("\n=== SUBGENRE SYNC (preview only unless --apply) ===")
+    print(f"  Rows indexed:               {len(index.unique_rows_by_id)}")
+    print(f"  User cells present:         {plan['counts']['rows_with_user_value']}")
+    print(
+        f"  Changes / confirmations:    {plan['counts']['changes']} / "
+        f"{plan['counts']['confirmations']}"
+    )
+    print(f"  Holds:                      {plan['counts']['holds']}")
+    print(f"  Preview hash:               {plan['preview_hash']}")
+    for hold in plan["holds"]:
+        print(f"  [!] row {hold.get('row')}: {hold.get('action')} - {hold.get('reason')}")
+    for change in plan["changes"]:
+        print(
+            f"  [~] row {change['row']} {change['artist']} - {change['title']}: "
+            f"{change['accepted_subgenre'] or '(none)'} -> {change['new_subgenre']} "
+            f"[{change['action']}]"
+        )
+    if plan["proposed_headers_missing"]:
+        print(
+            "  [i] Additive columns to add (never replaces existing columns): "
+            + ", ".join(plan["proposed_headers_missing"])
+        )
+        print(f"      Append header row: {plan['header_append_plan']}")
+
+    if validation_json is not None:
+        user_col = (plan["columns"] or {}).get("user_subgenre_col")
+        setup = {
+            "sheet": "Tracks",
+            "header": "User Subgenre",
+            "column_index": user_col,
+            "column_letter": _col_letter(int(user_col)) if user_col is not None else None,
+            "allowed_values": plan["validation"]["flat_allowed_values"],
+            "request_template": (
+                build_subgenre_validation_request(sheet_id=0, column_index=int(user_col))
+                if user_col is not None
+                else None
+            ),
+            "note": (
+                "Replace the placeholder sheetId=0 with the numeric Tracks sheet id before sending; "
+                + plan["validation"]["limitation"]
+            ),
+        }
+        export_safe_json(validation_json, setup, config.known_secrets())
+        print(f"[\u2713] Wrote dropdown setup template to {validation_json}")
+
+    payload: Dict[str, Any] = plan
+    if apply:
+        result = apply_subgenre_sync(
+            db,
+            config,
+            plan,
+            approval_hash=approval_hash,
+            journal_path=str(journal_path) if journal_path else "",
+            allow_writes=False,
+        )
+        payload = {"plan": plan, "apply": result}
+        if not result.get("applied"):
+            print(f"  [\u2717] Apply refused: {result.get('refused')} - {result.get('detail', '')}")
+        else:
+            print(f"  [\u2713] Applied {result['applied_count']} confirmed selection(s) as USER_LOCKED")
+            print(f"      Sheet cells: {result['sheet']['state']}")
+            print(f"      Journal: {result.get('journal')}")
+    if export_json is not None:
+        export_safe_json(export_json, payload, config.known_secrets())
+        print(f"[\u2713] Exported subgenre-sync plan to {export_json}")
+    return payload
+
+
 def run_reconcile_id_sets(
     config: Config,
     db: Database,

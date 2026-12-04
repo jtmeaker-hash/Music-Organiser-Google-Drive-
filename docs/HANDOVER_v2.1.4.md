@@ -19,12 +19,13 @@ is not production output and it is not an accuracy measurement.
 | P0 | Resolver parity, one candidate pipeline, one decision object | **PASS** — implemented and tested |
 | P1 | HDRR-first subgenre policy for hard dance + labelled review workflow | **PASS** — implemented and tested (policy); live HDRR **NOT RUN** |
 | P2 | Parent routing/normalization invariants | **PASS (verification only)** — behaviour already existed; production summary **BLOCKED** |
-| P3 | Sheet dropdowns + user subgenre sync | **NOT IMPLEMENTED** — remaining work specified in §6 |
+| P3 | Sheet dropdowns + user subgenre sync | **PASS (preview-first)** — implemented and tested offline; no Sheet/Drive write performed |
 | P4 | Consolidated resumable entrypoint, engine-job detection | **PASS** — `run` + `status` engine detection |
 | P5 | Verification and handover | **PASS** for what could run; limits listed in §8 |
 
-This release is intentionally incremental. P0 and P1 are complete; P3 is not, and is reported as
-remaining work rather than marked done.
+P0, P1, P3 and P4 are implemented. P2 and P5 are verification work: they pass wherever the needed
+evidence is available, and every gap is listed as **BLOCKED** or **NOT RUN** in §8 rather than
+claimed as a pass.
 
 ---
 
@@ -220,24 +221,52 @@ explicitly approved apply is still required for Sheet writes and Drive moves.
 
 ---
 
-## 6. P3 — sheet dropdowns and user subgenre sync (NOT IMPLEMENTED)
+## 6. P3 — sheet dropdowns and user subgenre sync (IMPLEMENTED, PREVIEW-FIRST)
 
-Not started. `sheets-sync` and its existing preview-hash/approval path are unchanged. Remaining work,
-in the order it should be done:
+Delivered as `musicvault subgenre-sync` (`run_subgenre_sync` + `musicvault/core/subgenre_sync.py`),
+plus the read-only menu entry `U`. Existing `sheets-sync` is untouched. Existing `Subgenre` cells are
+treated as machine-written legacy data, never as user intent.
 
-1. inspect the live `Tracks` schema and reuse existing columns where possible;
-2. add additive columns: editable `Subgenre` (existing), `Suggested Subgenre`, `Subgenre State`,
-   `Subgenre Source`, `Subgenre Review State`, `Manual Override`, `Last Synced Value`;
-3. Drive-ID-keyed reads; stable-ID joins; no title/row-index joins;
-4. a named `subgenre-sync` command that previews DB/tag/relative-folder changes under the existing
-   approval hash and dry-run gate; second run on identical state must propose zero changes;
-5. explicit empty-cell semantics (no action / clear review) and a deliberate clear/revert workflow;
-6. journal with before/after paths, approvals and outcomes for resume/rollback;
-7. handle duplicate/missing IDs, stale sheet values, contradictory parent, unmapped folder,
-   collision, missing file, concurrent edit and already-correct location.
+**Sheet layout (additive only).** Four headers after the existing 27 columns; nothing is moved,
+renamed, reformatted or deleted:
 
-No schema migration was performed for this release. P3 must not be applied on the device until it is
-implemented, previewed and approved.
+| Column | Writer | Meaning |
+|---|---|---|
+| `User Subgenre` | owner | explicit selection; the only user-intent signal |
+| `Suggested Subgenre` | engine | HDRR/non-promotion hint, including an HDRR suggestion with no accepted parent |
+| `Subgenre Source` | engine | provenance of the accepted/suggested value |
+| `Subgenre Sync State` | engine | accepted / held / unknown / not synced |
+
+`--validation-json` emits a `setDataValidation` template (flat `ONE_OF_LIST`) for the user column.
+Sheets has no native dependent dropdown, so the server-side preview enforces
+`SUBGENRE_PARENT[subgenre] == accepted parent`; a cell cannot create an invalid pair. The template
+uses a placeholder `sheetId=0` that the operator replaces with the numeric Tracks sheet id.
+
+**Preview semantics (no writes).**
+
+- joins are by exact Drive ID through `validate_and_index_tracks_sheet`; duplicate and missing IDs are holds;
+- blank user cell → no action, whatever the legacy `Subgenre` says;
+- unmapped value → `unknown_value` hold (map it explicitly, never silently accept);
+- no accepted parent → `parent_missing` hold, suggestion still shown;
+- different parent → `parent_mismatch` hold (change the parent through the artist-rule workflow first);
+- compatible value equal to the accepted value → `confirm_current` (locks it);
+- compatible different value → `set_override`;
+- already locked to the same value → no change (second run is idempotent);
+- one deterministic `preview_hash` over changes, holds, taxonomy and policy mode.
+
+**Apply gates.** `--apply` requires the exact `--approval-hash`, `SUBGENRE_SYNC_APPLY_ENABLED=true`,
+`DRY_RUN=false` and `--journal <path>`. It persists only `field_decisions` rows with
+`state=USER_LOCKED`, `level=USER`, `reason=user_confirmed_sheet_subgenre`, and appends before/after
+JSONL journal entries. It never writes Tracks cells, never moves files and never deletes a row. A
+future scan respects the lock (`plan_validation` loads locks; `field_provenance` reports
+`user_confirmed`), and the lock supersedes HDRR/artist suggestions. A lock whose subgenre belongs to
+a different parent is refused with `user_override_conflicts` instead of changing the parent.
+
+**No migration.** Reuses schema-3 `field_decisions`; nothing to migrate or back up.
+
+**Not claimed:** the Tracks cells are not written by this command, so a successful apply means the
+decision is durable locally, not that the sheet shows a new tag. Sheet edits remain the owner's
+(typing or the dropdown); the next preview picks them up.
 
 ---
 
@@ -254,11 +283,16 @@ implemented, previewed and approved.
 | `musicvault/core/sheets_sync.py` | policy threading into sheet preview |
 | `musicvault/core/process.py` | `detect_engine_jobs`, procfs reader |
 | `musicvault/core/review.py` | **new** review export/scoring |
-| `musicvault/cli/commands.py` | rewritten `run_resolve_preview`, new `run_resolver_parity`, `run_review_export`, `run_review_score`, status engine block |
-| `musicvault/__main__.py` | `run`, `resolver-parity`, `review-export`, `review-score` parsers/dispatch, `--quiet` |
-| `musicvault/__init__.py`, `setup.py` | version 2.1.4 |
-| `.env.example` | HDRR policy keys |
-| `tests/test_v214_*.py` | 36 new tests (parity, HDRR policy, review workflow, routing, UX) |
+| `musicvault/core/subgenre_sync.py` | **new** P3 preview/apply, locks, journal, dropdown template |
+| `musicvault/core/export_compare.py` | **new** normalized export comparison |
+| `tools/verify_v213_exports.py` | **new** on-device 7/10 mismatch verifier |
+| `musicvault/core/acoustic.py` | capability-validated portable ffmpeg discovery |
+| `musicvault/cli/commands.py` | rewritten `run_resolve_preview`, new `run_resolver_parity`, `run_review_export`, `run_review_score`, `run_subgenre_sync`, status engine block |
+| `musicvault/cli/menu.py` | read-only `U` subgenre-sync entry |
+| `musicvault/__main__.py` | `run`, `resolver-parity`, `subgenre-sync`, `review-export`, `review-score` parsers/dispatch, `--quiet` |
+| `musicvault/__init__.py`, `setup.py`, `install.sh` | version 2.1.4 |
+| `.env.example` | HDRR policy keys, subgenre-sync apply switch |
+| `tests/test_v214_*.py` | parity, HDRR policy, review workflow, routing, UX, P3 sync, export comparison |
 
 ---
 
@@ -267,8 +301,8 @@ implemented, previewed and approved.
 ### PASS (fixture / offline evidence)
 
 - Branch and baseline verified: `a260fa49…`; clean tree.
-- Full suite: **453 passed**. Baseline was 420; 36 new tests added (35 new + the version assertion
-  updated).
+- Full suite: **476 passed, 0 failed** (`PATH=.venv/bin:…` so the installer's `python3` probe and the
+  capability-validated ffmpeg resolve inside the environment). No test is skipped or xfailed.
 - 40-field preview/diagnose parity over ten fixtures: **0 differences**, 0 network, 0 DB writes.
 - `resolve-preview` leaves candidates, acoustic rows and tracks byte-identical.
 - Identity-rejected duration-conflict candidate cannot resolve a parent; remains visible as rejected
@@ -281,25 +315,24 @@ implemented, previewed and approved.
 - Routing invariants: Electro/House aliases, Happy Hardcore vs Hardcore, missing subgenre/BPM/key
   non-blocking, disputed/unverified/unknown holds.
 - `run` parser defaults; tmux-vs-engine detection; unreadable procfs → `unknown`.
-- CLI help exits 0 for `--help`, `resolve-preview`, `resolver-parity`, `review-export`,
-  `review-score`, `run`, `status`, `diagnose`, `validate`.
+- CLI help exits 0 for `--help`, `resolve-preview`, `resolver-parity`, `subgenre-sync`,
+  `review-export`, `review-score`, `run`, `status`, `diagnose`, `validate`.
+- P3: 18 offline cases (legacy tag ≠ intent, unknown value, missing/mismatched parent, hash
+  stability, confirm/override, lock wins, parent-incompatible lock refused, idempotent re-apply,
+  journal, disabled/wrong-hash/journal-required gates, dropdown template, A1 targeting).
+- Portable ffmpeg discovery: every candidate must pass a real `-version` probe; the three baseline
+  ffmpeg tests now pass without a `/usr/local/bin` shim.
 
 ### FAIL
 
-None in code. Three baseline tests fail **only** because they hardcode `/usr/local/bin/ffmpeg`,
-which this container cannot create (permission denied) and which no code change affects:
-
-- `tests/test_stage1_installer.py::test_installer_dry_run_system_editable_and_preserves_config`
-- `tests/test_v206_acoustic_licensing_and_orchestration.py::test_v206_flac_midfile_seeking_seektable_framesync_corrupt_and_short_tracks`
-- `tests/test_v206_acoustic_licensing_and_orchestration.py::test_v206_combined_hydration_key_policy_disagreements_and_versioned_reanalysis`
-
-They are environment-blocked, not product failures. On the device (or CI with system ffmpeg) they
-are expected to pass; that has **not** been re-verified here.
+None.
 
 ### BLOCKED
 
-- Real production ten-ID before/after table: requires the sanitized `mv_v213_diag` / `mv_v213_preview`
-  exports or a read-only run on the device.
+- Running the export verifier on the **real** sanitized exports: they were supplied as chat
+  attachments, not as files in this workspace. `tools/verify_v213_exports.py --diagnose … --preview
+  … --expect-differing-tracks 7 --expect-fields 40` is the exact device command; its logic is tested
+  offline, but its 7/10 result was not observed here.
 - 248/199 parent-route/subgenre-review production summary: no export supplied.
 - Live HDRR behaviour and per-provider call budget: not exercised; provider terms gates unchanged.
 
@@ -308,7 +341,6 @@ are expected to pass; that has **not** been re-verified here.
 - Any live provider request, HDRR-only pilot, audio download or full scan.
 - Any Sheet, Drive or folder write; no move execution; no production DB mutation or migration.
 - Key-accuracy benchmark and the 16-track reference set (still unverified).
-- P3 subgenre sync (not implemented).
 
 ---
 
@@ -323,6 +355,12 @@ musicvault resolve-preview --file-id <ID> --export-json before_after.json
 musicvault resolver-parity --ids-file ids.txt --export-json parity.json --export-csv parity.csv
 musicvault review-export --scope library --export-csv review.csv
 musicvault review-score --labels review.csv --export-json score.json
+musicvault subgenre-sync --export-json subgenre_preview.json --validation-json dropdown.json
+musicvault subgenre-sync --apply --approval-hash <hash> --journal subgenre_journal.jsonl  # gated
+python3 tools/verify_v213_exports.py \
+    --diagnose /sdcard/Download/mv_v213_diag.json \
+    --preview /sdcard/Download/mv_v213_preview.json \
+    --expect-differing-tracks 7 --expect-fields 40 --export-json v213_mismatch.json
 musicvault validate --help
 musicvault sheets-sync --help            # unchanged preview/approval path
 musicvault move-plan --help
@@ -334,11 +372,24 @@ musicvault move-plan --help
 cd ~/musicvault && source .venv/bin/activate
 musicvault --version    # 2.1.4
 
-cat > ids_v213.txt <<'IDS'
-<ID 1>
-...
-<ID 10>
-IDS
+# Derive the ten real IDs from the device export. Never use the SYNTHETIC_FILE_* pseudonyms as real
+# Drive IDs, and never commit ids_v213.txt (it contains private IDs). If the export lives elsewhere,
+# pass its real path in DIAG_JSON.
+python3 - <<'PY'
+import json, os, pathlib
+src = pathlib.Path(os.environ.get("DIAG_JSON", "/sdcard/Download/mv_v213_diag.json"))
+data = json.loads(src.read_text(encoding="utf-8"))
+ids = [r["file_id"] for r in data.get("records", []) if str(r.get("file_id") or "").strip()]
+pathlib.Path("ids_v213.txt").write_text("\n".join(ids) + "\n", encoding="utf-8")
+print(f"{len(ids)} exact IDs -> ids_v213.txt (keep private)")
+PY
+
+# If the export is not on the phone, paste the ten exact IDs one per line instead:
+# cat > ids_v213.txt <<'IDS'
+# <ID 1>
+# ...
+# <ID 10>
+# IDS
 
 # 1. Same-snapshot parity proof: 40 fields + parent + evidence fingerprints
 musicvault resolver-parity --ids-file ids_v213.txt \

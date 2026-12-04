@@ -1,5 +1,5 @@
 """
-Package CLI entrypoint for Music Vault Manager v2.1.3.
+Package CLI entrypoint for Music Vault Manager v2.1.4.
 """
 import argparse
 import sys
@@ -37,6 +37,7 @@ from .cli.commands import (
     run_sheets_sync,
     run_sonovault_cleanup,
     run_status,
+    run_subgenre_sync,
     run_validate,
 )
 from .cli.menu import main_menu
@@ -292,6 +293,25 @@ def build_parser() -> argparse.ArgumentParser:
     par_p.add_argument("--export-json", type=str, default="", help="Export the parity report to UTF-8 JSON")
     par_p.add_argument("--export-csv", type=str, default="", help="Export per-field parity rows to safe CSV")
     par_p.add_argument("--quiet", action="store_true", help="Suppress terminal summary (exports unchanged)")
+
+    # subgenre-sync (preview-first manual Subgenre dropdown synchronisation)
+    sgs_p = subparsers.add_parser(
+        "subgenre-sync",
+        help="Preview explicit User Subgenre selections from Tracks (read-only by default)",
+        description=(
+            "Join Tracks rows by exact Drive ID, compare an explicit user selection in the additive "
+            "'User Subgenre' column with the accepted machine decision and configured taxonomy, and "
+            "report compatible changes, unknown values and parent mismatches. Preview performs no "
+            "write. --apply requires the exact preview hash, SUBGENRE_SYNC_APPLY_ENABLED=true, "
+            "DRY_RUN=false and a journal path; it persists only USER_LOCKED decisions and never "
+            "writes Tracks cells."
+        ),
+    )
+    sgs_p.add_argument("--apply", action="store_true", help="Persist previewed selections as USER_LOCKED decisions")
+    sgs_p.add_argument("--approval-hash", type=str, default="", help="Exact preview hash printed by the preview")
+    sgs_p.add_argument("--journal", type=str, default="", help="UTF-8 JSONL journal path (required to apply)")
+    sgs_p.add_argument("--export-json", type=str, default="", help="Export the preview/apply report to UTF-8 JSON")
+    sgs_p.add_argument("--validation-json", type=str, default="", help="Write the dropdown batchUpdate template")
 
     # review-export / review-score (blank-label human validation workflow; offline, no writes)
     rve_p = subparsers.add_parser(
@@ -835,6 +855,19 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
             if par_res.get("mode") == "error":
                 return 1
             return 0 if par_res.get("parity") else 1
+        elif args.command == "subgenre-sync":
+            sgs_res = run_subgenre_sync(
+                config,
+                db,
+                apply=args.apply,
+                approval_hash=args.approval_hash,
+                journal_path=Path(args.journal) if args.journal else None,
+                export_json=Path(args.export_json) if args.export_json else None,
+                validation_json=Path(args.validation_json) if args.validation_json else None,
+            )
+            if args.apply and not (sgs_res.get("apply") or {}).get("applied"):
+                return 1
+            return 0
         elif args.command == "review-export":
             rve_ids = list(args.file_id or [])
             rve_res = run_review_export(

@@ -399,6 +399,11 @@ def evaluate_hdrr_subgenre_policy(
         "lookup_provenance": "",
         "from_cache": False,
         "request_made": False,
+        "suggested_subgenre": "",
+        "suggested_parent": "",
+        "suggested_provenance": "",
+        "suggested_source_url": "",
+        "suggested_raw_labels": [],
     }
     if mode == "off":
         result["reason"] = "HDRR subgenre policy disabled (HDRR_SUBGENRE_MODE=off)"
@@ -428,6 +433,8 @@ def evaluate_hdrr_subgenre_policy(
 
     chosen: Optional[Candidate] = None
     chosen_sub = ""
+    suggestion_sub = ""
+    suggestion_candidate: Optional[Candidate] = None
     for candidate in exact:
         metadata = candidate.source_metadata or {}
         if str(metadata.get("genre_provenance_status") or "") == "track_level_fuzzy_match_hold":
@@ -436,16 +443,52 @@ def evaluate_hdrr_subgenre_policy(
             continue
         for raw in list(candidate.genre or []) + list(candidate.raw_source_genre or []):
             sub = canonical_subgenre(str(raw))
-            if sub and SUBGENRE_PARENT.get(sub) == parent_genre:
+            if not sub:
+                continue
+            # Keep the first specific classification as a review suggestion even when the
+            # accepted parent is blank or different, so a real HDRR signal is never hidden.
+            if not suggestion_sub:
+                suggestion_sub, suggestion_candidate = sub, candidate
+            if SUBGENRE_PARENT.get(sub) == parent_genre:
                 chosen, chosen_sub = candidate, sub
                 break
         if chosen is not None:
             break
+    result["suggested_subgenre"] = suggestion_sub
+    result["suggested_parent"] = SUBGENRE_PARENT.get(suggestion_sub, "")
+    if suggestion_candidate is not None:
+        s_meta = suggestion_candidate.source_metadata or {}
+        result["suggested_provenance"] = classify_candidate_genre_provenance(suggestion_candidate)
+        result["suggested_source_url"] = suggestion_candidate.url or ""
+        result["suggested_raw_labels"] = list(
+            dict.fromkeys(
+                str(g).strip()
+                for g in list(suggestion_candidate.raw_source_genre or [])
+                + list(suggestion_candidate.genre or [])
+                if str(g).strip()
+            )
+        )
+        result["lookup_provenance"] = str(s_meta.get("lookup_provenance") or "")
     if chosen is None:
         result["identity_provenance"] = "exact_track_page"
-        result["reason"] = (
-            "exact HDRR track page carries no configured specific subgenre under the accepted parent"
-        )
+        if suggestion_sub:
+            result["provenance"] = result["suggested_provenance"]
+            result["source_url"] = result["suggested_source_url"]
+            result["raw_labels"] = result["suggested_raw_labels"]
+            if not parent_genre:
+                result["reason"] = (
+                    f"exact HDRR track page suggests the specific subgenre {suggestion_sub}, but no "
+                    "accepted parent genre authorizes promotion; suggestion is shown for review only"
+                )
+            else:
+                result["reason"] = (
+                    f"exact HDRR track page suggests {suggestion_sub}, whose taxonomy parent "
+                    f"{result['suggested_parent'] or 'unknown'} does not match accepted parent {parent_genre}"
+                )
+        else:
+            result["reason"] = (
+                "exact HDRR track page carries no configured specific subgenre under the accepted parent"
+            )
         return result
 
     metadata = chosen.source_metadata or {}
@@ -976,6 +1019,7 @@ def build_track_proposal(
     file_id: str = "",
     genre_policy: str = GENRE_POLICY_VERSION,
     hdrr_policy: Optional[Dict[str, Any]] = None,
+    user_overrides: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """
     Build unified metadata proposal from recording-supported provider candidates, HDRR artist-derived
@@ -1174,6 +1218,38 @@ def build_track_proposal(
             file_id=file_id,
         )
 
+    # User-confirmed sheet selections are authoritative locks. They supersede automatic suggestions
+    # (including HDRR) but carry explicit manual provenance rather than invented provider consensus.
+    user_confirmed_fields: Set[str] = set()
+    user_override_conflicts: List[str] = []
+    overrides = user_overrides if isinstance(user_overrides, dict) else {}
+    if overrides:
+        ov_genre = canonical_genre(str(overrides.get("genre") or ""))
+        if ov_genre:
+            prop_genre = ov_genre
+            genre_conf = "user confirmed override (locked sheet selection)"
+            user_confirmed_fields.add("genre")
+            override_fields.add("genre")
+        ov_sub = canonical_subgenre(str(overrides.get("subgenre") or ""))
+        if ov_sub:
+            implied_parent = SUBGENRE_PARENT.get(ov_sub, "")
+            accepted_parent = canonical_genre(str(prop_genre))
+            if not accepted_parent and implied_parent:
+                prop_genre = implied_parent
+                accepted_parent = implied_parent
+                genre_conf = "user confirmed override (parent implied by locked subgenre)"
+                user_confirmed_fields.add("genre")
+                override_fields.add("genre")
+            if implied_parent and accepted_parent and accepted_parent != implied_parent:
+                user_override_conflicts.append(
+                    f"locked subgenre {ov_sub} belongs to {implied_parent}, not accepted parent {prop_genre}"
+                )
+            else:
+                prop_sub = ov_sub
+                sub_conf = "user confirmed override (locked sheet selection)"
+                user_confirmed_fields.add("subgenre")
+                override_fields.add("subgenre")
+
     # HDRR-first subgenre policy for the configured hard-dance domain. Evaluated after explicit
     # artist/track overrides (those stay authoritative) and before field confidence, so exactly one
     # decision object carries the suggestion and its provenance.
@@ -1248,6 +1324,28 @@ def build_track_proposal(
                 prop_key = k_val
                 key_conf = "embedded tag only (unverified)"
 
+    ov_bpm_raw = str(overrides.get("bpm") or "").strip()
+    if ov_bpm_raw:
+        try:
+            ov_bpm_float: Optional[float] = float(ov_bpm_raw)
+        except ValueError:
+            ov_bpm_float = None
+        if ov_bpm_float is not None and is_valid_bpm(ov_bpm_float):
+            prop_bpm = (
+                int(round(ov_bpm_float))
+                if ov_bpm_float == int(ov_bpm_float)
+                else ov_bpm_float
+            )
+            bpm_conf = "user confirmed override (locked sheet selection)"
+            user_confirmed_fields.add("bpm")
+    ov_key_raw = str(overrides.get("key") or "").strip()
+    if ov_key_raw:
+        ov_key = normalize_key_to_camelot(ov_key_raw)
+        if is_valid_camelot(ov_key):
+            prop_key = ov_key
+            key_conf = "user confirmed override (locked sheet selection)"
+            user_confirmed_fields.add("key")
+
     tempo_hint = ""
     if (
         isinstance(prop_bpm, (int, float))
@@ -1263,6 +1361,8 @@ def build_track_proposal(
     if not prop_genre and not rule_eval["hdrr_rule_conflict"]:
         hint_genre = next((h["genre"] for h in non_promotion_hints if h["genre"]), "")
     hint_sub = g_info["subgenre"] if not prop_sub else ""
+    if not hint_sub and not prop_sub and not rule_eval["hdrr_rule_conflict"]:
+        hint_sub = str(hdrr_subgenre_policy.get("suggested_subgenre") or "")
     if not hint_sub and not prop_sub and not rule_eval["hdrr_rule_conflict"]:
         if hdrr_normalized and hdrr_normalized[0].get("subgenre"):
             hint_sub = hdrr_normalized[0]["subgenre"]
@@ -1336,6 +1436,8 @@ def build_track_proposal(
         "candidate_evidence": candidate_evidence_records,
         "artist_rule_eval": rule_eval,
         "artist_rule_override_fields": sorted(override_fields),
+        "user_confirmed_fields": sorted(user_confirmed_fields),
+        "user_override_conflicts": user_override_conflicts,
         "_query_meta": query_meta,
     }
     proposal_out["field_evidence"] = {
@@ -1422,6 +1524,10 @@ def field_decision(candidates: List[Candidate], field: str, proposed_value: Any)
     rule_eval = proposed_value.get("artist_rule_eval", {}) if isinstance(proposed_value, dict) else {}
     override_fields = set(proposed_value.get("artist_rule_override_fields", [])) if isinstance(proposed_value, dict) else set()
     query_meta = proposed_value.get("_query_meta") if isinstance(proposed_value, dict) else None
+    user_fields = set(proposed_value.get("user_confirmed_fields", [])) if isinstance(proposed_value, dict) else set()
+
+    if field in user_fields and val not in ("", "CONFLICT", None):
+        return ("MEDIUM", "user confirmed override (locked sheet selection; not a provider consensus)")
 
     if field in ("genre", "subgenre") and rule_eval.get("hdrr_rule_conflict") and val in ("", "CONFLICT", None):
         return ("LOW", "; ".join(rule_eval.get("conflict_reasons") or ["HDRR artist-rule conflict; review required"]))

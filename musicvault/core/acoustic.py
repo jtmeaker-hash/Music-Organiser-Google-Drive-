@@ -22,6 +22,7 @@ from __future__ import annotations
 import array
 import io
 import math
+import os
 import shutil
 import struct
 import subprocess
@@ -36,6 +37,64 @@ from .matcher import format_display_bpm, is_valid_bpm, is_valid_camelot, normali
 TARGET_SR = 11025
 WINDOW_SECONDS = 12.0
 MIN_VALID_SECONDS = 10.0
+
+# ffmpeg is optional and may be installed anywhere (Termux, Homebrew, a user venv wheel or a CI
+# image). Resolve it by capability, never by assuming a distribution-specific absolute path.
+_FFMPEG_RESOLVED: Optional[str] = None
+_FFMPEG_PROBED = False
+
+
+def _ffmpeg_capable(path: str) -> bool:
+    """True only for an executable that actually runs and identifies itself as ffmpeg."""
+    if not path or not os.path.isfile(path) or not os.access(path, os.X_OK):
+        return False
+    try:
+        proc = subprocess.run(
+            [path, "-version"], capture_output=True, text=True, timeout=20
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    output = ((proc.stdout or "") + (proc.stderr or "")).lower()
+    return proc.returncode == 0 and "ffmpeg version" in output
+
+
+def resolve_ffmpeg_binary(explicit: Optional[str] = None) -> str:
+    """Return a capability-validated ffmpeg path, or ``""`` when none is available.
+
+    Candidates are checked in order: the explicit path, ``FFMPEG_BINARY``, ``PATH``, the
+    ``imageio-ffmpeg`` wheel binary, then conventional install locations. Every candidate must pass
+    a real ``-version`` probe, so a broken or non-executable shim is skipped instead of failing later
+    with an opaque decode error.
+    """
+    global _FFMPEG_RESOLVED, _FFMPEG_PROBED
+    if explicit:
+        return explicit if _ffmpeg_capable(explicit) else ""
+    if _FFMPEG_PROBED:
+        return _FFMPEG_RESOLVED or ""
+    candidates: List[str] = []
+    env_bin = os.environ.get("FFMPEG_BINARY", "").strip()
+    if env_bin:
+        candidates.append(env_bin)
+    which = shutil.which("ffmpeg")
+    if which:
+        candidates.append(which)
+    try:
+        import imageio_ffmpeg
+
+        candidates.append(str(imageio_ffmpeg.get_ffmpeg_exe()))
+    except Exception:
+        pass
+    candidates.extend(
+        ["/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg", "/opt/homebrew/bin/ffmpeg"]
+    )
+    for candidate in candidates:
+        if _ffmpeg_capable(candidate):
+            _FFMPEG_RESOLVED = candidate
+            _FFMPEG_PROBED = True
+            return candidate
+    _FFMPEG_RESOLVED = None
+    _FFMPEG_PROBED = True
+    return ""
 
 # Pitch class index 0=C, 1=C#, 2=D, 3=D#, 4=E, 5=F, 6=F#, 7=G, 8=G#, 9=A, 10=A#, 11=B -> Camelot
 _CAMELOT_MAJOR = ("8B", "3B", "10B", "5B", "12B", "7B", "2B", "9B", "4B", "11B", "6B", "1B")
@@ -910,7 +969,7 @@ def _decode_flac_frame_slice_via_ffmpeg(
     Synthesize a minimal valid 42-byte `fLaC` + `STREAMINFO` stream around a validated mid-file
     FLAC frame slice and decode `window_seconds` of mono 11025 Hz audio via `ffmpeg -f flac`.
     """
-    ff = ffmpeg_bin or shutil.which("ffmpeg") or "/usr/local/bin/ffmpeg"
+    ff = ffmpeg_bin or resolve_ffmpeg_binary()
     if not Path(ff).is_file() or len(raw_streaminfo_34) != 34 or not frame_slice:
         return None
     synth_stream = b"fLaC\x80\x00\x00\x22" + raw_streaminfo_34 + frame_slice
@@ -1106,7 +1165,7 @@ def decode_compressed_via_ffmpeg(
     window_seconds: float = WINDOW_SECONDS,
 ) -> Tuple[List[array.array], str]:
     """Decode compressed audio (FLAC, MP3, M4A, AIFF, OGG) via ffmpeg into mono 11025 Hz windows."""
-    ff = ffmpeg_bin or shutil.which("ffmpeg") or "/usr/local/bin/ffmpeg"
+    ff = ffmpeg_bin or resolve_ffmpeg_binary()
     if not Path(ff).is_file():
         return [], "ffmpeg_unavailable"
 

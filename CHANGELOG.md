@@ -4,8 +4,8 @@
 
 Resolver-parity and routing/UX release. Schema stays **3**, the acoustic analyzer stays **2.0.7**
 (no DSP change), and no provider request, audio download, full scan, migration, Drive/Sheet write or
-production data change was performed during development. **453 tests pass**; three baseline tests
-that hardcode `/usr/local/bin/ffmpeg` cannot run in the development container (see the handover).
+production data change was performed during development. **476 tests pass, 0 failed**, with no skipped
+or xfailed tests.
 
 - **P0 — one resolver decision object.** `resolve-preview` used to apply the research-provider
   disable list to *stored* evidence and rebuild its own evidence list, so SonoVault candidates showed
@@ -32,6 +32,22 @@ that hardcode `/usr/local/bin/ffmpeg` cannot run in the development container (s
   acoustic stage on by default, and no automatic apply. `status` now distinguishes live engine jobs
   from tmux sessions by inspecting argv, and reports `unknown` (never a false "idle") when procfs is
   unreadable.
+- **P3 — preview-first manual subgenre sync.** `subgenre-sync` joins Tracks rows by exact Drive ID
+  and compares an explicit `User Subgenre` selection (additive column; legacy `Subgenre` tags are
+  never treated as user intent) with the accepted parent/subgenre. Unmapped values and
+  parent-incompatible selections are held, not guessed; compatible selections are confirmations or
+  overrides, and a second run proposes nothing. `--apply` requires the exact preview hash,
+  `SUBGENRE_SYNC_APPLY_ENABLED=true`, `DRY_RUN=false` and a journal path, then persists only
+  `USER_LOCKED` decisions (never Tracks cells, moves or deletions). Locks supersede automatic
+  suggestions and report `user_confirmed` provenance. A flat `ONE_OF_LIST` dropdown template is
+  emitted with an explicit note that Sheets has no native dependent dropdown.
+- **Portable ffmpeg discovery.** Acoustic decoding and the FLAC fixture tests no longer assume
+  `/usr/local/bin/ffmpeg`; candidates (`FFMPEG_BINARY`, `PATH`, the `imageio-ffmpeg` wheel, common
+  install locations) are accepted only after a real `-version` capability probe.
+- **Export verification.** `tools/verify_v213_exports.py` performs the normalized 10-track × 4-field
+  diagnose/preview comparison, flags "resolved with empty evidence_used", and fails when the
+  expected 7 differing tracks / 40 fields do not match. Offline logic is unit-tested; the real
+  exports must be supplied as files on the device (they were chat attachments here).
 - **Version:** 2.1.4. No schema or migration change; rollback is a branch/commit revert.
 
 ## 2.1.3

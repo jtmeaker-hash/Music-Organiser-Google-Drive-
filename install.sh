@@ -143,7 +143,7 @@ run_cmd() {
 }
 
 echo "=========================================================="
-echo "    Music Vault Manager v2.1.3 — Environment Installer    "
+echo "    Music Vault Manager v2.1.4 — Environment Installer    "
 echo "=========================================================="
 echo "  Environment: $SELECTED_ENV (${DISTRO_PRETTY:-Termux/POSIX})"
 echo "  Package mgr: $PKG_MGR"

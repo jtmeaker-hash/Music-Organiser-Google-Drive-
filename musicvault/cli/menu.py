@@ -16,6 +16,7 @@ from .commands import (
     run_research,
     run_scan,
     run_status,
+    run_subgenre_sync,
 )
 from .formatting import get_terminal_width
 from .wizard import run_setup_wizard
@@ -56,10 +57,11 @@ def main_menu(config: Config, db: Database) -> None:
             print("  8. View Local Status & Diagnostics (No Network)")
             print("  9. Create Verified SQLite Database Backup")
             print("  R. Preview Selective Research Recovery (Dry-Run)")
+            print("  U. Preview Manual Subgenre Sync & Dropdown (Read-Only)")
             print("  0. Exit")
             print("=" * width)
 
-            choice = input("Select an option [0-9, R]: ").strip().lower()
+            choice = input("Select an option [0-9, R, U]: ").strip().lower()
 
             if choice == "1":
                 run_benchmark(config, db, sample_size=10)
@@ -90,6 +92,12 @@ def main_menu(config: Config, db: Database) -> None:
                 input("\nPress ENTER to return to menu...")
             elif choice in ("r", "recover", "recover-research"):
                 run_recover_research(config, db, apply=False)
+                input("\nPress ENTER to return to menu...")
+            elif choice in ("u", "subgenre", "subgenre-sync"):
+                try:
+                    run_subgenre_sync(config, db)
+                except Exception as exc:
+                    print(f"[!] Subgenre sync preview failed: {config.redact(exc)}")
                 input("\nPress ENTER to return to menu...")
             elif choice in ("0", "q", "exit"):
                 print("\nExiting Music Vault Manager. Goodbye!\n")

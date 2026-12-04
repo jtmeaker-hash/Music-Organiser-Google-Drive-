@@ -168,6 +168,7 @@ def resolve_display_fields(
     artist_rules: Optional[Iterable[Any]] = None,
     file_id: str = "",
     hdrr_policy: Optional[Dict[str, Any]] = None,
+    user_overrides: Optional[Dict[str, str]] = None,
 ) -> Dict[str, DisplayField]:
     """
     Resolve genre/subgenre/key/BPM for display through the existing proposal resolver.
@@ -185,6 +186,7 @@ def resolve_display_fields(
             artist_rules=list(artist_rules) if artist_rules is not None else None,
             file_id=file_id,
             hdrr_policy=hdrr_policy,
+            user_overrides=user_overrides,
         )
     except Exception as exc:  # display must never break research
         return unknown_fields(f"resolver_error: {type(exc).__name__}")
@@ -197,6 +199,7 @@ def resolve_display_fields_detailed(
     artist_rules: Optional[Iterable[Any]] = None,
     file_id: str = "",
     hdrr_policy: Optional[Dict[str, Any]] = None,
+    user_overrides: Optional[Dict[str, str]] = None,
 ) -> Tuple[Dict[str, DisplayField], Dict[str, Any]]:
     """Resolve display fields **and** return the authoritative proposal that produced them.
 
@@ -213,6 +216,7 @@ def resolve_display_fields_detailed(
             artist_rules=list(artist_rules) if artist_rules is not None else None,
             file_id=file_id,
             hdrr_policy=hdrr_policy,
+            user_overrides=user_overrides,
         )
     except Exception as exc:  # display must never break research
         return unknown_fields(f"resolver_error: {type(exc).__name__}"), {}

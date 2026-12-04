@@ -418,9 +418,19 @@ def _encode_wav_to_flac_with_tags(
 ) -> Path:
     import shutil
     import subprocess
-    from musicvault.core.acoustic import _parse_flac_utf8_uint, inspect_flac_stream_metadata, validate_flac_frame_header
+    from musicvault.core.acoustic import (
+        _parse_flac_utf8_uint,
+        inspect_flac_stream_metadata,
+        resolve_ffmpeg_binary,
+        validate_flac_frame_header,
+    )
 
-    ff = shutil.which("ffmpeg") or "/usr/local/bin/ffmpeg"
+    ff = resolve_ffmpeg_binary()
+    if not ff:
+        raise RuntimeError(
+            "This test needs a working ffmpeg to build FLAC fixtures; install ffmpeg or set "
+            "FFMPEG_BINARY to a capability-validated binary"
+        )
     cmd = [ff, "-y", "-v", "error", "-i", str(wav_path)]
     for k, v in (tags or {}).items():
         cmd.extend(["-metadata", f"{k}={v}"])
