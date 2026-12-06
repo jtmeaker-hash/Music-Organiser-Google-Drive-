@@ -23,6 +23,7 @@ from musicvault.core.drive_moves import (
     execute_parent_route_plan,
 )
 from musicvault.core.inventory import scan_root
+from musicvault.core.manual_state import build_manual_snapshot
 from musicvault.core.route_compare import compare_exports
 from musicvault.core.routing import (
     CONTRACT_VERSION,
@@ -142,6 +143,42 @@ def _setup(tmp_path, file_ids, *, candidates=None, folders=None):
             research_incomplete=False,
         )
     return config, db, drive
+
+
+class FakeSheet:
+    """Minimal read-only Tracks surface: the two calls manual_state actually uses."""
+
+    def __init__(self, rows, headers=None):
+        self.rows = [list(r) for r in rows]
+        base = [""] * 27
+        base[0], base[1], base[14] = "Title", "Artist", "Drive ID"
+        self.headers = headers if headers is not None else base + ["User Genre", "User Subgenre"]
+
+    def fetch_header_row(self, spreadsheet_id, range_name="Tracks!1:1"):
+        return list(self.headers)
+
+    def fetch_master_rows(self, spreadsheet_id, range_name="Tracks!A2:AA"):
+        return [list(r) for r in self.rows]
+
+
+def _sheet_rows(file_ids, cells=None):
+    rows = []
+    for n, fid in enumerate(file_ids):
+        row = [""] * 29
+        row[0], row[1], row[14] = f"Title {n}", "Artist", fid
+        genre, sub = (cells or {}).get(fid, ("", ""))
+        row[27], row[28] = genre, sub
+        rows.append(row)
+    return rows
+
+
+def _snapshot(config, db, file_ids, cells=None):
+    return build_manual_snapshot(
+        db,
+        sheets=FakeSheet(_sheet_rows(file_ids, cells)),
+        spreadsheet_id=config.sheet_id,
+        file_ids=list(file_ids),
+    )
 
 
 def _route(config, db, fid, **kwargs):
@@ -279,6 +316,7 @@ def test_parent_route_plan_is_read_only_and_per_id(tmp_path):
         source_folder_id=config.source_folder_id,
         vault_folder_id=config.vault_folder_id,
         file_ids=["f1"],
+        manual_snapshot=_snapshot(config, db, ["f1"]),
     )
 
     assert plan["mode"] == PARENT_ROUTE_MODE
@@ -306,6 +344,7 @@ def test_parent_route_plan_refuses_scope_expansion_and_duplicates(tmp_path):
             source_folder_id=config.source_folder_id,
             vault_folder_id=config.vault_folder_id,
             file_ids=[],
+            manual_snapshot=_snapshot(config, db, ["f1", "f2"]),
         )
     with pytest.raises(ValueError):
         build_parent_route_plan(
@@ -313,6 +352,7 @@ def test_parent_route_plan_refuses_scope_expansion_and_duplicates(tmp_path):
             source_folder_id=config.source_folder_id,
             vault_folder_id=config.vault_folder_id,
             file_ids=["f1", "f1"],
+            manual_snapshot=_snapshot(config, db, ["f1", "f2"]),
         )
     with pytest.raises(ValueError):
         build_parent_route_plan(
@@ -320,6 +360,7 @@ def test_parent_route_plan_refuses_scope_expansion_and_duplicates(tmp_path):
             source_folder_id=config.source_folder_id,
             vault_folder_id=config.vault_folder_id,
             file_ids=["f1", "f2", "f3"],
+            manual_snapshot=_snapshot(config, db, ["f1", "f2"]),
         )
     assert MAX_PARENT_ROUTE_ITEMS == 2
 
@@ -337,6 +378,7 @@ def test_parent_route_plan_holds_an_unlisted_or_unverified_id(tmp_path):
         source_folder_id=config.source_folder_id,
         vault_folder_id=config.vault_folder_id,
         file_ids=["f1", "f2"],
+        manual_snapshot=_snapshot(config, db, ["f1", "f2"]),
     )
     reasons = {h["reason"] for h in plan["holds"]}
     assert "not_in_live_source" in reasons
@@ -351,6 +393,7 @@ def test_parent_route_plan_holds_missing_destination(tmp_path):
         source_folder_id=config.source_folder_id,
         vault_folder_id=config.vault_folder_id,
         file_ids=["f1"],
+        manual_snapshot=_snapshot(config, db, ["f1"]),
     )
     assert plan["counts"]["items"] == 0
     assert {h["reason"] for h in plan["holds"]} == {"held_missing_destination"}
@@ -365,6 +408,7 @@ def _plan(config, db, drive, ids=("f1",)):
         source_folder_id=config.source_folder_id,
         vault_folder_id=config.vault_folder_id,
         file_ids=list(ids),
+        manual_snapshot=_snapshot(config, db, list(ids)),
     )
 
 
@@ -376,17 +420,17 @@ def test_execute_requires_exact_digest_and_every_id(tmp_path):
     with pytest.raises(RuntimeError, match="confirm-sha256"):
         execute_parent_route_plan(
             config, db, drive, plan, "0" * 64,
-            approve_file_ids=["f1"], journal_path=journal,
+            approve_file_ids=["f1"], manual_snapshot=_snapshot(config, db, ["f1"]), journal_path=journal,
         )
     with pytest.raises(RuntimeError, match="approvals must name exactly"):
         execute_parent_route_plan(
             config, db, drive, plan, plan["plan_sha256"],
-            approve_file_ids=[], journal_path=journal,
+            approve_file_ids=[], manual_snapshot=_snapshot(config, db, ["f1"]), journal_path=journal,
         )
     with pytest.raises(RuntimeError, match="approvals must name exactly"):
         execute_parent_route_plan(
             config, db, drive, plan, plan["plan_sha256"],
-            approve_file_ids=["f1", "other"], journal_path=journal,
+            approve_file_ids=["f1", "other"], manual_snapshot=_snapshot(config, db, ["f1"]), journal_path=journal,
         )
     assert drive.move_attempts == []
 
@@ -398,7 +442,7 @@ def test_execute_moves_and_verifies_readback(tmp_path):
 
     result = execute_parent_route_plan(
         config, db, drive, plan, plan["plan_sha256"],
-        approve_file_ids=["f1"], journal_path=journal,
+        approve_file_ids=["f1"], manual_snapshot=_snapshot(config, db, ["f1"]), journal_path=journal,
     )
 
     assert result["status"] == "applied"
@@ -414,11 +458,11 @@ def test_repeat_execution_is_an_idempotent_noop(tmp_path):
     journal = tmp_path / "journal.jsonl"
     first = execute_parent_route_plan(
         config, db, drive, plan, plan["plan_sha256"],
-        approve_file_ids=["f1"], journal_path=journal,
+        approve_file_ids=["f1"], manual_snapshot=_snapshot(config, db, ["f1"]), journal_path=journal,
     )
     second = execute_parent_route_plan(
         config, db, drive, plan, plan["plan_sha256"],
-        approve_file_ids=["f1"], journal_path=journal,
+        approve_file_ids=["f1"], manual_snapshot=_snapshot(config, db, ["f1"]), journal_path=journal,
     )
     assert first["counts"]["moved"] == 1
     # The journal already proved the move; a repeat neither re-moves nor pretends it is a new no-op.
@@ -440,7 +484,7 @@ def test_changed_evidence_fails_closed_without_a_move(tmp_path):
     )
     result = execute_parent_route_plan(
         config, db, drive, plan, plan["plan_sha256"],
-        approve_file_ids=["f1"], journal_path=tmp_path / "j.jsonl",
+        approve_file_ids=["f1"], manual_snapshot=_snapshot(config, db, ["f1"]), journal_path=tmp_path / "j.jsonl",
     )
     assert result["status"] == "failed"
     assert result["counts"]["stale_plan"] == 1
@@ -453,7 +497,7 @@ def test_unknown_transport_outcome_is_not_retried(tmp_path):
     drive.behaviour["f1"] = "raise_before"
     result = execute_parent_route_plan(
         config, db, drive, plan, plan["plan_sha256"],
-        approve_file_ids=["f1"], journal_path=tmp_path / "j.jsonl",
+        approve_file_ids=["f1"], manual_snapshot=_snapshot(config, db, ["f1"]), journal_path=tmp_path / "j.jsonl",
     )
     assert result["counts"]["unknown_needs_reconcile"] == 1
     assert len(drive.move_attempts) == 1  # one attempt, never a retry
@@ -465,7 +509,7 @@ def test_transport_error_after_server_apply_is_reconciled(tmp_path):
     drive.behaviour["f1"] = "raise_after"
     result = execute_parent_route_plan(
         config, db, drive, plan, plan["plan_sha256"],
-        approve_file_ids=["f1"], journal_path=tmp_path / "j.jsonl",
+        approve_file_ids=["f1"], manual_snapshot=_snapshot(config, db, ["f1"]), journal_path=tmp_path / "j.jsonl",
     )
     assert result["counts"]["moved"] == 1
     assert len(drive.move_attempts) == 1

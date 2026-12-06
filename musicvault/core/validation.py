@@ -984,6 +984,58 @@ def plan_validation(
             max_attempts=max_attempts,
             hdrr_policy=hdrr_policy,
         )
+        # v2.1.6 P0B: a descriptive parent and a route-eligible parent are not the same claim.
+        # ``evaluate_track`` resolves from every stored candidate; the routing contract excludes
+        # policy-disabled, stale, wikidata and content-mismatched evidence first. When those
+        # exclusions are non-empty, the route fields are taken from the shared contract so a
+        # validation export can never call a record eligible on evidence the planner must reject.
+        if record.get("included"):
+            try:
+                from .coverage import _disabled_families
+                from .manual_state import build_manual_snapshot, snapshot_record
+                from .routing import assess_route, candidate_exclusions as _route_exclusions
+
+                track_candidates = candidates_map.get(track.file_id, [])
+                _usable, route_excluded = _route_exclusions(
+                    track, track_candidates, disabled_families=_disabled_families(config)
+                )
+                if route_excluded:
+                    manual_snapshot = build_manual_snapshot(db, file_ids=[track.file_id])
+                    routing = assess_route(
+                        track,
+                        track_candidates,
+                        disabled_families=_disabled_families(config),
+                        artist_rules=artist_rules,
+                        hdrr_policy=hdrr_policy,
+                        manual_state=snapshot_record(manual_snapshot, track.file_id),
+                        research_state=str(
+                            (record.get("stages") or {}).get(STAGE_RESEARCH, {}).get("state") or ""
+                        ),
+                    )
+                    record["parent_route_descriptive_eligible"] = bool(
+                        record.get("parent_route_eligible")
+                    )
+                    record["parent_route_descriptive_reason"] = record.get("parent_route_reason") or ""
+                    record["parent_route_eligible"] = bool(routing["parent_route"]["eligible"])
+                    record["parent_route_reason"] = str(routing["parent_route"]["reason"] or "")
+                    record["parent_route_subgenre_review"] = bool(
+                        routing["parent_route"]["eligible"]
+                        and routing["parent_route"]["subgenre_review_outstanding"]
+                    )
+                    record["parent_route_contract"] = {
+                        "contract_version": routing["contract_version"],
+                        "excluded": (routing.get("evidence") or {}).get("excluded") or {},
+                        "decision_digest": routing["decision_digest"],
+                    }
+            except Exception as exc:  # fail closed: never claim eligibility the contract cannot prove
+                record["parent_route_descriptive_eligible"] = bool(
+                    record.get("parent_route_eligible")
+                )
+                record["parent_route_descriptive_reason"] = record.get("parent_route_reason") or ""
+                record["parent_route_eligible"] = False
+                record["parent_route_reason"] = "routing_contract_error"
+                record["parent_route_subgenre_review"] = False
+                record["parent_route_contract"] = {"error": str(exc)}
         location_counts[record["location"]] += 1
         scope_counts[record["scope_state"]] += 1
         if record["location"] not in wanted_locations:

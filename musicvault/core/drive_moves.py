@@ -21,7 +21,7 @@ import hashlib
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 from ..config import Config
 from ..db import Database
@@ -32,6 +32,12 @@ from .coverage import (
     decisions as coverage_decisions,
 )
 from .genre import canonical_genre, validate_effective_pair
+from .manual_state import (
+    build_manual_snapshot,
+    locked_tuple_state,
+    snapshot_record,
+    unavailable_snapshot,
+)
 from .organizer import _vault_parent_folder_key, safe_segment
 from .routing import CONTRACT_VERSION, assess_route
 from .rules import independent_genre_family_count
@@ -174,6 +180,9 @@ def build_move_plan(
     from .rules import hdrr_policy_from_config
 
     hdrr_policy = hdrr_policy_from_config(config)
+    # P0A: a durable USER_LOCKED parent/subgenre is authoritative here too. Before v2.1.6 this
+    # surface passed an empty manual map, so a locked parent could be silently ignored.
+    manual_snapshot = build_manual_snapshot(db)
 
     items: List[Dict[str, Any]] = []
     already_correct: List[Dict[str, Any]] = []
@@ -197,6 +206,14 @@ def build_move_plan(
             continue
 
         parents = [str(p) for p in (child.get("parents") or [])]
+        manual_record = snapshot_record(manual_snapshot, fid)
+        if manual_record and manual_record.get("status") == "held":
+            # A conflicting or ambiguous manual classification is a hold, never a fallback to the
+            # machine suggestion.
+            holds.append(
+                _hold(fid, name, str(manual_record.get("reason")), str(manual_record.get("detail") or ""))
+            )
+            continue
         candidates = [
             c
             for c in db.get_candidates(fid)
@@ -205,7 +222,7 @@ def build_move_plan(
             and canonical_provider_family(c.source_family or c.provider) not in disabled
         ]
         field_data, _tempo_hint = coverage_decisions(
-            track, candidates, {}, hdrr_policy=hdrr_policy
+            track, candidates, locked_tuple_state(manual_record), hdrr_policy=hdrr_policy
         )
         genre = field_data["genre"]
 
@@ -401,6 +418,16 @@ def build_move_plan(
                     1 for p in parent_route_proposals if p["destination_status"].startswith("held_")
                 ),
             },
+        },
+        "manual_state": {
+            "mode": manual_snapshot.get("mode"),
+            "sheet_checked": bool(manual_snapshot.get("sheet_checked")),
+            "snapshot": manual_snapshot.get("digest"),
+            "note": (
+                "Durable USER_LOCKED decisions are authoritative. The Tracks sheet is not read by "
+                "this offline planner; an unapplied Sheet selection is reported by "
+                "routing-explain/parent-route-plan, not inferred here."
+            ),
         },
         "counts": {
             "scoped_audio_items": len(seen),
@@ -1019,6 +1046,7 @@ def compute_parent_route_sha256(plan: Dict[str, Any]) -> str:
         "source_folder_id": str(plan.get("source_folder_id") or ""),
         "vault_folder_id": str(plan.get("vault_folder_id") or ""),
         "max_items": int(plan.get("max_items") or 0),
+        "allowlist_folder_ids": sorted(str(a) for a in (plan.get("allowlist_folder_ids") or [])),
         "items": [_parent_route_canonical_item(item) for item in (plan.get("items") or [])],
     }
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -1041,6 +1069,7 @@ def build_parent_route_plan(
     vault_folder_id: str,
     file_ids: Sequence[str],
     allowlist_folder_ids: Optional[Sequence[str]] = None,
+    manual_snapshot: Optional[Mapping[str, Any]] = None,
     max_items: int = MAX_PARENT_ROUTE_ITEMS,
 ) -> Dict[str, Any]:
     """Build a read-only, per-ID, digest-bound parent-only route plan.
@@ -1049,6 +1078,10 @@ def build_parent_route_plan(
     track-level catalogue genre) whose subgenre is still under review. It never widens scope: every
     file must be named by exact Drive ID, the live source listing must contain it, and the resolved
     destination must be exactly one existing Vault folder. Nothing is moved here.
+
+    ``manual_snapshot`` must come from :func:`musicvault.core.manual_state.build_manual_snapshot`
+    with the Tracks sheet supplied. Without it every requested ID is held: an unread Sheet is never
+    treated as "no manual intent".
     """
     if not isinstance(max_items, int) or not (1 <= max_items <= MAX_PARENT_ROUTE_ITEMS):
         raise ValueError(
@@ -1068,10 +1101,16 @@ def build_parent_route_plan(
         raise ValueError("parent-route plan received duplicate file IDs")
     if len(requested) > max_items:
         raise ValueError(f"parent-route plan received {len(requested)} IDs; the cap is {max_items}")
+    if not manual_snapshot:
+        manual_snapshot = unavailable_snapshot(
+            requested,
+            "the Tracks sheet was not read for this plan; manual authority cannot be assumed",
+        )
 
     from .artist_rules import load_artist_rules
     from .rules import hdrr_policy_from_config
 
+    allowlist = {str(a).strip() for a in (allowlist_folder_ids or []) if str(a).strip()} or None
     artist_rules = load_artist_rules(db=db, config=config, active_only=True)
     hdrr_policy = hdrr_policy_from_config(config)
     disabled = _disabled_families(config)
@@ -1104,6 +1143,17 @@ def build_parent_route_plan(
                 )
             )
             continue
+        manual_record = snapshot_record(manual_snapshot, fid)
+        if not manual_record or str(manual_record.get("status") or "") != "ok":
+            holds.append(
+                _hold(
+                    fid,
+                    name,
+                    str((manual_record or {}).get("reason") or "manual_sheet_unavailable"),
+                    str((manual_record or {}).get("detail") or "no usable manual state for this ID"),
+                )
+            )
+            continue
         parents = [str(p) for p in (child.get("parents") or [])]
         routing = assess_route(
             track,
@@ -1111,11 +1161,13 @@ def build_parent_route_plan(
             disabled_families=disabled,
             artist_rules=artist_rules,
             hdrr_policy=hdrr_policy,
+            manual_state=manual_record,
+            manual_require_sheet=True,
             research_state=_research_state(track),
             source_folder_id=source_folder_id,
             parents=parents,
             vault_folders=vault_folders,
-            allowlist_folder_ids=allowlist_folder_ids,
+            allowlist_folder_ids=sorted(allowlist) if allowlist else None,
         )
         excluded = (routing.get("evidence") or {}).get("excluded") or {}
         detail = (
@@ -1173,6 +1225,15 @@ def build_parent_route_plan(
                     "execution": routing["execution"]["reason"],
                 },
                 "excluded_candidates": (routing.get("evidence") or {}).get("excluded") or {},
+                "manual": {
+                    "status": routing["manual"]["status"],
+                    "sheet_row": routing["manual"]["sheet_row"],
+                    "user_genre": routing["manual"]["user_genre"],
+                    "user_subgenre": routing["manual"]["user_subgenre"],
+                    "locked_genre": routing["manual"]["locked_genre"],
+                    "locked_subgenre": routing["manual"]["locked_subgenre"],
+                    "snapshot": routing["manual"]["snapshot"],
+                },
                 "decision_digest": routing["decision_digest"],
                 "subgenre_relocation": "separate_follow_up_plan",
                 "move_authorized": False,
@@ -1188,7 +1249,13 @@ def build_parent_route_plan(
         "source_folder_id": source_folder_id,
         "vault_folder_id": vault_folder_id,
         "max_items": int(max_items),
+        "allowlist_folder_ids": sorted(allowlist) if allowlist else [],
         "requested_file_ids": requested,
+        "manual_snapshot": {
+            "mode": str(manual_snapshot.get("mode") or ""),
+            "digest": str(manual_snapshot.get("digest") or ""),
+            "sheet_checked": bool(manual_snapshot.get("sheet_checked")),
+        },
         "move_authorized": False,
         "executable": False,
         "items": items,
@@ -1222,7 +1289,8 @@ def build_parent_route_plan(
         "limitations": [
             "The plan is not an authorization: move_authorized and executable are always false.",
             "A single-source MEDIUM parent is executable only through this explicit per-ID path.",
-            "No concurrent-edit lock: execution re-reads and re-assesses before each move.",
+            "No concurrent-edit lock: execution re-reads the Sheet, the locks and the routing decision before each move.",
+            "Cross-service operations are not transactional: a Sheet edit after the final read cannot roll back a Drive mutation.",
             "No automatic retry of an unknown transport outcome; reconcile from the journal first.",
         ],
         "notes": (
@@ -1244,12 +1312,16 @@ def execute_parent_route_plan(
     approve_file_ids: Sequence[str],
     max_items: int = MAX_PARENT_ROUTE_ITEMS,
     journal_path: Optional[Path] = None,
+    sheets: Any = None,
+    manual_snapshot: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Execute exactly the approved parent-only items, re-assessing each one immediately before use.
 
     The executor is deliberately narrower than ``execute_move_plan``: one attempt per file (an
     unknown transport outcome is reconciled from the read-back, never retried), no scope expansion,
-    and a per-ID approval set that must match the plan's items exactly.
+    and a per-ID approval set that must match the plan's items exactly. Manual authority is
+    re-read through ``sheets`` (or a supplied ``manual_snapshot``) immediately before each move, so
+    a held, edited or unreadable Sheet fails closed as ``held_recheck``/``stale_plan``.
     """
     if not isinstance(plan, dict):
         raise RuntimeError("Refusing parent route: plan must be a parsed JSON object.")
@@ -1296,6 +1368,14 @@ def execute_parent_route_plan(
     tracks = {t.file_id: t for t in db.get_all_tracks(live_only=False)}
     vault_folders = drive.get_children_folders(plan["vault_folder_id"]) or {}
     live_folder_ids = {str(fid) for ids in vault_folders.values() for fid in ids}
+    plan_allowlist = [str(a) for a in (plan.get("allowlist_folder_ids") or []) if str(a)] or None
+    if manual_snapshot is None:
+        manual_snapshot = build_manual_snapshot(
+            db,
+            sheets=sheets,
+            spreadsheet_id=str(getattr(config, "sheet_id", "") or ""),
+            file_ids=[str(i.get("file_id")) for i in items],
+        )
     for item in items:
         if str(item.get("destination_parent_id")) not in live_folder_ids:
             raise RuntimeError(
@@ -1367,16 +1447,39 @@ def execute_parent_route_plan(
             record.update(state="stale_plan", detail="track is no longer in the inventory")
             _write_journal(db, manifest_id, journal, journal_path)
             continue
+        manual_record = snapshot_record(manual_snapshot, fid)
+        if not manual_record or str(manual_record.get("status") or "") != "ok":
+            record.update(
+                state="held_recheck",
+                detail=(
+                    "manual authority re-read failed: "
+                    f"{str((manual_record or {}).get('reason') or 'manual_sheet_unavailable')} "
+                    f"{str((manual_record or {}).get('detail') or '')}".strip()
+                ),
+            )
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
+        approved_manual = str((item.get("manual") or {}).get("snapshot") or "")
+        if approved_manual and approved_manual != str(manual_record.get("snapshot") or ""):
+            record.update(
+                state="stale_plan",
+                detail="the Sheet classification changed since the plan was approved; re-preview and re-approve",
+            )
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
         routing = assess_route(
             track,
             db.get_candidates(fid),
             disabled_families=disabled,
             artist_rules=artist_rules,
             hdrr_policy=hdrr_policy,
+            manual_state=manual_record,
+            manual_require_sheet=True,
             research_state=_research_state(track),
             source_folder_id=str(plan["source_folder_id"]),
             parents=parents,
             vault_folders=vault_folders,
+            allowlist_folder_ids=plan_allowlist,
         )
         if routing["decision_digest"] != str(item.get("decision_digest") or ""):
             record.update(

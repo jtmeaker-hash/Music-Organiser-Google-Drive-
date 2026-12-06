@@ -10,10 +10,11 @@ This module separates the decisions that were previously conflated, in this orde
 
 1. ``metadata``      - the resolved parent/subgenre value, confidence, state and provenance;
 2. ``identity``      - how recording identity was established, independent of genre;
-3. ``parent_route``  - the read-only parent-folder route rule (validation's canonical rule);
-4. ``destination``   - exact existing Vault folder resolution (only when a folder map is supplied);
-5. ``approval``      - whether an explicit per-ID approval could authorise a parent-only move;
-6. ``execution``     - whether an executor may act on that approval right now.
+3. ``manual``        - the user's explicit Sheet selection / durable lock state (v2.1.6 P0A);
+4. ``parent_route``  - the read-only parent-folder route rule (validation's canonical rule);
+5. ``destination``   - exact existing Vault folder resolution (only when a folder map is supplied);
+6. ``approval``      - whether an explicit per-ID approval could authorise a parent-only move;
+7. ``execution``     - whether an executor may act on that approval right now.
 
 Every candidate that a layer removes is listed in ``excluded_candidates`` with a reason, so a blank
 parent is attributed to a specific cause (``provider_disabled_by_policy``,
@@ -30,6 +31,11 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from ..providers.base import canonical_provider_family
 from .coverage import _identity_verification_status, decisions as coverage_decisions
 from .genre import canonical_genre, canonical_subgenre, validate_effective_pair
+from .manual_state import (
+    gate_allows_route,
+    locked_tuple_state,
+    snapshot_gate,
+)
 from .organizer import _vault_parent_folder_key, safe_segment
 from .progress import DisplayField, STATE_CONFLICT, STATE_MISSING
 from .rules import independent_genre_family_count, is_fuzzy_or_unverified_match
@@ -211,11 +217,18 @@ def _digest_payload(routing: Mapping[str, Any]) -> Dict[str, Any]:
     identity = routing.get("identity") or {}
     parent_route = routing.get("parent_route") or {}
     destination = routing.get("destination") or {}
+    manual = routing.get("manual") or {}
     return {
         "contract": CONTRACT_VERSION,
         "file_id": str(routing.get("file_id") or ""),
         "version": str(routing.get("version") or ""),
         "parent": str(parent_route.get("parent") or ""),
+        "manual": {
+            "status": str(manual.get("status") or ""),
+            "reason": str(manual.get("reason") or ""),
+            "snapshot": str(manual.get("snapshot") or ""),
+            "sheet_checked": bool(manual.get("sheet_checked")),
+        },
         "subgenre": str(metadata.get("subgenre") or ""),
         "genre_confidence": str(metadata.get("genre_confidence") or ""),
         "genre_families": list(metadata.get("genre_families") or []),
@@ -240,6 +253,8 @@ def assess_route(
     artist_rules: Optional[Iterable[Any]] = None,
     hdrr_policy: Optional[Dict[str, Any]] = None,
     manual: Optional[Dict[str, Any]] = None,
+    manual_state: Optional[Mapping[str, Any]] = None,
+    manual_require_sheet: bool = False,
     research_state: str = "complete",
     source_folder_id: str = "",
     parents: Optional[Sequence[str]] = None,
@@ -251,15 +266,30 @@ def assess_route(
     ``research_state`` uses the validation stage vocabulary: only a terminal ``complete`` state may
     reach a parent route. Destination layers are only evaluated when ``vault_folders`` is supplied,
     so offline callers report ``not_checked`` rather than a fabricated folder.
+
+    ``manual_state`` is one file's record from :mod:`musicvault.core.manual_state`; when supplied
+    its durable locks are authoritative and its gate is bound into the decision digest.
+    ``manual_require_sheet=True`` makes a Sheet-less (``locks_only``) snapshot ineligible for
+    approval, which is how the parent-only executor refuses to act without the authority read.
     """
     version = track_version(track)
     usable, excluded = candidate_exclusions(
         track, candidates, disabled_families=disabled_families
     )
+    manual_gate = snapshot_gate(
+        {"files": {str(getattr(track, "file_id", "") or ""): manual_state}}
+        if manual_state
+        else None,
+        str(getattr(track, "file_id", "") or ""),
+    )
+    if manual_state:
+        manual_gate["sheet_checked"] = bool(manual_state.get("sheet_checked"))
+        manual_gate["mode"] = str(manual_state.get("mode") or manual_gate.get("mode") or "")
+    effective_manual = locked_tuple_state(manual_state) if manual_state else (manual or {})
     field_data, _tempo_hint = coverage_decisions(
         track,
         usable,
-        manual or {},
+        effective_manual,
         artist_rules=artist_rules,
         hdrr_policy=hdrr_policy,
     )
@@ -309,6 +339,24 @@ def assess_route(
         "taxonomy_supported": bool(parent),
         "subgenre_review_outstanding": not bool(subgenre_entry.get("value")),
     }
+    manual_ok, manual_reason = gate_allows_route(
+        manual_gate, require_sheet=bool(manual_require_sheet)
+    )
+    manual_layer = {
+        "checked": bool(manual_gate.get("checked")),
+        "status": str(manual_gate.get("status") or "not_checked"),
+        "reason": str(manual_gate.get("reason") or "") if not manual_ok else "",
+        "detail": str(manual_gate.get("detail") or ""),
+        "eligible": bool(manual_ok),
+        "source": "sheet+field_decisions" if manual_gate.get("sheet_checked") else "field_decisions",
+        "sheet_checked": bool(manual_gate.get("sheet_checked")),
+        "snapshot": str(manual_gate.get("snapshot") or ""),
+        "sheet_row": int((manual_state or {}).get("sheet_row") or 0),
+        "user_genre": str((manual_state or {}).get("user_genre") or ""),
+        "user_subgenre": str((manual_state or {}).get("user_subgenre") or ""),
+        "locked_genre": str((manual_state or {}).get("locked_genre") or ""),
+        "locked_subgenre": str((manual_state or {}).get("locked_subgenre") or ""),
+    }
 
     # A single-source MEDIUM parent may be reviewed explicitly, but never promoted silently.
     single_source_medium = bool(parent) and confidence == "MEDIUM" and (
@@ -333,6 +381,7 @@ def assess_route(
         },
         "metadata": metadata,
         "identity": identity,
+        "manual": manual_layer,
         "parent_route": parent_route,
     }
 
@@ -347,6 +396,9 @@ def assess_route(
 
     if not parent_ok:
         approval_reason = parent_reason or "parent_route_inelegible"
+        approval_eligible = False
+    elif not manual_ok:
+        approval_reason = manual_reason or "manual_state_unavailable"
         approval_eligible = False
     elif not pair_ok:
         approval_reason = f"incompatible_genre_subgenre_pair:{pair_reason}"
@@ -386,6 +438,7 @@ def explain_route(routing: Mapping[str, Any]) -> List[str]:
     identity = routing.get("identity") or {}
     parent_route = routing.get("parent_route") or {}
     destination = routing.get("destination") or {}
+    manual = routing.get("manual") or {}
     approval = routing.get("approval") or {}
     execution = routing.get("execution") or {}
     evidence = routing.get("evidence") or {}
@@ -393,6 +446,9 @@ def explain_route(routing: Mapping[str, Any]) -> List[str]:
         f"metadata: parent={metadata.get('genre') or '-'} ({metadata.get('genre_confidence') or '?'}) "
         f"subgenre={metadata.get('subgenre') or '-'} source={','.join(metadata.get('genre_families') or []) or '-'}",
         f"identity: {identity.get('status') or 'unknown'}",
+        f"manual: {manual.get('status') or 'not_checked'}"
+        + (f" ({manual.get('reason')})" if manual.get("reason") else "")
+        + (f" row={manual.get('sheet_row')}" if manual.get("sheet_row") else ""),
         f"parent route: {'eligible' if parent_route.get('eligible') else 'held'} "
         f"({parent_route.get('reason') or '-'})",
         f"destination: {destination.get('status') or 'not_checked'}"

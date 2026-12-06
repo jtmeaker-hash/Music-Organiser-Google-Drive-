@@ -9,19 +9,33 @@ production database change was performed during development.
 - **P0 — one routing contract (`musicvault/core/routing.py`).** `validate`/`diagnose` resolved a
   parent from all stored candidates while `move-plan` filtered candidates by provider policy and
   content version before resolving, then reported the result as a generic `missing_genre_evidence`.
-  The filter was legitimate; dropping the evidence silently was not. `assess_route()` now returns six
-  separated layers (metadata, identity, parent route, destination, approval, execution) and lists every
-  excluded candidate with a reason. All evidence excluded by policy/version/staleness reports
-  `parent_evidence_excluded`, never a misleading identity error. `decision_digest` binds contract
-  version, content version, parent, confidence, provenance, identity, destination and exclusions.
+  The filter was legitimate; dropping the evidence silently was not. `assess_route()` now returns seven
+  separated layers (metadata, identity, manual, parent route, destination, approval, execution) and
+  lists every excluded candidate with a reason. All evidence excluded by policy/version/staleness
+  reports `parent_evidence_excluded`, never a misleading identity error. `decision_digest` binds
+  contract version, content version, parent, confidence, provenance, identity, the manual snapshot,
+  destination and exclusions. `validate` now takes its route fields from the same contract whenever a
+  candidate was excluded (keeping the old claim as `parent_route_descriptive_*`), so an export can no
+  longer call a record eligible on evidence the planner must reject.
+- **P0 — manual Sheet authority is actually consumed.** New `musicvault/core/manual_state.py` reads the
+  Tracks `User Genre`/`User Subgenre` cells through the read-only service and joins them by exact Drive
+  ID, together with durable `USER_LOCKED` decisions. Before this, `move-plan` passed an empty manual map
+  (so a lock was ignored) and `parent-route-plan` read neither source. A valid explicit parent is now
+  authoritative; a compatible subgenre is preserved and never rewritten; `manual_conflict`,
+  `manual_pair_conflict`, `manual_row_missing`, `manual_row_duplicate`, `manual_parent_invalid`,
+  `manual_subgenre_invalid`, `manual_intent_not_applied` and `manual_sheet_unavailable` are distinct
+  holds. Parent-route plans hold every ID when the Sheet cannot be read, store the per-file manual
+  snapshot in the plan and digest, and re-read it immediately before each move (`stale_plan` /
+  `held_recheck`, no move).
 - **P0 — opt-in bounded parent-only plan/executor.** New `parent-route-plan` / `parent-route-execute`
   (distinct `drive_parent_route_plan` mode) accept at most two exact Drive IDs, require an existing
   single Vault folder, carry `move_authorized=false`/`executable=false`, and bind each item to its
   decision digest. A single-source MEDIUM parent is executable only here, marked
   `explicit_review_required`. Execution requires the exact plan digest, a journal, and a per-ID
   `--approve-file-id` set equal to the planned items; it re-reads membership/destination, recomputes
-  the decision, fails closed as `stale_plan` on any change, and makes one attempt per file (unknown
-  outcomes are reconciled, never retried). Normal `move-plan` behaviour is unchanged.
+  the   decision, fails closed as `stale_plan` on any change, and makes one attempt per file (unknown
+  outcomes are reconciled, never retried). Normal `move-plan` keeps its corroboration gate and its
+  prior scope, but now honours durable user locks instead of discarding them.
 - **P0 — dropdowns installed by sheet-setup.** Apply now installs the two flat `ONE_OF_LIST` rules for
   `User Genre` and `User Subgenre` (rows 2..end) in the same ordered atomic `batchUpdate` as the column
   expansion and header cells. Rules are read with `spreadsheets.get`/`includeGridData`; a column with a
@@ -39,16 +53,18 @@ production database change was performed during development.
   suggested/confirmed/conflict/unavailable/pending/held. Apply requires
   `SUGGESTION_SYNC_APPLY_ENABLED=true`, `DRY_RUN=false`, the exact preview hash, a journal and a
   ≤25-row cap, then reads every written cell back.
-- **Diagnostics.** `routing-explain` prints the six layers and exclusion reasons for exact IDs offline;
+- **Diagnostics.** `routing-explain` prints the seven layers and exclusion reasons for exact IDs offline;
   `route-compare` joins a validation export and a move-plan export by exact ID and attributes every
   difference to a specific planner hold or to live-plan scope. Missing records are scoped out, never
   called contradictions.
 - **P2 — menu.** Read-only `S` (suggestions preview), `V` (source reconciliation) and `P`
   (parent-route plan from exact IDs), with the existing no-automatic-apply rule.
 - **Tests/docs.** New offline suites for the routing contract and parent-route executor (21), dropdown
-  installation (17), source reconciliation (9) and suggestion writing (18). Version 2.1.6;
-  `docs/HANDOVER_v2.1.6.md`. Live setup, suggestions, reconciliation and a parent-only move remain
-  **NOT RUN** until separately approved on the device.
+  installation (17), source reconciliation (9), suggestion writing (18) and manual authority/parity
+  (26). The full suite is **638 passed, 0 failed, 0 skipped**. Version 2.1.6;
+  `docs/HANDOVER_v2.1.6.md` and the staged device runbook `docs/WORKFLOW_v2.1.6.md`. Live setup,
+  suggestions, reconciliation and a parent-only move remain **NOT RUN** until separately approved on
+  the device.
 
 ## 2.1.5.1 — sheet-setup live apply hotfix
 

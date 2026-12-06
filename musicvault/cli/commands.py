@@ -4053,6 +4053,7 @@ def run_routing_explain(
     """Read-only layered routing explanation for exact IDs. Zero network, zero writes."""
     from ..core.artist_rules import load_artist_rules as _load_rules
     from ..core.coverage import _disabled_families
+    from ..core.manual_state import build_manual_snapshot, snapshot_record
     from ..core.routing import CONTRACT_VERSION, assess_route, explain_route
     from ..core.rules import hdrr_policy_from_config
     from ..core.validation import DEFAULT_MAX_ATTEMPTS, research_state
@@ -4065,6 +4066,9 @@ def run_routing_explain(
     disabled = _disabled_families(config)
     artist_rules = _load_rules(db=db, config=config, active_only=True)
     hdrr_policy = hdrr_policy_from_config(config)
+    # Offline surface: durable USER_LOCKED decisions are read, the Tracks sheet is not. The digest
+    # therefore explains a route; it is explicitly not an approval digest.
+    manual_snapshot = build_manual_snapshot(db, file_ids=wanted)
     records: List[Dict[str, Any]] = []
     unknown: List[str] = []
     for fid in wanted:
@@ -4080,6 +4084,7 @@ def run_routing_explain(
                 disabled_families=disabled,
                 artist_rules=artist_rules,
                 hdrr_policy=hdrr_policy,
+                manual_state=snapshot_record(manual_snapshot, fid),
                 research_state=state,
             )
         except Exception as exc:  # a resolver failure must be reported, never hidden
@@ -4100,10 +4105,16 @@ def run_routing_explain(
         "network_requests": 0,
         "db_mutations": 0,
         "disabled_provider_families": sorted(disabled),
+        "manual_snapshot": {
+            "mode": manual_snapshot.get("mode"),
+            "sheet_checked": bool(manual_snapshot.get("sheet_checked")),
+            "digest": manual_snapshot.get("digest"),
+        },
         "requested": len(wanted),
         "records": records,
         "unknown_ids": unknown,
         "notes": [
+            "The manual layer reads durable USER_LOCKED decisions only; the Tracks sheet is not read here, so this digest is explanatory and never an approval digest.",
             "Destination and execution layers are 'not_checked' offline: run parent-route-plan for a live folder check.",
             "A blank parent with excluded candidates is attributed to a provider/version exclusion, not guessed.",
             "This command never writes, moves, contacts a provider or authorises a move.",
@@ -4157,9 +4168,11 @@ def run_parent_route_plan(
     allowlist_folder_ids: Optional[List[str]] = None,
     verbose: bool = False,
     drive_override: Optional[Any] = None,
+    sheets_override: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Build the read-only, per-ID, digest-bound parent-only route plan."""
     from ..core.drive_moves import MAX_PARENT_ROUTE_ITEMS, build_parent_route_plan
+    from ..core.manual_state import build_manual_snapshot
 
     wanted = _load_exact_ids(file_ids, ids_file)
     if not wanted:
@@ -4175,6 +4188,23 @@ def run_parent_route_plan(
         print("[✗] Google authentication is required to build a parent-route plan.")
         return {"mode": "error", "error": "authentication_required"}
 
+    # Manual authority is read through the supported read-only Sheets service. If it cannot be
+    # read, the plan holds every requested ID: an unavailable Sheet is never "unlocked".
+    sheets = sheets_override
+    if sheets is None:
+        from ..services.sheets import SheetsService
+
+        creds = GoogleAuthManager(config).get_credentials()
+        if not creds:
+            raise RuntimeError(
+                "Google authentication is required to read the Tracks sheet for parent-route-plan; "
+                "manual authority is never assumed from an unread Sheet."
+            )
+        sheets = SheetsService(creds)
+    manual_snapshot = build_manual_snapshot(
+        db, sheets=sheets, spreadsheet_id=config.sheet_id, file_ids=wanted
+    )
+
     plan = build_parent_route_plan(
         db,
         config,
@@ -4183,11 +4213,16 @@ def run_parent_route_plan(
         vault_folder_id=config.vault_folder_id,
         file_ids=wanted,
         allowlist_folder_ids=allowlist_folder_ids or None,
+        manual_snapshot=manual_snapshot,
         max_items=max_items,
     )
     counts = plan.get("counts") or {}
     print("\n=== PARENT-ONLY ROUTE PLAN (read-only, opt-in) ===")
     print(f"  Plan SHA-256:               {plan['plan_sha256']}")
+    print(
+        f"  Manual authority:           {manual_snapshot.get('sheet_status')} "
+        f"(sheet_read={manual_snapshot.get('sheet_checked')}, digest={manual_snapshot.get('digest', '')[:12]})"
+    )
     print(f"  Requested / executable:     {counts.get('requested', 0)} / {counts.get('items', 0)} (cap {plan.get('max_items')})")
     print(f"  Already correct:            {counts.get('already_correct', 0)}")
     print(f"  Holds:                      {counts.get('holds', 0)} {counts.get('holds_by_reason', {})}")
@@ -4199,6 +4234,12 @@ def run_parent_route_plan(
             f"({item['destination_parent_id']}, subgenre={item['subgenre']})"
         )
         print(f"      decision digest: {item['decision_digest']} review_required={item['explicit_review_required']}")
+        manual = item.get("manual") or {}
+        print(
+            f"      manual: row={manual.get('sheet_row') or '-'} sheet={manual.get('user_genre') or '-'}"
+            f"/{manual.get('user_subgenre') or '-'} locked={manual.get('locked_genre') or '-'}"
+            f"/{manual.get('locked_subgenre') or '-'}"
+        )
     for hold in plan.get("holds") or []:
         print(f"  [!] {_mask_file_id(hold['file_id'])} {hold['reason']}: {hold.get('detail', '')}")
     print("  [!] move_authorized=False, executable=False: this plan is not an authorization.")
@@ -4221,9 +4262,11 @@ def run_parent_route_execute(
     max_items: int = 2,
     journal_path: Optional[Path] = None,
     drive_override: Optional[Any] = None,
+    sheets_override: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Execute exactly one approved parent-only plan; no retry of an unknown outcome."""
     from ..core.drive_moves import execute_parent_route_plan
+    from ..core.manual_state import build_manual_snapshot
 
     if plan_path is None or not Path(plan_path).is_file():
         raise RuntimeError("parent-route-execute requires an existing --plan JSON file.")
@@ -4238,6 +4281,21 @@ def run_parent_route_execute(
     if drive is None:
         print("[✗] Google authentication is required to execute a parent route.")
         return {"mode": "error", "error": "authentication_required"}
+    sheets = sheets_override
+    if sheets is None:
+        from ..services.sheets import SheetsService
+
+        creds = GoogleAuthManager(config).get_credentials()
+        if not creds:
+            raise RuntimeError(
+                "Google authentication is required to re-read the Tracks sheet before executing a "
+                "parent route; manual authority is never assumed from an unread Sheet."
+            )
+        sheets = SheetsService(creds)
+    item_ids = [str(i.get("file_id")) for i in (plan.get("items") or [])]
+    manual_snapshot = build_manual_snapshot(
+        db, sheets=sheets, spreadsheet_id=config.sheet_id, file_ids=item_ids
+    )
     result = execute_parent_route_plan(
         config,
         db,
@@ -4247,6 +4305,8 @@ def run_parent_route_execute(
         approve_file_ids=list(approve_file_ids or []),
         max_items=max_items,
         journal_path=journal_path,
+        sheets=sheets,
+        manual_snapshot=manual_snapshot,
     )
     counts = result.get("counts") or {}
     print("\n=== PARENT-ONLY ROUTE EXECUTION ===")
@@ -4256,6 +4316,7 @@ def run_parent_route_execute(
     print(f"  Stale / recheck-held:       {counts.get('stale_plan', 0)} / {counts.get('held_recheck', 0)}")
     print(f"  Conflicts / failed:         {counts.get('conflict', 0)} / {counts.get('failed', 0)}")
     print(f"  Unknown (reconcile):        {counts.get('unknown_needs_reconcile', 0)}")
+    print(f"  Manual sheet read:          {manual_snapshot.get('sheet_status')} ({manual_snapshot.get('mode')})")
     if counts.get("unknown_needs_reconcile"):
         print("  [!] An unknown outcome is never retried automatically. Reconcile from the journal first.")
     return result

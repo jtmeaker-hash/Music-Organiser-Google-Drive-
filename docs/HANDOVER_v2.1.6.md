@@ -26,6 +26,19 @@ Two defects, both confirmed in code rather than guessed:
    the defect. A policy-disabled SonoVault candidate therefore disappeared from the planner while the
    validation export still called it accepted evidence — exactly the 78-case shape.
 
+A third inspection for this pre-publication gate (P0A/P0B) found two further, demonstrable defects in
+the candidate itself:
+
+3. **The planners ignored a durable user lock.** `build_move_plan` called the resolver with an empty
+   manual map, and `build_parent_route_plan` read neither `field_decisions` nor the Sheet. A
+   `USER_LOCKED` parent could therefore be silently overridden by machine evidence at execution time.
+4. **Validation still published an unfiltered route claim.** `evaluate_track` resolved the
+   descriptive parent from every stored candidate, so with excluded evidence present the export
+   could still say `parent_route_eligible` (or fail with `recording_identity_not_verified`) while the
+   contract said `parent_evidence_excluded`.
+
+Both are fixed and pinned by tests; see 2.7.
+
 The exact identity of each real 78 case still depends on the device's `DISABLED_RESEARCH_PROVIDERS`
 and stored `content_version` values, which are not in this workspace. v2.1.6 makes that answer
 mechanical instead of hypothetical: `routing-explain` and `route-compare` attribute every case to
@@ -36,12 +49,13 @@ mechanical instead of hypothetical: `routing-explain` and `route-compare` attrib
 
 ### 2.1 One shared routing contract (`musicvault/core/routing.py`)
 
-`assess_route(track, candidates, ...)` returns six separated layers and a digest:
+`assess_route(track, candidates, ...)` returns seven separated layers and a digest:
 
 | Layer | Meaning |
 |---|---|
 | `metadata` | resolved parent/subgenre value, confidence, state, provenance, families |
 | `identity` | `isrc_supported` / `duration_supported` / text-only, independent of genre |
+| `manual` | the Sheet `User Genre`/`User Subgenre` state and durable `USER_LOCKED` decisions, with an actionable hold reason and a snapshot hash |
 | `parent_route` | validation's canonical parent-folder rule (`parent_route_eligibility`) |
 | `destination` | exact existing `Vault/<Parent>/` folder, or a named hold |
 | `approval` | whether a per-ID approval could authorise a parent-only move |
@@ -53,8 +67,9 @@ never silently generic. If *all* candidates were removed, the reason is `parent_
 rather than the misleading `recording_identity_not_verified`.
 
 `decision_digest` binds contract version, content version, canonical parent, subgenre, confidence,
-provenance families, identity status, destination id/status and the exclusion summary. A policy or
-evidence change invalidates an approval.
+provenance families, identity status, the manual layer (status, reason, per-file snapshot, whether
+the Sheet was read), destination id/status and the exclusion summary. A policy, evidence or manual
+change invalidates an approval.
 
 ### 2.2 Opt-in parent-only plan and executor (`musicvault/core/drive_moves.py`)
 
@@ -81,7 +96,7 @@ compatible child remains a separate follow-up plan with the same guards.
 
 ### 2.3 Read-only diagnostics
 
-* `routing-explain --file-id ...` prints the six layers, exclusion counts and the decision digest.
+* `routing-explain --file-id ...` prints the seven layers, exclusion counts and the decision digest.
   Zero network, zero writes, no provider calls.
 * `route-compare --validation FILE --plan FILE` joins the two device exports by exact ID and
   classifies every difference (`consistent`, `planner_missing_parent`,
@@ -121,12 +136,62 @@ return: `matched_recursive_only`, `elsewhere_under_vault`, `trashed`, `inaccessi
 `non_audio_or_filtered`, `unknown`. Errors are reported as evidence; nothing is inferred as deleted,
 nothing is marked stale, no inventory is mutated. Counts reconcile by construction.
 
+### 2.7 Manual Sheet authority (P0A) and validation/plan parity (P0B)
+
+`musicvault/core/manual_state.py` is the single manual-authority snapshot:
+
+* `mode="locks_only"` reads durable `USER_LOCKED` genre/subgenre decisions only. Used by
+  `validate`, `routing-explain` and the normal `move-plan`; it reports `sheet_checked: false` and is
+  explicitly not an approval digest.
+* `mode="sheet+locks"` also reads `Tracks` through the supported read-only service and joins rows by
+  **exact Drive ID**. Used by `parent-route-plan` / `parent-route-execute`.
+
+Distinct, actionable reason codes replace the old silent fallback:
+
+| Reason | Meaning |
+|---|---|
+| `manual_sheet_unavailable` | the Sheet could not be read (or no client was supplied) — never "unlocked" |
+| `manual_sheet_schema_invalid` | Tracks schema/owned headers ambiguous or not classification-compatible |
+| `manual_row_missing` | no Tracks row carries this exact ID |
+| `manual_row_duplicate` | the ID appears on more than one row |
+| `manual_parent_invalid` / `manual_subgenre_invalid` | the cell is not in the reviewed taxonomy |
+| `manual_conflict` | the Sheet cell and the durable lock disagree |
+| `manual_pair_conflict` | the selected/locked parent+subgenre is not a configured pair |
+| `manual_intent_not_applied` | a valid explicit selection exists but is not a durable lock yet; run `manual-classify --apply` |
+
+Behaviour:
+
+* A valid explicit parent is authoritative. A lock is passed to the resolver as `USER_LOCKED`, so it
+  becomes the effective parent in `move-plan`, `parent-route-plan` and `validate` alike; a machine
+  suggestion can no longer outvote it.
+* A compatible subgenre (locked or explicit) is preserved and never rewritten by parent-only routing;
+  a conflicting or ambiguous pair is held with the code above. A blank subgenre is not a hold.
+* `parent-route-plan` holds every requested ID when the Sheet is unreadable or a row is
+  missing/duplicate: absence of a record is never interpreted as permission.
+* The per-file manual snapshot is stored in each plan item and bound into `decision_digest`; the
+  executor re-reads Sheet + locks immediately before each move and fails closed as `stale_plan` or
+  `held_recheck` without moving. Cross-service operations remain non-transactional (documented).
+* `plan_validation` now takes its `parent_route_eligible` / `parent_route_reason` from the same
+  contract whenever a candidate was excluded, keeps the old value as
+  `parent_route_descriptive_eligible` / `parent_route_descriptive_reason`, and records the exclusion
+  counts in `parent_route_contract`. Identical candidates and IDs therefore agree across validation,
+  `routing-explain` and the planner; the only allowed difference is execution eligibility (a
+  single-source MEDIUM is approval-eligible only through the explicit parent-only path, while the
+  normal `move-plan` still holds it as `provisional_requires_track_review`).
+
+No new provider, schema, analyzer or metadata-policy work was introduced. Schema stays 3 and the
+analyzer stays 2.0.7.
+
 ## 3. Test and acceptance gates
 
 | Gate | Result |
 |---|---|
 | Baseline v2.1.5.1 suite | 547 passed |
-| v2.1.6 full suite (offline) | **612 passed, 0 failed, 0 skipped** (547 baseline + 65 new) |
+| v2.1.6 candidate, before this gate | 612 passed, 0 failed, 0 skipped |
+| v2.1.6 full suite after P0A/P0B (offline) | **638 passed, 0 failed, 0 skipped** (612 + 26 manual-authority/parity) |
+| Manual authority matrix (agreement, conflict, lock, subgenre, blank, missing/duplicate row, unreadable, invalid, edit-after-preview, stale digest, exact-ID) | PASS against strict fakes |
+| Validation ↔ routing parity (eligible corroborated, policy-disabled, content-stale, single-source MEDIUM, disputed parent) | PASS |
+| Digest determinism, manual binding, destination binding | PASS |
 | Byte-compile `musicvault` + tests | PASS |
 | CLI help renders (offline) | PASS |
 | `install.sh --dry-run --system-editable` | PASS |
@@ -141,78 +206,29 @@ nothing is marked stale, no inventory is mutated. Counts reconcile by constructi
 
 No test was skipped, xfailed or weakened. Three v2.1.5.1 assertions that encoded header-only behaviour
 were updated to assert the new, truthful output; one v2.1.5 idempotence fixture was made consistent
-with the live re-read that apply now performs.
+with the live re-read that apply now performs. Nine existing parent-route tests were updated to pass
+the manual snapshot their new contract requires — they assert more, not less (a plan with no
+readable manual authority must hold).
 
 ## 4. Device runbook (after separate publication approval)
 
-Paste-ready, against real `--help`:
+The staged, paste-ready runbook is **[`docs/WORKFLOW_v2.1.6.md`](WORKFLOW_v2.1.6.md)**: session setup,
+checkout/version/ancestry verification, `musicvault backup --label v216_pre_pilot`, fresh
+`sheet-setup` preview → approved apply → verified read-back, `route-compare` of the existing exports,
+source/row reconciliation, the two-ID pilot with a separately held negative control, and the minimal
+evidence package.
 
-```bash
-cd ~/Music-Organiser-Google-Drive-
-git fetch origin
-git checkout freebuff/v216-practical-execution
-git status --short --branch
-./install.sh --system-editable        # or source .venv/bin/activate && pip install -e .
-musicvault status
-```
+Every flag in that document was checked against the built CLI (`musicvault <command> --help`).
+Exports are written under `~/mv_v216_pilot/`. Two requirements changed with this gate and are stated
+there explicitly:
 
-1. Fresh Sheet setup preview, then approved apply, then verification:
+* `parent-route-plan` / `parent-route-execute` require Google Sheets read access, because manual
+  authority is never assumed from an unread Sheet; an unapplied `User Genre` is a
+  `manual_intent_not_applied` hold until `manual-classify --apply` records the lock.
+* an approval hash from any earlier preview (including v2.1.5.1) cannot authorise the new setup,
+  because the fingerprint now covers the dropdown ranges and values.
 
-```bash
-musicvault sheet-setup --export-json setup_preview_v216.json
-# review: real numeric sheetId, 0 holds, 8 headers, 2 dropdown rules, fingerprint
-SHEET_SETUP_APPLY_ENABLED=true DRY_RUN=false \
-  musicvault sheet-setup --apply \
-  --approval-hash <fingerprint from setup_preview_v216.json> \
-  --journal setup_apply_v216.jsonl \
-  --export-json setup_applied_v216.json
-musicvault sheet-setup --export-json setup_verified_v216.json   # must be 8/8, no holds
-```
-
-2. Explain the 78 SonoVault cases with exact IDs from the device's own exports:
-
-```bash
-musicvault route-compare \
-  --validation ~/mv_v215_checks/validate_full.json \
-  --plan ~/mv_v215_checks/move_plan.json \
-  --export-json route_compare_v216.json
-musicvault routing-explain --ids-file <file of those 78 exact IDs> \
-  --export-json routing_explain_v216.json
-```
-
-`provider_disabled_by_policy` means the evidence is excluded by configuration and must not be routed;
-`content_version_mismatch` means the stored candidate must be re-researched before it can count.
-
-3. Bounded parent-only pilot (two exact source IDs, one parent-only; subgenre later):
-
-```bash
-musicvault parent-route-plan \
-  --file-id <ID_ONE> --file-id <ID_TWO> \
-  --export-json parent_route_plan_v216.json
-# review items, destinations, explicit_review_required, plan_sha256, holds
-musicvault parent-route-execute \
-  --plan parent_route_plan_v216.json \
-  --confirm-sha256 <plan_sha256> \
-  --approve-file-id <ID_ONE> --approve-file-id <ID_TWO> \
-  --journal parent_route_exec_v216.jsonl
-musicvault move-repair-membership --manifest <journal manifest id>
-```
-
-4. Suggestions preview and (separate approval) write:
-
-```bash
-musicvault suggestion-sync --export-json suggestions_preview_v216.json
-SUGGESTION_SYNC_APPLY_ENABLED=true DRY_RUN=false \
-  musicvault suggestion-sync --apply \
-  --approval-hash <preview_hash> --journal suggestions_v216.jsonl \
-  --export-json suggestions_applied_v216.json
-```
-
-5. Source reconciliation (read-only):
-
-```bash
-musicvault inventory-reconcile --sample-limit 50 --export-json source_reconcile_v216.json
-```
+No device-side step was executed while preparing this release.
 
 ## 5. Safety and rollback
 
@@ -231,14 +247,37 @@ musicvault inventory-reconcile --sample-limit 50 --export-json source_reconcile_
   duplicates/overwrites and preservation of the eight new columns remains a separate change.
 * **Subgenre relocation** (`Vault/<Parent>/<Subgenre>/`) is previewed as a follow-up only; it needs
   its own plan/approval and exact child-folder existence check.
-* **Manual Sheet locks are not read by `parent-route-plan`**; it uses stored candidates and artist
-  rules. A locked user selection still enters through `manual-classify`/`subgenre-sync`, then the plan
-  reflects it in the digest.
+* **The normal `move-plan` reads locks, not Sheet cells.** It consumes durable `USER_LOCKED`
+  decisions (`mode="locks_only"`) so a locked parent is authoritative; a valid `User Genre` that has
+  not been applied yet is reported by `routing-explain` / `parent-route-plan` as
+  `manual_intent_not_applied`, but is invisible to `move-plan`. Apply the intent with
+  `manual-classify` before planning a normal move.
 * **Dropdown read-back on the real API is unverified**: `includeGridData` is modelled by the fakes and
   has not been exercised against the device Sheet.
-* **No concurrent-edit lock**: execution re-reads and re-assesses, but a collaborator edit between the
-  read and the PATCH is still possible and surfaces as a stale/conflict outcome.
+* **Cross-service operations are not transactional.** Execution re-reads the Sheet, the locks, the
+  destination and the routing decision immediately before each move and binds the manual snapshot
+  into the digest, but a collaborator edit between that final read and the Drive PATCH cannot be
+  rolled back by the tool; it surfaces afterwards as a stale/conflict state to reconcile.
+* **Parent-only plans now need Sheets read access.** Without it the plan holds every ID as
+  `manual_sheet_unavailable` instead of proceeding; this is deliberate and is the only new
+external dependency in the pilot.
 * **The 78-case root cause is attributed, not yet observed** on the device; run `routing-explain` with
   the real IDs before changing any provider policy.
 * No provider, scan, research, relocation or migration work was performed, and no live acceptance was
   run in this cycle.
+
+## 7. Next milestone (design only, not implemented)
+
+Deliberately kept out of this pre-publication fix; each needs its own plan, approval and tests:
+
+1. **Controlled parent batches** — exact IDs only, a bounded batch size larger than two, per-ID
+   revalidation, resumable journals, holds and reconciliation. No unlimited moves and no implicit
+   approval.
+2. **Append-only missing Sheet rows** — the 27 IDs reported by `reconcile-id-sets`: exact-ID identity,
+   duplicate checks, explicit approval, read-back, and preservation of existing rows, formulas and the
+   eight manual/suggestion columns.
+3. **Subgenre relocation** — `Vault/<Parent>/<Subgenre>/` as a separate plan with the same guards.
+   Parent sorting must not require a subgenre; user selections override suggestions, and HDRR stays a
+   strong preferred subgenre *suggestion* source (an artist hint is never recording-level proof).
+4. **Guided menu** — preview, review, approve, organise, verify in one flow, with the advanced
+   diagnostics still available but no longer mandatory.

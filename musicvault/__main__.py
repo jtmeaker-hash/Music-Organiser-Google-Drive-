@@ -1247,7 +1247,10 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 allowlist_folder_ids=args.allow_folder_id or None,
                 verbose=args.verbose,
             )
-            return 1 if prp_res.get("mode") == "error" else 0
+            if prp_res.get("mode") == "error":
+                return 1
+            # A plan with no executable item is a refusal, not a success.
+            return 0 if (prp_res.get("counts") or {}).get("items") else 1
         elif args.command == "parent-route-execute":
             pre_res = run_parent_route_execute(
                 config,
