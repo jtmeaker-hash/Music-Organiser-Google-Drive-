@@ -11,6 +11,8 @@ from .commands import (
     run_backup,
     run_benchmark,
     run_hydrate,
+    run_inventory_reconcile,
+    run_parent_route_plan,
     run_preview,
     run_manual_classify,
     run_reconcile_id_sets,
@@ -20,6 +22,7 @@ from .commands import (
     run_sheet_setup,
     run_status,
     run_subgenre_sync,
+    run_suggestion_sync,
 )
 from .formatting import get_terminal_width
 from .wizard import run_setup_wizard
@@ -69,10 +72,13 @@ def main_menu(config: Config, db: Database) -> None:
             print("  G. Preview Manual Genre + Subgenre Classification (Read-Only)")
             print("  I. Reconcile Local vs Tracks Drive IDs (Read-Only)")
             print("  T. Preview Safe Tracks Column Setup (Read-Only)")
+            print("  S. Preview Machine Suggestions for Tracks (Read-Only)")
+            print("  V. Reconcile Source Membership vs Live Drive (Read-Only)")
+            print("  P. Build Parent-Only Route Plan (Read-Only; exact IDs)")
             print("  0. Exit")
             print("=" * width)
 
-            choice = input("Select an option [0-9, R, U, G, I, T]: ").strip().lower()
+            choice = input("Select an option [0-9, R, U, G, I, T, S, V, P]: ").strip().lower()
 
             if choice == "1":
                 run_benchmark(config, db, sample_size=10)
@@ -127,6 +133,31 @@ def main_menu(config: Config, db: Database) -> None:
                     run_sheet_setup(config)
                 except Exception as exc:
                     print(f"[!] Tracks column setup preview failed: {config.redact(exc)}")
+                input("\nPress ENTER to return to menu...")
+            elif choice in ("s", "suggestions", "suggestion-sync"):
+                try:
+                    run_suggestion_sync(config, db)
+                except Exception as exc:
+                    print(f"[!] Suggestion preview failed: {config.redact(exc)}")
+                input("\nPress ENTER to return to menu...")
+            elif choice in ("v", "reconcile-source", "inventory-reconcile"):
+                try:
+                    run_inventory_reconcile(config, db, sample_limit=25)
+                except Exception as exc:
+                    print(f"[!] Source reconciliation failed: {config.redact(exc)}")
+                input("\nPress ENTER to return to menu...")
+            elif choice in ("p", "parent-route", "parent-route-plan"):
+                raw = input("Exact Drive file ID(s), comma-separated (max 2): ").strip()
+                ids = [item.strip() for item in raw.split(",") if item.strip()]
+                try:
+                    if not ids:
+                        print("[!] No exact IDs given; the plan never expands scope.")
+                    elif len(ids) > 2:
+                        print("[!] The initial parent-only pilot accepts at most two exact IDs.")
+                    else:
+                        run_parent_route_plan(config, db, file_ids=ids)
+                except Exception as exc:
+                    print(f"[!] Parent-route plan failed: {config.redact(exc)}")
                 input("\nPress ENTER to return to menu...")
             elif choice in ("0", "q", "exit"):
                 print("\nExiting Music Vault Manager. Goodbye!\n")

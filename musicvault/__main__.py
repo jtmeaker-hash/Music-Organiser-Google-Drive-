@@ -1,5 +1,5 @@
 """
-Package CLI entrypoint for Music Vault Manager v2.1.5.1.
+Package CLI entrypoint for Music Vault Manager v2.1.6.
 """
 import argparse
 import sys
@@ -17,10 +17,13 @@ from .cli.commands import (
     run_benchmark,
     run_diagnose,
     run_hydrate,
+    run_inventory_reconcile,
     run_move_execute,
     run_move_plan,
     run_move_repair_membership,
     run_move_rollback,
+    run_parent_route_execute,
+    run_parent_route_plan,
     run_manual_classify,
     run_pilot_reconcile,
     run_reconcile_id_sets,
@@ -34,12 +37,15 @@ from .cli.commands import (
     run_review_score,
     run_research,
     run_research_status,
+    run_route_compare,
+    run_routing_explain,
     run_scan,
     run_sheet_setup,
     run_sheets_sync,
     run_sonovault_cleanup,
     run_status,
     run_subgenre_sync,
+    run_suggestion_sync,
     run_validate,
 )
 from .cli.menu import main_menu
@@ -343,15 +349,16 @@ def build_parser() -> argparse.ArgumentParser:
             "duplicate/ambiguous headers, data or formulas below an in-grid target column, a stale "
             "header/grid snapshot or a missing sheetId; never reads a range outside the current grid. "
             "--apply requires the exact fingerprint, SHEET_SETUP_APPLY_ENABLED=true, DRY_RUN=false "
-            "and a journal; it expands only the needed columns and writes only the missing header "
-            "cells in one ordered, atomic batchUpdate. Header-only: dropdown validation is previewed "
-            "but not installed by this version."
+            "and a journal; it expands only the needed columns, writes only the missing header cells "
+            "and installs the two flat ONE_OF_LIST dropdowns (User Genre, User Subgenre) in one "
+            "ordered, atomic batchUpdate. A column that already carries a different rule is a hold, "
+            "never an overwrite; read-back verifies the rules."
         ),
     )
     ss_p.add_argument(
         "--apply",
         action="store_true",
-        help="Expand the grid and write the previewed missing header cells (header-only; no dropdowns)",
+        help="Expand the grid, write missing headers and install the two user dropdowns (one atomic batch)",
     )
     ss_p.add_argument("--approval-hash", type=str, default="", help="Exact preview fingerprint")
     ss_p.add_argument("--journal", type=str, default="", help="UTF-8 JSONL journal path (required to apply)")
@@ -485,6 +492,7 @@ def build_parser() -> argparse.ArgumentParser:
     # move-plan / move-execute / move-rollback (approved Drive move execution, default read-only)
     mp_p = subparsers.add_parser("move-plan", help="Build a read-only, digest-bound Drive move plan")
     mp_p.add_argument("--max-items", type=int, default=10, help="Maximum executable moves in this plan (1-10, default: 10)")
+    # A normal move-plan never widens to parent-only items; that path is parent-route-plan.
     mp_p.add_argument("--allow-folder-id", action="append", default=[], help="Restrict destinations to these Vault folder IDs (repeatable)")
     mp_p.add_argument("--export-json", type=str, default="", help="Save the exact plan to review and approve")
     mp_p.add_argument("--verbose", action="store_true", help="Show full Drive file IDs")
@@ -508,6 +516,105 @@ def build_parser() -> argparse.ArgumentParser:
     mrm.add_argument("--manifest", type=str, required=True, help="Drive move/rollback journal manifest ID")
     mrm.add_argument("--apply", action="store_true", help="Apply the local-only repair (default: read-only report)")
     mrm.add_argument("--journal", type=str, default="", help="Optional path to write the updated journal copy")
+
+    # routing-explain / route-compare (v2.1.6 shared routing contract, offline exact IDs)
+    rex_p = subparsers.add_parser(
+        "routing-explain",
+        help="Explain the layered routing decision for exact IDs (offline; 0 network/writes)",
+        description=(
+            "Recompute one canonical routing decision for the requested exact Drive file IDs and "
+            "report each layer separately: metadata resolution, recording identity, parent route, "
+            "destination (offline: not checked), approval and execution. Candidates removed by "
+            "provider policy or content-version mismatch are listed with their reason, so a blank "
+            "parent is attributed instead of guessed. Reads the local database only; it never "
+            "writes, contacts a provider or authorises a move."
+        ),
+    )
+    rex_p.add_argument("--file-id", action="append", default=[], help="Exact full Drive file ID (repeatable)")
+    rex_p.add_argument("--ids-file", type=str, default="", help="UTF-8 file with one exact file ID per line")
+    rex_p.add_argument("--export-json", type=str, default="", help="Export the explanation to UTF-8 JSON")
+    rex_p.add_argument("--verbose", action="store_true", help="Show full Drive file IDs")
+    rex_p.add_argument("--quiet", action="store_true", help="Suppress per-track rendering (exports unchanged)")
+
+    rcmp_p = subparsers.add_parser(
+        "route-compare",
+        help="Compare a validation export with a move-plan export by exact ID (offline)",
+        description=(
+            "Join two existing JSON exports by exact stable Drive ID and classify every difference: "
+            "consistent, a specific planner hold (missing parent, requires corroboration, missing "
+            "destination, ...), or outside live plan scope. Offline only: no Drive/Sheet call, no "
+            "database write. A missing record is reported as scoped out, never as a contradiction."
+        ),
+    )
+    rcmp_p.add_argument("--validation", type=str, required=True, help="validate --export-json file")
+    rcmp_p.add_argument("--plan", type=str, required=True, help="move-plan --export-json file")
+    rcmp_p.add_argument("--sample-limit", type=int, default=25, help="Samples retained per category (default: 25)")
+    rcmp_p.add_argument("--export-json", type=str, default="", help="Export the comparison to UTF-8 JSON")
+
+    # parent-route-plan / parent-route-execute (v2.1.6 opt-in bounded parent-only path)
+    prp_p = subparsers.add_parser(
+        "parent-route-plan",
+        help="Build a read-only, per-ID parent-only route plan (max 2 exact IDs)",
+        description=(
+            "The explicit opt-in path for a trusted parent whose subgenre is still under review. "
+            "Every file must be named by exact Drive ID and be present in the live source listing; "
+            "the destination must be exactly one existing Vault folder. Each item is bound to a "
+            "decision digest. Nothing is moved: move_authorized and executable are always false."
+        ),
+    )
+    prp_p.add_argument("--file-id", action="append", default=[], help="Exact full Drive file ID (repeatable; max 2)")
+    prp_p.add_argument("--ids-file", type=str, default="", help="UTF-8 file with one exact file ID per line")
+    prp_p.add_argument("--max-items", type=int, default=2, help="Pilot cap (1-2, default: 2)")
+    prp_p.add_argument("--allow-folder-id", action="append", default=[], help="Restrict destinations to these Vault folder IDs")
+    prp_p.add_argument("--export-json", type=str, default="", help="Save the exact plan to review and approve")
+    prp_p.add_argument("--verbose", action="store_true", help="Show full Drive file IDs")
+
+    pre_p = subparsers.add_parser(
+        "parent-route-execute",
+        help="Execute exactly one approved parent-only plan (exact digest + per-ID approval)",
+        description=(
+            "Re-assess every item immediately before moving and fail closed when the decision "
+            "digest, membership or destination changed. Requires the exact plan digest and an "
+            "explicit --approve-file-id for every item. One attempt per file: an unknown transport "
+            "outcome is reconciled from the read-back, never retried automatically."
+        ),
+    )
+    pre_p.add_argument("--plan", type=str, required=True, help="Path to the approved parent-route plan JSON")
+    pre_p.add_argument("--confirm-sha256", type=str, required=True, help="Exact plan digest being approved")
+    pre_p.add_argument("--approve-file-id", action="append", default=[], help="Explicit per-ID approval (repeatable)")
+    pre_p.add_argument("--max-items", type=int, default=2, help="Pilot cap (1-2, default: 2)")
+    pre_p.add_argument("--journal", type=str, required=True, help="UTF-8 JSON journal path (required)")
+
+    irc_p = subparsers.add_parser(
+        "inventory-reconcile",
+        help="Classify stored source IDs against live Drive listings (read-only)",
+        description=(
+            "Compare the stored live-source inventory with paginated direct and recursive Drive "
+            "listings and classify every unlisted ID from observed metadata (nested, elsewhere "
+            "under Vault, trashed, inaccessible, non-audio, unknown). Never infers deletion, never "
+            "marks anything stale and never mutates inventory."
+        ),
+    )
+    irc_p.add_argument("--sample-limit", type=int, default=50, help="Maximum IDs retained per sample list (default: 50)")
+    irc_p.add_argument("--export-json", type=str, default="", help="Export the reconciliation to UTF-8 JSON")
+
+    sug_p = subparsers.add_parser(
+        "suggestion-sync",
+        help="Preview or apply machine-owned Suggested*/State Tracks columns",
+        description=(
+            "Populate only Suggested Genre, Genre Source, Genre Sync State, Suggested Subgenre, "
+            "Subgenre Source and Subgenre Sync State from canonical current evidence, joined by "
+            "exact Drive ID. User columns, legacy fields and formulas are never overwritten. "
+            "--apply requires the exact preview hash, SUGGESTION_SYNC_APPLY_ENABLED=true, "
+            "DRY_RUN=false and a journal, then reads every written cell back."
+        ),
+    )
+    sug_p.add_argument("--apply", action="store_true", help="Write the previewed suggestion cells (default: preview)")
+    sug_p.add_argument("--approval-hash", type=str, default="", help="Exact preview hash printed by the preview")
+    sug_p.add_argument("--journal", type=str, default="", help="UTF-8 JSONL journal path (required to apply)")
+    sug_p.add_argument("--max-rows", type=int, default=25, help="Row cap per run (1-25, default: 25)")
+    sug_p.add_argument("--file-id", action="append", default=[], help="Optional exact Drive ID allowlist (repeatable)")
+    sug_p.add_argument("--export-json", type=str, default="", help="Export the preview/apply report to UTF-8 JSON")
 
     # benchmark
     bm_p = subparsers.add_parser("benchmark", help="Run isolated offline benchmark regression check")
@@ -1112,6 +1219,71 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 apply=args.apply,
                 journal_path=Path(args.journal) if args.journal else None,
             )
+        elif args.command == "routing-explain":
+            run_routing_explain(
+                config,
+                db,
+                file_ids=args.file_id,
+                ids_file=args.ids_file,
+                export_json=Path(args.export_json) if args.export_json else None,
+                verbose=args.verbose,
+                quiet=args.quiet,
+            )
+        elif args.command == "route-compare":
+            run_route_compare(
+                validation_path=Path(args.validation),
+                plan_path=Path(args.plan),
+                export_json=Path(args.export_json) if args.export_json else None,
+                sample_limit=args.sample_limit,
+            )
+        elif args.command == "parent-route-plan":
+            prp_res = run_parent_route_plan(
+                config,
+                db,
+                file_ids=args.file_id,
+                ids_file=args.ids_file,
+                export_json=Path(args.export_json) if args.export_json else None,
+                max_items=args.max_items,
+                allowlist_folder_ids=args.allow_folder_id or None,
+                verbose=args.verbose,
+            )
+            return 1 if prp_res.get("mode") == "error" else 0
+        elif args.command == "parent-route-execute":
+            pre_res = run_parent_route_execute(
+                config,
+                db,
+                plan_path=Path(args.plan) if args.plan else None,
+                confirm_sha256=args.confirm_sha256,
+                approve_file_ids=args.approve_file_id,
+                max_items=args.max_items,
+                journal_path=Path(args.journal) if args.journal else None,
+            )
+            if pre_res.get("mode") == "error":
+                return 1
+            return 1 if pre_res.get("status") in ("failed", "partial") else 0
+        elif args.command == "inventory-reconcile":
+            irc_res = run_inventory_reconcile(
+                config,
+                db,
+                sample_limit=args.sample_limit,
+                export_json=Path(args.export_json) if args.export_json else None,
+            )
+            return 1 if irc_res.get("mode") == "error" else 0
+        elif args.command == "suggestion-sync":
+            sug_res = run_suggestion_sync(
+                config,
+                db,
+                apply=args.apply,
+                approval_hash=args.approval_hash,
+                journal_path=Path(args.journal) if args.journal else None,
+                export_json=Path(args.export_json) if args.export_json else None,
+                max_rows=args.max_rows,
+                file_ids=args.file_id,
+            )
+            applied = (sug_res.get("apply") or {}) if isinstance(sug_res, dict) else {}
+            if applied and not applied.get("applied", applied.get("status") in ("applied_verified",)):
+                return 1
+            return 0
         elif args.command == "analyze-acoustic":
             ac_res = run_analyze_acoustic(
                 config,

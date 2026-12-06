@@ -12,16 +12,18 @@ The owner's Tracks tab is never restructured. This module:
   record in the preview;
 * re-reads metadata, the header row and any in-grid target column before writing, reading only
   ranges that fit the current grid, and rejects a stale preview;
-* applies the grid expansion and every header cell in **one ordered, atomic**
-  ``spreadsheets.batchUpdate`` (``appendDimension`` first, then one ``updateCells``), and verifies
-  grid dimensions and header text by read-back;
+* applies the grid expansion, every header cell and the two flat ``ONE_OF_LIST`` validations for
+  the user-owned columns in **one ordered, atomic** ``spreadsheets.batchUpdate``
+  (``appendDimension`` first, then one ``updateCells``, then the missing ``setDataValidation``
+  rules), and verifies grid dimensions, header text and the installed rules by read-back;
+* reads the live validation rules of the two user columns first and never overwrites a different
+  rule: a foreign rule or an unreadable rule is a hold/refusal, not a silent replacement;
 * distinguishes completed, partial, refused and unknown outcomes, journals the intended and
   observed changes, and refuses an unverifiable write rather than reporting success;
 * requires the exact preview digest, an explicit enable switch, ``DRY_RUN=false`` and a journal.
 
-Planning performs no write. Applying writes only the missing header cells; it never writes data
-rows, formulas, validations or unrelated columns, and it never moves files. Dropdown installation
-is previewed but **not** performed by this version; see ``DROPDOWN_BLOCKER``.
+Planning performs no write. Applying writes only the missing header cells and the two user-owned
+dropdown rules; it never writes data rows, formulas or unrelated columns, and it never moves files.
 """
 from __future__ import annotations
 
@@ -41,7 +43,7 @@ from .subgenre_sync import (
     USER_SUBGENRE_HEADER,
 )
 
-SHEET_SETUP_VERSION = "v2.1.5.1"
+SHEET_SETUP_VERSION = "v2.1.6"
 SHEET_SETUP_APPLY_ENABLED = "SHEET_SETUP_APPLY_ENABLED"
 TRACKS_TAB = "Tracks"
 
@@ -71,12 +73,16 @@ SETUP_LIMITATION = (
     "holds an incompatible selection."
 )
 
-DROPDOWN_BLOCKER = (
-    "sheet-setup apply is header-only in v2.1.5.1: it writes the eight owned header cells in one "
-    "atomic batchUpdate and does not install data validation. The ONE_OF_LIST ranges in this "
-    "preview are exact and ready, but installing them requires a separate, explicitly approved "
-    "change; they are not written by --apply."
+DROPDOWN_SCOPE = (
+    "sheet-setup apply installs the two flat ONE_OF_LIST dropdowns (User Genre, User Subgenre) in "
+    "the same ordered atomic batchUpdate as the header cells. A column that already carries a "
+    "different rule is held and never overwritten. The dropdowns assist entry only; the engine "
+    "still enforces parent/subgenre compatibility and there is no dependent dropdown."
 )
+
+# Kept as an alias so existing callers/reports that import the older name keep working. The value
+# now describes the installed scope rather than a blocker.
+DROPDOWN_BLOCKER = DROPDOWN_SCOPE
 
 
 def _norm(text: Any) -> str:
@@ -128,7 +134,13 @@ def _setup_fingerprint(
     headers: Sequence[str],
     writes: Sequence[Dict[str, Any]],
     expansion: int,
+    validation: Sequence[Dict[str, Any]] = (),
 ) -> str:
+    """Digest of exactly what apply may write, including the dropdown value sets.
+
+    A v2.1.5.1 fingerprint payload has no ``validation`` key, so an old approval can never
+    authorise a validation write in this build.
+    """
     return _digest(
         {
             "version": SHEET_SETUP_VERSION,
@@ -144,6 +156,16 @@ def _setup_fingerprint(
                 for w in writes
             ],
             "expansion": int(expansion),
+            "validation": [
+                {
+                    "header": str(v["header"]),
+                    "column_index": int(v["column_index"]),
+                    "condition": "ONE_OF_LIST",
+                    "start_row_index": 1,
+                    "values_sha256": _digest(sorted(str(x) for x in v["values"])),
+                }
+                for v in validation
+            ],
         }
     )
 
@@ -322,18 +344,135 @@ def build_data_validation_request(sheet_id: int, column_index: int, header: str)
     }
 
 
-def _validation_preview(columns_would_be: Dict[str, int]) -> Dict[str, Any]:
-    """Exact, not-yet-installed ONE_OF_LIST targets derived from the resolved header positions."""
+def _expected_validation_values(header: str) -> List[str]:
+    if header == USER_GENRE_HEADER:
+        return sorted({p for p in SUBGENRE_PARENT.values() if p})
+    if header == USER_SUBGENRE_HEADER:
+        return sorted(SUBGENRE_PARENT)
+    raise ValueError(f"{header!r} is not a user-owned classification column")
+
+
+def normalize_validation_rule(rule: Any) -> Optional[Dict[str, Any]]:
+    """Normalise one Sheets ``dataValidation`` object for comparison and reporting."""
+    if not isinstance(rule, dict) or not rule:
+        return None
+    condition = rule.get("condition") or {}
+    values = sorted(
+        {
+            str((entry or {}).get("userEnteredValue") or "")
+            for entry in (condition.get("values") or [])
+            if str((entry or {}).get("userEnteredValue") or "")
+        }
+    )
+    return {
+        "condition": str(condition.get("type") or ""),
+        "values": values,
+        "strict": bool(rule.get("strict")),
+        "show_custom_ui": bool(rule.get("showCustomUi")),
+    }
+
+
+def classify_validation_rule(rule: Any, header: str) -> str:
+    """Classify a live rule as ``missing``, ``already_installed`` or ``different_rule``.
+
+    Only an identical ONE_OF_LIST value set (and the same strict/custom-UI behaviour) counts as
+    installed. Anything else is foreign state that must be reviewed, never overwritten.
+    """
+    observed = normalize_validation_rule(rule)
+    if not observed or not observed["condition"]:
+        return "missing"
+    expected = _expected_validation_values(header)
+    if (
+        observed["condition"] == "ONE_OF_LIST"
+        and observed["values"] == expected
+        and observed["strict"]
+        and observed["show_custom_ui"]
+    ):
+        return "already_installed"
+    return "different_rule"
+
+
+def read_validation_states(
+    service: Any,
+    spreadsheet_id: str,
+    metadata: Dict[str, Any],
+    headers: Sequence[Any],
+) -> Dict[str, Any]:
+    """Read the live rule of each owned user column (bounded, in-grid, read-only).
+
+    Returns ``{"states": {header: {...}}, "error": ""}``. A service without
+    ``read_data_validations`` yields ``unknown`` states with ``validation_readback_unavailable``,
+    so callers can show the true state instead of pretending the preview knows it.
+    """
+    resolved = resolve_tracks_sheet_id(metadata)
+    result: Dict[str, Any] = {"states": {}, "error": "", "detail": ""}
+    if not resolved.get("ok"):
+        result["error"] = "sheet_id_unavailable"
+        return result
+    grid = resolved.get("grid") or {}
+    column_count = int(grid.get("columnCount") or 0)
+    row_count = int(grid.get("rowCount") or 0)
+    columns = inspect_headers(headers, [])["columns"]
+    if not hasattr(service, "read_data_validations"):
+        result["error"] = "validation_readback_unavailable"
+    for header in USER_OWNED_HEADERS:
+        index = columns.get(header)
+        if index is None:
+            continue
+        letter = column_letter(int(index))
+        entry: Dict[str, Any] = {
+            "column_index": int(index),
+            "a1_range": f"'{TRACKS_TAB}'!{letter}2:{letter}",
+        }
+        if int(index) >= column_count:
+            entry.update({"state": "missing", "reason": "column_does_not_exist_yet"})
+        elif not hasattr(service, "read_data_validations"):
+            entry.update({"state": "unknown", "reason": "validation_readback_unavailable"})
+        elif row_count < 2:
+            entry.update({"state": "missing", "reason": "no_data_rows_to_carry_a_rule"})
+        else:
+            a1 = f"'{TRACKS_TAB}'!{letter}2:{letter}{row_count}"
+            try:
+                observed = service.read_data_validations(spreadsheet_id, TRACKS_TAB, a1)
+            except Exception as exc:
+                entry.update(
+                    {
+                        "state": "unknown",
+                        "reason": "validation_read_failed",
+                        "detail": _safe_error(exc, spreadsheet_id),
+                    }
+                )
+                result["error"] = "validation_read_failed"
+                result["detail"] = entry["detail"]
+                result["states"][header] = entry
+                continue
+            rule = observed.get("rule") if isinstance(observed, dict) else observed
+            entry["state"] = classify_validation_rule(rule, header)
+            entry["observed_rule"] = normalize_validation_rule(rule)
+        result["states"][header] = entry
+    return result
+
+
+def _validation_preview(
+    columns_would_be: Dict[str, int],
+    validation_states: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Exact ONE_OF_LIST targets derived from the resolved header positions.
+
+    ``installed_by_apply`` is true: apply writes the missing rules in the same atomic batch. When a
+    caller supplies ``validation_states`` (from :func:`read_validation_states`) each request
+    carries its live ``state``; otherwise the state is ``unverified`` and apply re-reads before
+    writing, so the preview never claims more than it knows.
+    """
     requests: List[Dict[str, Any]] = []
+    states = validation_states or {}
     for header in USER_OWNED_HEADERS:
         if header not in columns_would_be:
             continue
-        if header == USER_GENRE_HEADER:
-            values = sorted({p for p in SUBGENRE_PARENT.values() if p})
-        else:
-            values = sorted(SUBGENRE_PARENT)
+        values = _expected_validation_values(header)
         index = int(columns_would_be[header])
         letter = column_letter(index)
+        observed = states.get(header) or {}
         requests.append(
             {
                 "header": header,
@@ -349,18 +488,27 @@ def _validation_preview(columns_would_be: Dict[str, int]) -> Dict[str, Any]:
                 "values": values,
                 "strict": True,
                 "show_custom_ui": True,
+                "state": str(observed.get("state") or "unverified"),
+                "state_detail": str(observed.get("reason") or observed.get("detail") or ""),
             }
         )
     return {
-        "installed_by_apply": False,
-        "blocker": DROPDOWN_BLOCKER,
+        "installed_by_apply": True,
+        "scope": DROPDOWN_SCOPE,
+        "blocker": DROPDOWN_SCOPE,
         "limitation": SETUP_LIMITATION,
+        "read_error": str((states or {}).get("__error__") or ""),
         "requests": requests,
     }
 
 
-def _apply_preview(writes: Sequence[Dict[str, Any]], expansion: int, append_start: int) -> Dict[str, Any]:
-    """The exact single-operation order apply will use (validated against the expanded grid)."""
+def _apply_preview(
+    writes: Sequence[Dict[str, Any]],
+    expansion: int,
+    append_start: int,
+    validation_requests: Sequence[Dict[str, Any]] = (),
+) -> Dict[str, Any]:
+    """The exact ordered operations one atomic apply may send."""
     requests: List[Dict[str, Any]] = []
     if expansion:
         requests.append({"type": "appendDimension", "dimension": "COLUMNS", "length": expansion})
@@ -374,13 +522,23 @@ def _apply_preview(writes: Sequence[Dict[str, Any]], expansion: int, append_star
                 "headers": [w["value"] for w in writes],
             }
         )
+    for request in validation_requests:
+        requests.append(
+            {
+                "type": "setDataValidation",
+                "header": request["header"],
+                "a1_range": request["a1_range"],
+                "values_sha256": _digest(sorted(request["values"])),
+            }
+        )
     return {
         "atomic": True,
         "transport": "spreadsheets.batchUpdate",
         "operation_count": 1 if requests else 0,
         "append_after_column_index": append_start - 1 if append_start > 0 else None,
         "requests": requests,
-        "writes_no_data_rows_formulas_formatting_or_validations": True,
+        "writes_no_data_rows_formulas_formatting_or_unrelated_columns": True,
+        "writes_missing_user_dropdowns": bool(validation_requests),
         "automatic_retry": False,
     }
 
@@ -392,8 +550,15 @@ def plan_sheet_setup(
     headers: Sequence[Any],
     data_rows: Sequence[Sequence[Any]],
     now: Optional[datetime] = None,
+    validation_states: Optional[Dict[str, Any]] = None,
+    validation_error: str = "",
 ) -> Dict[str, Any]:
-    """Build a pure, read-only setup preview for the additive manual-classification columns."""
+    """Build a read-only setup preview for the additive manual-classification columns.
+
+    ``validation_states`` is the optional result of :func:`read_validation_states`. When it is not
+    supplied the preview still lists the exact rules but reports their state as ``unverified``;
+    apply re-reads them before writing, so an unread preview can never overwrite a foreign rule.
+    """
     resolved = resolve_tracks_sheet_id(metadata)
     inspection = inspect_headers(headers, data_rows)
     grid = resolved.get("grid") or {}
@@ -463,8 +628,52 @@ def plan_sheet_setup(
         }
         for w in writes
     ]
+    states = validation_states if isinstance(validation_states, dict) else None
+    validation_preview = _validation_preview(columns_would_be, states)
+    # A header being added cannot already carry a rule: the column does not exist yet. This is a
+    # known-missing state, not an unverified one, even when the preview did not read rules.
+    for request in validation_preview["requests"]:
+        if request["header"] not in inspection["columns"]:
+            request["state"] = "missing"
+            request["state_detail"] = "column_does_not_exist_yet"
+    if validation_error:
+        validation_preview["read_error"] = str(validation_error)
+    for request in validation_preview["requests"]:
+        if request["state"] == "different_rule":
+            holds.append(
+                {
+                    "action": "validation_conflict",
+                    "header": request["header"],
+                    "a1_range": request["a1_range"],
+                    "observed_rule": (states or {}).get(request["header"], {}).get(
+                        "observed_rule"
+                    ),
+                    "reason": (
+                        "the column already carries a different data-validation rule; it is "
+                        "never overwritten and needs review"
+                    ),
+                }
+            )
+        elif request["state"] == "unknown":
+            holds.append(
+                {
+                    "action": "validation_readback_unavailable",
+                    "header": request["header"],
+                    "a1_range": request["a1_range"],
+                    "reason": request.get("state_detail")
+                    or "the existing validation rule could not be read safely",
+                }
+            )
     fingerprint = _setup_fingerprint(
-        spreadsheet_id, resolved.get("sheet_id"), headers, new_state, expansion
+        spreadsheet_id,
+        resolved.get("sheet_id"),
+        headers,
+        new_state,
+        expansion,
+        validation_preview["requests"],
+    )
+    validation_complete = bool(validation_preview["requests"]) and all(
+        request["state"] == "already_installed" for request in validation_preview["requests"]
     )
     already_set_up = not writes and not holds
     return {
@@ -503,8 +712,18 @@ def plan_sheet_setup(
             "note": "headers are the only cells written; data rows are never touched",
         },
         "validation": build_validation_requests(int(resolved["sheet_id"])) if resolved.get("ok") else None,
-        "validation_preview": _validation_preview(columns_would_be),
-        "apply_preview": _apply_preview(writes, expansion, int(inspection["append_start_index"])),
+        "validation_preview": validation_preview,
+        "validation_setup_complete": validation_complete,
+        "apply_preview": _apply_preview(
+            writes,
+            expansion,
+            int(inspection["append_start_index"]),
+            [
+                request
+                for request in validation_preview["requests"]
+                if request["state"] in ("missing", "unverified")
+            ],
+        ),
         "limitation": SETUP_LIMITATION,
         "safety": {
             "planning_writes": 0,
@@ -512,7 +731,8 @@ def plan_sheet_setup(
             "reads_only_in_grid_ranges": True,
             "preserves_existing_columns_order_data_formulas_and_validations": True,
             "writes_only_missing_header_cells": True,
-            "installs_data_validation": False,
+            "installs_data_validation": True,
+            "validation_scope": "the two user-owned columns only; a foreign rule is a hold",
             "residual_race": (
                 "A concurrent edit between the bounded precondition reads and the atomic "
                 "batchUpdate is not locked out; the write applies to the sheet as it is at that "
@@ -547,6 +767,61 @@ def _refused(reason: str, detail: str = "", **extra: Any) -> Dict[str, Any]:
     return payload
 
 
+
+def _live_validation_states(
+    service: Any,
+    spreadsheet_id: str,
+    sheet_id: int,
+    user_columns: Dict[str, int],
+    current_columns: int,
+    row_count: int,
+) -> Dict[str, Any]:
+    """Read each owned user column's live rule without ever leaving the grid."""
+    states: Dict[str, Any] = {}
+    for header in USER_OWNED_HEADERS:
+        index = user_columns.get(header)
+        if index is None:
+            continue
+        entry: Dict[str, Any] = {
+            "header": header,
+            "column_index": int(index),
+            "a1_range": f"'{TRACKS_TAB}'!{column_letter(int(index))}2:"
+            f"{column_letter(int(index))}",
+        }
+        if int(index) >= current_columns:
+            entry.update({"state": "missing", "reason": "column_created_by_this_apply"})
+            states[header] = entry
+            continue
+        if not hasattr(service, "read_data_validations"):
+            entry.update({"state": "unknown", "reason": "validation_readback_unavailable"})
+            states[header] = entry
+            continue
+        if row_count < 2:
+            entry.update({"state": "missing", "reason": "no_data_rows_to_carry_a_rule"})
+            states[header] = entry
+            continue
+        letter = column_letter(int(index))
+        a1 = f"'{TRACKS_TAB}'!{letter}2:{letter}{row_count}"
+        entry["a1_range"] = a1
+        try:
+            observed = service.read_data_validations(spreadsheet_id, TRACKS_TAB, a1)
+        except Exception as exc:
+            entry.update(
+                {
+                    "state": "unknown",
+                    "reason": "validation_read_failed",
+                    "detail": _safe_error(exc, spreadsheet_id),
+                }
+            )
+            states[header] = entry
+            continue
+        rule = observed.get("rule") if isinstance(observed, dict) else observed
+        entry["state"] = classify_validation_rule(rule, header)
+        entry["observed_rule"] = normalize_validation_rule(rule)
+        states[header] = entry
+    return states
+
+
 def apply_sheet_setup(
     service: Any,
     config: Any,
@@ -559,10 +834,11 @@ def apply_sheet_setup(
 ) -> Dict[str, Any]:
     """Apply a previewed setup after the exact digest is approved.
 
-    Preconditions are re-read from live metadata and the bounded header/target ranges immediately
-    before writing. The grid expansion and every header cell go in one ordered ``batchUpdate`` so a
-    rejected request writes nothing. Read-back then verifies the grid dimensions and exact header
-    text; a partial or unverifiable result is reported as such (never as success).
+    Preconditions are re-read from live metadata, the bounded header range, the in-grid target
+    columns and the two user columns' validation rules immediately before writing. The grid
+    expansion, every missing header cell and every missing ``ONE_OF_LIST`` rule go in one ordered
+    ``batchUpdate`` so a rejected request writes nothing. Read-back verifies the grid dimensions,
+    exact header text and both rules; a partial or unverifiable result is never success.
     """
     expected = str(plan.get("fingerprint") or "")
     supplied = str(approval_hash or "").strip()
@@ -581,24 +857,6 @@ def apply_sheet_setup(
             "holds": plan.get("holds"),
             "writes": 0,
         }
-    if plan.get("already_set_up"):
-        return {
-            "applied": True,
-            "refused": "",
-            "already_applied": True,
-            "writes": 0,
-            "status": "already_set_up",
-        }
-    if not _gate(config, allow_writes):
-        return _refused(
-            "apply_disabled",
-            f"Set {SHEET_SETUP_APPLY_ENABLED}=true and DRY_RUN=false, and pass the explicit "
-            "apply switch, before any header is written",
-        )
-    if not journal_path:
-        return _refused(
-            "journal_required", "refusing an unauditable write; supply a journal path"
-        )
     spreadsheet_id = str(plan.get("spreadsheet_id") or "")
     sheet_id = plan.get("sheet_id")
     if isinstance(sheet_id, bool) or not isinstance(sheet_id, int) or sheet_id < 0:
@@ -607,10 +865,12 @@ def apply_sheet_setup(
         )
 
     stamp = _utc_iso(now)
-    journal = Path(journal_path)
-    journal.parent.mkdir(parents=True, exist_ok=True)
+    journal = Path(journal_path) if journal_path else None
 
     def journal_entry(entry: Dict[str, Any]) -> None:
+        if journal is None:
+            return
+        journal.parent.mkdir(parents=True, exist_ok=True)
         with closing(journal.open("a", encoding="utf-8")) as handle:
             handle.write(json.dumps(entry, sort_keys=True) + "\n")
             handle.flush()
@@ -623,20 +883,20 @@ def apply_sheet_setup(
         return _refused(
             "metadata_read_failed",
             _safe_error(exc, spreadsheet_id),
-            journal=str(journal_path),
+            journal=str(journal_path or ""),
         )
     resolved = resolve_tracks_sheet_id(metadata)
     if not resolved.get("ok"):
         return _refused(
             "sheet_id_unavailable",
             f"Tracks metadata is no longer usable: {resolved.get('reason')}",
-            journal=str(journal_path),
+            journal=str(journal_path or ""),
         )
     if int(resolved["sheet_id"]) != int(sheet_id):
         return _refused(
             "stale_preview",
             "the Tracks sheetId changed since the preview; regenerate the preview",
-            journal=str(journal_path),
+            journal=str(journal_path or ""),
         )
     grid = resolved.get("grid") or {}
     current_columns = int(grid.get("columnCount") or 0)
@@ -645,7 +905,7 @@ def apply_sheet_setup(
         return _refused(
             "grid_metadata_invalid",
             "spreadsheet metadata reported no usable Tracks column count",
-            journal=str(journal_path),
+            journal=str(journal_path or ""),
         )
 
     # --- Precondition 2: bounded live header read (never beyond the grid). --------------------
@@ -658,7 +918,7 @@ def apply_sheet_setup(
             "header_read_failed",
             _safe_error(exc, spreadsheet_id),
             range=header_range,
-            journal=str(journal_path),
+            journal=str(journal_path or ""),
         )
     live_headers = _trim_trailing_blank(
         (header_values[0] if header_values else [])[:current_columns], current_columns
@@ -668,7 +928,7 @@ def apply_sheet_setup(
         return _refused(
             "stale_preview",
             "the Tracks header changed since the preview; regenerate the preview",
-            journal=str(journal_path),
+            journal=str(journal_path or ""),
         )
 
     inspection = inspect_headers(live_headers, [])
@@ -680,7 +940,7 @@ def apply_sheet_setup(
         return _refused(
             "stale_preview",
             "the live owned-header layout no longer matches the approved preview",
-            journal=str(journal_path),
+            journal=str(journal_path or ""),
         )
 
     grid_plan = plan.get("grid") or {}
@@ -692,28 +952,10 @@ def apply_sheet_setup(
         return _refused(
             "stale_preview",
             "the grid expansion differs from the approved preview; regenerate the preview",
-            journal=str(journal_path),
+            journal=str(journal_path or ""),
         )
-    if not live_writes:
-        # Defensive: an approved plan with no writes is a verified no-op (nothing to do).
-        journal_entry(
-            {
-                "utc": stamp,
-                "event": "noop_verified",
-                "approval_hash": expected,
-                "sheet_id": sheet_id,
-                "headers_present": len(preview_headers),
-            }
-        )
-        return {
-            "applied": True,
-            "already_applied": True,
-            "writes": 0,
-            "status": "already_set_up",
-            "journal": str(journal_path),
-        }
 
-    # --- Precondition 3: in-grid targets must be blank, including formulas below. -------------
+    # --- Precondition 3: in-grid header targets must be blank, including formulas below. ------
     targets: List[Dict[str, Any]] = []
     for write in live_writes:
         index = int(write["column_index"])
@@ -733,7 +975,7 @@ def apply_sheet_setup(
                 "the target header cell is no longer blank",
                 range=write["range"],
                 observed=str(live_headers[index]),
-                journal=str(journal_path),
+                journal=str(journal_path or ""),
             )
         occupied: List[int] = []
         if row_count >= 2:
@@ -748,7 +990,7 @@ def apply_sheet_setup(
                     "target_read_failed",
                     _safe_error(exc, spreadsheet_id),
                     range=target_range,
-                    journal=str(journal_path),
+                    journal=str(journal_path or ""),
                 )
             occupied = [
                 row_number
@@ -762,14 +1004,10 @@ def apply_sheet_setup(
                 range=write["range"],
                 observed_rows=occupied[:10],
                 observed_row_count=len(occupied),
-                journal=str(journal_path),
+                journal=str(journal_path or ""),
             )
         targets.append(
-            {
-                "header": write["value"],
-                "column_index": index,
-                "state": "in_grid_blank",
-            }
+            {"header": write["value"], "column_index": index, "state": "in_grid_blank"}
         )
 
     if any(
@@ -779,12 +1017,98 @@ def apply_sheet_setup(
         return _refused(
             "non_contiguous_targets",
             "the missing headers are not contiguous after the last occupied column",
-            journal=str(journal_path),
+            journal=str(journal_path or ""),
         )
 
-    start_column = int(live_writes[0]["column_index"])
-    end_column = int(live_writes[-1]["column_index"]) + 1
+    # --- Precondition 4: validation rules must be readable and never overwritten. ------------
+    columns_after_headers = dict(inspection["columns"])
+    for write in inspection["writes"]:
+        columns_after_headers[write["header"]] = int(write["column_index"])
+    user_columns = {
+        header: int(index)
+        for header, index in columns_after_headers.items()
+        if header in USER_OWNED_HEADERS
+    }
+    validation_states = _live_validation_states(
+        service, spreadsheet_id, int(sheet_id), user_columns, current_columns, row_count
+    )
+    for header, entry in validation_states.items():
+        if entry.get("state") == "different_rule":
+            journal_entry(
+                {
+                    "utc": stamp,
+                    "event": "validation_conflict",
+                    "approval_hash": expected,
+                    "header": header,
+                    "a1_range": entry.get("a1_range"),
+                    "observed_rule": entry.get("observed_rule"),
+                }
+            )
+            return _refused(
+                "validation_conflict",
+                "the column already carries a different data-validation rule; it will not be "
+                "overwritten. Review the rule and regenerate the preview.",
+                header=header,
+                a1_range=entry.get("a1_range"),
+                observed_rule=entry.get("observed_rule"),
+                journal=str(journal_path or ""),
+            )
+        if entry.get("state") == "unknown":
+            return _refused(
+                "validation_readback_unavailable",
+                str(entry.get("detail") or entry.get("reason") or ""),
+                header=header,
+                a1_range=entry.get("a1_range"),
+                journal=str(journal_path or ""),
+            )
+    needed_validations = [
+        header
+        for header in USER_OWNED_HEADERS
+        if header in user_columns
+        and validation_states.get(header, {}).get("state") == "missing"
+    ]
+
+    # --- Nothing to do: verified no-op (headers and both rules already installed). -----------
+    if not live_writes and not needed_validations:
+        journal_entry(
+            {
+                "utc": stamp,
+                "event": "noop_verified",
+                "approval_hash": expected,
+                "sheet_id": sheet_id,
+                "headers_present": len(preview_headers),
+                "validation_states": {
+                    header: entry.get("state")
+                    for header, entry in validation_states.items()
+                },
+            }
+        )
+        return {
+            "applied": True,
+            "already_applied": True,
+            "writes": 0,
+            "status": "already_set_up",
+            "validation_installed": all(
+                entry.get("state") == "already_installed"
+                for entry in validation_states.values()
+            ),
+            "validation": validation_states,
+            "journal": str(journal_path or ""),
+        }
+
+    if not _gate(config, allow_writes):
+        return _refused(
+            "apply_disabled",
+            f"Set {SHEET_SETUP_APPLY_ENABLED}=true and DRY_RUN=false, and pass the explicit "
+            "apply switch, before any header or dropdown is written",
+        )
+    if not journal_path:
+        return _refused(
+            "journal_required", "refusing an unauditable write; supply a journal path"
+        )
+
     requests: List[Dict[str, Any]] = []
+    start_column = end_column = 0
     if expansion:
         requests.append(
             {
@@ -795,28 +1119,35 @@ def apply_sheet_setup(
                 }
             }
         )
-    requests.append(
-        {
-            "updateCells": {
-                "range": {
-                    "sheetId": int(sheet_id),
-                    "startRowIndex": 0,
-                    "endRowIndex": 1,
-                    "startColumnIndex": start_column,
-                    "endColumnIndex": end_column,
-                },
-                "rows": [
-                    {
-                        "values": [
-                            {"userEnteredValue": {"stringValue": w["value"]}}
-                            for w in live_writes
-                        ]
-                    }
-                ],
-                "fields": "userEnteredValue",
+    if live_writes:
+        start_column = int(live_writes[0]["column_index"])
+        end_column = int(live_writes[-1]["column_index"]) + 1
+        requests.append(
+            {
+                "updateCells": {
+                    "range": {
+                        "sheetId": int(sheet_id),
+                        "startRowIndex": 0,
+                        "endRowIndex": 1,
+                        "startColumnIndex": start_column,
+                        "endColumnIndex": end_column,
+                    },
+                    "rows": [
+                        {
+                            "values": [
+                                {"userEnteredValue": {"stringValue": w["value"]}}
+                                for w in live_writes
+                            ]
+                        }
+                    ],
+                    "fields": "userEnteredValue",
+                }
             }
-        }
-    )
+        )
+    for header in needed_validations:
+        requests.append(
+            build_data_validation_request(int(sheet_id), int(user_columns[header]), header)
+        )
 
     journal_entry(
         {
@@ -827,17 +1158,29 @@ def apply_sheet_setup(
             "transport": "spreadsheets.batchUpdate",
             "atomic": True,
             "request_kinds": [next(iter(request)) for request in requests],
-            "range": f"'{TRACKS_TAB}'!{column_letter(start_column)}1:"
-            f"{column_letter(end_column - 1)}1",
+            "range": (
+                f"'{TRACKS_TAB}'!{column_letter(start_column)}1:"
+                f"{column_letter(end_column - 1)}1"
+                if live_writes
+                else ""
+            ),
             "headers": [w["value"] for w in live_writes],
             "target_states": targets,
             "grid_before": {"rows": row_count, "columns": current_columns},
             "grid_expansion": expansion,
-            "validation_installed": False,
+            "validation_intended": [
+                {
+                    "header": header,
+                    "a1_range": validation_states[header]["a1_range"],
+                    "values_count": len(_expected_validation_values(header)),
+                }
+                for header in needed_validations
+            ],
+            "validation_installed": bool(needed_validations),
         }
     )
 
-    # --- One ordered, atomic batchUpdate (grid expansion then exact header cells). ------------
+    # --- One ordered, atomic batchUpdate: expansion, header cells, missing rules. ------------
     try:
         service.batch_update(spreadsheet_id, requests)
     except Exception as exc:
@@ -852,6 +1195,7 @@ def apply_sheet_setup(
                 "http_status": status,
                 "detail": detail,
                 "grid_before": {"rows": row_count, "columns": current_columns},
+                "validation_intended": needed_validations,
             }
         )
         if status:
@@ -862,6 +1206,7 @@ def apply_sheet_setup(
                 "detail": detail,
                 "http_status": status,
                 "writes": 0,
+                "validation_installed": False,
                 "journal": str(journal_path),
             }
         return {
@@ -871,21 +1216,41 @@ def apply_sheet_setup(
             "detail": detail,
             "writes": len(live_writes),
             "confirmed_writes": 0,
+            "validation_installed": False,
             "journal": str(journal_path),
         }
 
-    # --- Read-back: grid dimensions, exact header text, untouched prior headers. -------------
+    # --- Read-back: grid dimensions, exact header text and both validation rules. ------------
     try:
         verified_meta = service.get_spreadsheet_metadata(spreadsheet_id)
         verified = resolve_tracks_sheet_id(verified_meta)
         if not verified.get("ok"):
             raise RuntimeError(f"Tracks tab unreadable after apply: {verified.get('reason')}")
         columns_after = int((verified.get("grid") or {}).get("columnCount") or 0)
+        rows_after = int((verified.get("grid") or {}).get("rowCount") or 0)
         if columns_after < 1:
             raise RuntimeError("metadata reported no usable column count after apply")
         after_values = service.read_values(
             spreadsheet_id, f"'{TRACKS_TAB}'!A1:{column_letter(columns_after - 1)}1"
         )
+        validation_after: Dict[str, Any] = {}
+        for header in USER_OWNED_HEADERS:
+            index = user_columns.get(header)
+            if index is None:
+                continue
+            letter = column_letter(int(index))
+            a1 = (
+                f"'{TRACKS_TAB}'!{letter}2:{letter}{rows_after}"
+                if rows_after >= 2
+                else f"'{TRACKS_TAB}'!{letter}2:{letter}"
+            )
+            observed = service.read_data_validations(spreadsheet_id, TRACKS_TAB, a1)
+            rule = observed.get("rule") if isinstance(observed, dict) else observed
+            validation_after[header] = {
+                "a1_range": a1,
+                "state": classify_validation_rule(rule, header),
+                "observed_rule": normalize_validation_rule(rule),
+            }
     except Exception as exc:
         detail = _safe_error(exc, spreadsheet_id)
         journal_entry(
@@ -895,6 +1260,7 @@ def apply_sheet_setup(
                 "verified": False,
                 "outcome": "unknown",
                 "detail": detail,
+                "validation_readback": "unavailable",
             }
         )
         return {
@@ -904,6 +1270,8 @@ def apply_sheet_setup(
             "detail": detail,
             "writes": len(live_writes),
             "confirmed_writes": 0,
+            "validation_installed": False,
+            "validation_readback": "unavailable",
             "journal": str(journal_path),
         }
 
@@ -921,7 +1289,12 @@ def apply_sheet_setup(
         : (start_column if start_column else 0)
     ]
     grid_ok = columns_after >= required_columns
-    completed = not missing and prior_unchanged and grid_ok
+    validation_missing = [
+        header
+        for header, entry in validation_after.items()
+        if entry.get("state") != "already_installed"
+    ]
+    completed = not missing and prior_unchanged and grid_ok and not validation_missing
     observed = {
         "grid_after": columns_after,
         "expected_grid_columns": required_columns,
@@ -929,8 +1302,9 @@ def apply_sheet_setup(
         "headers_written": [w["value"] for w in live_writes if w["value"] not in missing],
         "missing": missing,
         "prior_headers_unchanged": prior_unchanged,
-        "validation_installed": False,
-        "validation_readback": "not_applicable_header_only",
+        "validation_installed": not validation_missing,
+        "validation_readback": "verified" if not validation_missing else "mismatch",
+        "validation": validation_after,
     }
     journal_entry(
         {
@@ -944,12 +1318,14 @@ def apply_sheet_setup(
     if not completed:
         return {
             "applied": False,
-            "refused": "readback_mismatch",
+            "refused": "validation_readback_mismatch" if validation_missing else "readback_mismatch",
             "status": "partial",
             "detail": "the batch was accepted but read-back did not match the approved plan",
             "writes": len(live_writes),
             "confirmed_writes": len(live_writes) - len(missing),
             "observed": observed,
+            "validation_installed": not validation_missing,
+            "validation_missing": validation_missing,
             "journal": str(journal_path),
         }
     return {
@@ -957,10 +1333,12 @@ def apply_sheet_setup(
         "already_applied": False,
         "refused": "",
         "writes": len(live_writes),
+        "validation_writes": len(needed_validations),
         "status": "completed",
         "verified": True,
         "observed": observed,
-        "validation_installed": False,
+        "validation_installed": True,
+        "validation": validation_after,
         "targets": targets,
         "journal": str(journal_path),
         "rollback": plan.get("rollback"),

@@ -1,0 +1,407 @@
+"""One canonical routing contract for every surface (v2.1.6).
+
+Before this module, `validate`/`diagnose` resolved a parent genre from *all* stored candidates while
+`move-plan` pre-filtered candidates (policy-disabled provider families, content-version mismatch)
+before it ever asked the resolver. Both were internally consistent, but a track could therefore be
+``parent_route_eligible`` in a validation export and appear as ``missing_genre_evidence`` in a move
+plan with no explanation. That is exactly the 78 v2.1.5 SonoVault cases.
+
+This module separates the decisions that were previously conflated, in this order:
+
+1. ``metadata``      - the resolved parent/subgenre value, confidence, state and provenance;
+2. ``identity``      - how recording identity was established, independent of genre;
+3. ``parent_route``  - the read-only parent-folder route rule (validation's canonical rule);
+4. ``destination``   - exact existing Vault folder resolution (only when a folder map is supplied);
+5. ``approval``      - whether an explicit per-ID approval could authorise a parent-only move;
+6. ``execution``     - whether an executor may act on that approval right now.
+
+Every candidate that a layer removes is listed in ``excluded_candidates`` with a reason, so a blank
+parent is attributed to a specific cause (``provider_disabled_by_policy``,
+``content_version_mismatch``, ...) instead of a generic "no genre". Nothing here reads the network,
+writes a file, contacts a provider or authorises a move.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+from ..providers.base import canonical_provider_family
+from .coverage import _identity_verification_status, decisions as coverage_decisions
+from .genre import canonical_genre, canonical_subgenre, validate_effective_pair
+from .organizer import _vault_parent_folder_key, safe_segment
+from .progress import DisplayField, STATE_CONFLICT, STATE_MISSING
+from .rules import independent_genre_family_count, is_fuzzy_or_unverified_match
+from .validation import parent_route_eligibility
+
+CONTRACT_VERSION = "routing_contract_v2.1.6"
+
+# Provenance labels that describe a preserved human value, a local tag or an artist preference
+# rather than independent evidence about this recording.
+NON_EVIDENCE_FAMILIES = frozenset({"embedded", "manual", "artist_rule"})
+
+# Stored candidate states that mean "do not use this candidate at all" in a route decision.
+_EXCLUSION_STALE = "stale_evidence"
+_EXCLUSION_DISABLED = "provider_disabled_by_policy"
+_EXCLUSION_WIKIDATA = "wikidata_inferred_evidence"
+_EXCLUSION_VERSION = "content_version_mismatch"
+
+_DESTINATION_RESOLVED = "resolved_existing_vault_folder"
+
+
+def _utc_now_iso() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).isoformat()
+
+
+def track_version(track: Any) -> str:
+    """The content version the route decision is bound to (never guessed)."""
+    metadata = getattr(track, "metadata", None)
+    return str(getattr(metadata, "version", "") or "")
+
+
+def _family(candidate: Any) -> str:
+    return canonical_provider_family(
+        getattr(candidate, "source_family", "") or getattr(candidate, "provider", "")
+    )
+
+
+def candidate_exclusions(
+    track: Any,
+    candidates: Sequence[Any],
+    *,
+    disabled_families: Optional[Iterable[str]] = None,
+) -> Tuple[List[Any], List[Dict[str, Any]]]:
+    """Split stored candidates into usable evidence and explicitly excluded evidence.
+
+    Only the filters that *remove* a candidate are applied here. Fuzzy/text-only candidates stay in
+    the usable list because the resolver already refuses to let them vote; the identity layer
+    reports them instead.
+    """
+    disabled = {str(f).strip().casefold() for f in (disabled_families or []) if str(f).strip()}
+    version = track_version(track)
+    usable: List[Any] = []
+    excluded: List[Dict[str, Any]] = []
+    for candidate in candidates or []:
+        fam = _family(candidate)
+        reason = ""
+        if bool(getattr(candidate, "is_stale", False)):
+            reason = _EXCLUSION_STALE
+        elif fam in disabled:
+            reason = _EXCLUSION_DISABLED
+        elif fam == "wikidata":
+            reason = _EXCLUSION_WIKIDATA
+        else:
+            stored_version = str(getattr(candidate, "content_version", "") or "")
+            if stored_version and version and stored_version != version:
+                reason = _EXCLUSION_VERSION
+        if reason:
+            excluded.append(
+                {
+                    "family": fam,
+                    "provider": str(getattr(candidate, "provider", "") or ""),
+                    "reason": reason,
+                    "verification": str(getattr(candidate, "verification", "") or ""),
+                    "content_version": str(getattr(candidate, "content_version", "") or ""),
+                }
+            )
+        else:
+            usable.append(candidate)
+    return usable, excluded
+
+
+def summarize_exclusions(excluded: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Deterministic counts for diagnostics, no identifiers."""
+    by_reason: Dict[str, int] = {}
+    by_family: Dict[str, int] = {}
+    for entry in excluded:
+        reason = str(entry.get("reason") or "")
+        family = str(entry.get("family") or "unknown")
+        by_reason[reason] = by_reason.get(reason, 0) + 1
+        by_family[family] = by_family.get(family, 0) + 1
+    return {
+        "total": len(excluded),
+        "by_reason": {k: by_reason[k] for k in sorted(by_reason)},
+        "by_family": {k: by_family[k] for k in sorted(by_family)},
+    }
+
+
+def _as_display_field(name: str, entry: Mapping[str, Any]) -> DisplayField:
+    """Normalise a coverage decision entry into the validation field object."""
+    raw_state = str(entry.get("state") or STATE_MISSING)
+    # coverage.decisions historically spells the conflict state "conflicting".
+    state = STATE_CONFLICT if raw_state in ("conflict", "conflicting") else raw_state
+    return DisplayField(
+        field=name,
+        value=str(entry.get("value") or ""),
+        confidence=str(entry.get("confidence") or ""),
+        state=state,
+        reason=str(entry.get("reason") or ""),
+    )
+
+
+def _genre_families(entry: Mapping[str, Any]) -> List[str]:
+    return sorted(
+        {str(f) for f in (entry.get("provenance") or []) if str(f)} - NON_EVIDENCE_FAMILIES
+    )
+
+
+def destination_layer(
+    parent: str,
+    *,
+    parents: Optional[Sequence[str]],
+    vault_folders: Optional[Mapping[str, Sequence[str]]],
+    source_folder_id: str,
+    allowlist_folder_ids: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Resolve the exact existing ``Vault/<Parent>/`` folder without creating or guessing one."""
+    if vault_folders is None:
+        return {
+            "checked": False,
+            "status": "not_checked",
+            "parent_folder_key": "",
+            "folder_ids": [],
+            "destination_id": "",
+            "reason": "no live Vault folder map was supplied",
+        }
+    if not parent or not safe_segment(parent):
+        return {
+            "checked": True,
+            "status": "unresolved_parent",
+            "parent_folder_key": "",
+            "folder_ids": [],
+            "destination_id": "",
+            "reason": "no canonical parent genre to map to a folder",
+        }
+    key = _vault_parent_folder_key(parent)
+    folder_ids: List[str] = []
+    for folder_name, ids in (vault_folders or {}).items():
+        if _vault_parent_folder_key(folder_name) == key:
+            folder_ids.extend(str(i) for i in ids)
+    current = [str(p) for p in (parents or [])]
+    allowlist = {str(a) for a in (allowlist_folder_ids or []) if str(a)}
+    if len(folder_ids) > 1:
+        status, reason, destination = "held_ambiguous_destination", f"{len(folder_ids)} Vault folders match {parent!r}", ""
+    elif not folder_ids:
+        status, reason, destination = "held_missing_destination", f"no existing Vault folder for {parent!r}", ""
+    elif folder_ids[0] in current:
+        status, reason, destination = "already_in_destination", "file is already in the resolved destination", folder_ids[0]
+    elif source_folder_id and source_folder_id not in current:
+        status, reason, destination = "held_unexpected_parent", "current parents do not include the configured source", folder_ids[0]
+    elif folder_ids[0] == source_folder_id:
+        status, reason, destination = "held_destination_equals_source", "resolved destination is the source folder", folder_ids[0]
+    elif allowlist and folder_ids[0] not in allowlist:
+        status, reason, destination = "held_not_allowlisted", "destination is outside the supplied folder allowlist", folder_ids[0]
+    else:
+        status, reason, destination = _DESTINATION_RESOLVED, "", folder_ids[0]
+    return {
+        "checked": True,
+        "status": status,
+        "parent_folder_key": key,
+        "folder_ids": folder_ids,
+        "destination_id": destination,
+        "reason": reason,
+    }
+
+
+def _digest_payload(routing: Mapping[str, Any]) -> Dict[str, Any]:
+    metadata = routing.get("metadata") or {}
+    identity = routing.get("identity") or {}
+    parent_route = routing.get("parent_route") or {}
+    destination = routing.get("destination") or {}
+    return {
+        "contract": CONTRACT_VERSION,
+        "file_id": str(routing.get("file_id") or ""),
+        "version": str(routing.get("version") or ""),
+        "parent": str(parent_route.get("parent") or ""),
+        "subgenre": str(metadata.get("subgenre") or ""),
+        "genre_confidence": str(metadata.get("genre_confidence") or ""),
+        "genre_families": list(metadata.get("genre_families") or []),
+        "identity": str(identity.get("status") or ""),
+        "destination_id": str(destination.get("destination_id") or ""),
+        "destination_status": str(destination.get("status") or ""),
+        "excluded": (routing.get("evidence") or {}).get("excluded") or {},
+    }
+
+
+def decision_digest(routing: Mapping[str, Any]) -> str:
+    """Stable digest of exactly what an approval binds to (no timestamps)."""
+    blob = json.dumps(_digest_payload(routing), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def assess_route(
+    track: Any,
+    candidates: Sequence[Any],
+    *,
+    disabled_families: Optional[Iterable[str]] = None,
+    artist_rules: Optional[Iterable[Any]] = None,
+    hdrr_policy: Optional[Dict[str, Any]] = None,
+    manual: Optional[Dict[str, Any]] = None,
+    research_state: str = "complete",
+    source_folder_id: str = "",
+    parents: Optional[Sequence[str]] = None,
+    vault_folders: Optional[Mapping[str, Sequence[str]]] = None,
+    allowlist_folder_ids: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Return the layered, read-only routing decision for one track.
+
+    ``research_state`` uses the validation stage vocabulary: only a terminal ``complete`` state may
+    reach a parent route. Destination layers are only evaluated when ``vault_folders`` is supplied,
+    so offline callers report ``not_checked`` rather than a fabricated folder.
+    """
+    version = track_version(track)
+    usable, excluded = candidate_exclusions(
+        track, candidates, disabled_families=disabled_families
+    )
+    field_data, _tempo_hint = coverage_decisions(
+        track,
+        usable,
+        manual or {},
+        artist_rules=artist_rules,
+        hdrr_policy=hdrr_policy,
+    )
+    genre_entry = field_data.get("genre") or {}
+    subgenre_entry = field_data.get("subgenre") or {}
+    fields = {
+        "genre": _as_display_field("genre", genre_entry),
+        "subgenre": _as_display_field("subgenre", subgenre_entry),
+        "bpm": _as_display_field("bpm", field_data.get("bpm") or {}),
+        "key": _as_display_field("key", field_data.get("key") or {}),
+    }
+    if not usable and excluded:
+        # Every stored candidate was removed by policy/version/staleness. Reporting "identity not
+        # verified" here would hide the real cause, so the route names the exclusion explicitly.
+        parent_ok, parent_reason = False, "parent_evidence_excluded"
+    else:
+        parent_ok, parent_reason = parent_route_eligibility(fields, usable, version, research_state)
+    parent = canonical_genre(str(genre_entry.get("value") or "")) if parent_ok else ""
+    families = _genre_families(genre_entry)
+    confidence = str(genre_entry.get("confidence") or "").upper()
+    identity_status = _identity_verification_status(track, usable)
+
+    metadata = {
+        "genre": str(genre_entry.get("value") or ""),
+        "genre_confidence": confidence,
+        "genre_state": str(genre_entry.get("state") or ""),
+        "genre_reason": str(genre_entry.get("reason") or ""),
+        "genre_families": families,
+        "genre_evidence_kind": str(genre_entry.get("genre_evidence_kind") or ""),
+        "subgenre": str(subgenre_entry.get("value") or ""),
+        "subgenre_confidence": str(subgenre_entry.get("confidence") or "").upper(),
+        "subgenre_state": str(subgenre_entry.get("state") or ""),
+        "subgenre_reason": str(subgenre_entry.get("reason") or ""),
+    }
+
+    identity = {
+        "status": identity_status,
+        "verified": identity_status in ("isrc_supported", "duration_supported"),
+        "isrc_present": bool(getattr(getattr(track, "metadata", None), "isrc", "") or ""),
+    }
+
+    parent_route = {
+        "eligible": bool(parent_ok),
+        "reason": parent_reason,
+        "parent": parent,
+        "evidence_available": bool(usable),
+        "taxonomy_supported": bool(parent),
+        "subgenre_review_outstanding": not bool(subgenre_entry.get("value")),
+    }
+
+    # A single-source MEDIUM parent may be reviewed explicitly, but never promoted silently.
+    single_source_medium = bool(parent) and confidence == "MEDIUM" and (
+        independent_genre_family_count(set(families)) < 2
+    )
+    sub = str(subgenre_entry.get("value") or "")
+    pair_ok = True
+    pair_reason = ""
+    if parent and sub:
+        pair_ok, pair_reason = validate_effective_pair(parent, sub)
+    routing: Dict[str, Any] = {
+        "contract_version": CONTRACT_VERSION,
+        "checked_utc": _utc_now_iso(),
+        "file_id": str(getattr(track, "file_id", "") or ""),
+        "name": str(getattr(getattr(track, "metadata", None), "title", "") or ""),
+        "version": version,
+        "evidence": {
+            "candidates_total": len(list(candidates or [])),
+            "candidates_usable": len(usable),
+            "excluded": summarize_exclusions(excluded),
+            "excluded_candidates": excluded,
+        },
+        "metadata": metadata,
+        "identity": identity,
+        "parent_route": parent_route,
+    }
+
+    destination = destination_layer(
+        parent,
+        parents=parents,
+        vault_folders=vault_folders,
+        source_folder_id=source_folder_id,
+        allowlist_folder_ids=allowlist_folder_ids,
+    )
+    routing["destination"] = destination
+
+    if not parent_ok:
+        approval_reason = parent_reason or "parent_route_inelegible"
+        approval_eligible = False
+    elif not pair_ok:
+        approval_reason = f"incompatible_genre_subgenre_pair:{pair_reason}"
+        approval_eligible = False
+    else:
+        approval_reason = "explicit_review_required" if single_source_medium else "ready"
+        approval_eligible = True
+    routing["approval"] = {
+        "eligible": approval_eligible,
+        "reason": approval_reason,
+        "explicit_review_required": single_source_medium,
+    }
+
+    execution_ok = bool(
+        approval_eligible
+        and destination.get("status") == _DESTINATION_RESOLVED
+        and destination.get("destination_id")
+    )
+    if not approval_eligible:
+        execution_reason = approval_reason
+    elif destination.get("status") != _DESTINATION_RESOLVED:
+        execution_reason = str(destination.get("status") or "destination_unresolved")
+    else:
+        execution_reason = "eligible_requires_explicit_plan_approval"
+    routing["execution"] = {
+        "eligible": execution_ok,
+        "reason": execution_reason,
+        "approval_bound": True,
+    }
+    routing["decision_digest"] = decision_digest(routing)
+    return routing
+
+
+def explain_route(routing: Mapping[str, Any]) -> List[str]:
+    """Short human lines for the CLI: one per layer."""
+    metadata = routing.get("metadata") or {}
+    identity = routing.get("identity") or {}
+    parent_route = routing.get("parent_route") or {}
+    destination = routing.get("destination") or {}
+    approval = routing.get("approval") or {}
+    execution = routing.get("execution") or {}
+    evidence = routing.get("evidence") or {}
+    lines = [
+        f"metadata: parent={metadata.get('genre') or '-'} ({metadata.get('genre_confidence') or '?'}) "
+        f"subgenre={metadata.get('subgenre') or '-'} source={','.join(metadata.get('genre_families') or []) or '-'}",
+        f"identity: {identity.get('status') or 'unknown'}",
+        f"parent route: {'eligible' if parent_route.get('eligible') else 'held'} "
+        f"({parent_route.get('reason') or '-'})",
+        f"destination: {destination.get('status') or 'not_checked'}"
+        + (f" -> {destination.get('destination_id')}" if destination.get("destination_id") else ""),
+        f"approval: {'eligible' if approval.get('eligible') else 'held'} ({approval.get('reason') or '-'})",
+        f"execution: {'eligible' if execution.get('eligible') else 'held'} ({execution.get('reason') or '-'})",
+    ]
+    excluded = evidence.get("excluded") or {}
+    if excluded.get("total"):
+        reasons = ", ".join(f"{k}={v}" for k, v in (excluded.get("by_reason") or {}).items())
+        lines.append(f"excluded evidence: {excluded['total']} candidate(s) ({reasons})")
+    return lines

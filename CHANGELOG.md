@@ -1,5 +1,55 @@
 # Changelog
 
+## 2.1.6 — practical execution and one routing contract
+
+Practical organisation release built on the v2.1.5.1 hotfix. Schema stays **3**, the acoustic
+analyzer stays **2.0.7**, and no provider request, audio download, live scan, Drive/Sheet write or
+production database change was performed during development.
+
+- **P0 — one routing contract (`musicvault/core/routing.py`).** `validate`/`diagnose` resolved a
+  parent from all stored candidates while `move-plan` filtered candidates by provider policy and
+  content version before resolving, then reported the result as a generic `missing_genre_evidence`.
+  The filter was legitimate; dropping the evidence silently was not. `assess_route()` now returns six
+  separated layers (metadata, identity, parent route, destination, approval, execution) and lists every
+  excluded candidate with a reason. All evidence excluded by policy/version/staleness reports
+  `parent_evidence_excluded`, never a misleading identity error. `decision_digest` binds contract
+  version, content version, parent, confidence, provenance, identity, destination and exclusions.
+- **P0 — opt-in bounded parent-only plan/executor.** New `parent-route-plan` / `parent-route-execute`
+  (distinct `drive_parent_route_plan` mode) accept at most two exact Drive IDs, require an existing
+  single Vault folder, carry `move_authorized=false`/`executable=false`, and bind each item to its
+  decision digest. A single-source MEDIUM parent is executable only here, marked
+  `explicit_review_required`. Execution requires the exact plan digest, a journal, and a per-ID
+  `--approve-file-id` set equal to the planned items; it re-reads membership/destination, recomputes
+  the decision, fails closed as `stale_plan` on any change, and makes one attempt per file (unknown
+  outcomes are reconciled, never retried). Normal `move-plan` behaviour is unchanged.
+- **P0 — dropdowns installed by sheet-setup.** Apply now installs the two flat `ONE_OF_LIST` rules for
+  `User Genre` and `User Subgenre` (rows 2..end) in the same ordered atomic `batchUpdate` as the column
+  expansion and header cells. Rules are read with `spreadsheets.get`/`includeGridData`; a column with a
+  different rule is a `validation_conflict` hold and is never overwritten; an unreadable rule refuses.
+  A repair run installs only missing rules, the second run is a verified no-op, and read-back verifies
+  grid size, header text and both rule value sets. The fingerprint now covers the rules, so v2.1.5.1
+  approvals cannot authorise a validation write.
+- **P1 — read-only source reconciliation (`inventory-reconcile`).** Paginated direct and recursive
+  listings classify unlisted stored source IDs as recursive-only, elsewhere under Vault, trashed,
+  inaccessible (404/403), non-audio/filtered or unknown, with observed evidence. Nothing is inferred
+  as deleted, nothing is marked stale and no inventory is mutated.
+- **P1 — machine-owned suggestion writer (`suggestion-sync`).** Preview or gated apply for the six
+  Suggested*/State columns only, joined by exact Drive ID. User columns, legacy fields and formulas are
+  never touched; duplicate/missing IDs and formula targets are holds; states distinguish
+  suggested/confirmed/conflict/unavailable/pending/held. Apply requires
+  `SUGGESTION_SYNC_APPLY_ENABLED=true`, `DRY_RUN=false`, the exact preview hash, a journal and a
+  ≤25-row cap, then reads every written cell back.
+- **Diagnostics.** `routing-explain` prints the six layers and exclusion reasons for exact IDs offline;
+  `route-compare` joins a validation export and a move-plan export by exact ID and attributes every
+  difference to a specific planner hold or to live-plan scope. Missing records are scoped out, never
+  called contradictions.
+- **P2 — menu.** Read-only `S` (suggestions preview), `V` (source reconciliation) and `P`
+  (parent-route plan from exact IDs), with the existing no-automatic-apply rule.
+- **Tests/docs.** New offline suites for the routing contract and parent-route executor (21), dropdown
+  installation (17), source reconciliation (9) and suggestion writing (18). Version 2.1.6;
+  `docs/HANDOVER_v2.1.6.md`. Live setup, suggestions, reconciliation and a parent-only move remain
+  **NOT RUN** until separately approved on the device.
+
 ## 2.1.5.1 — sheet-setup live apply hotfix
 
 Targeted maintenance fix for the live Tracks setup failure. Schema stays **3**, the acoustic

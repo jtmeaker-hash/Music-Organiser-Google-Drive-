@@ -3223,6 +3223,7 @@ def run_sheet_setup(
     from ..core.sheet_setup import (
         apply_sheet_setup,
         plan_sheet_setup,
+        read_validation_states,
         resolve_tracks_sheet_id,
     )
     from ..services.sheets import (
@@ -3251,11 +3252,14 @@ def run_sheet_setup(
         if data_columns > 0
         else []
     )
+    validation_read = read_validation_states(read_svc, config.sheet_id, metadata, header_row)
     plan = plan_sheet_setup(
         spreadsheet_id=config.sheet_id,
         metadata=metadata,
         headers=header_row,
         data_rows=raw_rows,
+        validation_states=validation_read.get("states") or {},
+        validation_error=validation_read.get("error") or "",
     )
     print("\n=== TRACKS COLUMN SETUP (preview only unless --apply) ===")
     print(f"  Numeric Tracks sheetId:     {plan['sheet_id']} ({'resolved' if plan['sheet_id_ok'] else 'HOLD'})")
@@ -3277,10 +3281,14 @@ def run_sheet_setup(
         print("                              no lock: concurrent edits are detected by read-back, not prevented")
     dropdowns = (plan.get("validation_preview") or {}).get("requests") or []
     if dropdowns:
-        targets = ", ".join(
-            f"{item['header']} {item['a1_range'].split('!', 1)[-1]}" for item in dropdowns
-        )
-        print(f"  Dropdowns (NOT installed):  {targets} (header-only apply; separate approval)")
+        print("  Dropdowns (installed by apply in the same atomic batch):")
+        for item in dropdowns:
+            print(
+                f"    {item['header']}: {item['a1_range'].split('!', 1)[-1]} "
+                f"[{item.get('state', 'unverified')}] {len(item.get('values') or [])} value(s)"
+            )
+        if not plan.get("validation_setup_complete"):
+            print("    some rules are missing or unverified; apply installs only the missing ones")
     for hold in plan["holds"]:
         print(f"  [!] {hold.get('action')}: {hold.get('reason')}")
     if plan["already_set_up"]:
@@ -3317,7 +3325,10 @@ def run_sheet_setup(
             if observed:
                 print(f"      Grid after read-back: {observed.get('grid_after')} columns; "
                       f"headers verified: {observed.get('headers_written')}")
-            print("      Dropdowns:                  not installed (header-only; separate approval)")
+                print(
+                    f"      Dropdown rules written/verified: {result.get('validation_writes', 0)} / "
+                    f"{bool(result.get('validation_installed'))}"
+                )
             print(f"      Journal: {result.get('journal', '')}")
     if export_json is not None:
         export_safe_json(export_json, payload, config.known_secrets())
@@ -3996,3 +4007,346 @@ def run_review_score(
         export_safe_csv(export_csv, cols, strata_rows, config.known_secrets())
         print(f"[✓] Exported review score CSV to {export_csv}")
     return report
+
+
+# ---------------------------------------------------------------------------
+# v2.1.6 practical execution: shared routing diagnostics, parent-only routes,
+# read-only source reconciliation and machine-owned Sheet suggestions.
+# ---------------------------------------------------------------------------
+
+
+def _load_exact_ids(file_ids: Optional[List[str]], ids_file: str = "") -> List[str]:
+    """Exact-ID allowlist: repeatable --file-id plus one optional UTF-8 file. Never expands."""
+    ids: List[str] = []
+    for raw in file_ids or []:
+        value = str(raw).strip()
+        if value and value not in ids:
+            ids.append(value)
+    if str(ids_file or "").strip():
+        path = Path(ids_file)
+        if not path.is_file():
+            raise RuntimeError(f"--ids-file not found: {ids_file}")
+        for line in path.read_text(encoding="utf-8").splitlines():
+            value = line.strip()
+            if value and not value.startswith("#") and value not in ids:
+                ids.append(value)
+    return ids
+
+
+def _mask_file_id(file_id: str) -> str:
+    value = str(file_id or "")
+    if len(value) <= 10:
+        return value
+    return f"{value[:6]}...{value[-4:]}"
+
+
+def run_routing_explain(
+    config: Config,
+    db: Database,
+    *,
+    file_ids: Optional[List[str]] = None,
+    ids_file: str = "",
+    export_json: Optional[Path] = None,
+    verbose: bool = False,
+    quiet: bool = False,
+) -> Dict[str, Any]:
+    """Read-only layered routing explanation for exact IDs. Zero network, zero writes."""
+    from ..core.artist_rules import load_artist_rules as _load_rules
+    from ..core.coverage import _disabled_families
+    from ..core.routing import CONTRACT_VERSION, assess_route, explain_route
+    from ..core.rules import hdrr_policy_from_config
+    from ..core.validation import DEFAULT_MAX_ATTEMPTS, research_state
+
+    wanted = _load_exact_ids(file_ids, ids_file)
+    if not wanted:
+        raise RuntimeError(
+            "routing-explain requires at least one exact --file-id or --ids-file; scope never expands."
+        )
+    disabled = _disabled_families(config)
+    artist_rules = _load_rules(db=db, config=config, active_only=True)
+    hdrr_policy = hdrr_policy_from_config(config)
+    records: List[Dict[str, Any]] = []
+    unknown: List[str] = []
+    for fid in wanted:
+        track = db.get_track(fid)
+        if track is None:
+            unknown.append(fid)
+            continue
+        state, _reason = research_state(track, now_iso="", max_attempts=DEFAULT_MAX_ATTEMPTS)
+        try:
+            routing = assess_route(
+                track,
+                db.get_candidates(fid),
+                disabled_families=disabled,
+                artist_rules=artist_rules,
+                hdrr_policy=hdrr_policy,
+                research_state=state,
+            )
+        except Exception as exc:  # a resolver failure must be reported, never hidden
+            records.append(
+                {"file_id": fid, "name": track.metadata.title, "error": config.redact(exc)}
+            )
+            continue
+        records.append(routing)
+        if not quiet:
+            label = fid if verbose else _mask_file_id(fid)
+            print(f"\n[{label}] {track.metadata.artist} - {track.metadata.title}")
+            for line in explain_route(routing):
+                print(f"  {line}")
+            print(f"  decision digest: {routing['decision_digest']}")
+    payload = {
+        "mode": "read_only_routing_explain",
+        "contract_version": CONTRACT_VERSION,
+        "network_requests": 0,
+        "db_mutations": 0,
+        "disabled_provider_families": sorted(disabled),
+        "requested": len(wanted),
+        "records": records,
+        "unknown_ids": unknown,
+        "notes": [
+            "Destination and execution layers are 'not_checked' offline: run parent-route-plan for a live folder check.",
+            "A blank parent with excluded candidates is attributed to a provider/version exclusion, not guessed.",
+            "This command never writes, moves, contacts a provider or authorises a move.",
+        ],
+    }
+    if not quiet:
+        print(
+            f"\n=== ROUTING EXPLAIN ({CONTRACT_VERSION}) ===\n"
+            f"  Requested: {len(wanted)} | explained: {len(records)} | unknown IDs: {len(unknown)}\n"
+        )
+    if export_json:
+        export_safe_json(export_json, payload, config.known_secrets())
+        print(f"[✓] Exported routing explanation to {export_json}")
+    return payload
+
+
+def run_route_compare(
+    *,
+    validation_path: Path,
+    plan_path: Path,
+    export_json: Optional[Path] = None,
+    sample_limit: int = 25,
+) -> Dict[str, Any]:
+    """Offline exact-ID comparison of a validation export and a move-plan export."""
+    from ..core.route_compare import compare_exports, summarize
+
+    for label, path in (("validation", validation_path), ("plan", plan_path)):
+        if path is None or not Path(path).is_file():
+            raise RuntimeError(f"--{label} must be an existing JSON export file.")
+    validation = json.loads(Path(validation_path).read_text(encoding="utf-8"))
+    plan = json.loads(Path(plan_path).read_text(encoding="utf-8"))
+    report = compare_exports(validation, plan, sample_limit=sample_limit)
+    print("\n=== VALIDATION vs MOVE-PLAN (exact IDs, offline) ===")
+    for line in summarize(report):
+        print(f"  {line}")
+    print("  [!] Samples keep real Drive IDs; publish counts only.")
+    if export_json:
+        export_safe_json(export_json, report, set())
+        print(f"[✓] Exported comparison JSON to {export_json}")
+    return report
+
+
+def run_parent_route_plan(
+    config: Config,
+    db: Database,
+    *,
+    file_ids: Optional[List[str]] = None,
+    ids_file: str = "",
+    export_json: Optional[Path] = None,
+    max_items: int = 2,
+    allowlist_folder_ids: Optional[List[str]] = None,
+    verbose: bool = False,
+    drive_override: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Build the read-only, per-ID, digest-bound parent-only route plan."""
+    from ..core.drive_moves import MAX_PARENT_ROUTE_ITEMS, build_parent_route_plan
+
+    wanted = _load_exact_ids(file_ids, ids_file)
+    if not wanted:
+        raise RuntimeError(
+            "parent-route-plan requires explicit exact --file-id values; it never expands scope."
+        )
+    if max_items > MAX_PARENT_ROUTE_ITEMS:
+        raise RuntimeError(
+            f"The initial parent-only pilot is capped at {MAX_PARENT_ROUTE_ITEMS} exact IDs."
+        )
+    drive = _resolve_drive_service(config, drive_override)
+    if drive is None:
+        print("[✗] Google authentication is required to build a parent-route plan.")
+        return {"mode": "error", "error": "authentication_required"}
+
+    plan = build_parent_route_plan(
+        db,
+        config,
+        drive,
+        source_folder_id=config.source_folder_id,
+        vault_folder_id=config.vault_folder_id,
+        file_ids=wanted,
+        allowlist_folder_ids=allowlist_folder_ids or None,
+        max_items=max_items,
+    )
+    counts = plan.get("counts") or {}
+    print("\n=== PARENT-ONLY ROUTE PLAN (read-only, opt-in) ===")
+    print(f"  Plan SHA-256:               {plan['plan_sha256']}")
+    print(f"  Requested / executable:     {counts.get('requested', 0)} / {counts.get('items', 0)} (cap {plan.get('max_items')})")
+    print(f"  Already correct:            {counts.get('already_correct', 0)}")
+    print(f"  Holds:                      {counts.get('holds', 0)} {counts.get('holds_by_reason', {})}")
+    print(f"  Explicit-review items:      {counts.get('explicit_review_required', 0)} (single-source MEDIUM)")
+    for item in plan.get("items") or []:
+        label = item["file_id"] if verbose else _mask_file_id(item["file_id"])
+        print(
+            f"  [>] {label} {item['name']} -> {item['parent_genre']} "
+            f"({item['destination_parent_id']}, subgenre={item['subgenre']})"
+        )
+        print(f"      decision digest: {item['decision_digest']} review_required={item['explicit_review_required']}")
+    for hold in plan.get("holds") or []:
+        print(f"  [!] {_mask_file_id(hold['file_id'])} {hold['reason']}: {hold.get('detail', '')}")
+    print("  [!] move_authorized=False, executable=False: this plan is not an authorization.")
+    print("  [!] Execution needs the exact digest PLUS an explicit --approve-file-id for every item.")
+    if export_json:
+        export_safe_json(export_json, plan, config.known_secrets())
+        print(f"[✓] Saved parent-route plan to {export_json}")
+    else:
+        print("  [!] No --export-json given: this plan cannot be executed later.")
+    return plan
+
+
+def run_parent_route_execute(
+    config: Config,
+    db: Database,
+    *,
+    plan_path: Optional[Path],
+    confirm_sha256: str,
+    approve_file_ids: Optional[List[str]] = None,
+    max_items: int = 2,
+    journal_path: Optional[Path] = None,
+    drive_override: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Execute exactly one approved parent-only plan; no retry of an unknown outcome."""
+    from ..core.drive_moves import execute_parent_route_plan
+
+    if plan_path is None or not Path(plan_path).is_file():
+        raise RuntimeError("parent-route-execute requires an existing --plan JSON file.")
+    if not str(confirm_sha256 or "").strip():
+        raise RuntimeError("parent-route-execute requires --confirm-sha256 matching the plan digest.")
+    if not (approve_file_ids or []):
+        raise RuntimeError("parent-route-execute requires --approve-file-id for every planned item.")
+    if journal_path is None:
+        raise RuntimeError("parent-route-execute requires --journal (durable intent before the move).")
+    plan = json.loads(Path(plan_path).read_text(encoding="utf-8"))
+    drive = _resolve_drive_service(config, drive_override)
+    if drive is None:
+        print("[✗] Google authentication is required to execute a parent route.")
+        return {"mode": "error", "error": "authentication_required"}
+    result = execute_parent_route_plan(
+        config,
+        db,
+        drive,
+        plan,
+        str(confirm_sha256).strip(),
+        approve_file_ids=list(approve_file_ids or []),
+        max_items=max_items,
+        journal_path=journal_path,
+    )
+    counts = result.get("counts") or {}
+    print("\n=== PARENT-ONLY ROUTE EXECUTION ===")
+    print(f"  Journal manifest:           {result.get('manifest_id')}")
+    print(f"  Status:                     {result.get('status')}")
+    print(f"  Moved / already correct:    {counts.get('moved', 0)} / {counts.get('already_correct', 0)}")
+    print(f"  Stale / recheck-held:       {counts.get('stale_plan', 0)} / {counts.get('held_recheck', 0)}")
+    print(f"  Conflicts / failed:         {counts.get('conflict', 0)} / {counts.get('failed', 0)}")
+    print(f"  Unknown (reconcile):        {counts.get('unknown_needs_reconcile', 0)}")
+    if counts.get("unknown_needs_reconcile"):
+        print("  [!] An unknown outcome is never retried automatically. Reconcile from the journal first.")
+    return result
+
+
+def run_inventory_reconcile(
+    config: Config,
+    db: Database,
+    *,
+    sample_limit: int = 50,
+    export_json: Optional[Path] = None,
+    drive_override: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Read-only classification of stored source IDs against live Drive listings."""
+    from ..core.inventory_reconcile import classify_source_membership
+
+    drive = _resolve_drive_service(config, drive_override)
+    if drive is None:
+        print("[✗] Google authentication is required for source reconciliation.")
+        return {"mode": "error", "error": "authentication_required"}
+    report = classify_source_membership(db, config, drive, sample_limit=sample_limit)
+    counts = report.get("counts") or {}
+    print("\n=== SOURCE MEMBERSHIP RECONCILIATION (read-only) ===")
+    print(f"  Inventory source tracks:    {counts.get('inventory_source_tracks', 0)}")
+    print(f"  Direct listing audio:       {counts.get('direct_listing_audio_items', 0)}")
+    print(f"  Recursive listing audio:    {counts.get('recursive_listing_audio_items', 0)}")
+    print(f"  Matched direct:             {counts.get('matched_direct', 0)}")
+    print(f"  Recursive-only:             {counts.get('matched_recursive_only', 0)}")
+    print(f"  Not listed (total/sampled): {counts.get('inventory_not_listed_total', 0)} / {counts.get('sampled_not_listed', 0)}")
+    print(f"  Listed not inventoried:     {counts.get('listed_not_in_inventory_total', 0)}")
+    print(f"  Classifications:            {counts.get('classifications', {})}")
+    print("  [!] A listing gap is evidence, never proof of deletion. No inventory mutation was performed.")
+    if export_json:
+        export_safe_json(export_json, report, config.known_secrets())
+        print(f"[✓] Exported reconciliation JSON to {export_json}")
+    return report
+
+
+def run_suggestion_sync(
+    config: Config,
+    db: Database,
+    *,
+    apply: bool = False,
+    approval_hash: str = "",
+    journal_path: Optional[Path] = None,
+    export_json: Optional[Path] = None,
+    max_rows: int = 25,
+    file_ids: Optional[List[str]] = None,
+    sheets_override: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Preview (default) or apply the machine-owned Suggested/State columns."""
+    from ..core.suggestion_sync import apply_suggestions, plan_suggestions
+
+    sheets = sheets_override
+    if sheets is None:
+        creds = GoogleAuthManager(config).get_credentials()
+        if not creds:
+            raise RuntimeError("Google authentication is required for suggestion-sync.")
+        sheets = SheetsService(creds)
+    preview = plan_suggestions(
+        db, config, sheets, max_rows=max_rows, file_ids=_load_exact_ids(file_ids) or None
+    )
+    counts = preview.get("counts") or {}
+    print("\n=== SUGGESTION SYNC (machine-owned columns) ===")
+    print(f"  Preview hash:               {preview.get('preview_hash')}")
+    print(f"  Rows considered / updates:  {counts.get('rows_considered', 0)} / {counts.get('planned_updates', 0)}")
+    print(f"  No change:                  {counts.get('no_change', 0)}")
+    print(f"  Holds:                      {counts.get('holds', 0)} {counts.get('holds_by_reason', {})}")
+    print("  [!] Only Suggested*/State columns are written; User Genre/User Subgenre and legacy fields are untouched.")
+    payload: Dict[str, Any] = preview
+    if apply:
+        if journal_path is None:
+            raise RuntimeError("--apply requires --journal.")
+        result = apply_suggestions(
+            config,
+            db,
+            sheets,
+            preview,
+            str(approval_hash or ""),
+            str(journal_path),
+            max_row_updates=max_rows,
+        )
+        payload = {"preview": preview, "apply": result}
+        print(f"  Apply status:               {result.get('status')}")
+        if result.get("refused"):
+            print(f"  [✗] Refused: {result.get('refused')} - {result.get('detail', '')}")
+        if result.get("observed"):
+            print(f"  Observed:                   {result.get('observed')}")
+    elif not export_json:
+        print("  [!] Preview only. Save it with --export-json before requesting approval.")
+    if export_json:
+        export_safe_json(export_json, payload, config.known_secrets())
+        print(f"[✓] Exported suggestion report to {export_json}")
+    return payload

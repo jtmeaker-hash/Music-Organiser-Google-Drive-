@@ -73,6 +73,7 @@ class GridFakeSheets:
         self.value_write_calls = []
         self.expansions = []
         self.validations = []
+        self.validation_rules = {}
         # Failure injection.
         self.fail_metadata = False
         self.fail_header_read = False
@@ -172,6 +173,14 @@ class GridFakeSheets:
     def fetch_master_rows(self, spreadsheet_id, range_name="Tracks!A2:AA"):
         return self.read_values(spreadsheet_id, range_name)
 
+    def read_data_validations(self, spreadsheet_id, sheet_title, a1_range):
+        start_row, end_row, start_col, end_col = self._parse(a1_range)
+        self._check_range(a1_range, start_row, end_row, start_col, end_col)
+        return {
+            "rule": copy.deepcopy(self.validation_rules.get(start_col)),
+            "rows_read": 1,
+        }
+
     # -- writes --------------------------------------------------------------------------------
     def batch_update(self, spreadsheet_id, requests):
         self.batch_update_calls.append(copy.deepcopy(requests))
@@ -230,6 +239,7 @@ class GridFakeSheets:
                     start_col,
                     end_col,
                 )
+                self.validation_rules[start_col] = copy.deepcopy(spec["rule"])
                 self.validations.append(copy.deepcopy(spec))
             else:
                 raise FakeHttpError(400, f"Unsupported request: {sorted(request)}")
@@ -350,7 +360,13 @@ def test_apply_uses_one_ordered_batch_update_expanding_only_the_needed_columns(t
     assert result["applied"] is True
     assert len(service.batch_update_calls) == 1
     requests = service.batch_update_calls[0]
-    assert len(requests) == 2
+    # One atomic batch: expansion, the exact header cells, then the two owned dropdown rules.
+    assert [list(request) for request in requests] == [
+        ["appendDimension"],
+        ["updateCells"],
+        ["setDataValidation"],
+        ["setDataValidation"],
+    ]
     assert list(requests[0]) == ["appendDimension"]
     assert requests[0]["appendDimension"] == {
         "sheetId": 777,
@@ -370,10 +386,10 @@ def test_apply_uses_one_ordered_batch_update_expanding_only_the_needed_columns(t
         MANUAL_HEADERS
     )
     assert update["fields"] == "userEnteredValue"
-    # Header-only: no dropdown/validation write and no legacy values.batchUpdate path.
-    assert service.validations == []
+    # v2.1.6 installs the two flat user dropdowns in the same ordered batch.
+    assert [spec["range"]["startColumnIndex"] for spec in service.validations] == [27, 31]
+    assert all(spec["range"]["startRowIndex"] == 1 for spec in service.validations)
     assert service.value_write_calls == []
-    assert not any("setDataValidation" in request for request in requests)
 
 
 def test_preview_reads_are_bounded_to_a_narrow_grid(capsys):
@@ -394,7 +410,10 @@ def test_preview_reads_are_bounded_to_a_narrow_grid(capsys):
     assert plan["writes"][0]["column_index"] == 20
     assert "Tracks!A2:T" in service.read_ranges
     assert "Tracks!A2:AA" not in service.read_ranges
-    assert "Dropdowns (NOT installed)" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Dropdowns (installed by apply in the same atomic batch)" in out
+    # The new user columns do not exist on this narrow grid yet, so they are known-missing rules.
+    assert "User Genre: U2:U [missing]" in out
 
 
 def test_already_expanded_grid_writes_headers_without_an_append_request(tmp_path):
@@ -407,7 +426,11 @@ def test_already_expanded_grid_writes_headers_without_an_append_request(tmp_path
     assert result["applied"] is True
     assert result["status"] == "completed"
     assert len(service.batch_update_calls) == 1
-    assert [list(request) for request in service.batch_update_calls[0]] == [["updateCells"]]
+    assert [list(request) for request in service.batch_update_calls[0]] == [
+        ["updateCells"],
+        ["setDataValidation"],
+        ["setDataValidation"],
+    ]
     assert service.column_count == 35
     assert service.headers[27:35] == list(MANUAL_HEADERS)
 
@@ -701,8 +724,8 @@ def test_preview_shows_exact_one_of_list_ranges_derived_from_header_lookup():
     service = GridFakeSheets(headers=_headers(27), column_count=27)
     plan = _build_plan(service)
     preview = plan["validation_preview"]
-    assert preview["installed_by_apply"] is False
-    assert "header-only" in preview["blocker"]
+    assert preview["installed_by_apply"] is True
+    assert "flat ONE_OF_LIST" in preview["scope"]
     by_header = {request["header"]: request for request in preview["requests"]}
     genre = by_header[USER_GENRE_HEADER]
     subgenre = by_header[USER_SUBGENRE_HEADER]
@@ -720,13 +743,14 @@ def test_preview_shows_exact_one_of_list_ranges_derived_from_header_lookup():
     assert genre["strict"] is True and subgenre["strict"] is True
 
 
-def test_apply_never_installs_dropdowns_even_when_headers_are_written(tmp_path):
+def test_apply_installs_both_user_dropdowns_when_headers_are_written(tmp_path):
     service = GridFakeSheets(headers=_headers(27), column_count=27)
     plan = _build_plan(service)
     result = _apply(service, plan, tmp_path)
     assert result["applied"] is True
-    assert result["validation_installed"] is False
-    assert service.validations == []
+    assert result["validation_installed"] is True
+    assert len(service.validations) == 2
+    assert {spec["range"]["startColumnIndex"] for spec in service.validations} == {27, 31}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -762,7 +786,7 @@ def test_run_sheet_setup_applies_through_the_real_command_path(tmp_path, capsys)
     assert service.headers[27:35] == list(MANUAL_HEADERS)
     out = capsys.readouterr().out
     assert "Setup status: completed" in out
-    assert "Dropdowns:                  not installed" in out
+    assert "Dropdown rules written/verified: 2 / True" in out
 
     refused = run_sheet_setup(
         _RunConfig(),

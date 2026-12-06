@@ -275,6 +275,29 @@ class SheetsService:
         """Build complete 2D sheet grid (`header + rows`) for staging/exporting the `Artist_Rules` tab."""
         return [list(ARTIST_RULES_HEADERS)] + [artist_rule_to_sheet_row(r) for r in rules]
 
+    def read_data_validations(
+        self, spreadsheet_id: str, sheet_title: str, a1_range: str
+    ) -> Dict[str, Any]:
+        """Read the data-validation rule carried by the first cell of a bounded range (read-only).
+
+        ``values.get`` never returns validation rules, so this uses ``spreadsheets.get`` with
+        ``includeGridData`` and only the ``dataValidation`` field. It is a plain GET, so the read-only
+        preview can report the true rule state instead of refusing every preview as unverified.
+        """
+        range_name = a1_range if "!" in a1_range else f"'{sheet_title}'!{a1_range}"
+        resp = self.service.spreadsheets().get(
+            spreadsheetId=spreadsheet_id,
+            ranges=[range_name],
+            includeGridData=True,
+            fields="sheets(data(rowData(values(dataValidation))))",
+        ).execute(num_retries=3)
+        sheets = resp.get("sheets") or []
+        data = (sheets[0].get("data") if sheets else None) or []
+        row_data = (data[0].get("rowData") if data else None) or []
+        first_row = (row_data[0].get("values") if row_data else None) or []
+        rule = (first_row[0].get("dataValidation") if first_row else None) or None
+        return {"rule": rule, "rows_read": len(row_data)}
+
     def apply_batch_updates(
         self,
         spreadsheet_id: str,
@@ -312,6 +335,29 @@ class ControlledSheetsService:
             params["valueRenderOption"] = value_render_option
         resp = self.service.spreadsheets().values().get(**params).execute(num_retries=3)
         return resp.get("values", [])
+
+    def read_data_validations(
+        self, spreadsheet_id: str, sheet_title: str, a1_range: str
+    ) -> Dict[str, Any]:
+        """Read the data-validation rule carried by the first cell of a bounded range (read-only).
+
+        ``values.get`` never returns validation rules, so this uses ``spreadsheets.get`` with
+        ``includeGridData`` and only the ``dataValidation`` field. The caller passes an in-grid
+        range; the returned ``rule`` is the raw Sheets ``dataValidation`` object or ``None``.
+        """
+        range_name = a1_range if "!" in a1_range else f"'{sheet_title}'!{a1_range}"
+        resp = self.service.spreadsheets().get(
+            spreadsheetId=spreadsheet_id,
+            ranges=[range_name],
+            includeGridData=True,
+            fields="sheets(data(rowData(values(dataValidation))))",
+        ).execute(num_retries=3)
+        sheets = resp.get("sheets") or []
+        data = (sheets[0].get("data") if sheets else None) or []
+        row_data = (data[0].get("rowData") if data else None) or []
+        first_row = (row_data[0].get("values") if row_data else None) or []
+        rule = (first_row[0].get("dataValidation") if first_row else None) or None
+        return {"rule": rule, "rows_read": len(row_data)}
 
     def batch_read_values(
         self, spreadsheet_id: str, ranges: List[str], chunk_size: int = 100

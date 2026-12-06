@@ -35,6 +35,26 @@ class _FakeSheets:
         self.writes = []
         self.expansions = []
         self.batch_requests = []
+        self.validation_rules = {}
+        # A sheet that already has both owned headers is modelled as already carrying the two
+        # matching dropdown rules, so the v2.1.5 idempotence scenario stays a true no-op.
+        if USER_GENRE_HEADER in self.headers and USER_SUBGENRE_HEADER in self.headers:
+            from musicvault.core.genre import SUBGENRE_PARENT as _SP
+
+            for header in (USER_GENRE_HEADER, USER_SUBGENRE_HEADER):
+                values = (
+                    sorted({p for p in _SP.values() if p})
+                    if header == USER_GENRE_HEADER
+                    else sorted(_SP)
+                )
+                self.validation_rules[self.headers.index(header)] = {
+                    "condition": {
+                        "type": "ONE_OF_LIST",
+                        "values": [{"userEnteredValue": v} for v in values],
+                    },
+                    "strict": True,
+                    "showCustomUi": True,
+                }
         self.metadata = metadata or {
             "sheets": [
                 {
@@ -55,6 +75,14 @@ class _FakeSheets:
             return [list(self.headers)]
         return [[self.cells.get(range_name, "")]]
 
+    def read_data_validations(self, spreadsheet_id, sheet_title, a1_range):
+        match = re.search(r"!([A-Z]+)2", a1_range)
+        index = 0
+        for ch in (match.group(1) if match else "A"):
+            index = index * 26 + (ord(ch) - 64)
+        index -= 1
+        return {"rule": self.validation_rules.get(index), "rows_read": 1}
+
     def ensure_tab_min_columns(self, spreadsheet_id, tab_name, min_cols):
         self.expansions.append((tab_name, min_cols))
         for sheet in self.metadata["sheets"]:
@@ -72,6 +100,9 @@ class _FakeSheets:
                 length = int(request["appendDimension"]["length"])
                 props["columnCount"] = int(props["columnCount"]) + length
                 self.expansions.append(("Tracks", props["columnCount"]))
+            elif "setDataValidation" in request:
+                spec = request["setDataValidation"]
+                self.validation_rules[int(spec["range"]["startColumnIndex"])] = spec["rule"]
             elif "updateCells" in request:
                 spec = request["updateCells"]
                 start = int(spec["range"]["startColumnIndex"])
@@ -211,19 +242,19 @@ def test_data_below_a_proposed_header_blocks_the_write():
     assert below[0]["rows"] == [2]
 
 
-def test_all_headers_present_is_an_idempotent_no_op():
+def test_all_headers_present_is_an_idempotent_no_op(tmp_path):
     headers = _base_headers(width=35)
     for index, name in enumerate(MANUAL_HEADERS, start=27):
         headers[index] = name
-    plan = _apply_plan(headers=headers)
+    plan = _apply_plan(headers=headers, column_count=35)
     assert plan["already_set_up"] is True
     assert plan["writes"] == []
     result = apply_sheet_setup(
-        _FakeSheets(headers),
+        _FakeSheets(headers, metadata=_metadata(column_count=35)),
         _Config(enabled=True, dry_run=False),
         plan,
         approval_hash=plan["fingerprint"],
-        journal_path="journal.jsonl",
+        journal_path=str(tmp_path / "journal.jsonl"),
         allow_writes=True,
     )
     assert result["applied"] is True
