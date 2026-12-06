@@ -1,5 +1,5 @@
 """
-Package CLI entrypoint for Music Vault Manager v2.1.5.
+Package CLI entrypoint for Music Vault Manager v2.1.5.1.
 """
 import argparse
 import sys
@@ -333,19 +333,26 @@ def build_parser() -> argparse.ArgumentParser:
     mc_p.add_argument("--journal", type=str, default="", help="UTF-8 JSONL journal path (required to apply)")
     mc_p.add_argument("--export-json", type=str, default="", help="Export the preview/apply report to UTF-8 JSON")
 
-    # sheet-setup (idempotent additive column installation; real numeric sheet id; preview default)
+    # sheet-setup (idempotent additive column installation; grid-aware single batchUpdate; preview default)
     ss_p = subparsers.add_parser(
         "sheet-setup",
         help="Preview or apply the additive manual-classification Tracks columns (idempotent; real sheetId)",
         description=(
             "Read the actual numeric Tracks sheetId from spreadsheet metadata, locate owned headers "
             "by text, and append only missing headers after the last occupied column. Refuses "
-            "duplicate/ambiguous headers, data below a target column, a stale header snapshot or a "
-            "missing sheetId. --apply requires the exact fingerprint, SHEET_SETUP_APPLY_ENABLED=true, "
-            "DRY_RUN=false and a journal; it writes only the missing header cells."
+            "duplicate/ambiguous headers, data or formulas below an in-grid target column, a stale "
+            "header/grid snapshot or a missing sheetId; never reads a range outside the current grid. "
+            "--apply requires the exact fingerprint, SHEET_SETUP_APPLY_ENABLED=true, DRY_RUN=false "
+            "and a journal; it expands only the needed columns and writes only the missing header "
+            "cells in one ordered, atomic batchUpdate. Header-only: dropdown validation is previewed "
+            "but not installed by this version."
         ),
     )
-    ss_p.add_argument("--apply", action="store_true", help="Write the previewed missing header cells")
+    ss_p.add_argument(
+        "--apply",
+        action="store_true",
+        help="Expand the grid and write the previewed missing header cells (header-only; no dropdowns)",
+    )
     ss_p.add_argument("--approval-hash", type=str, default="", help="Exact preview fingerprint")
     ss_p.add_argument("--journal", type=str, default="", help="UTF-8 JSONL journal path (required to apply)")
     ss_p.add_argument("--export-json", type=str, default="", help="Export the setup preview/apply report to UTF-8 JSON")

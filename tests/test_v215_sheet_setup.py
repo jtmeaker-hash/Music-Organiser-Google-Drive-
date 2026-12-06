@@ -34,6 +34,7 @@ class _FakeSheets:
         self.cells = {}
         self.writes = []
         self.expansions = []
+        self.batch_requests = []
         self.metadata = metadata or {
             "sheets": [
                 {
@@ -49,8 +50,8 @@ class _FakeSheets:
     def get_spreadsheet_metadata(self, spreadsheet_id):
         return self.metadata
 
-    def read_values(self, spreadsheet_id, range_name):
-        if range_name.endswith("!1:1"):
+    def read_values(self, spreadsheet_id, range_name, value_render_option=None):
+        if re.search(r"![A-Z]*1(?::[A-Z]*1)?$", range_name):
             return [list(self.headers)]
         return [[self.cells.get(range_name, "")]]
 
@@ -62,6 +63,28 @@ class _FakeSheets:
                 props["gridProperties"]["columnCount"] = max(
                     int(props["gridProperties"]["columnCount"]), int(min_cols)
                 )
+
+    def batch_update(self, spreadsheet_id, requests):
+        self.batch_requests.append(requests)
+        props = self.metadata["sheets"][0]["properties"]["gridProperties"]
+        for request in requests:
+            if "appendDimension" in request:
+                length = int(request["appendDimension"]["length"])
+                props["columnCount"] = int(props["columnCount"]) + length
+                self.expansions.append(("Tracks", props["columnCount"]))
+            elif "updateCells" in request:
+                spec = request["updateCells"]
+                start = int(spec["range"]["startColumnIndex"])
+                for offset, cell in enumerate(spec["rows"][0]["values"]):
+                    value = cell["userEnteredValue"]["stringValue"]
+                    index = start + offset
+                    while len(self.headers) <= index:
+                        self.headers.append("")
+                    self.headers[index] = value
+                    self.writes.append(
+                        {"range": f"'Tracks'!{column_letter(index)}1", "value": value}
+                    )
+        return {"updatedCells": len(requests)}
 
     def batch_write_values_raw(self, spreadsheet_id, data):
         for item in data:
@@ -104,10 +127,10 @@ def _base_headers(width=27):
     return headers
 
 
-def _apply_plan(headers=None, rows=None):
+def _apply_plan(headers=None, rows=None, column_count=28):
     return plan_sheet_setup(
         spreadsheet_id="sheet-123",
-        metadata=_metadata(),
+        metadata=_metadata(column_count=column_count),
         headers=headers or _base_headers(),
         data_rows=rows or [["Title", "Artist"]],
     )
@@ -293,8 +316,9 @@ def test_apply_refuses_when_the_preview_has_holds(tmp_path):
 def test_apply_writes_only_missing_header_cells_verifies_and_journals(tmp_path):
     headers = _base_headers(width=30)
     headers[29] = "Notes"
-    plan = _apply_plan(headers=headers)
-    service = _FakeSheets(headers)
+    # A 30-column grid holding 30 headers is consistent with what the API can actually return.
+    plan = _apply_plan(headers=headers, column_count=30)
+    service = _FakeSheets(headers, metadata=_metadata(column_count=30))
     journal = tmp_path / "setup.jsonl"
     result = apply_sheet_setup(
         service,
@@ -306,16 +330,29 @@ def test_apply_writes_only_missing_header_cells_verifies_and_journals(tmp_path):
     )
 
     assert result["applied"] is True
-    assert result["status"] == "applied_verified"
+    assert result["status"] == "completed"
     assert result["writes"] == len(MANUAL_HEADERS)
     assert [w["value"] for w in service.writes] == list(MANUAL_HEADERS)
     assert service.expansions == [("Tracks", 38)]
     assert plan["writes"][0]["column_index"] == 30
+    # One ordered batchUpdate: expansion first, then the exact owned header cells.
+    assert len(service.batch_requests) == 1
+    requests = service.batch_requests[0]
+    assert requests[0]["appendDimension"]["length"] == 8
+    update = requests[1]["updateCells"]
+    assert update["range"]["startColumnIndex"] == 30
+    assert update["range"]["endColumnIndex"] == 38
     # The fake started with 30 columns; every unrelated existing header stayed untouched.
     assert service.headers[29] == "Notes"
     entries = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines()]
-    assert len(entries) == len(MANUAL_HEADERS)
-    assert all(entry["approval_hash"] == plan["fingerprint"] for entry in entries)
+    events = [entry["event"] for entry in entries]
+    assert events.count("batch_intended") == 1
+    assert events.count("readback") == 1
+    assert all(
+        entry["approval_hash"] == plan["fingerprint"]
+        for entry in entries
+        if "approval_hash" in entry
+    )
     assert plan["rollback"]["restore"]
 
 

@@ -3220,7 +3220,11 @@ def run_sheet_setup(
     sheets_override: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Preview (default) or apply the additive manual-classification columns."""
-    from ..core.sheet_setup import apply_sheet_setup, plan_sheet_setup
+    from ..core.sheet_setup import (
+        apply_sheet_setup,
+        plan_sheet_setup,
+        resolve_tracks_sheet_id,
+    )
     from ..services.sheets import (
         ControlledSheetsService,
         SheetsService,
@@ -3236,8 +3240,17 @@ def run_sheet_setup(
 
     metadata = _spreadsheet_metadata(read_svc, config.sheet_id)
     header_row = read_svc.fetch_header_row(config.sheet_id, "Tracks!1:1")
-    last_col = _col_letter(max(27, len(header_row)))
-    raw_rows = read_svc.fetch_master_rows(config.sheet_id, f"Tracks!A2:{last_col}")
+    resolved_preview = resolve_tracks_sheet_id(metadata)
+    grid_columns = int((resolved_preview.get("grid") or {}).get("columnCount") or 0)
+    # Never ask for a column the grid does not have: a narrow grid must preview, not crash.
+    data_columns = max(27, len(header_row))
+    if grid_columns > 0:
+        data_columns = min(data_columns, grid_columns)
+    raw_rows = (
+        read_svc.fetch_master_rows(config.sheet_id, f"Tracks!A2:{_col_letter(data_columns)}")
+        if data_columns > 0
+        else []
+    )
     plan = plan_sheet_setup(
         spreadsheet_id=config.sheet_id,
         metadata=metadata,
@@ -3254,7 +3267,20 @@ def run_sheet_setup(
         print(f"  Grid:                       {plan['grid']['current_column_count']} -> "
               f"{plan['grid']['required_column_count']} columns")
         for write in plan["writes"]:
-            print(f"  [~] {write['range']} = {write['value']!r}")
+            state = "new column" if write.get("in_current_grid") is False else "blank in-grid cell"
+            print(f"  [~] {write['range']} = {write['value']!r} ({state})")
+        operations = " -> ".join(
+            request["type"] for request in (plan.get("apply_preview") or {}).get("requests", [])
+        )
+        print(f"  Apply plan:                 1 atomic batchUpdate ({operations})")
+        print("                              data rows, formulas, formatting and validations: NO")
+        print("                              no lock: concurrent edits are detected by read-back, not prevented")
+    dropdowns = (plan.get("validation_preview") or {}).get("requests") or []
+    if dropdowns:
+        targets = ", ".join(
+            f"{item['header']} {item['a1_range'].split('!', 1)[-1]}" for item in dropdowns
+        )
+        print(f"  Dropdowns (NOT installed):  {targets} (header-only apply; separate approval)")
     for hold in plan["holds"]:
         print(f"  [!] {hold.get('action')}: {hold.get('reason')}")
     if plan["already_set_up"]:
@@ -3263,7 +3289,9 @@ def run_sheet_setup(
     payload: Dict[str, Any] = plan
     if apply:
         write_svc = sheets_override
-        if write_svc is None or not hasattr(write_svc, "batch_write_values_raw"):
+        if write_svc is None or not all(
+            hasattr(write_svc, name) for name in ("read_values", "batch_update")
+        ):
             creds = GoogleAuthManager(config).get_credentials()
             if not creds:
                 raise RuntimeError("Google authentication is required to apply sheet-setup.")
@@ -3277,9 +3305,19 @@ def run_sheet_setup(
         )
         payload = {"plan": plan, "apply": result}
         if not result.get("applied"):
-            print(f"  [\u2717] Apply refused: {result.get('refused')} - {result.get('detail', '')}")
+            status = str(result.get("status") or "refused")
+            label = "Apply incomplete" if status in ("partial", "unknown") else "Apply refused"
+            print(f"  [\u2717] {label}: {result.get('refused')} - {result.get('detail', '')}")
+            if result.get("observed"):
+                print(f"      Observed: {result['observed']}")
+            print(f"      Journal: {result.get('journal', '')}")
         else:
             print(f"  [\u2713] Setup status: {result.get('status')} ({result.get('writes', 0)} cell write(s))")
+            observed = result.get("observed") or {}
+            if observed:
+                print(f"      Grid after read-back: {observed.get('grid_after')} columns; "
+                      f"headers verified: {observed.get('headers_written')}")
+            print("      Dropdowns:                  not installed (header-only; separate approval)")
             print(f"      Journal: {result.get('journal', '')}")
     if export_json is not None:
         export_safe_json(export_json, payload, config.known_secrets())

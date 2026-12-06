@@ -2,11 +2,16 @@
 
 This is the short, copy-paste guide. Every preview is read-only. No command below moves a file.
 
+> **Hotfix 2.1.5.1 (2026-12-06):** `sheet-setup --apply` now reads only ranges inside the current
+grid and applies the needed column expansion plus the header cells in **one ordered, atomic**
+`spreadsheets.batchUpdate`. The v2.1.5 apply could fail with `target_read_failed` on a 27-column
+Tracks grid because it read `Tracks!AB1` before expanding. See `docs/HANDOVER_v2.1.5.1.md`.
+
 ## 0. Before anything
 
 ```bash
 cd ~/Music-Organiser-Google-Drive- && source .venv/bin/activate
-musicvault --version          # 2.1.5
+musicvault --version          # 2.1.5.1
 musicvault status             # inventory, engine jobs, write gates
 musicvault validate --scope library --dry-run --export-json validate_before.json
 ```
@@ -37,8 +42,13 @@ separate approval:
 musicvault sheet-setup --apply --approval-hash <fingerprint> --journal setup.jsonl
 ```
 
-Only missing header cells are written. A second run is a no-op. Duplicate headers, data below a
-target column or a stale header snapshot refuse the apply.
+Apply expands only the columns that are missing and writes only the missing header cells, in one
+ordered, atomic `batchUpdate` (`appendDimension` then `updateCells`). It never reads a range outside
+the current grid, never writes data rows, formulas, formatting or validations, and verifies the
+grid size and exact header positions by read-back. A second run is a no-op. Duplicate headers,
+values or formulas below an in-grid target column, a stale fingerprint, or a grid/header change
+refuse the apply. **Dropdown installation is not part of apply in 2.1.5.1** (header-only): the
+preview shows the exact `ONE_OF_LIST` ranges, but installing them needs a separate approval.
 
 ## 3. The owner classifies rows
 

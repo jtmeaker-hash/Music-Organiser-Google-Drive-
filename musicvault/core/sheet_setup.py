@@ -6,15 +6,22 @@ The owner's Tracks tab is never restructured. This module:
 * locates every owned header by its exact normalized text, so reordered or partially present
   columns are handled without assuming fixed positions;
 * appends only the missing headers after the last occupied header column, never into a gap that may
-  hold unrelated data, and refuses when the target column already contains values;
+  hold unrelated data, and refuses when the target column already contains values or formulas;
 * checks for duplicate, ambiguous or overlapping owned headers and holds instead of guessing;
 * records the prior header state, the exact A1 ranges, the required grid expansion and a rollback
   record in the preview;
-* re-reads the header and target ranges before writing and rejects a stale preview;
+* re-reads metadata, the header row and any in-grid target column before writing, reading only
+  ranges that fit the current grid, and rejects a stale preview;
+* applies the grid expansion and every header cell in **one ordered, atomic**
+  ``spreadsheets.batchUpdate`` (``appendDimension`` first, then one ``updateCells``), and verifies
+  grid dimensions and header text by read-back;
+* distinguishes completed, partial, refused and unknown outcomes, journals the intended and
+  observed changes, and refuses an unverifiable write rather than reporting success;
 * requires the exact preview digest, an explicit enable switch, ``DRY_RUN=false`` and a journal.
 
 Planning performs no write. Applying writes only the missing header cells; it never writes data
-rows, formulas, validations or unrelated columns, and it never moves files.
+rows, formulas, validations or unrelated columns, and it never moves files. Dropdown installation
+is previewed but **not** performed by this version; see ``DROPDOWN_BLOCKER``.
 """
 from __future__ import annotations
 
@@ -34,7 +41,7 @@ from .subgenre_sync import (
     USER_SUBGENRE_HEADER,
 )
 
-SHEET_SETUP_VERSION = "v2.1.5"
+SHEET_SETUP_VERSION = "v2.1.5.1"
 SHEET_SETUP_APPLY_ENABLED = "SHEET_SETUP_APPLY_ENABLED"
 TRACKS_TAB = "Tracks"
 
@@ -64,6 +71,13 @@ SETUP_LIMITATION = (
     "holds an incompatible selection."
 )
 
+DROPDOWN_BLOCKER = (
+    "sheet-setup apply is header-only in v2.1.5.1: it writes the eight owned header cells in one "
+    "atomic batchUpdate and does not install data validation. The ONE_OF_LIST ranges in this "
+    "preview are exact and ready, but installing them requires a separate, explicitly approved "
+    "change; they are not written by --apply."
+)
+
 
 def _norm(text: Any) -> str:
     return "".join(ch for ch in str(text or "").casefold() if ch.isalnum())
@@ -76,6 +90,62 @@ def _utc_iso(now: Optional[datetime] = None) -> str:
 def _digest(payload: Any) -> str:
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _trim_trailing_blank(cells: Sequence[Any], width: Optional[int] = None) -> List[str]:
+    """Pad to ``width`` when given, then drop only trailing blank cells (the API trims them)."""
+    values = [str(cell if cell is not None else "") for cell in cells]
+    if width is not None and width > len(values):
+        values.extend([""] * (width - len(values)))
+    while values and not values[-1].strip():
+        values.pop()
+    return values
+
+
+def _safe_error(exc: BaseException, spreadsheet_id: str = "") -> str:
+    """Error text safe for a journal/report: no spreadsheet identifier, bounded length."""
+    text = " ".join(str(exc).split())
+    if spreadsheet_id:
+        text = text.replace(spreadsheet_id, "<spreadsheet>")
+    return text[:400]
+
+
+def _http_status(exc: BaseException) -> Optional[int]:
+    """Return an HTTP status when the failure is a rejected request, else None (ambiguous)."""
+    for candidate in (
+        getattr(getattr(exc, "resp", None), "status", None),
+        getattr(exc, "status", None),
+    ):
+        if isinstance(candidate, int) and not isinstance(candidate, bool):
+            if 400 <= int(candidate) <= 599:
+                return int(candidate)
+    return None
+
+
+def _setup_fingerprint(
+    spreadsheet_id: str,
+    sheet_id: Any,
+    headers: Sequence[str],
+    writes: Sequence[Dict[str, Any]],
+    expansion: int,
+) -> str:
+    return _digest(
+        {
+            "version": SHEET_SETUP_VERSION,
+            "spreadsheet_id": str(spreadsheet_id or ""),
+            "sheet_id": sheet_id,
+            "headers": [str(h or "") for h in headers],
+            "writes": [
+                {
+                    "range": w["range"],
+                    "column_index": int(w["column_index"]),
+                    "value": w["value"],
+                }
+                for w in writes
+            ],
+            "expansion": int(expansion),
+        }
+    )
 
 
 def column_letter(index: int) -> str:
@@ -252,6 +322,69 @@ def build_data_validation_request(sheet_id: int, column_index: int, header: str)
     }
 
 
+def _validation_preview(columns_would_be: Dict[str, int]) -> Dict[str, Any]:
+    """Exact, not-yet-installed ONE_OF_LIST targets derived from the resolved header positions."""
+    requests: List[Dict[str, Any]] = []
+    for header in USER_OWNED_HEADERS:
+        if header not in columns_would_be:
+            continue
+        if header == USER_GENRE_HEADER:
+            values = sorted({p for p in SUBGENRE_PARENT.values() if p})
+        else:
+            values = sorted(SUBGENRE_PARENT)
+        index = int(columns_would_be[header])
+        letter = column_letter(index)
+        requests.append(
+            {
+                "header": header,
+                "column_index": index,
+                "column_letter": letter,
+                "a1_range": f"'{TRACKS_TAB}'!{letter}2:{letter}",
+                "grid_range": {
+                    "startRowIndex": 1,
+                    "startColumnIndex": index,
+                    "endColumnIndex": index + 1,
+                },
+                "condition": "ONE_OF_LIST",
+                "values": values,
+                "strict": True,
+                "show_custom_ui": True,
+            }
+        )
+    return {
+        "installed_by_apply": False,
+        "blocker": DROPDOWN_BLOCKER,
+        "limitation": SETUP_LIMITATION,
+        "requests": requests,
+    }
+
+
+def _apply_preview(writes: Sequence[Dict[str, Any]], expansion: int, append_start: int) -> Dict[str, Any]:
+    """The exact single-operation order apply will use (validated against the expanded grid)."""
+    requests: List[Dict[str, Any]] = []
+    if expansion:
+        requests.append({"type": "appendDimension", "dimension": "COLUMNS", "length": expansion})
+    if writes:
+        start = int(writes[0]["column_index"])
+        end = int(writes[-1]["column_index"])
+        requests.append(
+            {
+                "type": "updateCells",
+                "a1_range": f"'{TRACKS_TAB}'!{column_letter(start)}1:{column_letter(end)}1",
+                "headers": [w["value"] for w in writes],
+            }
+        )
+    return {
+        "atomic": True,
+        "transport": "spreadsheets.batchUpdate",
+        "operation_count": 1 if requests else 0,
+        "append_after_column_index": append_start - 1 if append_start > 0 else None,
+        "requests": requests,
+        "writes_no_data_rows_formulas_formatting_or_validations": True,
+        "automatic_retry": False,
+    }
+
+
 def plan_sheet_setup(
     *,
     spreadsheet_id: str,
@@ -301,7 +434,13 @@ def plan_sheet_setup(
             }
         )
 
-    writes = inspection["writes"]
+    writes = [
+        {**write, "in_current_grid": int(write["column_index"]) < current_columns}
+        for write in inspection["writes"]
+    ]
+    columns_would_be = dict(inspection["columns"])
+    for write in inspection["writes"]:
+        columns_would_be[write["header"]] = int(write["column_index"])
     required_columns = max(0, int(inspection["required_end_column_index"]) + 1)
     expansion = max(0, required_columns - current_columns)
     prior_state = [
@@ -324,15 +463,8 @@ def plan_sheet_setup(
         }
         for w in writes
     ]
-    fingerprint = _digest(
-        {
-            "version": SHEET_SETUP_VERSION,
-            "spreadsheet_id": str(spreadsheet_id or ""),
-            "sheet_id": resolved.get("sheet_id"),
-            "headers": [str(h or "") for h in headers],
-            "writes": new_state,
-            "expansion": expansion,
-        }
+    fingerprint = _setup_fingerprint(
+        spreadsheet_id, resolved.get("sheet_id"), headers, new_state, expansion
     )
     already_set_up = not writes and not holds
     return {
@@ -344,6 +476,7 @@ def plan_sheet_setup(
         "sheet_id": resolved.get("sheet_id"),
         "sheet_id_ok": bool(resolved.get("ok")),
         "columns": inspection["columns"],
+        "columns_would_be": columns_would_be,
         "missing_headers": inspection["missing_headers"],
         "headers_present": [name for name in MANUAL_HEADERS if name in inspection["columns"]],
         "writes": writes,
@@ -353,7 +486,7 @@ def plan_sheet_setup(
             "current_column_count": current_columns,
             "required_column_count": required_columns,
             "columns_to_append": expansion,
-            "row_count": int(grid.get("rowCount") or 0),
+            "current_row_count": int(grid.get("rowCount") or 0),
         },
         "data_below_target_columns": inspection["data_below_target_columns"],
         "holds": holds,
@@ -370,11 +503,22 @@ def plan_sheet_setup(
             "note": "headers are the only cells written; data rows are never touched",
         },
         "validation": build_validation_requests(int(resolved["sheet_id"])) if resolved.get("ok") else None,
+        "validation_preview": _validation_preview(columns_would_be),
+        "apply_preview": _apply_preview(writes, expansion, int(inspection["append_start_index"])),
         "limitation": SETUP_LIMITATION,
         "safety": {
             "planning_writes": 0,
+            "single_atomic_batch_update": True,
+            "reads_only_in_grid_ranges": True,
             "preserves_existing_columns_order_data_formulas_and_validations": True,
             "writes_only_missing_header_cells": True,
+            "installs_data_validation": False,
+            "residual_race": (
+                "A concurrent edit between the bounded precondition reads and the atomic "
+                "batchUpdate is not locked out; the write applies to the sheet as it is at that "
+                "moment. Read-back reports any resulting mismatch as partial. Re-preview and "
+                "re-approve after an external change."
+            ),
             "requires": "exact fingerprint, SHEET_SETUP_APPLY_ENABLED=true, DRY_RUN=false, journal",
         },
     }
@@ -391,6 +535,18 @@ def _gate(config: Any, allow_writes: bool) -> bool:
     return enabled and not bool(getattr(config, "dry_run", True))
 
 
+def _refused(reason: str, detail: str = "", **extra: Any) -> Dict[str, Any]:
+    payload: Dict[str, Any] = {
+        "applied": False,
+        "refused": reason,
+        "detail": detail,
+        "status": "refused",
+        "writes": 0,
+    }
+    payload.update(extra)
+    return payload
+
+
 def apply_sheet_setup(
     service: Any,
     config: Any,
@@ -403,8 +559,10 @@ def apply_sheet_setup(
 ) -> Dict[str, Any]:
     """Apply a previewed setup after the exact digest is approved.
 
-    The header row and every target cell are re-read immediately before the write. A header that
-    changed since the preview rejects the apply rather than overwriting an intervening edit.
+    Preconditions are re-read from live metadata and the bounded header/target ranges immediately
+    before writing. The grid expansion and every header cell go in one ordered ``batchUpdate`` so a
+    rejected request writes nothing. Read-back then verifies the grid dimensions and exact header
+    text; a partial or unverifiable result is reported as such (never as success).
     """
     expected = str(plan.get("fingerprint") or "")
     supplied = str(approval_hash or "").strip()
@@ -432,169 +590,378 @@ def apply_sheet_setup(
             "status": "already_set_up",
         }
     if not _gate(config, allow_writes):
-        return {
-            "applied": False,
-            "refused": "apply_disabled",
-            "detail": (
-                f"Set {SHEET_SETUP_APPLY_ENABLED}=true and DRY_RUN=false, and pass the explicit "
-                "apply switch, before any header is written"
-            ),
-            "writes": 0,
-        }
+        return _refused(
+            "apply_disabled",
+            f"Set {SHEET_SETUP_APPLY_ENABLED}=true and DRY_RUN=false, and pass the explicit "
+            "apply switch, before any header is written",
+        )
     if not journal_path:
-        return {
-            "applied": False,
-            "refused": "journal_required",
-            "detail": "refusing an unauditable write; supply a journal path",
-            "writes": 0,
-        }
+        return _refused(
+            "journal_required", "refusing an unauditable write; supply a journal path"
+        )
     spreadsheet_id = str(plan.get("spreadsheet_id") or "")
     sheet_id = plan.get("sheet_id")
     if isinstance(sheet_id, bool) or not isinstance(sheet_id, int) or sheet_id < 0:
-        return {
-            "applied": False,
-            "refused": "sheet_id_unavailable",
-            "detail": "refusing to write with a placeholder sheet id",
-            "writes": 0,
-        }
+        return _refused(
+            "sheet_id_unavailable", "refusing to write with a placeholder sheet id"
+        )
 
-    # Precondition: the header snapshot must still match what was previewed.
+    stamp = _utc_iso(now)
+    journal = Path(journal_path)
+    journal.parent.mkdir(parents=True, exist_ok=True)
+
+    def journal_entry(entry: Dict[str, Any]) -> None:
+        with closing(journal.open("a", encoding="utf-8")) as handle:
+            handle.write(json.dumps(entry, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+
+    # --- Precondition 1: live metadata (sheet identity, grid dimensions). ---------------------
     try:
-        live_headers = list(service.read_values(spreadsheet_id, f"'{TRACKS_TAB}'!1:1") or [[]])[0]
+        metadata = service.get_spreadsheet_metadata(spreadsheet_id)
     except Exception as exc:
-        return {
-            "applied": False,
-            "refused": "header_read_failed",
-            "detail": str(exc),
-            "writes": 0,
-        }
-    live_snapshot = {
-        "version": SHEET_SETUP_VERSION,
-        "spreadsheet_id": spreadsheet_id,
-        "sheet_id": sheet_id,
-        "headers": [str(h or "") for h in live_headers],
-    }
-    preview_snapshot = {
-        "version": SHEET_SETUP_VERSION,
-        "spreadsheet_id": spreadsheet_id,
-        "sheet_id": sheet_id,
-        "headers": [str(h or "") for h in (plan.get("_headers_snapshot") or [])],
-    }
-    if plan.get("_headers_snapshot") is not None and _digest(live_snapshot) != _digest(preview_snapshot):
-        return {
-            "applied": False,
-            "refused": "stale_preview",
-            "detail": "the Tracks header changed since the preview; regenerate the preview",
-            "writes": 0,
-        }
+        return _refused(
+            "metadata_read_failed",
+            _safe_error(exc, spreadsheet_id),
+            journal=str(journal_path),
+        )
+    resolved = resolve_tracks_sheet_id(metadata)
+    if not resolved.get("ok"):
+        return _refused(
+            "sheet_id_unavailable",
+            f"Tracks metadata is no longer usable: {resolved.get('reason')}",
+            journal=str(journal_path),
+        )
+    if int(resolved["sheet_id"]) != int(sheet_id):
+        return _refused(
+            "stale_preview",
+            "the Tracks sheetId changed since the preview; regenerate the preview",
+            journal=str(journal_path),
+        )
+    grid = resolved.get("grid") or {}
+    current_columns = int(grid.get("columnCount") or 0)
+    row_count = int(grid.get("rowCount") or 0)
+    if current_columns < 1:
+        return _refused(
+            "grid_metadata_invalid",
+            "spreadsheet metadata reported no usable Tracks column count",
+            journal=str(journal_path),
+        )
 
-    normalized_live = {_norm(h) for h in live_headers}
-    pending = [w for w in plan.get("writes") or [] if _norm(w.get("value")) not in normalized_live]
-    if not pending:
+    # --- Precondition 2: bounded live header read (never beyond the grid). --------------------
+    last_column = column_letter(current_columns - 1)
+    header_range = f"'{TRACKS_TAB}'!A1:{last_column}1"
+    try:
+        header_values = service.read_values(spreadsheet_id, header_range)
+    except Exception as exc:
+        return _refused(
+            "header_read_failed",
+            _safe_error(exc, spreadsheet_id),
+            range=header_range,
+            journal=str(journal_path),
+        )
+    live_headers = _trim_trailing_blank(
+        (header_values[0] if header_values else [])[:current_columns], current_columns
+    )
+    preview_headers = _trim_trailing_blank(plan.get("_headers_snapshot") or [])
+    if plan.get("_headers_snapshot") is not None and live_headers != preview_headers:
+        return _refused(
+            "stale_preview",
+            "the Tracks header changed since the preview; regenerate the preview",
+            journal=str(journal_path),
+        )
+
+    inspection = inspect_headers(live_headers, [])
+    live_writes = inspection["writes"]
+    planned_writes = list(plan.get("writes") or [])
+    if [int(w["column_index"]) for w in live_writes] != [
+        int(w["column_index"]) for w in planned_writes
+    ] or [w["value"] for w in live_writes] != [w["value"] for w in planned_writes]:
+        return _refused(
+            "stale_preview",
+            "the live owned-header layout no longer matches the approved preview",
+            journal=str(journal_path),
+        )
+
+    grid_plan = plan.get("grid") or {}
+    required_columns = max(
+        [int(w["column_index"]) + 1 for w in live_writes] + [current_columns]
+    )
+    expansion = max(0, required_columns - current_columns)
+    if expansion != int(grid_plan.get("columns_to_append") or 0):
+        return _refused(
+            "stale_preview",
+            "the grid expansion differs from the approved preview; regenerate the preview",
+            journal=str(journal_path),
+        )
+    if not live_writes:
+        # Defensive: an approved plan with no writes is a verified no-op (nothing to do).
+        journal_entry(
+            {
+                "utc": stamp,
+                "event": "noop_verified",
+                "approval_hash": expected,
+                "sheet_id": sheet_id,
+                "headers_present": len(preview_headers),
+            }
+        )
         return {
             "applied": True,
             "already_applied": True,
             "writes": 0,
             "status": "already_set_up",
+            "journal": str(journal_path),
         }
-    # Precondition: every pending target cell must still be empty and inside the resolved grid.
-    for write in pending:
-        try:
-            values = service.read_values(spreadsheet_id, write["range"])
-        except Exception as exc:
-            return {
-                "applied": False,
-                "refused": "target_read_failed",
-                "detail": str(exc),
-                "writes": 0,
-            }
-        current = values[0][0] if values and values[0] else ""
-        if str(current or "").strip():
-            return {
-                "applied": False,
-                "refused": "target_not_empty",
-                "range": write["range"],
-                "observed": str(current),
-                "writes": 0,
-            }
 
-    expansion = int((plan.get("grid") or {}).get("columns_to_append") or 0)
-    if expansion:
-        try:
-            service.ensure_tab_min_columns(
-                spreadsheet_id, TRACKS_TAB, int((plan.get("grid") or {}).get("required_column_count") or 0)
-            )
-        except Exception as exc:
-            return {
-                "applied": False,
-                "refused": "grid_expansion_failed",
-                "detail": str(exc),
-                "writes": 0,
-            }
-
-    stamp = _utc_iso(now)
-    journal = Path(journal_path)
-    journal.parent.mkdir(parents=True, exist_ok=True)
-    entries: List[Dict[str, Any]] = []
-    for write in pending:
-        try:
-            service.batch_write_values_raw(
-                spreadsheet_id,
-                [{"range": write["range"], "values": [[write["value"]]]}],
-            )
-        except Exception as exc:
-            entries.append(
+    # --- Precondition 3: in-grid targets must be blank, including formulas below. -------------
+    targets: List[Dict[str, Any]] = []
+    for write in live_writes:
+        index = int(write["column_index"])
+        if index >= current_columns:
+            targets.append(
                 {
-                    "utc": stamp,
-                    "range": write["range"],
                     "header": write["value"],
-                    "outcome": "write_failed",
-                    "error": str(exc),
-                    "approval_hash": expected,
+                    "column_index": index,
+                    "state": "out_of_grid",
+                    "detail": "column does not exist yet; created by this apply's expansion",
                 }
             )
-            with closing(journal.open("a", encoding="utf-8")) as handle:
-                for entry in entries:
-                    handle.write(json.dumps(entry, sort_keys=True) + "\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            return {
-                "applied": False,
-                "refused": "write_failed",
-                "detail": str(exc),
-                "writes": len([e for e in entries if e["outcome"] == "written"]),
-                "status": "partial_write",
-                "journal": str(journal_path),
-            }
-        entries.append(
+            continue
+        if index < len(live_headers) and live_headers[index].strip():
+            return _refused(
+                "target_not_empty",
+                "the target header cell is no longer blank",
+                range=write["range"],
+                observed=str(live_headers[index]),
+                journal=str(journal_path),
+            )
+        occupied: List[int] = []
+        if row_count >= 2:
+            letter = column_letter(index)
+            target_range = f"'{TRACKS_TAB}'!{letter}2:{letter}{row_count}"
+            try:
+                cell_values = service.read_values(
+                    spreadsheet_id, target_range, value_render_option="FORMULA"
+                )
+            except Exception as exc:
+                return _refused(
+                    "target_read_failed",
+                    _safe_error(exc, spreadsheet_id),
+                    range=target_range,
+                    journal=str(journal_path),
+                )
+            occupied = [
+                row_number
+                for row_number, row in enumerate(cell_values, start=2)
+                if row and str(row[0] or "").strip()
+            ]
+        if occupied:
+            return _refused(
+                "target_not_empty",
+                "the target column contains values or formulas; refusing to overwrite it",
+                range=write["range"],
+                observed_rows=occupied[:10],
+                observed_row_count=len(occupied),
+                journal=str(journal_path),
+            )
+        targets.append(
             {
-                "utc": stamp,
-                "range": write["range"],
                 "header": write["value"],
-                "before": "",
-                "after": write["value"],
-                "approval_hash": expected,
-                "outcome": "written",
+                "column_index": index,
+                "state": "in_grid_blank",
             }
         )
-        with closing(journal.open("a", encoding="utf-8")) as handle:
-            handle.write(json.dumps(entries[-1], sort_keys=True) + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
 
+    if any(
+        int(live_writes[i + 1]["column_index"]) != int(live_writes[i]["column_index"]) + 1
+        for i in range(len(live_writes) - 1)
+    ):
+        return _refused(
+            "non_contiguous_targets",
+            "the missing headers are not contiguous after the last occupied column",
+            journal=str(journal_path),
+        )
+
+    start_column = int(live_writes[0]["column_index"])
+    end_column = int(live_writes[-1]["column_index"]) + 1
+    requests: List[Dict[str, Any]] = []
+    if expansion:
+        requests.append(
+            {
+                "appendDimension": {
+                    "sheetId": int(sheet_id),
+                    "dimension": "COLUMNS",
+                    "length": int(expansion),
+                }
+            }
+        )
+    requests.append(
+        {
+            "updateCells": {
+                "range": {
+                    "sheetId": int(sheet_id),
+                    "startRowIndex": 0,
+                    "endRowIndex": 1,
+                    "startColumnIndex": start_column,
+                    "endColumnIndex": end_column,
+                },
+                "rows": [
+                    {
+                        "values": [
+                            {"userEnteredValue": {"stringValue": w["value"]}}
+                            for w in live_writes
+                        ]
+                    }
+                ],
+                "fields": "userEnteredValue",
+            }
+        }
+    )
+
+    journal_entry(
+        {
+            "utc": stamp,
+            "event": "batch_intended",
+            "approval_hash": expected,
+            "sheet_id": sheet_id,
+            "transport": "spreadsheets.batchUpdate",
+            "atomic": True,
+            "request_kinds": [next(iter(request)) for request in requests],
+            "range": f"'{TRACKS_TAB}'!{column_letter(start_column)}1:"
+            f"{column_letter(end_column - 1)}1",
+            "headers": [w["value"] for w in live_writes],
+            "target_states": targets,
+            "grid_before": {"rows": row_count, "columns": current_columns},
+            "grid_expansion": expansion,
+            "validation_installed": False,
+        }
+    )
+
+    # --- One ordered, atomic batchUpdate (grid expansion then exact header cells). ------------
     try:
-        observed = service.read_values(spreadsheet_id, f"'{TRACKS_TAB}'!1:1") or [[]]
-        observed_headers = [str(h or "") for h in (observed[0] if observed else [])]
-    except Exception:
-        observed_headers = []
-    verified = all(any(_norm(h) == _norm(w["value"]) for h in observed_headers) for w in pending)
+        service.batch_update(spreadsheet_id, requests)
+    except Exception as exc:
+        detail = _safe_error(exc, spreadsheet_id)
+        status = _http_status(exc)
+        journal_entry(
+            {
+                "utc": stamp,
+                "event": "batch_failed",
+                "approval_hash": expected,
+                "outcome": "refused" if status else "unknown",
+                "http_status": status,
+                "detail": detail,
+                "grid_before": {"rows": row_count, "columns": current_columns},
+            }
+        )
+        if status:
+            return {
+                "applied": False,
+                "refused": "batch_update_rejected",
+                "status": "refused",
+                "detail": detail,
+                "http_status": status,
+                "writes": 0,
+                "journal": str(journal_path),
+            }
+        return {
+            "applied": False,
+            "refused": "batch_update_unknown",
+            "status": "unknown",
+            "detail": detail,
+            "writes": len(live_writes),
+            "confirmed_writes": 0,
+            "journal": str(journal_path),
+        }
+
+    # --- Read-back: grid dimensions, exact header text, untouched prior headers. -------------
+    try:
+        verified_meta = service.get_spreadsheet_metadata(spreadsheet_id)
+        verified = resolve_tracks_sheet_id(verified_meta)
+        if not verified.get("ok"):
+            raise RuntimeError(f"Tracks tab unreadable after apply: {verified.get('reason')}")
+        columns_after = int((verified.get("grid") or {}).get("columnCount") or 0)
+        if columns_after < 1:
+            raise RuntimeError("metadata reported no usable column count after apply")
+        after_values = service.read_values(
+            spreadsheet_id, f"'{TRACKS_TAB}'!A1:{column_letter(columns_after - 1)}1"
+        )
+    except Exception as exc:
+        detail = _safe_error(exc, spreadsheet_id)
+        journal_entry(
+            {
+                "utc": stamp,
+                "event": "readback",
+                "verified": False,
+                "outcome": "unknown",
+                "detail": detail,
+            }
+        )
+        return {
+            "applied": False,
+            "refused": "readback_failed",
+            "status": "unknown",
+            "detail": detail,
+            "writes": len(live_writes),
+            "confirmed_writes": 0,
+            "journal": str(journal_path),
+        }
+
+    headers_after = _trim_trailing_blank(
+        (after_values[0] if after_values else [])[: max(columns_after, end_column)],
+        max(columns_after, end_column),
+    )
+    missing: List[str] = []
+    for write in live_writes:
+        index = int(write["column_index"])
+        observed = headers_after[index] if index < len(headers_after) else ""
+        if observed != write["value"]:
+            missing.append(write["value"])
+    prior_unchanged = headers_after[: (start_column if start_column else 0)] == live_headers[
+        : (start_column if start_column else 0)
+    ]
+    grid_ok = columns_after >= required_columns
+    completed = not missing and prior_unchanged and grid_ok
+    observed = {
+        "grid_after": columns_after,
+        "expected_grid_columns": required_columns,
+        "grid_expanded": grid_ok,
+        "headers_written": [w["value"] for w in live_writes if w["value"] not in missing],
+        "missing": missing,
+        "prior_headers_unchanged": prior_unchanged,
+        "validation_installed": False,
+        "validation_readback": "not_applicable_header_only",
+    }
+    journal_entry(
+        {
+            "utc": stamp,
+            "event": "readback",
+            "verified": completed,
+            "outcome": "completed" if completed else "partial",
+            "observed": observed,
+        }
+    )
+    if not completed:
+        return {
+            "applied": False,
+            "refused": "readback_mismatch",
+            "status": "partial",
+            "detail": "the batch was accepted but read-back did not match the approved plan",
+            "writes": len(live_writes),
+            "confirmed_writes": len(live_writes) - len(missing),
+            "observed": observed,
+            "journal": str(journal_path),
+        }
     return {
         "applied": True,
         "already_applied": False,
-        "writes": len(entries),
-        "entries": entries,
-        "status": "applied_verified" if verified else "applied_unverified",
-        "verified": verified,
+        "refused": "",
+        "writes": len(live_writes),
+        "status": "completed",
+        "verified": True,
+        "observed": observed,
+        "validation_installed": False,
+        "targets": targets,
         "journal": str(journal_path),
         "rollback": plan.get("rollback"),
     }

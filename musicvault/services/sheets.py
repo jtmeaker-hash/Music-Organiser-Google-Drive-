@@ -300,11 +300,17 @@ class ControlledSheetsService:
             fields="properties(title),sheets(properties(sheetId,title,index,gridProperties(rowCount,columnCount)))",
         ).execute(num_retries=3)
 
-    def read_values(self, spreadsheet_id: str, range_name: str) -> List[List[Any]]:
-        resp = self.service.spreadsheets().values().get(
-            spreadsheetId=spreadsheet_id,
-            range=range_name,
-        ).execute(num_retries=3)
+    def read_values(
+        self,
+        spreadsheet_id: str,
+        range_name: str,
+        value_render_option: Optional[str] = None,
+    ) -> List[List[Any]]:
+        params: Dict[str, Any] = {"spreadsheetId": spreadsheet_id, "range": range_name}
+        if value_render_option:
+            # FORMULA exposes a formula below a target header even when it renders as blank.
+            params["valueRenderOption"] = value_render_option
+        resp = self.service.spreadsheets().values().get(**params).execute(num_retries=3)
         return resp.get("values", [])
 
     def batch_read_values(
@@ -380,6 +386,20 @@ class ControlledSheetsService:
             valueInputOption="RAW",
             body={"values": values},
         ).execute(num_retries=3)
+
+    def batch_update(self, spreadsheet_id: str, requests: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Apply one ordered, atomic `spreadsheets.batchUpdate`.
+
+        No automatic transport retry is used: a retry after an ambiguous appendDimension response
+        could expand the grid twice. The caller journals the intended request and classifies an
+        exception as a rejected request (HTTP status present) or an unknown outcome.
+        """
+        if not requests:
+            return {}
+        return self.service.spreadsheets().batchUpdate(
+            spreadsheetId=spreadsheet_id,
+            body={"requests": requests},
+        ).execute()
 
     def batch_write_values_raw(self, spreadsheet_id: str, data: List[Dict[str, Any]]) -> Dict[str, Any]:
         if not data:

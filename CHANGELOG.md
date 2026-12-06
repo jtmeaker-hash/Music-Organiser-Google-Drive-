@@ -1,5 +1,35 @@
 # Changelog
 
+## 2.1.5.1 — sheet-setup live apply hotfix
+
+Targeted maintenance fix for the live Tracks setup failure. Schema stays **3**, the acoustic
+analyzer stays **2.0.7**, and no resolver, provider, research, scan, migration or production
+Google/DB write was performed. **547 tests pass, 0 failed, 0 skipped** (518 baseline + 29 new).
+
+- **Fixed — apply read a not-yet-existing target cell.** `apply_sheet_setup` probed `'Tracks'!AB1`
+  before expanding a 27-column grid, so the live Sheets API rejected the read with
+  `HTTP 400: Range (Tracks!AB1) exceeds grid limits` and the broad exception handler reported
+  `target_read_failed`. Reproduced first with a fake Sheets API that rejects out-of-grid reads.
+- **Preconditions are now grid-aware.** Apply re-fetches spreadsheet metadata, verifies the real
+  numeric Tracks `sheetId`, grid dimensions and the unchanged header snapshot, reads the header row
+  only up to the grid's last column, and scans values/formulas only in target columns that already
+  exist. Out-of-grid targets are known to be blank because they do not exist yet. A genuine read
+  error is reported, never treated as empty; changed state is `stale_preview`.
+- **One ordered, atomic write.** The needed `appendDimension` and one `updateCells` for the exact
+  owned header cells are sent in a single `spreadsheets.batchUpdate`. Google validates and applies
+  subrequests in order and atomically, so a rejected request writes nothing. No automatic transport
+  retry is used. Existing columns, data, formulas, formatting and validations outside the written
+  header cells are untouched.
+- **Outcomes and read-back.** Apply returns `completed`, `partial`, `refused` or `unknown`, and
+  verifies grid dimensions and the exact header text/position after the write. A refused, partial
+  or unknown result is `applied: false` and the CLI exits nonzero. The journal records the intended
+  request set, the failure/outcome and the observed read-back, with no spreadsheet identifier.
+- **Dropdowns remain a separate blocker.** Apply is header-only. The preview now lists the exact
+  `ONE_OF_LIST` ranges/values for `User Genre` and `User Subgenre` derived from header lookup, and
+  states that they are not installed. No machine suggestion/status writer was added.
+- **Version.** `2.1.5.1`; `sheet-setup` fingerprints change with the version, so an old v2.1.5
+  fingerprint is rejected and a fresh preview + approval is required.
+
 ## 2.1.5
 
 Practical organisation and manual-classification release. Schema stays **3**, the acoustic analyzer
