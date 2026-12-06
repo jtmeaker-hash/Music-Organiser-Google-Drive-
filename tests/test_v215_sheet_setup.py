@@ -83,6 +83,23 @@ class _FakeSheets:
         index -= 1
         return {"rule": self.validation_rules.get(index), "rows_read": 1}
 
+    def read_data_validation_span(self, spreadsheet_id, sheet_title, a1_range):
+        match = re.search(r"!([A-Z]+)(\d+):[A-Z]+(\d+)", a1_range)
+        index = 0
+        for ch in (match.group(1) if match else "A"):
+            index = index * 26 + (ord(ch) - 64)
+        index -= 1
+        start_row = int(match.group(2)) if match else 2
+        end_row = int(match.group(3)) if match else start_row
+        rule = self.validation_rules.get(index)
+        return {
+            "a1_range": a1_range,
+            "start_row": start_row - 1,
+            "start_column": index,
+            "rows": [{"row": row, "rule": rule} for row in range(start_row, end_row + 1)],
+            "rows_returned": max(0, end_row - start_row + 1),
+        }
+
     def ensure_tab_min_columns(self, spreadsheet_id, tab_name, min_cols):
         self.expansions.append((tab_name, min_cols))
         for sheet in self.metadata["sheets"]:

@@ -3286,6 +3286,13 @@ def run_sheet_setup(
             print(
                 f"    {item['header']}: {item['a1_range'].split('!', 1)[-1]} "
                 f"[{item.get('state', 'unverified')}] {len(item.get('values') or [])} value(s)"
+                f" rows {item.get('rows_verified', 0)}/{item.get('rows_expected', 0)}"
+                f" in {item.get('chunks', 0)} chunk(s)"
+                + (
+                    f" error={item.get('error_category')}"
+                    if item.get("error_category")
+                    else ""
+                )
             )
         if not plan.get("validation_setup_complete"):
             print("    some rules are missing or unverified; apply installs only the missing ones")

@@ -1,5 +1,36 @@
 # Changelog
 
+## 2.1.6.1 — dropdown read-back hotfix (local only, unpublished at time of writing)
+
+The live v2.1.6 apply wrote both dropdown columns but its journal recorded `outcome=unknown`. The
+read-back fetched a whole 3,099-row column in one `spreadsheets.get`/`includeGridData` response:
+14,473,125 decoded bytes from 131,072 compressed bytes, rejected by httplib2's decompression guard
+(`Amplification ratio 110.4 (14473125/131072) exceeds limit 100`). The write itself was strongly
+corroborated by the Sheet UI, so nothing is rewritten, reapplied or reclassified as missing.
+
+- **Bounded, full-coverage rule reads.** New `read_validation_span()` in
+  `musicvault/services/sheets.py` reads per-row `dataValidation` for one in-grid range and maps every
+  `rowData` entry through the response's `startRow`/`startColumn`. New `_verify_user_columns()` in
+  `sheet_setup.py` is the single implementation behind the preview, the apply preconditions and the
+  post-apply read-back. It reads 500-row chunks across rows 2..grid end, keeping each response under
+  the transport's 10 MiB decompression floor, and verifies the exact rule (type, values, strictness,
+  custom UI) on **every** data row.
+- **No transport protection is relaxed.** The guard's ratio and absolute limits,
+  `read_only_request` and `controlled_sheets_request` are unchanged. A chunk that still trips the
+  guard is halved down to a 25-row floor; a permanent failure holds as
+  `validation_read_limit_exceeded` within a finite 40-request budget instead of retrying forever.
+- **Conservative states.** `already_installed` requires the expected rule on every data row. States
+  are `missing`, `already_installed`, `different_rule`, `incomplete_coverage` (the rule stops short
+  of the last row or is absent on some rows) and `unknown`. Both `different_rule` and
+  `incomplete_coverage` are holds and are never overwritten.
+- **Diagnostics without payload dumps.** Each column reports `rows_expected`, `rows_verified`,
+  `rows_returned`, chunk/request counts, up to 10 divergent row numbers and an `error_category`
+  (`decode_limit_exceeded`, `read_error`, `unexpected_span_offsets`, `request_budget_exhausted`).
+- **Recovery is read-only.** A verified 8/8-header, 35-column sheet with both rules installed
+  previews as a zero-hold, zero-write no-op: no new approval hash and no apply are needed. The
+  historical journal is not rewritten; a fresh verification establishes current state only.
+- Version `2.1.6.1`; schema **3** and analyzer **2.0.7** unchanged.
+
 ## 2.1.6 — practical execution and one routing contract
 
 Practical organisation release built on the v2.1.5.1 hotfix. Schema stays **3**, the acoustic
@@ -38,7 +69,7 @@ production database change was performed during development.
   prior scope, but now honours durable user locks instead of discarding them.
 - **P0 — dropdowns installed by sheet-setup.** Apply now installs the two flat `ONE_OF_LIST` rules for
   `User Genre` and `User Subgenre` (rows 2..end) in the same ordered atomic `batchUpdate` as the column
-  expansion and header cells. Rules are read with `spreadsheets.get`/`includeGridData`; a column with a
+  expansion and header cells.   Rules are read with `spreadsheets.get`/`includeGridData` (bounded chunks; see 2.1.6.1); a column with a
   different rule is a `validation_conflict` hold and is never overwritten; an unreadable rule refuses.
   A repair run installs only missing rules, the second run is a verified no-op, and read-back verifies
   grid size, header text and both rule value sets. The fingerprint now covers the rules, so v2.1.5.1

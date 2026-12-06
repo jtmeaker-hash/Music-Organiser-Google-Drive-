@@ -109,8 +109,10 @@ compatible child remains a separate follow-up plan with the same guards.
 rows 2..end) **in the same ordered atomic `batchUpdate`** as `appendDimension` and the missing header
 cells. Details:
 
-* rules are read through `spreadsheets.get` + `includeGridData` (values.get cannot return rules);
-* per-column preview state: `missing`, `already_installed`, `different_rule`, `unknown`;
+* rules are read through `spreadsheets.get` + `includeGridData` (values.get cannot return rules)
+  in bounded chunks — see §2.8 for the v2.1.6.1 read-back hotfix;
+* per-column preview state: `missing`, `already_installed`, `different_rule`, `incomplete_coverage`,
+  `unknown`;
 * a foreign rule is `validation_conflict` and is **never overwritten**; unreadable rules refuse;
 * a repair run (headers present, validation missing) installs only the missing rules, idempotently,
   in one batch; a second run is a verified no-op;
@@ -182,6 +184,53 @@ Behaviour:
 No new provider, schema, analyzer or metadata-policy work was introduced. Schema stays 3 and the
 analyzer stays 2.0.7.
 
+### 2.8 v2.1.6.1 hotfix — bounded dropdown read-back (local only)
+
+**Observed live failure (v2.1.6).** The approved atomic batch was journalled `batch_intended`
+(`atomic=true`); the apply then reported `readback_failed` with
+`Amplification ratio 110.4 (14473125/131072) exceeds limit 100`, so the journal recorded
+`outcome=unknown`, `validation_readback=unavailable`, `verified=false`. The Sheet UI showed working
+dropdowns in both AB (11 items) and AF (57 items) and the new headers, so the batch is strongly
+corroborated — but intention is not an acknowledgement, and 3,099 rows were not machine-verified.
+
+**Root cause (confirmed, not a hypothesis).** `httplib2` 0.32.1 wraps gzip/zlib decoding in
+`LimitDecoder` (`httplib2/decode.py`): above a 10 MiB output floor it rejects an output:input
+amplification ratio over 100. The read-back issued one `spreadsheets.get` with
+`includeGridData=true` and `ranges=['Tracks'!AF2:AF3100]`; the response repeated the same 57-value
+rule on 3,099 rows, compressed to 131,072 bytes and decoded to 14,473,125 bytes (ratio 110.4).
+The exception is raised inside `httplib2._decompressContent`, before the Sheets client sees a body.
+Reproduced offline against the installed library with a synthetic 3,099-row / 57-value fixture sized
+from the reported byte counts: the whole-column read raises `DecodeRatioError` through both
+`SheetsService` and `ControlledSheetsService`, while a 500-row read decodes normally.
+
+**Fix.** A new shared `read_validation_span()` (`musicvault/services/sheets.py`) reads one in-grid
+range and returns per-row rules, mapping each `rowData` entry through the response
+`startRow`/`startColumn` (0-based) so offsets and omitted rows are handled explicitly. A new
+`_verify_user_columns()` / `_read_validation_column()` (`musicvault/core/sheet_setup.py`) is the one
+implementation used by the preview, the apply preconditions and the post-apply read-back. It walks
+rows 2..grid end in 500-row chunks (below the 10 MiB floor), verifies the exact rule on every row,
+and classifies: `already_installed` (every row), `missing` (no row has a rule), `different_rule`
+(some row carries a foreign rule), `incomplete_coverage` (the expected rule is not on every row) or
+`unknown` (read failed). `different_rule` and `incomplete_coverage` both hold and are never
+overwritten.
+
+**Limits that were deliberately not changed.** The decode guard's ratio/floor/hard limits,
+`read_only_request` and `controlled_sheets_request` are untouched. A chunk that still trips the
+guard is halved to a 25-row floor; a permanent failure holds as `validation_read_limit_exceeded`
+within a 40-request budget (no unbounded retry, no mutating retry, no single-row storm). A missing
+or unreadable response is still `unknown`, never "installed". Read-back failure remains distinct
+from mutation failure and the historical journal is never rewritten.
+
+**Diagnostics.** Per column: `a1_range`, `rows_expected`, `rows_verified`, `rows_returned`,
+`rows_with_expected_rule`, `rows_without_rule`, `rows_with_other_rule`, `distinct_rules`, `chunks`,
+`requests`, `divergent_rows` (≤10) and `error_category` (`decode_limit_exceeded`, `read_error`,
+`unexpected_span_offsets`, `request_budget_exhausted`). No response body, identifier or token is
+logged.
+
+**Recovery.** A sheet with 8/8 headers, 35 columns and both rules verified previews as
+`hold_count=0`, `validation_setup_complete=true`, `operation_count=0`: a read-only no-op. No new
+approval hash, no `--apply` and no re-write are needed for verification.
+
 ## 3. Test and acceptance gates
 
 | Gate | Result |
@@ -198,7 +247,10 @@ analyzer stays 2.0.7.
 | Sheet dropdown install / repair / conflict / read-back | PASS against strict fakes |
 | Parent-route plan/execute, stale digest, no-retry, idempotence | PASS against fakes |
 | Routing exclusion attribution (disabled, version, stale, wikidata) | PASS |
-| Real live Sheet read-back (`includeGridData`) | **NOT RUN** |
+| v2.1.6.1 full suite (offline) | **654 passed, 0 failed, 0 skipped** (638 baseline + 16 read-back) |
+| v2.1.6.1 real-guard reproduction (3,099 rows, 57 values, both service paths) | PASS (real httplib2 `DecodeRatioError`) |
+| v2.1.6.1 full-range coverage, offsets, omitted rows, mixed/foreign/missing rule, partial failure, finite budget | PASS against a controlled gzip transport |
+| Real live Sheet read-back (`includeGridData`) | **NOT RUN** in the workspace; device verification is Stage B2 of the runbook |
 | Real 78-case export comparison | **NOT RUN** (exports not in this workspace) |
 | Live Sheet setup apply / suggestions write | **NOT RUN** |
 | Live parent-route move | **NOT RUN** |
@@ -252,8 +304,13 @@ No device-side step was executed while preparing this release.
   not been applied yet is reported by `routing-explain` / `parent-route-plan` as
   `manual_intent_not_applied`, but is invisible to `move-plan`. Apply the intent with
   `manual-classify` before planning a normal move.
-* **Dropdown read-back on the real API is unverified**: `includeGridData` is modelled by the fakes and
-  has not been exercised against the device Sheet.
+* **Dropdown read-back was fixed offline, not observed live.** v2.1.6.1 replaces the whole-column
+  `includeGridData` read with bounded full-coverage chunks and reproduces the guard against the real
+  installed httplib2; the device still has to confirm the 8/8 headers and both columns on all 3,099
+  rows (Stage B2). No re-apply is needed and none is authorised.
+* **A pathological rule can still be unreadable.** If even a 25-row chunk exceeds the transport guard,
+  the command holds as `validation_read_limit_exceeded` and reports the coverage it did verify. It
+  never raises the guard, never retries indefinitely and never treats the column as installed.
 * **Cross-service operations are not transactional.** Execution re-reads the Sheet, the locks, the
   destination and the routing decision immediately before each move and binds the manual snapshot
   into the digest, but a collaborator edit between that final read and the Drive PATCH cannot be

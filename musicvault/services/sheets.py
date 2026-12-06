@@ -164,11 +164,66 @@ def _col_letter(index_1_based: int) -> str:
     return result
 
 
+VALIDATION_SPAN_FIELDS = "sheets(data(startRow,startColumn,rowData(values(dataValidation))))"
+
+
+def read_validation_span(
+    service: Any, spreadsheet_id: str, sheet_title: str, a1_range: str
+) -> Dict[str, Any]:
+    """Read the ``dataValidation`` carried by every row of one bounded, in-grid column range.
+
+    ``values.get`` never returns validation rules, so this uses ``spreadsheets.get`` with
+    ``includeGridData`` and a minimal field mask. The returned ``startRow``/``startColumn`` are
+    used to map each ``rowData`` entry back to its real sheet row, so a caller never has to
+    assume that the response begins at the requested row. A row that the API omits is reported
+    by the caller as carrying no rule, never as verified.
+
+    The caller is responsible for keeping ``a1_range`` small enough to respect the transport's
+    response-size limits; this function neither retries nor changes them.
+    """
+    range_name = a1_range if "!" in a1_range else f"'{sheet_title}'!{a1_range}"
+    resp = service.spreadsheets().get(
+        spreadsheetId=spreadsheet_id,
+        ranges=[range_name],
+        includeGridData=True,
+        fields=VALIDATION_SPAN_FIELDS,
+    ).execute(num_retries=3)
+    sheets = resp.get("sheets") or []
+    data = (sheets[0].get("data") if sheets else None) or []
+    block = data[0] if data else {}
+    start_row = int(block.get("startRow") or 0)
+    start_column = int(block.get("startColumn") or 0)
+    rows: List[Dict[str, Any]] = []
+    for offset, row in enumerate(block.get("rowData") or []):
+        values = (row or {}).get("values") or []
+        rule = ((values[0] or {}).get("dataValidation") if values else None) or None
+        rows.append({"row": start_row + offset + 1, "rule": rule})
+    return {
+        "a1_range": range_name,
+        "start_row": start_row,
+        "start_column": start_column,
+        "rows": rows,
+        "rows_returned": len(rows),
+    }
+
+
 class SheetsService:
     """Wrapper around Google Sheets v4 API."""
 
-    def __init__(self, credentials: Credentials):
-        self.service = build("sheets", "v4", credentials=credentials, requestBuilder=read_only_request)
+    def __init__(self, credentials: Optional[Credentials] = None, *, http: Any = None):
+        # ``http`` is only for a controlled transport in tests; production always uses OAuth.
+        if http is not None:
+            self.service = build(
+                "sheets", "v4", http=http, requestBuilder=read_only_request, cache_discovery=False
+            )
+        else:
+            self.service = build("sheets", "v4", credentials=credentials, requestBuilder=read_only_request)
+
+    def read_data_validation_span(
+        self, spreadsheet_id: str, sheet_title: str, a1_range: str
+    ) -> Dict[str, Any]:
+        """Per-row validation rules for one bounded range (read-only)."""
+        return read_validation_span(self.service, spreadsheet_id, sheet_title, a1_range)
 
     def fetch_header_row(self, spreadsheet_id: str, range_name: str = "Tracks!1:1") -> List[Any]:
         """Fetch header row from master spreadsheet (read-only)."""
@@ -278,25 +333,10 @@ class SheetsService:
     def read_data_validations(
         self, spreadsheet_id: str, sheet_title: str, a1_range: str
     ) -> Dict[str, Any]:
-        """Read the data-validation rule carried by the first cell of a bounded range (read-only).
-
-        ``values.get`` never returns validation rules, so this uses ``spreadsheets.get`` with
-        ``includeGridData`` and only the ``dataValidation`` field. It is a plain GET, so the read-only
-        preview can report the true rule state instead of refusing every preview as unverified.
-        """
-        range_name = a1_range if "!" in a1_range else f"'{sheet_title}'!{a1_range}"
-        resp = self.service.spreadsheets().get(
-            spreadsheetId=spreadsheet_id,
-            ranges=[range_name],
-            includeGridData=True,
-            fields="sheets(data(rowData(values(dataValidation))))",
-        ).execute(num_retries=3)
-        sheets = resp.get("sheets") or []
-        data = (sheets[0].get("data") if sheets else None) or []
-        row_data = (data[0].get("rowData") if data else None) or []
-        first_row = (row_data[0].get("values") if row_data else None) or []
-        rule = (first_row[0].get("dataValidation") if first_row else None) or None
-        return {"rule": rule, "rows_read": len(row_data)}
+        """Compatibility wrapper: the rule carried by the first returned cell (read-only)."""
+        span = self.read_data_validation_span(spreadsheet_id, sheet_title, a1_range)
+        rows = span.get("rows") or []
+        return {"rule": rows[0]["rule"] if rows else None, "rows_read": len(rows)}
 
     def apply_batch_updates(
         self,
@@ -314,8 +354,19 @@ class ControlledSheetsService:
     Physical Google Drive operations remain 100% blocked via `read_only_request` on `DriveService`.
     """
 
-    def __init__(self, credentials: Credentials):
-        self.service = build("sheets", "v4", credentials=credentials, requestBuilder=controlled_sheets_request)
+    def __init__(self, credentials: Optional[Credentials] = None, *, http: Any = None):
+        if http is not None:
+            self.service = build(
+                "sheets",
+                "v4",
+                http=http,
+                requestBuilder=controlled_sheets_request,
+                cache_discovery=False,
+            )
+        else:
+            self.service = build(
+                "sheets", "v4", credentials=credentials, requestBuilder=controlled_sheets_request
+            )
 
     def get_spreadsheet_metadata(self, spreadsheet_id: str) -> Dict[str, Any]:
         return self.service.spreadsheets().get(
@@ -336,28 +387,19 @@ class ControlledSheetsService:
         resp = self.service.spreadsheets().values().get(**params).execute(num_retries=3)
         return resp.get("values", [])
 
+    def read_data_validation_span(
+        self, spreadsheet_id: str, sheet_title: str, a1_range: str
+    ) -> Dict[str, Any]:
+        """Per-row validation rules for one bounded range (read-only)."""
+        return read_validation_span(self.service, spreadsheet_id, sheet_title, a1_range)
+
     def read_data_validations(
         self, spreadsheet_id: str, sheet_title: str, a1_range: str
     ) -> Dict[str, Any]:
-        """Read the data-validation rule carried by the first cell of a bounded range (read-only).
-
-        ``values.get`` never returns validation rules, so this uses ``spreadsheets.get`` with
-        ``includeGridData`` and only the ``dataValidation`` field. The caller passes an in-grid
-        range; the returned ``rule`` is the raw Sheets ``dataValidation`` object or ``None``.
-        """
-        range_name = a1_range if "!" in a1_range else f"'{sheet_title}'!{a1_range}"
-        resp = self.service.spreadsheets().get(
-            spreadsheetId=spreadsheet_id,
-            ranges=[range_name],
-            includeGridData=True,
-            fields="sheets(data(rowData(values(dataValidation))))",
-        ).execute(num_retries=3)
-        sheets = resp.get("sheets") or []
-        data = (sheets[0].get("data") if sheets else None) or []
-        row_data = (data[0].get("rowData") if data else None) or []
-        first_row = (row_data[0].get("values") if row_data else None) or []
-        rule = (first_row[0].get("dataValidation") if first_row else None) or None
-        return {"rule": rule, "rows_read": len(row_data)}
+        """Compatibility wrapper: the rule carried by the first returned cell (read-only)."""
+        span = self.read_data_validation_span(spreadsheet_id, sheet_title, a1_range)
+        rows = span.get("rows") or []
+        return {"rule": rows[0]["rule"] if rows else None, "rows_read": len(rows)}
 
     def batch_read_values(
         self, spreadsheet_id: str, ranges: List[str], chunk_size: int = 100

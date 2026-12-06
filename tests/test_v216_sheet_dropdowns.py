@@ -183,6 +183,22 @@ class DropdownFakeSheets:
         self._check_range(a1_range, start_row, end_row, start_col, end_col)
         return {"rule": copy.deepcopy(self.validation_rules.get(start_col)), "rows_read": 1}
 
+    def read_data_validation_span(self, spreadsheet_id, sheet_title, a1_range):
+        if not self.supports_validation_reads:
+            raise FakeHttpError(400, "This fake does not support validation reads")
+        if self.fail_validation_read_after_apply and self.batch_update_calls:
+            raise FakeHttpError(503, "The service is currently unavailable.")
+        start_row, end_row, start_col, end_col = self._parse(a1_range)
+        self._check_range(a1_range, start_row, end_row, start_col, end_col)
+        rule = copy.deepcopy(self.validation_rules.get(start_col))
+        return {
+            "a1_range": a1_range,
+            "start_row": start_row,
+            "start_column": start_col,
+            "rows": [{"row": row + 1, "rule": rule} for row in range(start_row, end_row)],
+            "rows_returned": max(0, end_row - start_row),
+        }
+
     # -- writes --------------------------------------------------------------------------------
     def batch_update(self, spreadsheet_id, requests):
         self.batch_update_calls.append(copy.deepcopy(requests))
@@ -472,7 +488,7 @@ def test_a_service_without_rule_reads_is_reported_and_refused(tmp_path):
             self._inner = inner
 
         def __getattr__(self, name):
-            if name == "read_data_validations":
+            if name in {"read_data_validations", "read_data_validation_span"}:
                 raise AttributeError(name)
             return getattr(self._inner, name)
 

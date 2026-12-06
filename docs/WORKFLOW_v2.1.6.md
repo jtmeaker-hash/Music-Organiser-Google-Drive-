@@ -1,4 +1,4 @@
-# MusicVault v2.1.6 — device pilot runbook (prepare only)
+# MusicVault v2.1.6.1 — device pilot runbook (prepare only)
 
 This runbook is written for the owner's Termux/tmux device session. It was prepared **offline**: no
 step below has been executed against the real Drive, Sheet or device. Every flag was checked against
@@ -32,12 +32,14 @@ git status --short --branch
 git log -1 --format='%H %s'
 git merge-base --is-ancestor 957812d HEAD && echo "baseline-ancestor: yes"
 git merge-base --is-ancestor 06fcea7 HEAD && echo "hotfix-ancestor: yes"
-musicvault --version                 # must print 2.1.6
+git merge-base --is-ancestor 37bf24e HEAD && echo "v216-ancestor: yes"
+musicvault --version                 # must print 2.1.6.1
 musicvault status                    # local DB, safety and environment; no network
 ```
 
-Expected: branch `freebuff/v216-practical-execution`, a clean tree, both ancestry checks `yes`,
-version `2.1.6`.
+Expected: branch `freebuff/v2161-dropdown-readback`, a clean tree, all three ancestry checks `yes`,
+version `2.1.6.1`, and `git rev-parse HEAD` equal to the published hotfix hash. The published
+v2.1.6 commit `37bf24e` is an ancestor, not the checkout.
 
 Protect the existing database and credentials **before** anything else:
 
@@ -78,7 +80,8 @@ Review the printed/exported values before approving:
 * the real numeric Tracks `sheetId`, not a tab name;
 * required grid expansion (if any) and that no read ever leaves the current grid;
 * `0` holds, `8` required headers, `2` dropdown rules;
-* per-column rule state: `missing`, `already_installed`, `different_rule`, `unknown`;
+* per-column rule state: `missing`, `already_installed`, `different_rule`, `incomplete_coverage`,
+  `unknown`, with rows verified/expected and a chunk/request count;
 * `fingerprint`.
 
 `different_rule` is a `validation_conflict` hold. It is never overwritten: resolve it in the Sheet
@@ -94,14 +97,28 @@ SHEET_SETUP_APPLY_ENABLED=true DRY_RUN=false \
   --export-json ~/mv_v216_pilot/setup_applied.json
 ```
 
-B3. Verify with a fresh preview and in the Google Sheets UI:
+B3. Verify read-only (no approval hash, no `--apply`, no journal needed). This is the v2.1.6.1
+hotfix path: it reads both columns in bounded chunks across rows 2..grid end and writes nothing.
+Use a **fresh** output path so the v2.1.6 evidence files stay intact:
 
 ```bash
-musicvault sheet-setup --export-json ~/mv_v216_pilot/setup_verified.json
+musicvault sheet-setup --export-json ~/mv_v216_pilot/setup_verified_v2161.json
 ```
 
-Expected: `validation_setup_complete: true`, `0` holds, 8/8 headers, both rules `already_installed`.
-A second apply is a verified no-op (`already_applied: true`, `writes: 0`).
+Expected on the already-written sheet:
+
+* `0` holds, `missing_headers: []`, 8/8 headers present;
+* grid `35` columns, `columns_to_append: 0`, `apply_preview.operation_count: 0` and no planned writes;
+* both `User Genre` (AB) and `User Subgenre` (AF) `already_installed` with
+  `rows_verified == rows_expected` (3,099/3,099) and `rows_without_rule: 0`;
+* `validation_setup_complete: true`, `already_set_up: true`, `no_op: true`.
+
+A re-apply is unnecessary; if you do preview it again after applying, it is a verified no-op
+(`already_applied: true`, `writes: 0`).
+
+If any column is `different_rule`, `incomplete_coverage` or `unknown`, or `rows_verified` is short:
+**stop, keep the export and the old journal, and do not reapply**. Send the per-column block
+(`a1_range`, `rows_verified`/`rows_expected`, `divergent_rows`, `error_category`, `requests`).
 
 In the UI, confirm the two dropdowns on `User Genre` (column AB) and `User Subgenre` (column AF)
 offer the taxonomy and that existing cells, formulas and other columns are untouched.

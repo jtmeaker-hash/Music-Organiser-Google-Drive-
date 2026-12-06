@@ -43,7 +43,7 @@ from .subgenre_sync import (
     USER_SUBGENRE_HEADER,
 )
 
-SHEET_SETUP_VERSION = "v2.1.6"
+SHEET_SETUP_VERSION = "v2.1.6.1"
 SHEET_SETUP_APPLY_ENABLED = "SHEET_SETUP_APPLY_ENABLED"
 TRACKS_TAB = "Tracks"
 
@@ -392,6 +392,291 @@ def classify_validation_rule(rule: Any, header: str) -> str:
     return "different_rule"
 
 
+# --- Shared, full-coverage validation verification ------------------------------------------
+#
+# One response for a whole 3,099-row column repeats the same rule on every row. That compresses
+# extremely well (the live v2.1.6 response was 14,473,125 bytes from 131,072 compressed bytes),
+# and httplib2's decompression guard (amplification ratio 100 above a 10 MiB floor) rejected it.
+# The fix reads bounded row chunks, each below that floor, and subdivides further only on that
+# recognised decode error. The guard itself, its ratio and its absolute limits are never changed,
+# and no read is retried forever: the request budget is finite.
+VALIDATION_READ_CHUNK_ROWS = 500
+VALIDATION_READ_MIN_CHUNK_ROWS = 25
+VALIDATION_READ_MAX_REQUESTS = 40
+
+
+class _ValidationReadBudgetExceeded(RuntimeError):
+    """The bounded validation-read request budget is exhausted."""
+
+
+class _ValidationReadBudget:
+    def __init__(self, max_requests: int) -> None:
+        self.remaining = max(0, int(max_requests))
+
+    def spend(self) -> None:
+        if self.remaining <= 0:
+            raise _ValidationReadBudgetExceeded("validation read request budget exhausted")
+        self.remaining -= 1
+
+
+def _is_decode_limit_error(exc: BaseException) -> bool:
+    """True for httplib2's decompression amplification/size guard (never worked around)."""
+    return any(
+        cls.__name__ in {"DecodeRatioError", "DecodeLimitError"} for cls in type(exc).__mro__
+    )
+
+
+def _expected_normalized_rule(header: str) -> Dict[str, Any]:
+    return {
+        "condition": "ONE_OF_LIST",
+        "values": _expected_validation_values(header),
+        "strict": True,
+        "show_custom_ui": True,
+    }
+
+
+def _coverage_counts(observed: Dict[int, Any], header: str) -> Dict[str, Any]:
+    """Count rows by rule outcome and keep only bounded, non-secret diagnostics."""
+    expected = _expected_normalized_rule(header)
+    with_expected = 0
+    without_rule = 0
+    with_other = 0
+    divergent: List[int] = []
+    fingerprints: Dict[str, int] = {}
+    first_rule: Any = None
+    first_foreign: Any = None
+    for row_number in sorted(observed):
+        rule = observed[row_number]
+        normalized = normalize_validation_rule(rule)
+        if not normalized or not normalized.get("condition"):
+            without_rule += 1
+            divergent.append(row_number)
+            continue
+        fingerprint = _digest(normalized)
+        fingerprints[fingerprint] = fingerprints.get(fingerprint, 0) + 1
+        if first_rule is None:
+            first_rule = normalized
+        if normalized == expected:
+            with_expected += 1
+        else:
+            with_other += 1
+            divergent.append(row_number)
+            if first_foreign is None:
+                first_foreign = normalized
+    return {
+        "rows_with_expected_rule": with_expected,
+        "rows_without_rule": without_rule,
+        "rows_with_other_rule": with_other,
+        "distinct_rules": len(fingerprints),
+        "divergent_rows": divergent[:10],
+        "observed_rule": first_foreign or first_rule,
+    }
+
+
+def _read_failure(
+    entry: Dict[str, Any],
+    observed: Dict[int, Any],
+    header: str,
+    category: str,
+    detail: str,
+) -> Dict[str, Any]:
+    entry.update(_coverage_counts(observed, header))
+    limit = category == "decode_limit_exceeded"
+    entry.update(
+        {
+            "state": "unknown",
+            "error_category": category,
+            "detail": detail,
+            "reason": (
+                "validation_read_limit_exceeded" if limit else "validation_read_failed"
+            ),
+        }
+    )
+    return entry
+
+
+def _finish_validation_column(
+    entry: Dict[str, Any], observed: Dict[int, Any], header: str
+) -> Dict[str, Any]:
+    counts = _coverage_counts(observed, header)
+    entry.update(counts)
+    total = int(entry["rows_expected"])
+    if total == 0:
+        entry.update({"state": "missing", "reason": "no_data_rows_to_carry_a_rule"})
+    elif counts["rows_with_expected_rule"] == total:
+        entry.update({"state": "already_installed", "reason": "rule_on_every_data_row"})
+    elif counts["rows_without_rule"] == total:
+        entry.update({"state": "missing", "reason": "no_rule_on_any_data_row"})
+    elif counts["rows_with_other_rule"]:
+        entry.update({"state": "different_rule", "reason": "foreign_rule_present"})
+    else:
+        entry.update(
+            {
+                "state": "incomplete_coverage",
+                "reason": "rule_not_on_every_data_row",
+            }
+        )
+    return entry
+
+
+def _read_validation_column(
+    service: Any,
+    spreadsheet_id: str,
+    header: str,
+    column_index: int,
+    row_count: int,
+    budget: _ValidationReadBudget,
+    chunk_rows: int,
+    min_chunk_rows: int,
+) -> Dict[str, Any]:
+    """Read every data row of one column in bounded chunks and verify the exact rule."""
+    letter = column_letter(int(column_index))
+    entry: Dict[str, Any] = {
+        "header": header,
+        "column_index": int(column_index),
+        "column_letter": letter,
+        "a1_range": f"'{TRACKS_TAB}'!{letter}2:{letter}{int(row_count)}",
+        "rows_expected": max(0, int(row_count) - 1),
+        "rows_verified": 0,
+        "chunks": 0,
+        "requests": 0,
+        "decode_errors": 0,
+        "rows_returned": 0,
+        "error_category": "",
+        "detail": "",
+    }
+    observed: Dict[int, Any] = {}
+    start = 2
+    while start <= row_count:
+        end = min(int(row_count), start + chunk_rows - 1)
+        while True:
+            try:
+                budget.spend()
+                entry["requests"] += 1
+                span = service.read_data_validation_span(
+                    spreadsheet_id, TRACKS_TAB, f"'{TRACKS_TAB}'!{letter}{start}:{letter}{end}"
+                )
+            except _ValidationReadBudgetExceeded:
+                repeated_limit = bool(entry.get("decode_errors"))
+                return _read_failure(
+                    entry,
+                    observed,
+                    header,
+                    "decode_limit_exceeded" if repeated_limit else "request_budget_exhausted",
+                    (
+                        "the bounded validation read stopped after "
+                        f"{entry['requests']} requests; the response-size guard was still "
+                        "refusing the reads"
+                        if repeated_limit
+                        else "the bounded validation-read request budget was exhausted"
+                    ),
+                )
+            except Exception as exc:
+                if _is_decode_limit_error(exc) and (end - start + 1) > min_chunk_rows:
+                    # The transport refused this response size. Halve it; never raise the guard.
+                    entry["decode_errors"] += 1
+                    end = start + max(min_chunk_rows, (end - start + 1) // 2) - 1
+                    continue
+                category = (
+                    "decode_limit_exceeded" if _is_decode_limit_error(exc) else "read_error"
+                )
+                return _read_failure(
+                    entry, observed, header, category, _safe_error(exc, spreadsheet_id)
+                )
+            block_start = int(span.get("start_row", -1)) if isinstance(span, dict) else -1
+            block_column = int(span.get("start_column", -1)) if isinstance(span, dict) else -1
+            if block_start != start - 1 or block_column != int(column_index):
+                return _read_failure(
+                    entry,
+                    observed,
+                    header,
+                    "unexpected_span_offsets",
+                    f"the response started at row {block_start + 1}, column {block_column}; "
+                    f"expected row {start}, column {int(column_index)}",
+                )
+            entry["chunks"] += 1
+            returned = span.get("rows") or []
+            entry["rows_returned"] += len(returned)
+            for item in returned:
+                row_number = int((item or {}).get("row") or 0)
+                if start <= row_number <= end:
+                    observed[row_number] = (item or {}).get("rule")
+            # A row the API omitted carries no rule; it is never counted as verified.
+            for row_number in range(start, end + 1):
+                observed.setdefault(row_number, None)
+            entry["rows_verified"] += end - start + 1
+            break
+        start = end + 1
+    return _finish_validation_column(entry, observed, header)
+
+
+def _verify_user_columns(
+    service: Any,
+    spreadsheet_id: str,
+    user_columns: Dict[str, int],
+    column_count: int,
+    row_count: int,
+    *,
+    chunk_rows: int = VALIDATION_READ_CHUNK_ROWS,
+    min_chunk_rows: int = VALIDATION_READ_MIN_CHUNK_ROWS,
+    max_requests: int = VALIDATION_READ_MAX_REQUESTS,
+) -> Dict[str, Any]:
+    """One implementation for preview, apply preconditions and post-apply read-back."""
+    supports_span = hasattr(service, "read_data_validation_span")
+    result: Dict[str, Any] = {
+        "states": {},
+        "error": "" if supports_span else "validation_readback_unavailable",
+        "detail": "",
+        "requests": 0,
+        "error_categories": [],
+    }
+    budget = _ValidationReadBudget(max_requests)
+    for header in USER_OWNED_HEADERS:
+        index = user_columns.get(header)
+        if index is None:
+            continue
+        letter = column_letter(int(index))
+        entry: Dict[str, Any] = {
+            "header": header,
+            "column_index": int(index),
+            "column_letter": letter,
+            "a1_range": f"'{TRACKS_TAB}'!{letter}2:{letter}",
+            "rows_expected": max(0, int(row_count) - 1),
+            "rows_verified": 0,
+            "chunks": 0,
+            "requests": 0,
+        }
+        if int(index) >= int(column_count):
+            entry.update({"state": "missing", "reason": "column_does_not_exist_yet"})
+        elif not supports_span:
+            entry.update({"state": "unknown", "reason": "validation_readback_unavailable"})
+        elif int(row_count) < 2:
+            entry.update({"state": "missing", "reason": "no_data_rows_to_carry_a_rule"})
+        else:
+            entry = _read_validation_column(
+                service,
+                spreadsheet_id,
+                header,
+                int(index),
+                int(row_count),
+                budget,
+                max(1, int(chunk_rows)),
+                max(1, int(min_chunk_rows)),
+            )
+        result["states"][header] = entry
+        if entry.get("state") == "unknown":
+            result["error"] = (
+                "validation_readback_unavailable"
+                if entry.get("reason") == "validation_readback_unavailable"
+                else "validation_read_failed"
+            )
+            result["detail"] = str(entry.get("detail") or "")
+            if entry.get("error_category"):
+                result["error_categories"].append(entry["error_category"])
+    result["requests"] = max(0, int(max_requests) - budget.remaining)
+    return result
+
+
 def read_validation_states(
     service: Any,
     spreadsheet_id: str,
@@ -400,9 +685,10 @@ def read_validation_states(
 ) -> Dict[str, Any]:
     """Read the live rule of each owned user column (bounded, in-grid, read-only).
 
-    Returns ``{"states": {header: {...}}, "error": ""}``. A service without
-    ``read_data_validations`` yields ``unknown`` states with ``validation_readback_unavailable``,
-    so callers can show the true state instead of pretending the preview knows it.
+    Returns ``{"states": {header: {...}}, "error": ""}``. Every data row is read; a service
+    without ``read_data_validation_span`` yields ``unknown`` states with
+    ``validation_readback_unavailable``, so callers can show the true state instead of pretending
+    the preview knows it.
     """
     resolved = resolve_tracks_sheet_id(metadata)
     result: Dict[str, Any] = {"states": {}, "error": "", "detail": ""}
@@ -413,43 +699,17 @@ def read_validation_states(
     column_count = int(grid.get("columnCount") or 0)
     row_count = int(grid.get("rowCount") or 0)
     columns = inspect_headers(headers, [])["columns"]
-    if not hasattr(service, "read_data_validations"):
-        result["error"] = "validation_readback_unavailable"
-    for header in USER_OWNED_HEADERS:
-        index = columns.get(header)
-        if index is None:
-            continue
-        letter = column_letter(int(index))
-        entry: Dict[str, Any] = {
-            "column_index": int(index),
-            "a1_range": f"'{TRACKS_TAB}'!{letter}2:{letter}",
-        }
-        if int(index) >= column_count:
-            entry.update({"state": "missing", "reason": "column_does_not_exist_yet"})
-        elif not hasattr(service, "read_data_validations"):
-            entry.update({"state": "unknown", "reason": "validation_readback_unavailable"})
-        elif row_count < 2:
-            entry.update({"state": "missing", "reason": "no_data_rows_to_carry_a_rule"})
-        else:
-            a1 = f"'{TRACKS_TAB}'!{letter}2:{letter}{row_count}"
-            try:
-                observed = service.read_data_validations(spreadsheet_id, TRACKS_TAB, a1)
-            except Exception as exc:
-                entry.update(
-                    {
-                        "state": "unknown",
-                        "reason": "validation_read_failed",
-                        "detail": _safe_error(exc, spreadsheet_id),
-                    }
-                )
-                result["error"] = "validation_read_failed"
-                result["detail"] = entry["detail"]
-                result["states"][header] = entry
-                continue
-            rule = observed.get("rule") if isinstance(observed, dict) else observed
-            entry["state"] = classify_validation_rule(rule, header)
-            entry["observed_rule"] = normalize_validation_rule(rule)
-        result["states"][header] = entry
+    user_columns = {
+        header: int(columns[header]) for header in USER_OWNED_HEADERS if header in columns
+    }
+    verified = _verify_user_columns(
+        service, spreadsheet_id, user_columns, column_count, row_count
+    )
+    result["states"] = verified["states"]
+    result["error"] = verified["error"]
+    result["detail"] = verified["detail"]
+    result["requests"] = verified["requests"]
+    result["error_categories"] = verified["error_categories"]
     return result
 
 
@@ -490,6 +750,11 @@ def _validation_preview(
                 "show_custom_ui": True,
                 "state": str(observed.get("state") or "unverified"),
                 "state_detail": str(observed.get("reason") or observed.get("detail") or ""),
+                "rows_expected": int(observed.get("rows_expected") or 0),
+                "rows_verified": int(observed.get("rows_verified") or 0),
+                "chunks": int(observed.get("chunks") or 0),
+                "requests": int(observed.get("requests") or 0),
+                "error_category": str(observed.get("error_category") or ""),
             }
         )
     return {
@@ -660,8 +925,25 @@ def plan_sheet_setup(
                     "action": "validation_readback_unavailable",
                     "header": request["header"],
                     "a1_range": request["a1_range"],
+                    "rows_verified": request.get("rows_verified", 0),
+                    "rows_expected": request.get("rows_expected", 0),
+                    "error_category": request.get("error_category", ""),
                     "reason": request.get("state_detail")
                     or "the existing validation rule could not be read safely",
+                }
+            )
+        elif request["state"] == "incomplete_coverage":
+            holds.append(
+                {
+                    "action": "validation_incomplete_coverage",
+                    "header": request["header"],
+                    "a1_range": request["a1_range"],
+                    "rows_verified": request.get("rows_verified", 0),
+                    "rows_expected": request.get("rows_expected", 0),
+                    "reason": (
+                        "the expected rule is not on every data row; it is never overwritten "
+                        "or reported as installed from a partial read"
+                    ),
                 }
             )
     fingerprint = _setup_fingerprint(
@@ -776,50 +1058,10 @@ def _live_validation_states(
     current_columns: int,
     row_count: int,
 ) -> Dict[str, Any]:
-    """Read each owned user column's live rule without ever leaving the grid."""
-    states: Dict[str, Any] = {}
-    for header in USER_OWNED_HEADERS:
-        index = user_columns.get(header)
-        if index is None:
-            continue
-        entry: Dict[str, Any] = {
-            "header": header,
-            "column_index": int(index),
-            "a1_range": f"'{TRACKS_TAB}'!{column_letter(int(index))}2:"
-            f"{column_letter(int(index))}",
-        }
-        if int(index) >= current_columns:
-            entry.update({"state": "missing", "reason": "column_created_by_this_apply"})
-            states[header] = entry
-            continue
-        if not hasattr(service, "read_data_validations"):
-            entry.update({"state": "unknown", "reason": "validation_readback_unavailable"})
-            states[header] = entry
-            continue
-        if row_count < 2:
-            entry.update({"state": "missing", "reason": "no_data_rows_to_carry_a_rule"})
-            states[header] = entry
-            continue
-        letter = column_letter(int(index))
-        a1 = f"'{TRACKS_TAB}'!{letter}2:{letter}{row_count}"
-        entry["a1_range"] = a1
-        try:
-            observed = service.read_data_validations(spreadsheet_id, TRACKS_TAB, a1)
-        except Exception as exc:
-            entry.update(
-                {
-                    "state": "unknown",
-                    "reason": "validation_read_failed",
-                    "detail": _safe_error(exc, spreadsheet_id),
-                }
-            )
-            states[header] = entry
-            continue
-        rule = observed.get("rule") if isinstance(observed, dict) else observed
-        entry["state"] = classify_validation_rule(rule, header)
-        entry["observed_rule"] = normalize_validation_rule(rule)
-        states[header] = entry
-    return states
+    """Apply-time precondition: the same full-coverage verification as the preview."""
+    return _verify_user_columns(
+        service, spreadsheet_id, user_columns, current_columns, row_count
+    )["states"]
 
 
 def apply_sheet_setup(
@@ -1054,11 +1296,26 @@ def apply_sheet_setup(
                 journal=str(journal_path or ""),
             )
         if entry.get("state") == "unknown":
+            limit = entry.get("reason") == "validation_read_limit_exceeded"
             return _refused(
-                "validation_readback_unavailable",
+                "validation_read_limit_exceeded" if limit else "validation_readback_unavailable",
                 str(entry.get("detail") or entry.get("reason") or ""),
                 header=header,
                 a1_range=entry.get("a1_range"),
+                rows_verified=entry.get("rows_verified", 0),
+                rows_expected=entry.get("rows_expected", 0),
+                error_category=entry.get("error_category", ""),
+                journal=str(journal_path or ""),
+            )
+        if entry.get("state") == "incomplete_coverage":
+            return _refused(
+                "validation_incomplete_coverage",
+                "the expected rule is not on every data row; the column is left untouched",
+                header=header,
+                a1_range=entry.get("a1_range"),
+                rows_verified=entry.get("rows_verified", 0),
+                rows_expected=entry.get("rows_expected", 0),
+                divergent_rows=entry.get("divergent_rows") or [],
                 journal=str(journal_path or ""),
             )
     needed_validations = [
@@ -1233,24 +1490,18 @@ def apply_sheet_setup(
         after_values = service.read_values(
             spreadsheet_id, f"'{TRACKS_TAB}'!A1:{column_letter(columns_after - 1)}1"
         )
-        validation_after: Dict[str, Any] = {}
-        for header in USER_OWNED_HEADERS:
-            index = user_columns.get(header)
-            if index is None:
-                continue
-            letter = column_letter(int(index))
-            a1 = (
-                f"'{TRACKS_TAB}'!{letter}2:{letter}{rows_after}"
-                if rows_after >= 2
-                else f"'{TRACKS_TAB}'!{letter}2:{letter}"
+        verified_rules = _verify_user_columns(
+            service,
+            spreadsheet_id,
+            {header: int(user_columns[header]) for header in USER_OWNED_HEADERS if header in user_columns},
+            columns_after,
+            rows_after,
+        )
+        if verified_rules["error"] == "validation_read_failed":
+            raise RuntimeError(
+                f"validation read-back failed: {verified_rules['detail'] or 'unreadable rules'}"
             )
-            observed = service.read_data_validations(spreadsheet_id, TRACKS_TAB, a1)
-            rule = observed.get("rule") if isinstance(observed, dict) else observed
-            validation_after[header] = {
-                "a1_range": a1,
-                "state": classify_validation_rule(rule, header),
-                "observed_rule": normalize_validation_rule(rule),
-            }
+        validation_after: Dict[str, Any] = dict(verified_rules["states"])
     except Exception as exc:
         detail = _safe_error(exc, spreadsheet_id)
         journal_entry(

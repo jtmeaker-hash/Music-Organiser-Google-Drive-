@@ -181,6 +181,18 @@ class GridFakeSheets:
             "rows_read": 1,
         }
 
+    def read_data_validation_span(self, spreadsheet_id, sheet_title, a1_range):
+        start_row, end_row, start_col, end_col = self._parse(a1_range)
+        self._check_range(a1_range, start_row, end_row, start_col, end_col)
+        rule = self.validation_rules.get(start_col)
+        return {
+            "a1_range": a1_range,
+            "start_row": start_row,
+            "start_column": start_col,
+            "rows": [{"row": row + 1, "rule": rule} for row in range(start_row, end_row)],
+            "rows_returned": max(0, end_row - start_row),
+        }
+
     # -- writes --------------------------------------------------------------------------------
     def batch_update(self, spreadsheet_id, requests):
         self.batch_update_calls.append(copy.deepcopy(requests))

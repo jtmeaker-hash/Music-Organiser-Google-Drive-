@@ -1,5 +1,5 @@
 """
-Package CLI entrypoint for Music Vault Manager v2.1.6.
+Package CLI entrypoint for Music Vault Manager v2.1.6.1.
 """
 import argparse
 import sys
