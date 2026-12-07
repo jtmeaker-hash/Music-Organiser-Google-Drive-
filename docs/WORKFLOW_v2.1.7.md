@@ -46,6 +46,10 @@ musicvault library-audit --file-id <ID>      # exact-ID allowlist (repeatable)
 Anything reported as `unknown_placement` is not a pass. A `parent_correct_nested` file already sits in
 its correct subgenre folder and must not be flattened.
 
+By default the audit also lists the Vault's folders (bounded by `--folder-limit`, metadata only: no
+audio download, no provider call, no write) so nested placement can be classified. Pass
+`--no-vault-map` for a fully offline audit, and expect Vault placement to read `unknown` instead.
+
 ## C. Missing Tracks rows (preview first)
 
 ```bash
@@ -131,4 +135,5 @@ None of them launches a scan, a provider call or a write.
 - Do not repeat the Sickmode pilot move.
 - Do not treat a successful single move as proof that bulk routing is complete.
 - Do not run stage C–E before the stage B audit has been reviewed.
-- Do not resolve the 26 inventory conflicts by force; they are review items.
+- Do not resolve inventory conflicts by force; they are review items, and their number is only ever
+  what the current `diagnose` / `inventory-reconcile` run reports, never a remembered figure.

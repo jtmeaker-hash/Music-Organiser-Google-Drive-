@@ -45,9 +45,32 @@ an extra track.
 | Route planning (`routing`, `drive_moves`, `parent_route_batch`) | source parent required for the pilot | pilot unchanged; batch proves ancestry for source **and** Vault |
 | Menu | no audit/row-repair entry | `L`, `M`, `K` added, all read-only |
 
-Deliberate non-change: mutating pipelines keep source-scoped defaults. Widening provider work to the
-Vault needs an explicit scope choice and its own approval; it is not a silent consequence of this
-release.
+Deliberate non-change: the **new selectors** keep a `source` default, so no legacy caller widens
+silently. Widening provider work to the Vault through a single-stage command still needs an explicit
+scope choice and its own approval.
+
+### 3.1 Scope coverage by executable workflow (traced, not assumed)
+
+Selector support is not the same as executable support, so this table follows each command to the
+code that actually selects work. `vault` here means records whose `root_membership.role` is
+`destination`, including nested folders.
+
+| Executable workflow | source | vault | all | What actually decides the selection |
+|---|---|---|---|---|
+| `process` / `run` (hydrate → acoustic → research → coverage) | yes | yes | yes (default) | `--scope` filters the roots; `_populate_work` inserts from `root_membership` per role; hydration/research then select by `process_work` and pass `selected_tracks`, so the `is_live_source` early-skip never applies to a Vault record |
+| `hydrate` (standalone) | yes | **no** | **no** | no `--scope` flag; the selector defaults to `source` and the command exits early when `live_source_tracks = 0` |
+| `research` (standalone) | yes | **no** | **no** | no `--scope` flag; selector defaults to `source` |
+| `analyze-acoustic` | yes | yes (`destination`) | yes | `select_tracks_for_orchestration` filters on `root_membership`, not `is_live_source` |
+| `validate`, `diagnose`, `review-export`, `manual-classify`, `subgenre-sync`, `suggestion-sync` preview | yes | yes | yes | `plan_validation(scope="library")` over every stored record |
+| `library-audit` | yes | yes | yes (default) | `plan_validation` over every stored record, then `classify_placement` |
+| `sheet-row-repair` (preview/apply) | yes | yes | yes (default) | `_collect_inventory` reads every stored exact ID and tags source/Vault membership |
+| `parent-route-batch-plan/execute/rollback` | yes | yes | yes (default) | bounded inventory pool, then a bounded live ancestry walk per file |
+| `sheets-sync` / `suggestion-sync --apply` | n/a | n/a | n/a | row-driven: writes only the rows already present in the Tracks sheet, joined by exact ID |
+
+So a Vault-only track can be hydrated, measured, researched and routed today through `process`, and
+can be audited, recovered into the Sheet and routed in bulk. What it cannot do is be hydrated or
+researched through the single-stage `hydrate`/`research` commands, which stay source-only in this
+release; that gap is stated here rather than papered over.
 
 ## 4. P0A — the audit
 
@@ -117,7 +140,8 @@ v2.1.6.1 2-ID pilot and `MAX_PARENT_ROUTE_ITEMS` are untouched.
   pilot symptom (a `would_update=1` after a successful commit) is covered by a regression.
 - Inventory reconciliation now reports direct vs recursive listing rows, duplicates, recursive-only
   matches, unique IDs accounted for, and a `raw_vs_unique` explanation. Nothing is deleted or
-  silently corrected; the 26 unresolved conflicts remain for review.
+  silently corrected; whatever conflicts the current run reports remain review items, and their
+  number is never carried forward as a remembered figure.
 - `route-compare` separates `validation_not_eligible` (scope boundary) from real divergence, so a
   summary can no longer read as a routing conflict when it is only a scope difference.
 

@@ -27,6 +27,30 @@ def test_version_bumped_to_2_0_1():
     assert sys.version_info >= (3, 11)
 
 
+def test_package_version_is_exact_and_consistent_across_every_declaration():
+    """Keep one independent, exact package-version check.
+
+    v2.1.7 relaxes the *historical* v2.1.6.1 fingerprint assertion to a lower bound (its real
+    subject, ``SHEET_SETUP_VERSION``, stays exact), so this asserts the package version itself is
+    still one exact value and that setup.py and every install.sh banner declare that same value.
+    """
+    import re
+
+    version = musicvault.__version__
+    assert re.fullmatch(r"\d+(?:\.\d+)+", version), version
+
+    setup_text = (REPO_ROOT / "setup.py").read_text(encoding="utf-8")
+    assert re.findall(r'^\s*version\s*=\s*"([^"]+)"', setup_text, re.M) == [version]
+
+    install_versions = set(
+        re.findall(
+            r"Music Vault Manager v(\d+(?:\.\d+)+)",
+            INSTALL_SH.read_text(encoding="utf-8"),
+        )
+    )
+    assert install_versions == {version}
+
+
 def test_installer_selects_apt_in_debian_proot_even_when_pkg_present(tmp_path: Path):
     bin_dir = tmp_path / "mock_bin"
     bin_dir.mkdir()
