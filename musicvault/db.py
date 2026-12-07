@@ -150,15 +150,28 @@ def _candidate_edition_identity(
 class Database:
     """Manages persistent SQLite operations, verified migrations, caching, and checkpoints."""
 
-    def __init__(self, db_path: Path, *, initialize: bool = True):
+    def __init__(self, db_path: Path, *, initialize: bool = True, read_only: bool = False):
         self.db_path = Path(db_path)
         self.last_backup_path: Optional[Path] = None
+        self.read_only = bool(read_only)
+        if self.read_only and initialize:
+            raise ValueError("A read-only database connection cannot initialise or migrate the schema.")
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         if initialize:
             self._init_or_migrate()
 
     def _get_connection(self, isolation_level: Optional[str] = "") -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=isolation_level)
+        if self.read_only:
+            # `mode=ro` is enforced by SQLite itself: a monitoring session cannot write even if a
+            # future caller accidentally reaches a mutating method.
+            conn = sqlite3.connect(
+                self.db_path.resolve().as_uri() + "?mode=ro",
+                uri=True,
+                timeout=30.0,
+                isolation_level=isolation_level,
+            )
+        else:
+            conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=isolation_level)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -2575,10 +2588,27 @@ class Database:
         Select next batch of live, non-stale tracks with searchable identity for online research.
         Includes pending tracks, version-changed tracks, due retryable_failure tracks, and
         incomplete tracks (research_incomplete=1) whose retry deadline has arrived.
+
+        Queue classes are mutually exclusive so each pass has one meaning:
+
+        * ``first`` — never touched by the engine (pending, 0 attempts, 0 deferrals, no stamp);
+        * ``retry`` — everything else that is due, excluding the legacy class below;
+        * ``unattempted`` — terminal-looking records that no engine attempt ever produced (for
+          example the v2.1 migration backfill). A copied status is not evidence, so these stay
+          eligible for one real attempt instead of being reported as completed.
         """
         live_clause = self._work_scope(process_run, "researched", claimed_only, scope=scope)
         first_pass = "(research_status = 'pending' AND research_attempts = 0 AND research_deferrals = 0 AND research_last_utc = '')"
-        queue_filter = {"first": first_pass, "retry": f"NOT {first_pass}"}.get(queue_class, "1")
+        legacy_unattempted = (
+            "(research_status IN ('success', 'partial', 'no_match')"
+            " AND COALESCE(research_attempts, 0) <= 0"
+            " AND COALESCE(research_incomplete, 0) = 0)"
+        )
+        queue_filter = {
+            "first": first_pass,
+            "retry": f"NOT {first_pass} AND NOT {legacy_unattempted}",
+            "unattempted": legacy_unattempted,
+        }.get(queue_class, "1")
         retry_order = "COALESCE(NULLIF(research_last_utc, ''), research_next_retry_utc), " if queue_class == "retry" else ""
         now_dt = _norm_utc(now_utc)
         now = _utc_iso(now_dt)
@@ -2612,9 +2642,16 @@ class Database:
                         AND research_attempts < ?
                         AND (research_next_retry_utc = '' OR research_next_retry_utc <= ?)
                     )
+                    OR (
+                        research_status IN ('success', 'partial', 'no_match')
+                        AND COALESCE(research_attempts, 0) <= 0
+                        AND COALESCE(research_incomplete, 0) = 0
+                        AND (research_version = '' OR version = '' OR research_version = version)
+                        AND (research_next_retry_utc = '' OR research_next_retry_utc <= ?)
+                    )
                 )
                 """
-                params = (now, max_attempts, now, max_attempts, now, limit)
+                params = (now, max_attempts, now, max_attempts, now, now, limit)
 
             if only_enrichment:
                 status_clause, params = "0", (limit,)
@@ -2644,8 +2681,13 @@ class Database:
         include_title_only: bool = False,
         max_attempts: int = 3,
         now_utc: Optional[datetime] = None,
+        scope: str = "source",
     ) -> Dict[str, Any]:
-        """Return exact counts of deferred retries, exhausted tracks, blocked tracks, and earliest next_retry_utc."""
+        """Return exact counts of deferred retries, exhausted tracks, blocked tracks, and earliest next_retry_utc.
+
+        ``scope`` is resolved through the same ``_work_scope`` contract as the scheduler, so a
+        diagnostic can never disagree with what the engine would actually select.
+        """
         now_dt = _norm_utc(now_utc)
         now = _utc_iso(now_dt)
 
@@ -2665,7 +2707,7 @@ class Database:
                 SELECT research_status, research_attempts, research_incomplete, research_next_retry_utc,
                        research_version, version
                 FROM tracks
-                WHERE is_live_source = 1
+                WHERE {self._work_scope(None, "researched", scope=scope)}
                   AND quarantined = 0
                   AND content_stale = 0
                   AND {id_sql}
@@ -2678,6 +2720,7 @@ class Database:
         exhausted = 0
         unresolved_blocked = 0
         completed_clean = 0
+        legacy_zero_attempt = 0
         future_retries: List[str] = []
 
         for r in rows:
@@ -2710,7 +2753,14 @@ class Database:
                     due_now += 1
                 continue
             if st in ("success", "partial", "no_match"):
-                completed_clean += 1
+                if att <= 0:
+                    # A terminal status with no engine attempt is a copied/backfilled label, not
+                    # completion. It is due work, and it is counted separately so the scheduler and
+                    # the diagnostic cannot diverge.
+                    due_now += 1
+                    legacy_zero_attempt += 1
+                else:
+                    completed_clean += 1
 
         active_cds = self.get_all_provider_operational_states(now_utc=now_dt, active_only=True)
         for p_info in active_cds.values():
@@ -2720,13 +2770,164 @@ class Database:
 
         earliest_retry = min(future_retries) if future_retries else ""
         return {
+            "scope": scope,
             "due_now": due_now,
+            "legacy_zero_attempt_due": legacy_zero_attempt,
             "deferred_retry_not_due": deferred_not_due,
             "exhausted_retry_limit": exhausted,
             "unresolved_blocked": unresolved_blocked,
             "completed_clean": completed_clean,
             "earliest_next_retry_utc": earliest_retry,
             "active_provider_cooldowns": active_cds,
+        }
+
+    def get_research_work_breakdown(
+        self,
+        scope: str = "all",
+        now_utc: Optional[datetime] = None,
+        max_attempts: int = 3,
+    ) -> Dict[str, Any]:
+        """Scope-aware research workload, reconciled per root (read-only, zero network calls).
+
+        Every record in scope lands in exactly one bucket, so the scheduler, the diagnostics, the
+        audit and the progress monitor can share one denominator instead of each inventing its own.
+        Source and Vault are reported separately and an overlapping exact ID counts in both, which is
+        why the two root lines can sum to more than the union total.
+
+        Membership never establishes completeness: a record only reaches ``terminal_complete`` when
+        the engine actually attempted it, the status is terminal, no incompleteness flag is set and
+        the research version matches the file version.
+        """
+        from .core.library_scope import SCOPE_ALL, SCOPE_SOURCE, SCOPE_VAULT, normalize_scope
+
+        canonical = normalize_scope(scope, default=SCOPE_ALL)
+        now = _utc_iso(_norm_utc(now_utc))
+        buckets = (
+            "terminal_complete",
+            "legacy_zero_attempt",
+            "pending_due",
+            "deferred_future",
+            "exhausted",
+            "blocked",
+            "missing_identity",
+            "excluded_quarantined",
+            "excluded_content_stale",
+            "excluded_unmapped",
+        )
+        totals = {name: 0 for name in buckets}
+        per_root: Dict[str, Dict[str, int]] = {
+            SCOPE_SOURCE: {name: 0 for name in buckets},
+            SCOPE_VAULT: {name: 0 for name in buckets},
+        }
+        future_retries: List[str] = []
+        overlap = 0
+
+        with self._get_connection() as conn:
+            has_rm = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='root_membership'"
+            ).fetchone()
+            roles_sql = (
+                "(SELECT GROUP_CONCAT(DISTINCT rm.role) FROM root_membership rm WHERE rm.file_id = t.file_id)"
+                if has_rm
+                else "NULL"
+            )
+            rows = conn.execute(
+                f"""
+                SELECT t.file_id, t.is_live_source, t.quarantined, t.content_stale,
+                       t.artist, t.title, t.research_status, t.research_attempts,
+                       t.research_incomplete, t.research_next_retry_utc,
+                       t.research_version, t.version, {roles_sql} AS roles
+                FROM tracks t
+                """
+            ).fetchall()
+
+        for r in rows:
+            roles = {part for part in str(r["roles"] or "").split(",") if part}
+            if not roles:
+                roles = {"source"} if r["is_live_source"] else set()
+            in_source = "source" in roles
+            in_vault = "destination" in roles
+            if canonical == SCOPE_SOURCE and not in_source:
+                continue
+            if canonical == SCOPE_VAULT and not in_vault:
+                continue
+            if canonical == SCOPE_ALL and not (in_source or in_vault):
+                continue
+            if in_source and in_vault:
+                overlap += 1
+
+            if r["quarantined"]:
+                bucket = "excluded_quarantined"
+            elif r["content_stale"]:
+                bucket = "excluded_content_stale"
+            elif not roles:
+                bucket = "excluded_unmapped"
+            elif not (
+                str(r["artist"] or "").strip() and str(r["title"] or "").strip()
+            ):
+                bucket = "missing_identity"
+            else:
+                status = str(r["research_status"] or "pending")
+                attempts = int(r["research_attempts"] or 0)
+                incomplete = bool(r["research_incomplete"])
+                retry_at = str(r["research_next_retry_utc"] or "").strip()
+                version = str(r["version"] or "")
+                version_changed = bool(
+                    r["research_version"] and version and r["research_version"] != version
+                )
+                if status in ("permanent_unsupported", "unresolved"):
+                    bucket = "blocked"
+                elif version_changed:
+                    bucket = "pending_due"
+                elif status in ("success", "partial", "no_match") and not incomplete:
+                    bucket = "legacy_zero_attempt" if attempts <= 0 else "terminal_complete"
+                elif attempts >= max_attempts:
+                    bucket = "exhausted"
+                elif retry_at and retry_at > now:
+                    bucket = "deferred_future"
+                else:
+                    bucket = "pending_due"
+                if bucket == "deferred_future":
+                    future_retries.append(retry_at)
+
+            totals[bucket] += 1
+            if in_source:
+                per_root[SCOPE_SOURCE][bucket] += 1
+            if in_vault:
+                per_root[SCOPE_VAULT][bucket] += 1
+
+        def _summarise(counts: Dict[str, int]) -> Dict[str, Any]:
+            considered = sum(counts.values())
+            eligible = considered - (
+                counts["excluded_quarantined"]
+                + counts["excluded_content_stale"]
+                + counts["excluded_unmapped"]
+                + counts["missing_identity"]
+            )
+            terminal = counts["terminal_complete"]
+            return {
+                **counts,
+                "considered": considered,
+                "research_eligible": eligible,
+                "work_remaining": max(0, eligible - terminal),
+                "completion_percent": (
+                    round(100.0 * terminal / eligible, 1) if eligible else 0.0
+                ),
+            }
+
+        return {
+            "schema": "v2.1.7.3_research_work",
+            "scope": canonical,
+            "as_of_utc": now,
+            "max_attempts": int(max_attempts),
+            "totals": _summarise(totals),
+            "roots": {
+                SCOPE_SOURCE: _summarise(per_root[SCOPE_SOURCE]),
+                SCOPE_VAULT: _summarise(per_root[SCOPE_VAULT]),
+            },
+            "overlap_records": overlap,
+            "next_retry_utc": min(future_retries) if future_retries else "",
+            "buckets": list(buckets),
         }
 
     def import_json_checkpoint(self, json_path: Path) -> int:
@@ -3750,10 +3951,13 @@ class Database:
             "reconciles": bucket_total == total,
             "bucket_total": bucket_total,
             "notes": [
-                "Research operates on live source records only; destination (already organised) records "
-                "are inventoried and reconciled but not re-researched.",
+                "Research eligibility is root-agnostic (v2.1.7.3): 'run --scope all' selects source and "
+                "Vault records through the same predicates, and a Vault file is not assumed complete "
+                "because of where it sits.",
+                "These source buckets describe the source root only; use "
+                "`get_research_work_breakdown()` for the reconciled source/Vault totals.",
                 "`unique_library_file_ids` counts source + destination membership and is therefore larger "
-                "than the live source research scope; the difference is not missing research.",
+                "than either root on its own; the difference is overlap, never missing research.",
                 "Offline inspection of all inventory: 'musicvault replay-research --scope all'.",
             ],
         }
@@ -3765,6 +3969,7 @@ class Database:
         The batch watermark is the newest `research_last_utc`; only rows stamped with that instant are
         counted, so this describes one run rather than the lifetime history of the library.
         """
+        now = _utc_iso()
         out: Dict[str, Any] = {
             "watermark_utc": "",
             "tracks": 0,
@@ -3772,6 +3977,9 @@ class Database:
             "provider_outcomes": {},
             "errors": {},
             "next_retry_utc": "",
+            "future_retry_count": 0,
+            "stale_past_retry_count": 0,
+            "persisted_attempts": 0,
             "truncated": False,
         }
         with self._get_connection() as conn:
@@ -3784,7 +3992,7 @@ class Database:
             rows = conn.execute(
                 """
                 SELECT research_status, research_error, provider_calls_json,
-                       research_next_retry_utc, research_incomplete
+                       research_next_retry_utc, research_incomplete, research_attempts
                 FROM tracks WHERE research_last_utc = ? LIMIT ?
                 """,
                 (watermark, int(max_rows)),
@@ -3804,7 +4012,14 @@ class Database:
                 out["errors"][err] = out["errors"].get(err, 0) + 1
             nr = str(r["research_next_retry_utc"] or "").strip()
             if nr:
-                future_retries.append(nr)
+                # A retry deadline that has already passed is history, not the next retry. Mixing
+                # past and future stamps reported a five-day-old instant as "next retry".
+                if nr > now:
+                    future_retries.append(nr)
+                    out["future_retry_count"] += 1
+                else:
+                    out["stale_past_retry_count"] += 1
+            out["persisted_attempts"] += int(r["research_attempts"] or 0)
             raw = r["provider_calls_json"]
             if not raw:
                 continue
@@ -3904,25 +4119,17 @@ class Database:
                   )
                 """
             ).fetchone()[0]
-            eligible_research = conn.execute(
-                """
-                SELECT COUNT(*) FROM tracks
-                WHERE is_live_source = 1 AND quarantined = 0 AND content_stale = 0
-                  AND TRIM(COALESCE(artist, '')) != '' AND TRIM(COALESCE(title, '')) != ''
-                  AND (
-                      research_status = 'pending'
-                      OR (research_status = 'retryable_failure' AND research_attempts < 3)
-                      OR (COALESCE(research_incomplete, 0) = 1 AND research_status NOT IN ('unresolved', 'permanent_unsupported') AND research_attempts < 3)
-                  )
-                """
-            ).fetchone()[0]
-            incomplete_research_cnt = conn.execute(
-                """
-                SELECT COUNT(*) FROM tracks
-                WHERE is_live_source = 1 AND quarantined = 0 AND content_stale = 0
-                  AND COALESCE(research_incomplete, 0) = 1
-                """
-            ).fetchone()[0]
+            # Read-only, root-agnostic research counts (v2.1.7.3): the same reconciled breakdown
+            # `status`, `research-status` and `progress` report, so a status line can never disagree
+            # with the scheduler about what is due.
+            research_work = self.get_research_work_breakdown(scope="all")
+            research_totals = research_work["totals"]
+            eligible_research = int(research_totals["pending_due"]) + int(
+                research_totals["legacy_zero_attempt"]
+            )
+            incomplete_research_cnt = int(research_totals["pending_due"]) + int(
+                research_totals["deferred_future"]
+            )
             conflicts_cnt = conn.execute(
                 "SELECT COUNT(*) FROM metadata_conflicts WHERE resolved = 0"
             ).fetchone()[0]

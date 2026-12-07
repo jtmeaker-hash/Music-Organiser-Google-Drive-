@@ -11,6 +11,7 @@ from typing import Any, Callable, Dict, List, Optional
 from ..db import _utc_iso
 from .hydrator import hydrate_live_inventory
 from .inventory import scan_root
+from .library_scope import SCOPE_ALL, normalize_scope
 from .provider_policy import MAX_ENRICHMENT_ATTEMPTS
 from .researcher import build_research_providers, execute_research_batch
 
@@ -37,6 +38,7 @@ ENGINE_SUBCOMMANDS = frozenset(
 QUICK_SUBCOMMANDS = frozenset(
     {
         "status",
+        "progress",
         "diagnose",
         "resolve-preview",
         "resolver-parity",
@@ -259,10 +261,18 @@ def _checkpoint_track(conn, run, stage, track):
         )
 
 
-def _next_research(db, conn, run, condition="0", only_enrichment=False, claimed_only=False):
+def _next_research(
+    db, conn, run, condition="0", only_enrichment=False, claimed_only=False, scope=SCOPE_ALL
+):
+    """Select the next research candidate inside the same scope contract the caller reports.
+
+    Legacy terminal-looking records with no engine attempt are real outstanding work, but they are
+    considered last so they can never starve the first-pass/retry fairness queue.
+    """
     row = conn.execute("SELECT value FROM scheduler_state WHERE name='first_pass'").fetchone()
     streak = row[0] if row else 0
-    order = ("retry", "first") if streak >= 4 else ("first", "retry")
+    order = ["retry", "first"] if streak >= 4 else ["first", "retry"]
+    order.append("unattempted")
     for category in order:
         tracks = db.get_live_tracks_for_research(
             1,
@@ -271,10 +281,56 @@ def _next_research(db, conn, run, condition="0", only_enrichment=False, claimed_
             enrichment_condition=condition,
             only_enrichment=only_enrichment,
             claimed_only=claimed_only,
+            scope=scope,
         )
         if tracks:
-            return tracks[0], min(streak + 1, 4) if category == "first" else 0
+            if category == "first":
+                return tracks[0], min(streak + 1, 4)
+            if category == "retry":
+                return tracks[0], 0
+            return tracks[0], streak
     return None, streak
+
+
+def _enrichment_backlog(conn, run_id, now_iso):
+    """Split deferred enrichment into work due now and genuinely future work.
+
+    A single MIN() over every row conflated a five-day-old stamp with the next retry deadline. Only
+    timestamps strictly after ``now_iso`` can describe the future.
+    """
+    row = conn.execute(
+        """
+        SELECT COUNT(*),
+               SUM(CASE WHEN COALESCE(NULLIF(e.due_utc, ''), '') = '' OR e.due_utc <= ? THEN 1 ELSE 0 END),
+               MIN(CASE WHEN e.due_utc > ? THEN e.due_utc END)
+        FROM enrichment_work e JOIN process_work w ON w.file_id=e.file_id AND w.version=e.version
+        WHERE w.run_id=? AND COALESCE(e.attempts, 0) < ?
+        """,
+        (now_iso, now_iso, run_id, MAX_ENRICHMENT_ATTEMPTS),
+    ).fetchone()
+    total = int(row[0] or 0)
+    due = int(row[1] or 0)
+    return due, max(0, total - due), str(row[2] or "")
+
+
+def _epoch_inspected(conn, run_id, epoch):
+    row = conn.execute(
+        "SELECT COUNT(*) FROM process_work WHERE run_id=? AND researched=?", (run_id, epoch)
+    ).fetchone()
+    return int(row[0] or 0) if row else 0
+
+
+def _inspected_status_counts(conn, run_id, epoch):
+    rows = conn.execute(
+        """
+        SELECT t.research_status, COUNT(*)
+        FROM process_work w JOIN tracks t ON t.file_id = w.file_id
+        WHERE w.run_id=? AND w.researched=?
+        GROUP BY t.research_status
+        """,
+        (run_id, epoch),
+    ).fetchall()
+    return {str(r[0] or "pending"): int(r[1] or 0) for r in rows}
 
 
 def _hydrate_batch(db, drive, drive_factory, tracks, concurrency, secrets, done):
@@ -326,6 +382,10 @@ def run_process(
     started = time.monotonic()
     roots = {"source": config.source_folder_id, "destination": config.vault_folder_id}
     roots = {role: root for role, root in roots.items() if args.scope in ("all", role)}
+    # One canonical scope drives inventory, hydration, research, reporting and diagnostics. The
+    # selector default is still `source` for every legacy caller; a pipeline run passes this value
+    # explicitly so a Vault-only record is neither silently researched nor silently excluded.
+    run_scope = normalize_scope(getattr(args, "scope", SCOPE_ALL), default=SCOPE_ALL)
     with closing(db._get_connection()) as conn:
         run_id, state = _open_run(conn, roots, args)
         result = {
@@ -376,8 +436,13 @@ def run_process(
         with conn:
             _populate_work(conn, run_id, roots, args.file_id, getattr(args, "folder_id", "") or "")
         if args.dry_run:
-            result["eligible_hydration"] = db.get_live_tracks_for_hydration(1, process_run=run, count_only=True)
-            result["eligible_research"] = db.get_live_tracks_for_research(1, process_run=run, count_only=True)
+            result["scope"] = run_scope
+            result["eligible_hydration"] = db.get_live_tracks_for_hydration(
+                1, process_run=run, count_only=True, scope=run_scope
+            )
+            result["eligible_research"] = db.get_live_tracks_for_research(
+                1, process_run=run, count_only=True, scope=run_scope
+            )
             if preview:
                 result["coverage"] = preview(conn, run_id)
             return result
@@ -398,12 +463,13 @@ def run_process(
                 conn,
                 run,
                 policy.enrichment_condition() if policy else "0",
+                scope=run_scope,
             )
             if next_due and next_streak == 0:
                 hydration_limit -= 1
         while not args.provider and (not args.limit or hydrated < hydration_limit):
             amount = min(args.batch_size, hydration_limit - hydrated) if args.limit else args.batch_size
-            tracks = db.get_live_tracks_for_hydration(amount, process_run=run)
+            tracks = db.get_live_tracks_for_hydration(amount, process_run=run, scope=run_scope)
             if not tracks:
                 break
             summaries = _hydrate_batch(
@@ -455,11 +521,18 @@ def run_process(
                     k: v for k, v in ac_res.items() if k not in ("results", "per_file")
                 }
 
+        research_started = time.monotonic()
+        telemetry = {
+            "scope": run_scope,
+            "started_utc": _utc_iso(),
+            "inspected": 0,
+            "attempts": 0,
+        }
+        state["telemetry"] = {"research": telemetry}
         _save(conn, run_id, "research", state)
         researched = 0
         actual_attempts = 0
         claimed = hydrated
-        research_started = time.monotonic()
         last = None
         last_batch_reset = -1
         while True:
@@ -474,9 +547,11 @@ def run_process(
                 condition,
                 bool(args.provider),
                 bool(args.limit and claimed >= args.limit),
+                scope=run_scope,
             )
             if track is None:
                 break
+            telemetry["inspected"] += 1
             if policy is not None:
                 policy.prepare_track()
             summary = execute_research_batch(
@@ -508,6 +583,7 @@ def run_process(
             claimed += not already_claimed
             researched += 1
             actual_attempts += summary.attempted
+            telemetry["attempts"] = actual_attempts
             with conn:
                 conn.execute(
                     """
@@ -519,6 +595,8 @@ def run_process(
             if summary.paused_all_providers_unavailable:
                 break
             if researched % args.batch_size == 0:
+                telemetry["updated_utc"] = _utc_iso()
+                _save(conn, run_id, "research", state)
                 print(f"Research selected {researched} tracks ({time.monotonic() - started:.1f}s elapsed)")
                 if args.cooldown:
                     time.sleep(args.cooldown)
@@ -531,45 +609,96 @@ def run_process(
             hydration_attempted=hydrated,
             research_selected=researched,
             elapsed_seconds=round(time.monotonic() - started, 2),
+            scope=run_scope,
         )
-        eligible_hydration = db.get_live_tracks_for_hydration(1, process_run=run, count_only=True)
-        eligible_research = db.get_live_tracks_for_research(
+        enrichment_condition = policy.enrichment_condition() if policy else "0"
+        eligible_hydration = db.get_live_tracks_for_hydration(
+            1, process_run=run, count_only=True, scope=run_scope
+        )
+        # Two different questions, answered separately:
+        #   * epoch-eligible — what this invocation's checkpoint still allows it to select;
+        #   * globally due   — what is eligible right now in this scope, whoever inspected it last.
+        # Reporting only the first made a finished epoch look like "0 eligible" while 1,240 overdue
+        # retry stamps were still due.
+        epoch_eligible_research = db.get_live_tracks_for_research(
             1,
             process_run=run,
             count_only=True,
             only_enrichment=bool(args.provider),
-            enrichment_condition=policy.enrichment_condition() if policy else "0",
+            enrichment_condition=enrichment_condition,
+            scope=run_scope,
+        )
+        eligible_research = db.get_live_tracks_for_research(
+            1,
+            count_only=True,
+            only_enrichment=bool(args.provider),
+            enrichment_condition=enrichment_condition,
+            scope=run_scope,
+        )
+        now_iso = _utc_iso()
+        deferred_due, deferred_future, deferred_next = _enrichment_backlog(conn, run_id, now_iso)
+        last_retry = str(getattr(last, "next_retry_utc", "") or "") if last else ""
+        retry_candidates = [
+            value for value in (last_retry, deferred_next) if value and value > now_iso
+        ]
+        next_retry = min(retry_candidates) if retry_candidates else ""
+        work = db.get_research_work_breakdown(
+            scope=run_scope, now_utc=None, max_attempts=MAX_ENRICHMENT_ATTEMPTS
         )
         result["eligible_hydration"] = eligible_hydration
         result["eligible_research"] = eligible_research
-        result["work_remaining"] = bool(eligible_hydration or eligible_research)
+        result["epoch_eligible_research"] = epoch_eligible_research
+        result["work_remaining"] = bool(
+            eligible_hydration or eligible_research or deferred_due or deferred_future
+        )
+        result["enrichment_pending"] = deferred_due + deferred_future
+        result["enrichment_due_now"] = deferred_due
+        result["enrichment_deferred_future"] = deferred_future
+        result["next_retry_utc"] = next_retry
+        result["next_retry_basis"] = "future timestamps only"
+        result["ignored_past_retry_utc"] = (
+            last_retry if last_retry and last_retry <= now_iso else ""
+        )
+        inspected_status = _inspected_status_counts(conn, run_id, run[1])
+        result["research_telemetry"] = {
+            "run_id": run_id,
+            "epoch": run[1],
+            "scope": run_scope,
+            "epoch_inspected": _epoch_inspected(conn, run_id, run[1]),
+            "actual_attempts": actual_attempts,
+            "inspected_outcomes": inspected_status,
+            "terminal_outcomes": {
+                name: count
+                for name, count in inspected_status.items()
+                if name in ("success", "partial", "no_match")
+            },
+            "globally_due_now": eligible_research,
+            "deferred_due_now": deferred_due,
+            "future_deferrals": deferred_future,
+            "legacy_zero_attempt": int(work["totals"]["legacy_zero_attempt"]),
+            "terminal_complete": int(work["totals"]["terminal_complete"]),
+            "next_retry_utc": next_retry,
+        }
+        result["research_by_root"] = work["roots"]
         if actual_attempts >= 3 and eligible_research:
             result["research_eta_seconds"] = round(
                 research_elapsed * eligible_research / actual_attempts,
                 1,
             )
             result["eta_basis"] = "Measured research throughput for work due now, excluding future provider deferrals."
-        if last:
-            result["next_retry_utc"] = last.next_retry_utc
-        backlog = conn.execute(
-            """
-            SELECT COUNT(*), MIN(NULLIF(e.due_utc,''))
-            FROM enrichment_work e JOIN process_work w ON w.file_id=e.file_id AND w.version=e.version
-            WHERE w.run_id=? AND COALESCE(e.attempts, 0) < ?
-            """,
-            (run_id, MAX_ENRICHMENT_ATTEMPTS),
-        ).fetchone()
-        result["enrichment_pending"] = backlog[0]
-        result["next_retry_utc"] = min(filter(None, (result.get("next_retry_utc"), backlog[1])), default="")
+        telemetry["attempts"] = actual_attempts
+        telemetry["epoch_inspected"] = result["research_telemetry"]["epoch_inspected"]
+        telemetry["updated_utc"] = now_iso
         pause = classify_pause_state(
             eligible_hydration=eligible_hydration,
             eligible_research=eligible_research,
-            deferred_enrichment=backlog[0],
-            deferred_next_due_utc=backlog[1] or "",
+            deferred_enrichment=deferred_future,
+            deferred_next_due_utc=deferred_next,
             all_providers_unavailable=bool(last and last.paused_all_providers_unavailable),
+            deferred_enrichment_due_now=deferred_due,
         )
         result["progress_breakdown"] = pause["breakdown"]
-        if result["work_remaining"] or backlog[0] or (last and last.paused_all_providers_unavailable):
+        if result["work_remaining"] or (last and last.paused_all_providers_unavailable):
             result["status"] = "paused"
             result["reason"] = pause["reason"]
         _save(conn, run_id, "paused" if result["status"] == "paused" else "complete", state)
@@ -582,22 +711,26 @@ def classify_pause_state(
     deferred_enrichment: int,
     deferred_next_due_utc: str = "",
     all_providers_unavailable: bool = False,
+    deferred_enrichment_due_now: int = 0,
 ) -> Dict[str, Any]:
     """
-    Explain why an invocation stopped, without conflating three distinct causes.
+    Explain why an invocation stopped, without conflating four distinct causes.
 
     A `paused` run is not evidence of unfinished immediate work: it can also mean enrichment rows are
-    in provider cooldown/quota deferral, or every provider is unavailable. Only when none of those
-    apply is the run genuinely complete. The returned breakdown always reports every counter so the
-    summary can be reconciled against the totals a caller already holds.
+    already due but were deferred without a request, are waiting on a genuine future deadline, or
+    every provider is unavailable. Only when none of those apply is the run genuinely complete. The
+    returned breakdown always reports every counter so the summary can be reconciled against the
+    totals a caller already holds.
     """
     hydration = int(eligible_hydration or 0)
     research = int(eligible_research or 0)
     deferred = int(deferred_enrichment or 0)
+    due_now = int(deferred_enrichment_due_now or 0)
     breakdown = {
         "immediate_eligible_hydration": hydration,
         "immediate_eligible_research": research,
         "deferred_enrichment_pending": deferred,
+        "deferred_enrichment_due_now": due_now,
         "deferred_next_due_utc": deferred_next_due_utc or "",
         "all_providers_unavailable": bool(all_providers_unavailable),
     }
@@ -605,8 +738,19 @@ def classify_pause_state(
         return {
             "status": "paused",
             "reason": (
-                "Immediate eligible work remains: hydration=%d, research=%d "
-                "(invocation limit reached before completion)." % (hydration, research)
+                "Immediate eligible work remains: hydration=%d, research=%d due now "
+                "in this scope (resume to continue; no forced refresh is required)."
+                % (hydration, research)
+            ),
+            "breakdown": breakdown,
+        }
+    if due_now:
+        return {
+            "status": "paused",
+            "reason": (
+                "%d enrichment item(s) are due now but were deferred without a request "
+                "(provider cooldown/quota). Resume once the provider is available; "
+                "no forced refresh is required." % due_now
             ),
             "breakdown": breakdown,
         }

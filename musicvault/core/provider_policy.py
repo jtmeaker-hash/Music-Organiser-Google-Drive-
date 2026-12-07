@@ -145,8 +145,12 @@ class ProviderPolicy:
     def permits(self, family):
         """
         Return True when in-session querying and transient candidate inspection are permitted.
-        Persistent raw response caching (`provider_cache`) and spreadsheet writes remain
-        independently gated by `BaseProvider.can_persist_cache()` and `TERMS_HOLD`.
+
+        This is the one predicate the enrichment scheduler uses, and it is mirrored by
+        ``effective_provider_policy()["allows_fresh_calls"]`` so the reported policy cannot claim a
+        permission the scheduler does not grant. Persistent raw response caching
+        (`provider_cache`) and spreadsheet writes remain independently gated by
+        `BaseProvider.can_persist_cache()` and `TERMS_HOLD`.
         """
         return family not in self.disabled
 
@@ -698,12 +702,39 @@ def provider_report(conn, config=None):
     return result
 
 
-def effective_provider_policy(config, family: str) -> Dict[str, Any]:
-    """Read-only configured-vs-effective view of one provider (v2.1.0).
+# Provider classes that already allow durable cache without a separate user terms clearance.
+# Kept as a static map so this module never imports the provider package (import cycle); the
+# regression suite asserts every entry equals the class's own ``ALLOWS_OPEN_PERSISTENT_CACHE``.
+_OPEN_CACHE_FAMILIES: Dict[str, bool] = {
+    "musicbrainz": True,
+    "hdrr": True,
+    "wikidata": True,
+    "sonovault": False,
+    "audiometa": False,
+    "discogs": False,
+}
 
-    Never contacts a provider and never enables one. A provider can be configured but still
-    unable to make a fresh call (disabled_by_policy, fallback-only, or terms not cleared);
-    cache evidence may remain inspectable under the existing policy even then.
+
+def allows_persistent_cache(family: str, terms_cleared: bool) -> bool:
+    """Mirror ``BaseProvider.can_persist_cache`` without constructing a provider."""
+    canonical = canonical_provider_family(family)
+    return bool(_OPEN_CACHE_FAMILIES.get(canonical, False) or terms_cleared)
+
+
+def effective_provider_policy(config, family: str) -> Dict[str, Any]:
+    """Read-only configured-vs-effective view of one provider (v2.1.7.3).
+
+    Never contacts a provider and never enables one. The report is derived from the same predicates
+    the engine uses, so it cannot promise a permission the engine does not have (or deny one it
+    uses):
+
+    * ``allows_fresh_calls`` mirrors ``ProviderPolicy.permits`` plus provider construction — a
+      configured, non-disabled provider may make transient catalogue queries. Care provider terms
+      govern durable storage, not in-session candidate inspection.
+    * ``allows_persistent_cache`` mirrors ``BaseProvider.can_persist_cache`` — the class default or
+      an explicit terms clearance. Persistent cache is never read or written without it.
+    * Cooldowns, hard blocks and quota resets stay enforced by the providers themselves and are
+      reported separately from persisted operational state.
     """
     fam = canonical_provider_family(family)
     configured = {
@@ -728,7 +759,10 @@ def effective_provider_policy(config, family: str) -> Dict[str, Any]:
     disabled = fam in policy.disabled
     fallback_only = fam in policy.fallback and not policy.is_required(fam)
     terms = bool(config.provider_terms_cleared)
-    allows = bool(configured and not disabled and terms)
+    # Must match `ProviderPolicy.permits()` and the fact that the provider object is constructed at
+    # all: terms do not gate transient queries in this engine.
+    allows = bool(configured and policy.permits(fam))
+    cache_ok = bool(not disabled and allows_persistent_cache(fam, terms))
     reasons = []
     if disabled:
         reasons.append("disabled_by_policy")
@@ -736,16 +770,16 @@ def effective_provider_policy(config, family: str) -> Dict[str, Any]:
         reasons.append("fallback_only")
     if not configured:
         reasons.append("not_configured")
-    if not terms:
-        reasons.append("provider_terms_not_cleared")
+    if not terms and not _OPEN_CACHE_FAMILIES.get(fam, False):
+        reasons.append("provider_terms_not_cleared_for_persistent_cache")
     if disabled:
         state = "disabled_by_policy"
     elif not configured:
         state = "not_configured"
-    elif not terms:
-        state = "terms_not_cleared"
     elif fallback_only:
         state = "fallback_only"
+    elif not cache_ok:
+        state = "fresh_calls_only"
     else:
         state = "active"
     return {
@@ -756,12 +790,14 @@ def effective_provider_policy(config, family: str) -> Dict[str, Any]:
         "sonovault_mode": policy.sonovault_mode if fam == "sonovault" else "",
         "provider_terms_cleared": terms,
         "allows_fresh_calls": allows,
+        "allows_requests": allows,
+        "allows_persistent_cache": cache_ok,
         "fresh_call_scope": (
             "disabled"
-            if (disabled or not configured or not terms)
+            if (disabled or not configured)
             else ("fallback_only" if fallback_only else "primary")
         ),
-        "cache_evidence_usable": bool(not disabled),
+        "cache_evidence_usable": cache_ok,
         "effective_state": state,
         "reason": ",".join(reasons) or "available",
     }

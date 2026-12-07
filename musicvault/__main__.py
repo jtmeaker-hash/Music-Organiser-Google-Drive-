@@ -1,5 +1,5 @@
 """
-Package CLI entrypoint for Music Vault Manager v2.1.7.2.
+Package CLI entrypoint for Music Vault Manager v2.1.7.3.
 """
 import argparse
 import sys
@@ -81,6 +81,29 @@ def build_parser() -> argparse.ArgumentParser:
     st_p.add_argument("--verbose", action="store_true", help="Show full Drive folder IDs")
     st_p.add_argument("--export-json", type=str, default="", help="Export status report to UTF-8 JSON file")
     st_p.add_argument("--export-csv", type=str, default="", help="Export status summary to safe UTF-8 CSV file")
+
+    # progress (live, strictly read-only; never takes the writer lock)
+    prg_p = subparsers.add_parser(
+        "progress",
+        help="Live read-only progress monitor (works while another engine process holds the lock)",
+        description=(
+            "Report the active run, stage and elapsed time, inspected-versus-attempted tracks, "
+            "terminal completion and remaining workload, acoustic coverage and BPM/key yields, "
+            "measured transfer, provider cooldowns and the next eligible retry, plus source and "
+            "Vault completion percentages. Opens the database read-only and never takes the writer "
+            "lock, so it can run beside an engine process. Values that cannot be measured are "
+            "reported as unknown, never as zero. No provider calls and no writes."
+        ),
+    )
+    prg_p.add_argument("--once", action="store_true", help="Print one snapshot and exit")
+    prg_p.add_argument(
+        "--watch",
+        action="store_true",
+        help="Refresh until interrupted (default: refresh only on an interactive terminal)",
+    )
+    prg_p.add_argument("--interval", type=float, default=2.0, help="Refresh interval in seconds (default: 2)")
+    prg_p.add_argument("--width", type=int, default=0, help="Maximum line width (0 = terminal width)")
+    prg_p.add_argument("--export-json", type=str, default="", help="Also export this snapshot to UTF-8 JSON")
 
     # backup
     bk_p = subparsers.add_parser("backup", help="Create a verified timestamped SQLite online database backup")
@@ -846,6 +869,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             parser.error("run requires a non-negative limit and a positive batch size")
         if args.max_acoustic_mib <= 0:
             parser.error("run requires a positive --max-acoustic-mib")
+    if args.command == "progress":
+        if args.interval <= 0:
+            parser.error("progress requires a positive --interval")
+        if args.width < 0:
+            parser.error("progress requires a non-negative --width")
     config = Config()
 
     if args.command == "setup":
@@ -863,6 +891,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                 target = Path(directory) / "library.db"
                 snapshot_database(config.db_path, target)
                 return run_process_cli(args, config, Database(target))
+        if args.command == "progress":
+            # Strictly read-only monitor. It deliberately skips `database_lock`, which is exactly
+            # what lets it observe a run that holds it: `mode=ro` in Database(read_only=True) makes a
+            # write impossible, and no schema migration or additive extension is attempted.
+            from .cli.progress_report import run_progress
+
+            return run_progress(
+                config,
+                Database(config.db_path, initialize=False, read_only=True),
+                once=args.once,
+                watch=args.watch,
+                interval=args.interval,
+                width=args.width,
+                export_json=Path(args.export_json) if args.export_json else None,
+            )
         with database_lock(config.db_path):
             db = Database(config.db_path, initialize=False)
             version = db.get_schema_version()

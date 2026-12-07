@@ -1,5 +1,58 @@
 # Changelog
 
+## 2.1.7.3 — research telemetry, eligibility and progress correction (local candidate)
+
+Run #5 reported "immediate eligible research: 0" while 1,240 tracks held overdue retry stamps, a
+"next retry" five days in the past, 93 terminal records no engine attempt ever produced and 114
+phantom `all_core_fields_resolved` holds. This release corrects reporting, eligibility and scope;
+schema stays **3**, the analyzer stays **2.0.7**, `SHEET_SETUP_VERSION` stays `v2.1.6.1` and
+`SHEET_ROW_RECOVERY_VERSION` stays `v1`.
+
+- **P1 — telemetry and scheduling.** `run_process` now reports epoch-inspected, actual attempts,
+  inspected/terminal outcomes, globally due work and future deferrals separately, so a finished
+  epoch can no longer look like "nothing eligible". `next_retry_utc` is computed from future stamps
+  only (a past deadline is reported as `ignored_past_retry_utc`, never as the next retry), the
+  backlog query splits due-now from future, and `classify_pause_state()` gained
+  `deferred_enrichment_due_now` so "due now" can never be described as "none are due now".
+- **P1 — legacy zero-attempt eligibility.** A terminal status with `research_attempts = 0` (the
+  v2.1 backfill) is not engine evidence. A third, mutually exclusive queue class `unattempted`
+  makes those records eligible for one real attempt, considered last so they cannot starve the
+  first-pass/retry fairness queue. No forced refresh, and no other record is re-queried.
+- **P1 — resume.** A resume bumps the epoch and reopens overdue deferred records; terminal research
+  stays excluded, so two consecutive resume epochs never repeat a completed lookup. Covered by
+  regression tests.
+- **P2 — full-library scope.** One canonical scope now drives hydration, research, the next-track
+  selector, diagnostics and audit: `run --scope all` treats source and Vault records identically,
+  `--scope source` no longer researches Vault records silently, and
+  `get_research_queue_diagnostics()` resolves scope through the same predicate as the scheduler
+  instead of a hard-coded `is_live_source = 1`. New `get_research_work_breakdown()` reconciles each
+  record into exactly one bucket and reports source and Vault separately with completion
+  percentages. Vault placement is never counted as metadata completeness; completed engine evidence
+  is preserved wherever the file lives.
+- **P3 — audit.** The readiness success token `all_core_fields_resolved` was parsed as a
+  `field:detail` hold, inventing a metadata check on every resolved record. It is dropped only when
+  `core_fields_readiness()` says the record is ready. Identity, confidence, conflict, manual-lock and
+  routing safeguards are unchanged.
+- **P4 — `musicvault progress`.** New native read-only monitor: run id, phase, epoch, stage state
+  and elapsed time; inspected vs actual attempts; terminal completion and remaining workload;
+  acoustic coverage, failures and BPM/key confidence yields; measured transfer and average analysis
+  time; research and acoustic ETA with their basis; provider cooldowns and the next eligible retry;
+  source/Vault completion. It opens SQLite with `mode=ro` and never takes the writer lock, so it
+  runs beside an engine process; unmeasurable values are printed as `unknown`, never `0`.
+- **P5 — provider policy.** `effective_provider_policy()` is derived from the predicates the engine
+  uses: `allows_fresh_calls` mirrors `ProviderPolicy.permits()` (terms do not gate transient
+  queries), `allows_persistent_cache` mirrors `BaseProvider.can_persist_cache()`, and
+  `_OPEN_CACHE_FAMILIES` is asserted equal to each provider class's own
+  `ALLOWS_OPEN_PERSISTENT_CACHE`. No terms, restriction, quota, cooldown, breaker or hard block is
+  bypassed.
+- **Tests.** `tests/test_v2173_research_telemetry_and_progress.py` (17, all offline) covers the
+  Run #5 shape, consecutive resume epochs, mixed Source/Vault populations, legacy zero-attempt
+  records, past and future retry stamps, concurrent read-only monitoring, the phantom hold and
+  provider-policy agreement. The existing 797 tests are preserved.
+- **Version `2.1.7.3`** in `musicvault/__init__.py`, `setup.py` and every `install.sh` banner.
+
+See `docs/HANDOVER_v2.1.7.3.md`.
+
 ## 2.1.7.2 — row-recovery apply reaches the controlled writer (local candidate)
 
 The first live `sheet-row-repair --apply` was refused by the executor's own guard: the command

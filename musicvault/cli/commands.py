@@ -887,6 +887,10 @@ def run_research_status(
     requested_scope = scope
     scope = db.research_scope_report(sample_limit=max(0, int(samples)))
     queue = db.get_research_queue_diagnostics()
+    # The same selectors the scheduler uses, resolved through the same scope contract, so this
+    # report can never say "0 due" while the engine has thousands of overdue retry stamps.
+    queue_all = db.get_research_queue_diagnostics(scope="all")
+    work = db.get_research_work_breakdown(scope="all")
     last_run = db.get_last_research_run_summary()
     provider_state = {k: v for k, v in (db.get_all_provider_operational_states() or {}).items()}
 
@@ -895,6 +899,8 @@ def run_research_status(
         "requested_scope": requested_scope,
         "scope": scope,
         "queue": queue,
+        "queue_all_roots": queue_all,
+        "work": work,
         "last_run": last_run,
         "providers": _provider_configuration_state(config),
         "operational_state": provider_state,
@@ -950,12 +956,35 @@ def run_research_status(
             shown = ", ".join(short_file_id(fid, verbose=verbose) for fid in ids)
             print(f"      review {name} ({len(ids)} shown): {shown}")
     print(
-        f"  Queue:          due_now={queue['due_now']} | deferred_not_due={queue['deferred_retry_not_due']} | "
+        f"  Queue(source):  due_now={queue['due_now']} | deferred_not_due={queue['deferred_retry_not_due']} | "
         f"exhausted_cap={queue['exhausted_retry_limit']} | unresolved_blocked={queue['unresolved_blocked']} | "
-        f"completed_clean={queue['completed_clean']}"
+        f"completed_clean={queue['completed_clean']} | zero_attempt={queue.get('legacy_zero_attempt_due', 0)}"
     )
-    if queue.get("earliest_next_retry_utc"):
-        print(f"  Next retry:     {queue['earliest_next_retry_utc']}")
+    print(
+        f"  Queue(all):     due_now={queue_all['due_now']} | deferred_not_due={queue_all['deferred_retry_not_due']} | "
+        f"exhausted_cap={queue_all['exhausted_retry_limit']} | unresolved_blocked={queue_all['unresolved_blocked']} | "
+        f"completed_clean={queue_all['completed_clean']} | zero_attempt={queue_all.get('legacy_zero_attempt_due', 0)}"
+    )
+    totals = work["totals"]
+    print(
+        f"  Research work:  terminal={totals['terminal_complete']} | eligible={totals['research_eligible']} "
+        f"({totals['completion_percent']}% complete) | remaining={totals['work_remaining']} | "
+        f"legacy_zero_attempt={totals['legacy_zero_attempt']} | deferred_future={totals['deferred_future']}"
+    )
+    for root_name, root in work["roots"].items():
+        print(
+            f"    {root_name.capitalize():<12} terminal={root['terminal_complete']} "
+            f"of {root['research_eligible']} eligible ({root['completion_percent']}%) "
+            f"| due={root['pending_due']} | deferred={root['deferred_future']} | "
+            f"zero_attempt={root['legacy_zero_attempt']}"
+        )
+    if queue_all.get("earliest_next_retry_utc"):
+        print(f"  Next retry:     {queue_all['earliest_next_retry_utc']} (future timestamps only)")
+    if last_run.get("stale_past_retry_count"):
+        print(
+            f"  Past retries:   {last_run['stale_past_retry_count']} elapsed deadline(s) in the last "
+            "batch are history, not the next retry"
+        )
     if queue.get("active_provider_cooldowns"):
         for fam, st in sorted(queue["active_provider_cooldowns"].items()):
             print(
@@ -1022,8 +1051,16 @@ def run_research_status(
         print("  Last run:       no recorded research batch in this database")
 
     reasons: List[str] = []
-    if queue["due_now"]:
-        reasons.append(f"{queue['due_now']} eligible track(s) are due now; run 'musicvault research' to continue.")
+    if queue_all["due_now"]:
+        reasons.append(
+            f"{queue_all['due_now']} eligible track(s) are due now across both roots; "
+            "run 'musicvault run' to continue (no forced refresh is needed)."
+        )
+    if queue_all.get("legacy_zero_attempt_due"):
+        reasons.append(
+            f"{queue_all['legacy_zero_attempt_due']} terminal-looking record(s) have no engine attempt "
+            "(backfilled status); they are eligible for one real attempt and are not counted as complete."
+        )
     if queue["deferred_retry_not_due"]:
         reasons.append(
             f"{queue['deferred_retry_not_due']} track(s) are deferred until {queue.get('earliest_next_retry_utc') or 'their retry window'}; "
@@ -1063,8 +1100,9 @@ def run_research_status(
                 shown = ", ".join(short_file_id(fid, verbose=verbose) for fid in ids)
                 print(f"      review {verdict} ({len(ids)} shown): {shown}")
     print(
-        f"  Scope note:     research covers live source records only; destination records "
-        f"({scope['destination_membership_file_ids']}) are inventoried, not re-researched."
+        "  Scope note:     research eligibility is root-agnostic: 'run --scope all' treats source "
+        "and Vault records the same way, and folder placement in the Vault is never evidence of "
+        "metadata completeness. Completed engine evidence is preserved wherever the file lives."
     )
     if validation_plan is not None:
         print(

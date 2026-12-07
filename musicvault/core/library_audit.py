@@ -56,11 +56,12 @@ from .validation import (
     ACTION_COMPLETE,
     ACTION_OPTIONAL,
     OPTIONAL_CORE_FIELDS,
+    core_fields_readiness,
     field_is_resolved,
     optional_field_gaps,
 )
 
-AUDIT_VERSION = "library_audit_v2.1.7.1"
+AUDIT_VERSION = "library_audit_v2.1.7.3"
 
 # Placement vocabulary. ``parent_correct_nested`` exists so a correctly nested subgenre folder can
 # never be described as needing correction (and therefore never proposed for flattening).
@@ -385,15 +386,23 @@ def _outstanding_checks(record: Mapping[str, Any]) -> Dict[str, Any]:
     """
     fields = record.get("fields") or {}
     actions = record.get("field_actions") or {}
-    core_tokens = _reason_tokens(record.get("readiness_reasons"))
+    display_fields = {
+        name: _field_view(name, fields.get(name) or {}) for name in ("genre", "subgenre", "bpm", "key")
+    }
+    # `core_fields_readiness` returns one success token for a fully resolved record, not a field
+    # reason. Parsing it as a `field:detail` hold invented an `all_core_fields_resolved` metadata
+    # check on every resolved record (the 114 phantom holds). It is only meaningful while the
+    # record is actually ready, so it is dropped there and nowhere else.
+    ready, success_token = core_fields_readiness(display_fields)
+    core_tokens = [
+        token
+        for token in _reason_tokens(record.get("readiness_reasons"))
+        if not (ready and token == success_token)
+    ]
     core_detail: Dict[str, str] = {}
     for token in core_tokens:
         field, _, detail = token.partition(":")
         core_detail.setdefault(field or "core", detail or token)
-
-    display_fields = {
-        name: _field_view(name, fields.get(name) or {}) for name in ("genre", "subgenre", "bpm", "key")
-    }
     metadata_outstanding: List[Dict[str, str]] = []
     optional_gaps: List[Dict[str, str]] = [
         {"field": gap.partition(":")[0] or "optional", "reason": gap}
