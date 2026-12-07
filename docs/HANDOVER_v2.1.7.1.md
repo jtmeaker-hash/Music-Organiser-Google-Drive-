@@ -276,7 +276,7 @@ fingerprint are unchanged.
 | Check | Result |
 | --- | --- |
 | `python -m compileall -q musicvault` | exit 0 |
-| Full `pytest -q` | **790 passed, 0 failed, 0 skipped** (441.43 s) |
+| Full `pytest -q` | **792 passed, 0 failed, 0 skipped** (443.81 s) |
 | Version | `musicvault 2.1.7.1`; `setup.py` and all installer banners agree |
 | Constants | `SCHEMA_VERSION = 3`, `ACOUSTIC_ANALYZER_VERSION = 2.0.7`, `SHEET_SETUP_VERSION = v2.1.6.1`, `SHEET_ROW_RECOVERY_VERSION = v1`; row-recovery default cap 25, hard cap 50 |
 | CLI | 48/48 subcommands `--help` exit 0; `library-audit --help` shows `--export-summary` |
@@ -289,7 +289,10 @@ row-recovery regressions: the legacy filename/folder/ID payload, explicit no-lea
 title or artist can never reach A/B, the verified-or-blank source folder, the explicit Title/Artist
 layout, missing and duplicated payload-header refusals with actual-header diagnostics, the 27-row
 two-batch flow with fresh digests, formula/metadata-lock/dropdown preservation, and the
-contract-version/fingerprint guard. The constants line above was verified separately after the gate
+contract-version/fingerprint guard. Two further regressions pin the route-readiness split: a
+nested-only destination stays read-only (`route_ready=false`,
+`blocker=destination_nested_not_executor_supported`), while a direct `Vault/<Parent>` folder is
+executable readiness. The constants line above was verified separately after the gate
 script's own inline snippet used a stale import path (`musicvault.core.schema`); `musicvault.db`
 exports `SCHEMA_VERSION` and reports `schema=3`.
 
@@ -316,38 +319,50 @@ automated pipeline the stage only receives records whose `pending_stage == "acou
 validation sets only when a BPM/key field is genuinely unresolved, so a resolved track is never
 downloaded for analysis. No DSP, threshold, budget or retry rule changed.
 
-**(c) Nested destination resolution and compatible ancestry — safe.** `destination_layer()` resolves
-only an **existing** Vault folder, refuses creation or guessing, and holds
-`held_missing_destination` / `held_ambiguous_destination` / `held_unexpected_parent` /
+**(c) Nested destination resolution and compatible ancestry — separated from executable readiness.**
+`destination_layer()` resolves only an **existing** Vault folder, refuses creation or guessing, and
+holds `held_missing_destination` / `held_ambiguous_destination` / `held_unexpected_parent` /
 `held_destination_equals_source` (and `held_not_allowlisted` when an allowlist is supplied).
-Second-level folder *names* are merged into the map for the **read-only audit** so an existing genre
-folder one level deeper is not reported as missing; the execution paths
-(`drive_moves`, `parent_route_batch`) still read only top-level Vault folders via
-`get_children_folders(vault_root)`, so an audit-only resolution cannot retarget a move — and if the
-map ever disagreed, the re-decided `decision_digest` fails and the item is written off as
-`stale_plan` instead of being moved. `parent_route_batch` proves origin with a bounded ancestry walk
-that refuses cycles, excessive depth, read failures, trashed parents and multiple parents, and
+Second-level folder *names* are merged into the map so an existing genre folder one level deeper is
+described instead of reported as missing — but that resolution is **read-only**. `classify_placement`
+now marks a destination resolved only through a second-level folder as `destination.nested_only` with
+`executor_supported = false`, and `route_ready` requires `executor_supported`. Such a record reports
+`route_blocker = destination_nested_not_executor_supported`; the report adds
+`routing.destination_resolved_read_only`, `routing.destination_executor_supported` and
+`routing.nested_destination_only`. The executors (`drive_moves`, `parent_route_batch`) read only
+top-level Vault folders via `get_children_folders(vault_root)`, so an audit-only resolution cannot
+retarget a move — and if the map ever disagreed, the re-decided `decision_digest` fails and the item
+is held as `stale_plan` rather than moved. `parent_route_batch` proves origin with a bounded ancestry
+walk that refuses cycles, excessive depth, read failures, trashed parents and multiple parents, and
 re-reads the Sheet manual snapshot before every apply.
 
 ## 14. Remote ancestry verification (read-only; no reset, rewrite, force-push or merge)
 
-Fetched `origin` and inspected the refs without changing anything:
+**Correction to the previous report.** The earlier claim that the feature branch did not exist on the
+remote was wrong, and the cause is recorded here: `git config --get-all remote.origin.fetch` is
+**empty** (no default refspec), and the managed `cloud_git fetch` fetched only `main` into
+`FETCH_HEAD`. `git branch -r` therefore showed stale cached refs, not the remote's actual heads.
 
-| Fact | Value |
+Fresh `git ls-remote --heads origin` (read-only, no fetch side effects):
+
+| Ref | Commit |
 | --- | --- |
-| `origin/main` after fetch | `1c9499000e89a5f502452a2d9f4dcf382be50b4e` ("Revise README with known issues and data sources") |
-| Remote branch history | 5 commits: `1c94990` ← `5775f07` ← `6b552c2` ← `37e1cd7` ← `f098376` |
-| `c1e3544` in remote | **No** — it exists locally only, on `freebuff/v217-full-library` |
-| `c1e3544` vs `origin/main` | Diverged; merge-base is `37e1cd7` ("Change project name to 'Music Vault Manager'") |
-| Diff `c1e3544` → `origin/main` | 171 files, 84,565 deletions (the remote tip is a README-only state) |
-| `74518e1` / `e20be18` in remote | **No** (local candidate commits) |
-| Highest remote MusicVault branch | `origin/freebuff/v216-practical-execution` = `37bf24e` (v2.1.6) |
+| `refs/heads/main` | `1c9499000e89a5f502452a2d9f4dcf382be50b4e` |
+| `refs/heads/freebuff/v217-full-library` | `c1e3544e3c706dbcac621a74a93d852ad040b108` |
+| `refs/heads/freebuff/v2161-dropdown-readback` | `ef6df00bd19c8fc04c1eabac1c1a775830a92428` |
+| `refs/heads/freebuff/v216-practical-execution` | `37bf24e471b3eeef052575bbe3a037b51bb71214` |
 
-So the previous "baseline `c1e3544` (published v2.1.7)" and "remote untouched at `c1e3544`" statements
-were **wrong about the remote**: `origin/main` has never contained the v2.1.7/v2.1.7.1 commits, and it
-diverged from this line of work at `37e1cd7`. Publishing this candidate is therefore a decision for
-the maintainer (push a dedicated branch, or reconcile `main` deliberately); nothing was merged,
-reset, rewritten or forced here, and the discrepancy is recorded rather than papered over.
+`origin` is `https://github.com/jtmeaker-hash/Music-Organiser-Google-Drive-.git` for both fetch and
+push, which matches the repository independently verified from GitHub. So the feature branch **does**
+exist remotely at the published v2.1.7 baseline `c1e3544`, and this candidate descends from it
+linearly (`c1e3544` → `e20be18` → `74518e1` → `9bc4285` → the final candidate), which makes
+publication a normal fast-forward on that branch. `main` (`1c94990`) is a separate README-only line
+that diverged at `37e1cd7` and is neither merged nor rewritten here.
+
+`74518e1` is **withdrawn**: it contains the canonical-slot fallback that would have written a title
+into `Original Filename` and an artist into `Source Folder`. It is kept in history only because the
+approved candidate descends from it, it is never tagged or released, and the published tree is the
+final candidate. Installing or checking out `74518e1` is forbidden.
 
 ## 15. Not run (explicitly)
 

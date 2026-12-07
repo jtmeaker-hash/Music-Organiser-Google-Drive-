@@ -99,6 +99,9 @@ ROUTE_BLOCKER_PARENT_UNRESOLVED = "destination_parent_unresolved"
 ROUTE_BLOCKER_DESTINATION_MISSING = "destination_missing_folder"
 ROUTE_BLOCKER_DESTINATION_AMBIGUOUS = "destination_ambiguous_folders"
 ROUTE_BLOCKER_DESTINATION_UNRESOLVED = "destination_not_resolved"
+# A nested subfolder can be the right read-only placement, but the executors move only into a direct
+# ``Vault/<Parent>`` folder. A nested-only resolution is therefore never executable readiness.
+ROUTE_BLOCKER_DESTINATION_NESTED = "destination_nested_not_executor_supported"
 
 ROUTE_BLOCKER_ORDER: Tuple[str, ...] = (
     ROUTE_BLOCKER_PARENT_HELD,
@@ -107,6 +110,7 @@ ROUTE_BLOCKER_ORDER: Tuple[str, ...] = (
     ROUTE_BLOCKER_DESTINATION_MISSING,
     ROUTE_BLOCKER_DESTINATION_AMBIGUOUS,
     ROUTE_BLOCKER_DESTINATION_UNRESOLVED,
+    ROUTE_BLOCKER_DESTINATION_NESTED,
 )
 
 # Acoustic workload categories: what an operator would actually have to do.
@@ -498,6 +502,19 @@ def classify_placement(
         source_root=source_root,
     )
     destination_ids = list(destination.get("folder_ids") or []) if destination.get("exists") else []
+    destination = dict(destination)
+    resolved_destination_id = str(destination.get("destination_id") or "")
+    # ``vault_folder_parents`` maps second-level folder ids to their parent, so it is exactly the set
+    # of folders the executors will not target. Read-only resolution may still point there; executable
+    # readiness may not.
+    nested_only = bool(
+        destination.get("exists")
+        and parents
+        and resolved_destination_id
+        and resolved_destination_id in parents
+    )
+    destination["nested_only"] = bool(nested_only)
+    destination["executor_supported"] = bool(destination.get("exists")) and not nested_only
 
     classification_ready = bool(record.get("parent_route_eligible"))
     route_blocker = ""
@@ -516,7 +533,17 @@ def classify_placement(
             "unresolved_parent": ROUTE_BLOCKER_PARENT_UNRESOLVED,
         }.get(status, ROUTE_BLOCKER_DESTINATION_UNRESOLVED)
         route_blocker_detail = str(destination.get("reason") or status or "destination_unresolved")
-    route_ready = classification_ready and bool(route_parent) and bool(destination.get("exists"))
+    elif not destination.get("executor_supported"):
+        route_blocker = ROUTE_BLOCKER_DESTINATION_NESTED
+        route_blocker_detail = (
+            "the only resolved folder is a nested subfolder; the executors move only into a direct "
+            "Vault/<Parent> folder, so this is read-only placement, not route readiness"
+        )
+    route_ready = (
+        classification_ready
+        and bool(route_parent)
+        and bool(destination.get("executor_supported"))
+    )
 
     out: Dict[str, Any] = {
         "placement": PLACEMENT_UNKNOWN,
@@ -762,6 +789,10 @@ def build_library_audit(
             routing_counts["classification_ready"] += 1
         if placement["route_ready"]:
             routing_counts["route_ready"] += 1
+        if (placement.get("destination") or {}).get("executor_supported"):
+            routing_counts["destination_executor_supported"] += 1
+        if (placement.get("destination") or {}).get("nested_only"):
+            routing_counts["destination_nested_only"] += 1
         if placement["route_blocker"]:
             routing_counts[f"blocker:{placement['route_blocker']}"] += 1
         if location == "source_only":
@@ -975,6 +1006,18 @@ def build_library_audit(
             "classification_ready_without_resolved_destination": classification_ready - route_ready,
             "source_held_with_resolved_destination": int(
                 source_routing.get("held_with_resolved_destination", 0)
+            ),
+            # Read-only destination resolution is reported separately from the destination an
+            # executor would actually use; a nested-only folder is never "route ready".
+            "destination_resolved_read_only": int(
+                routing_counts.get("destination_executor_supported", 0)
+            )
+            + int(routing_counts.get("destination_nested_only", 0)),
+            "destination_executor_supported": int(
+                routing_counts.get("destination_executor_supported", 0)
+            ),
+            "nested_destination_only": int(
+                routing_counts.get("destination_nested_only", 0)
             ),
             "blockers": route_blockers,
             "source": {

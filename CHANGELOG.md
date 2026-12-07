@@ -35,6 +35,15 @@ are the **input evidence**, not this release's results.
   to `routing.destination_layer()` and separates the audit status from the contract status; the
   bounded Vault map also exposes second-level folder names so a nested genre folder resolves. No
   folder is created, renamed or guessed.
+- **P1 — a nested destination is no longer reported as executable readiness.** Second-level folder
+  names are still resolved so an existing genre folder one level deeper is described instead of
+  reported missing, but that resolution is read-only: `classify_placement` marks it
+  `destination.nested_only` with `executor_supported = false`, `route_ready` now requires
+  `executor_supported`, and such a record reports
+  `route_blocker = destination_nested_not_executor_supported`. The report separates
+  `routing.destination_resolved_read_only`, `routing.destination_executor_supported` and
+  `routing.nested_destination_only`. The executors always read top-level Vault folders, so a nested
+  resolution can no longer flatter the readiness count.
 - **P1 — acoustic workload is the work that is required.** Missing `acoustic_analyses` rows were
   counted as outstanding BPM/key work even when both fields were already resolved. Records are now
   classified as `no_work_fields_resolved`, `analysis_due_missing_evidence`,

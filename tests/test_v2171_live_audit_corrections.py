@@ -33,6 +33,7 @@ from musicvault.core.library_audit import (
     PLACEMENT_SOURCE_HELD,
     PLACEMENT_SOURCE_READY,
     ROUTE_BLOCKER_DESTINATION_MISSING,
+    ROUTE_BLOCKER_DESTINATION_NESTED,
     ROUTE_BLOCKER_PARENT_HELD,
     _acoustic_workload,
     _filename_review,
@@ -341,6 +342,50 @@ def test_held_track_with_an_accepted_parent_and_existing_folder_is_not_routable(
     source = report["routing"]["source"]
     assert source["held_with_resolved_destination"] == 1
     assert source["route_ready"] == 0
+
+
+def test_nested_destination_is_not_presented_as_executable_readiness(tmp_path):
+    config, db = _seed(tmp_path, {"source": [_item("SRC1", "SRC_ROOT")], "vault": []})
+    report = build_library_audit(
+        db,
+        config,
+        scope="all",
+        # A parent-genre folder that exists only one level down (the read-only case that used to be
+        # reported as executable readiness).
+        vault_folders={"Dance & Club": ["VAULT_DC"], "Hardstyle": ["VAULT_NESTED"]},
+        vault_folder_parents={"VAULT_NESTED": "VAULT_DC"},
+    )
+    record = _by_id(report)["SRC1"]
+    # Read-only: the nested folder exists and is a legitimate placement target to describe...
+    assert record["destination"]["exists"] is True
+    assert record["destination"]["nested_only"] is True
+    assert record["destination"]["executor_supported"] is False
+    # ...but it is not executable readiness, because the executors move only into Vault/<Parent>.
+    assert record["classification_ready"] is True
+    assert record["route_ready"] is False
+    assert record["route_blocker"] == ROUTE_BLOCKER_DESTINATION_NESTED
+    assert report["routing"]["route_ready"] == 0
+    assert report["routing"]["nested_destination_only"] == 1
+    assert report["routing"]["destination_executor_supported"] == 0
+    assert report["routing"]["destination_resolved_read_only"] == 1
+
+
+def test_top_level_destination_is_executable_readiness(tmp_path):
+    config, db = _seed(tmp_path, {"source": [_item("SRC1", "SRC_ROOT")], "vault": []})
+    report = build_library_audit(
+        db,
+        config,
+        scope="all",
+        vault_folders={"Dance & Club": ["VAULT_DC"], "Hardstyle": ["VAULT_NESTED"]},
+        vault_folder_parents={"VAULT_NESTED": "VAULT_DC"},
+    )
+    direct = build_library_audit(
+        db, config, scope="all", vault_folders={"Hardstyle": [VAULT_HS]}
+    )
+    assert _by_id(direct)["SRC1"]["destination"]["executor_supported"] is True
+    assert _by_id(direct)["SRC1"]["destination"]["nested_only"] is False
+    assert _by_id(direct)["SRC1"]["route_ready"] is True
+    assert report["routing"]["destination_executor_supported"] == 0
 
 
 # --------------------------------------------------------------- destination resolution (P1)
