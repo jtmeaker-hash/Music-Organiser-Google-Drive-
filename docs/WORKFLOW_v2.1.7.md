@@ -1,0 +1,134 @@
+# MusicVault v2.1.7 — device workflow
+
+Branch: `freebuff/v217-full-library` · Version `2.1.7` · Schema 3 · Analyzer 2.0.7.
+Every command below was checked against the real `--help` of the candidate. Nothing here is run
+automatically, and no step in this document is a live write unless it explicitly says `--apply`.
+
+## A. Install (after separate publication approval)
+
+```bash
+cd /root/Music-Organiser-Google-Drive-
+git status --porcelain
+git fetch origin
+git checkout freebuff/v217-full-library
+git rev-parse HEAD          # expect the published v2.1.7 candidate commit
+./install.sh --system-editable --dry-run
+./install.sh --system-editable
+musicvault --version        # musicvault 2.1.7
+```
+
+If `git status` lists modified tracked files, stop and report them. Exports, journals and the
+database live outside tracked files and are not touched by checkout.
+
+## B. Whole-library audit (read-only, no scan, no downloads)
+
+```bash
+mkdir -p ~/mv_v217
+musicvault library-audit --scope all \
+  --export-json ~/mv_v217/library_audit.json \
+  --export-csv  ~/mv_v217/library_audit.csv
+```
+
+Expect: `scope=all (source + vault)`, `union = source + vault - overlap`, placement buckets
+(`parent_correct`, `parent_correct_nested`, `parent_correction_needed`, `source_ready`,
+`source_held`, `unknown_placement`, `overlap_source_and_vault`), a `Fully verified n/N` line and a
+list of outstanding metadata/BPM/key/filename checks. `unmeasured` is printed separately from passes.
+
+Useful variants:
+
+```bash
+musicvault library-audit --scope source      # source only
+musicvault library-audit --scope vault       # existing Vault only
+musicvault library-audit --no-vault-map      # offline; Vault placement is then "unknown"
+musicvault library-audit --file-id <ID>      # exact-ID allowlist (repeatable)
+```
+
+Anything reported as `unknown_placement` is not a pass. A `parent_correct_nested` file already sits in
+its correct subgenre folder and must not be flattened.
+
+## C. Missing Tracks rows (preview first)
+
+```bash
+musicvault sheet-row-repair --scope all \
+  --export-json ~/mv_v217/missing_rows_preview.json
+```
+
+Review the proposed per-ID rows, target range, expected row count, holds and `plan_sha256`. Apply is a
+separate decision and a separate command:
+
+```bash
+musicvault sheet-row-repair --scope all \
+  --apply \
+  --approval-hash <plan_sha256 from the reviewed preview> \
+  --approve-file-id <ID1> --approve-file-id <ID2> \
+  --journal ~/mv_v217/missing_rows.journal.jsonl \
+  --export-json ~/mv_v217/missing_rows_apply.json
+```
+
+Requirements: `DRY_RUN=false`, no concurrent editing of the Tracks sheet, and an approval hash from
+the exact preview being applied. A newly present ID is held, never duplicated. An unknown write
+outcome is reconciled before anything is retried. Dropdown rules are not reinstalled by this command;
+if appended rows need dropdown coverage, that is the separate, already-verified `sheet-setup` path.
+
+## D. Bulk parent routing (plan → review → exact approval)
+
+```bash
+musicvault parent-route-batch-plan --scope all --max-items 10 \
+  --export-json ~/mv_v217/bulk_parent_plan.json
+```
+
+The plan lists each item's route kind (`source_to_vault` or `vault_correction`), original and target
+parent, confidence, evidence and `decision_digest`. Holds and `already_correct` files are listed
+separately and are never part of the approval. Approve at most the items you actually reviewed:
+
+```bash
+musicvault parent-route-batch-execute \
+  --plan ~/mv_v217/bulk_parent_plan.json \
+  --confirm-sha256 <plan_sha256> \
+  --approve-file-id <ID1> ... \
+  --journal ~/mv_v217/bulk_parent.journal.jsonl
+```
+
+Start with **one** item of each route type on the device, verify remote parents, local journal and the
+source/Vault/union counts, and only then raise the batch size deliberately. The hard cap is 25.
+
+Rollback (preview, then exact digest):
+
+```bash
+musicvault parent-route-batch-rollback --journal-manifest <manifest_id> \
+  --export-json ~/mv_v217/bulk_rollback_preview.json
+musicvault parent-route-batch-rollback --journal-manifest <manifest_id> \
+  --confirm-sha256 <rollback plan_sha256> --journal ~/mv_v217/bulk_rollback.journal.jsonl
+```
+
+Internal Vault moves restore the original Vault parent and remain destination tracks.
+
+## E. Journal verification for the v2.1.6.1 pilot (stage A of the roadmap)
+
+Read-only negative control first; no repeated move:
+
+```bash
+musicvault move-repair-membership --manifest drive_parent_route_46c9461b115a
+```
+
+If the pilot's local commit is already correct, v2.1.7 reports `already_consistent` (previously it
+reported `would_update=1` on every live target match). A genuine local repair needs a separately
+approved `--apply`; nothing is moved by this command.
+
+## F. Menu
+
+`musicvault` opens the menu; the new read-only entries are:
+
+- `L` — audit the whole library (source + Vault, 0 writes)
+- `M` — preview missing Tracks rows
+- `K` — build a bulk parent-route plan
+
+None of them launches a scan, a provider call or a write.
+
+## G. What not to do
+
+- Do not run `sheet-setup --apply` again for the already-verified dropdowns.
+- Do not repeat the Sickmode pilot move.
+- Do not treat a successful single move as proof that bulk routing is complete.
+- Do not run stage C–E before the stage B audit has been reviewed.
+- Do not resolve the 26 inventory conflicts by force; they are review items.

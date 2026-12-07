@@ -1,0 +1,1247 @@
+"""v2.1.7 controlled bulk parent routing for source AND existing Vault files.
+
+This is a **distinct** bounded batch workflow, not a loop around the v2.1.6 two-ID pilot. The pilot
+(``musicvault.core.drive_moves.build_parent_route_plan`` / ``execute_parent_route_plan``) and its
+:data:`~musicvault.core.drive_moves.MAX_PARENT_ROUTE_ITEMS` cap are untouched; this module has its
+own mode, its own digest, its own journal kind and its own, larger-but-still-bounded cap.
+
+What it adds:
+
+- **Internal Vault correction.** A file already inside the configured Vault but in a *verified*
+  wrong parent folder can move to the correct existing ``Vault/<Parent>/`` folder. The v2.1.6
+  pilot only accepted files whose current parents included the source root.
+- **Nested source.** A file inside a sub-folder of the source root is routable; the actual parent
+  chain is walked (bounded) to prove the file really belongs to the configured source or Vault.
+- **No flattening.** A file already correctly placed *inside a descendant* of the destination
+  folder is an ``already_correct`` no-op. A correct sub-folder is never collapsed back to its
+  parent.
+
+Everything is read-only until a separately approved, digest-bound execution:
+
+- A plan is built from exact IDs (or a bounded inventory shortlist), the live parent chain, the
+  live Vault folder map and the shared routing contract; ``move_authorized`` and ``executable`` are
+  always ``False``.
+- Execution re-reads the file, its ancestry, the Sheet manual authority and the routing decision
+  immediately before each ``files.update`` PATCH, journals *before* the attempt, makes at most one
+  attempt per file and verifies the exact expected parent outcome by read-back.
+- An unknown transport outcome is reconciled, never retried. A failed local commit leaves a
+  pending-repair marker in the journal.
+- No folder is created, renamed, trashed or deleted, and no file is copied or rewritten.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence
+
+from ..config import Config
+from ..db import Database
+from .coverage import _disabled_families
+from .drive_moves import (
+    _MOVED_STATES,
+    _finalize_local_membership,
+    _readback_state,
+    _write_journal,
+    compute_rollback_sha256,
+)
+from .manual_state import build_manual_snapshot, snapshot_record, unavailable_snapshot
+from .routing import CONTRACT_VERSION, assess_route
+from .rules import hdrr_policy_from_config
+
+PARENT_ROUTE_BATCH_MODE = "drive_parent_route_batch_plan"
+PARENT_ROUTE_BATCH_ROLLBACK_MODE = "drive_parent_route_batch_rollback"
+BATCH_PLAN_VERSION = 1
+BATCH_DEFAULT_ITEMS = 10
+BATCH_HARD_CAP_ITEMS = 25
+BATCH_JOURNAL_KIND = "drive_parent_route_batch_execution"
+BATCH_ROLLBACK_JOURNAL_KIND = "drive_parent_route_batch_rollback"
+
+ORIGIN_SOURCE = "source"
+ORIGIN_VAULT = "vault"
+ROUTE_SOURCE_TO_VAULT = "source_to_vault"
+ROUTE_VAULT_CORRECTION = "vault_correction"
+_VALID_SCOPES = ("source", "vault", "all")
+
+# The parent chain is walked with one read per folder. Real genre folders sit one level below
+# Vault/<Parent>/, so 32 is a generous ceiling that still fails closed on a pathological tree.
+MAX_ANCESTRY_DEPTH = 32
+# The inventory shortlist is bounded so a scope plan never enumerates an unbounded library.
+_MAX_CANDIDATE_POOL = 400
+
+
+def _utc_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _hold(file_id: str, name: str, reason: str, detail: str = "") -> Dict[str, Any]:
+    return {"file_id": str(file_id), "name": str(name or ""), "reason": str(reason), "detail": str(detail)}
+
+
+def _research_state(track: Any) -> str:
+    from .validation import DEFAULT_MAX_ATTEMPTS, research_state
+
+    state, _reason = research_state(track, now_iso=_utc_iso(), max_attempts=DEFAULT_MAX_ATTEMPTS)
+    return str(state or "")
+
+
+def _batch_item_canonical(item: Mapping[str, Any]) -> Dict[str, Any]:
+    """Exactly the parent-only action a human approves; no timestamps or counts."""
+    return {
+        "file_id": str(item.get("file_id") or ""),
+        "name": str(item.get("name") or ""),
+        "route_kind": str(item.get("route_kind") or ""),
+        "origin_root": str(item.get("origin_root") or ""),
+        "version": str(item.get("version") or ""),
+        "parent_genre": str(item.get("parent_genre") or ""),
+        "source_parent_id": str(item.get("source_parent_id") or ""),
+        "destination_parent_id": str(item.get("destination_parent_id") or ""),
+        "decision_digest": str(item.get("decision_digest") or ""),
+    }
+
+
+def compute_parent_batch_sha256(plan: Mapping[str, Any]) -> str:
+    """Digest of the approved batch: scope, cap, allowlist and every exact item."""
+    payload = {
+        "plan_version": int(plan.get("plan_version") or 0),
+        "mode": str(plan.get("mode") or ""),
+        "contract_version": str(plan.get("contract_version") or ""),
+        "scope": str(plan.get("scope") or ""),
+        "source_folder_id": str(plan.get("source_folder_id") or ""),
+        "vault_folder_id": str(plan.get("vault_folder_id") or ""),
+        "max_items": int(plan.get("max_items") or 0),
+        "allowlist_folder_ids": sorted(str(a) for a in (plan.get("allowlist_folder_ids") or [])),
+        "items": [_batch_item_canonical(item) for item in (plan.get("items") or [])],
+    }
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Scope shortlist and ancestry resolution
+# ---------------------------------------------------------------------------
+
+
+def _scope_candidate_ids(db: Database, scope: str, limit: int) -> List[str]:
+    """Bounded, read-only inventory shortlist for a scope.
+
+    The live parent chain is still verified per file later; this only decides which exact IDs are
+    worth inspecting, so a scope plan never walks the whole library.
+    """
+    try:
+        conn = db._get_connection()
+    except Exception:
+        return []
+    with closing(conn):
+        try:
+            has_rm = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='root_membership'"
+            ).fetchone()
+        except Exception:
+            has_rm = None
+        try:
+            if has_rm:
+                if scope == "source":
+                    where = (
+                        "EXISTS (SELECT 1 FROM root_membership rm "
+                        "WHERE rm.file_id=t.file_id AND rm.role='source')"
+                    )
+                elif scope == "vault":
+                    where = (
+                        "EXISTS (SELECT 1 FROM root_membership rm "
+                        "WHERE rm.file_id=t.file_id AND rm.role='destination')"
+                    )
+                else:
+                    where = "EXISTS (SELECT 1 FROM root_membership rm WHERE rm.file_id=t.file_id)"
+                sql = (
+                    "SELECT t.file_id FROM tracks t "
+                    f"WHERE t.quarantined=0 AND {where} "
+                    "ORDER BY t.name ASC, t.file_id ASC LIMIT ?"
+                )
+            else:
+                sql = (
+                    "SELECT file_id FROM tracks WHERE quarantined=0 "
+                    "ORDER BY name ASC, file_id ASC LIMIT ?"
+                )
+            return [str(row[0]) for row in conn.execute(sql, (int(limit),)).fetchall()]
+        except Exception:
+            return []
+
+
+def _ancestry(
+    drive: Any,
+    parents: Sequence[str],
+    *,
+    source_folder_id: str,
+    vault_folder_id: str,
+    cache: Dict[str, List[str]],
+    max_depth: int = MAX_ANCESTRY_DEPTH,
+) -> Dict[str, Any]:
+    """Walk the real parent chain to prove which configured root a file belongs to.
+
+    Returns ``{"chain": [...], "origin": "source"|"vault"|"", "reason": ""}``. ``chain`` is ordered
+    from the file's immediate parent upwards and excludes the matched root. A file outside both
+    configured roots, with several parents, with a trashed or unreadable ancestor, or whose chain is
+    cyclic is never routable: it returns an empty origin and a machine-readable reason.
+    """
+    current = [str(p) for p in (parents or []) if str(p)]
+    if not current:
+        return {"chain": [], "origin": "", "reason": "no_parent"}
+    if len(current) > 1:
+        return {"chain": [], "origin": "", "reason": "multiple_parents"}
+    node = current[0]
+    chain: List[str] = []
+    seen: set = set()
+    while node:
+        if node == source_folder_id:
+            return {"chain": chain, "origin": ORIGIN_SOURCE, "reason": ""}
+        if node == vault_folder_id:
+            return {"chain": chain, "origin": ORIGIN_VAULT, "reason": ""}
+        if node in seen:
+            return {"chain": chain, "origin": "", "reason": "ancestry_cycle"}
+        seen.add(node)
+        chain.append(node)
+        if len(chain) > max_depth:
+            return {"chain": chain, "origin": "", "reason": "ancestry_depth_exceeded"}
+        if node not in cache:
+            try:
+                info = drive.inspect_file(node)
+            except Exception:
+                return {"chain": chain, "origin": "", "reason": "ancestry_read_failed"}
+            if info.get("trashed"):
+                return {"chain": chain, "origin": "", "reason": "ancestry_parent_trashed"}
+            cache[node] = [str(p) for p in (info.get("parents") or []) if str(p)]
+        next_parents = cache[node]
+        if not next_parents:
+            # The chain ends at a Drive root that is neither configured root.
+            return {"chain": chain, "origin": "", "reason": "outside_configured_roots"}
+        if len(next_parents) > 1:
+            return {"chain": chain, "origin": "", "reason": "ancestry_multiple_parents"}
+        node = next_parents[0]
+    return {"chain": chain, "origin": "", "reason": "outside_configured_roots"}
+
+
+# ---------------------------------------------------------------------------
+# Plan
+# ---------------------------------------------------------------------------
+
+
+def build_parent_route_batch_plan(
+    config: Config,
+    db: Database,
+    drive: Any,
+    *,
+    scope: str = "all",
+    file_ids: Optional[Sequence[str]] = None,
+    max_items: int = BATCH_DEFAULT_ITEMS,
+    manual_snapshot: Optional[Mapping[str, Any]] = None,
+    allowlist_folder_ids: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Build a read-only, digest-bound batch parent route plan. Never moves anything.
+
+    ``scope`` is ``source``, ``vault`` or ``all`` (the default). ``file_ids`` pins exact IDs and is
+    still bounded by ``max_items``. Without it, a bounded inventory shortlist is inspected.
+
+    ``manual_snapshot`` must come from :func:`musicvault.core.manual_state.build_manual_snapshot`
+    with the Tracks sheet supplied. Without it every candidate is held: an unread Sheet is never
+    treated as "no manual intent".
+    """
+    if scope not in _VALID_SCOPES:
+        raise ValueError(f"scope must be one of {', '.join(_VALID_SCOPES)}")
+    if not isinstance(max_items, int) or isinstance(max_items, bool):
+        raise ValueError("max_items must be an integer")
+    if not (1 <= max_items <= BATCH_HARD_CAP_ITEMS):
+        raise ValueError(
+            f"parent-route batch max_items must be between 1 and {BATCH_HARD_CAP_ITEMS} "
+            f"(default {BATCH_DEFAULT_ITEMS})"
+        )
+    source_folder_id = str(config.source_folder_id or "").strip()
+    vault_folder_id = str(config.vault_folder_id or "").strip()
+    if not source_folder_id or not vault_folder_id:
+        raise ValueError("Source and Vault folders must be configured")
+    if source_folder_id == vault_folder_id:
+        raise ValueError("Source and Vault folders must be different Drive folders")
+
+    requested: List[str] = []
+    if file_ids is not None:
+        requested = [str(f).strip() for f in file_ids if str(f).strip()]
+        if len(set(requested)) != len(requested):
+            raise ValueError("parent-route batch received duplicate file IDs")
+        if len(requested) > max_items:
+            raise ValueError(
+                f"parent-route batch received {len(requested)} IDs; the approved batch cap is "
+                f"{max_items} (hard cap {BATCH_HARD_CAP_ITEMS})"
+            )
+        if not requested:
+            raise ValueError("parent-route batch requires at least one exact --file-id or a scope")
+    pool = requested or _scope_candidate_ids(db, scope, _MAX_CANDIDATE_POOL)
+
+    if not manual_snapshot:
+        manual_snapshot = unavailable_snapshot(
+            pool,
+            "the Tracks sheet was not read for this plan; manual authority cannot be assumed",
+        )
+
+    from .artist_rules import load_artist_rules
+
+    allowlist = {str(a).strip() for a in (allowlist_folder_ids or []) if str(a).strip()} or None
+    artist_rules = load_artist_rules(db=db, config=config, active_only=True)
+    hdrr_policy = hdrr_policy_from_config(config)
+    disabled = _disabled_families(config)
+    vault_folders = drive.get_children_folders(vault_folder_id) or {}
+    tracks = {t.file_id: t for t in db.get_all_tracks(live_only=False)}
+    ancestry_cache: Dict[str, List[str]] = {}
+
+    items: List[Dict[str, Any]] = []
+    holds: List[Dict[str, Any]] = []
+    already_correct: List[Dict[str, Any]] = []
+    deferred: List[Dict[str, Any]] = []
+
+    for fid in pool:
+        if len(items) >= max_items:
+            candidate = tracks.get(fid)
+            deferred.append(
+                {
+                    "file_id": fid,
+                    "name": str(getattr(candidate, "name", "") or ""),
+                    "reason": "batch_cap_reached",
+                    "detail": f"the plan is capped at {max_items} items; re-plan for the remainder",
+                }
+            )
+            continue
+        track = tracks.get(fid)
+        if track is None:
+            holds.append(_hold(fid, "", "not_in_inventory", "file is not present in the stored inventory"))
+            continue
+        name = str(getattr(track, "name", "") or "")
+        if track.quarantined or track.content_stale:
+            holds.append(
+                _hold(fid, name, "stale_or_quarantined", "evidence is stale or the track is quarantined")
+            )
+            continue
+        try:
+            info = drive.inspect_file(fid)
+        except Exception as exc:
+            holds.append(_hold(fid, name, "inspect_failed", config.redact(exc)))
+            continue
+        if info.get("trashed"):
+            holds.append(_hold(fid, name, "trashed", "the file is in the Drive trash"))
+            continue
+        name = str(info.get("name") or name)
+        live_parents = [str(p) for p in (info.get("parents") or []) if str(p)]
+        lineage = _ancestry(
+            drive,
+            live_parents,
+            source_folder_id=source_folder_id,
+            vault_folder_id=vault_folder_id,
+            cache=ancestry_cache,
+        )
+        origin = str(lineage.get("origin") or "")
+        if not origin:
+            holds.append(
+                _hold(
+                    fid,
+                    name,
+                    str(lineage.get("reason") or "outside_configured_roots"),
+                    "the live parent chain does not resolve to a configured root",
+                )
+            )
+            continue
+        if scope != "all" and origin != scope:
+            holds.append(
+                _hold(
+                    fid,
+                    name,
+                    "outside_scope",
+                    f"file belongs to the {origin} root but the plan scope is {scope}",
+                )
+            )
+            continue
+        origin_parent_id = live_parents[0]
+        route_kind = ROUTE_SOURCE_TO_VAULT if origin == ORIGIN_SOURCE else ROUTE_VAULT_CORRECTION
+
+        manual_record = snapshot_record(manual_snapshot, fid)
+        if not manual_record or str(manual_record.get("status") or "") != "ok":
+            holds.append(
+                _hold(
+                    fid,
+                    name,
+                    str((manual_record or {}).get("reason") or "manual_sheet_unavailable"),
+                    str((manual_record or {}).get("detail") or "no usable manual state for this ID"),
+                )
+            )
+            continue
+
+        routing = assess_route(
+            track,
+            db.get_candidates(fid),
+            disabled_families=disabled,
+            artist_rules=artist_rules,
+            hdrr_policy=hdrr_policy,
+            manual_state=manual_record,
+            manual_require_sheet=True,
+            research_state=_research_state(track),
+            # The immediate parent is the folder this move would leave, so the shared destination
+            # layer resolves against the real current location; configured-root membership was
+            # already proven by the bounded ancestry walk above.
+            source_folder_id=origin_parent_id,
+            parents=live_parents,
+            vault_folders=vault_folders,
+            allowlist_folder_ids=sorted(allowlist) if allowlist else None,
+        )
+        excluded = (routing.get("evidence") or {}).get("excluded") or {}
+        detail = (
+            f"parent_route={routing['parent_route']['reason']}; "
+            f"excluded_candidates={excluded.get('total', 0)}"
+        )
+        if not routing["parent_route"]["eligible"]:
+            holds.append(
+                _hold(
+                    fid,
+                    name,
+                    str(routing["parent_route"]["reason"] or "parent_route_ineligible"),
+                    detail,
+                )
+            )
+            continue
+
+        destination = routing["destination"]
+        destination_id = str(destination.get("destination_id") or "")
+        if destination_id and destination_id in lineage.get("chain", []):
+            # Already inside the resolved destination, or inside one of its sub-folders. A correct
+            # sub-folder placement is preserved exactly as it is: never flattened back.
+            already_correct.append(
+                {
+                    "file_id": fid,
+                    "name": name,
+                    "parent_genre": routing["parent_route"]["parent"],
+                    "destination_parent_id": destination_id,
+                    "current_parent_id": origin_parent_id,
+                    "placement": (
+                        "direct" if destination_id == origin_parent_id else "nested_under_destination"
+                    ),
+                }
+            )
+            continue
+        if destination.get("status") != "resolved_existing_vault_folder":
+            holds.append(
+                _hold(
+                    fid,
+                    name,
+                    str(destination.get("status") or "destination_unresolved"),
+                    str(destination.get("reason") or detail),
+                )
+            )
+            continue
+        if not routing["approval"]["eligible"]:
+            holds.append(_hold(fid, name, str(routing["approval"]["reason"]), detail))
+            continue
+        if not routing["execution"]["eligible"]:
+            holds.append(_hold(fid, name, str(routing["execution"]["reason"]), detail))
+            continue
+
+        metadata = routing["metadata"]
+        items.append(
+            {
+                "file_id": fid,
+                "name": name,
+                "route_kind": route_kind,
+                "origin_root": origin,
+                "version": routing["version"],
+                "parent_genre": routing["parent_route"]["parent"],
+                "subgenre": metadata.get("subgenre") or "needs_review",
+                "subgenre_review_outstanding": bool(
+                    routing["parent_route"]["subgenre_review_outstanding"]
+                ),
+                "source_parent_id": origin_parent_id,
+                "source_parent_chain": list(lineage.get("chain") or []),
+                "destination_parent_id": destination_id,
+                "destination_name": destination.get("parent_folder_key"),
+                "destination_status": destination.get("status"),
+                "genre_confidence": metadata.get("genre_confidence"),
+                "genre_source_families": metadata.get("genre_families") or [],
+                "identity_verification": routing["identity"]["status"],
+                "explicit_review_required": bool(routing["approval"]["explicit_review_required"]),
+                "eligibility": {
+                    "parent_route": routing["parent_route"]["reason"],
+                    "approval": routing["approval"]["reason"],
+                    "execution": routing["execution"]["reason"],
+                },
+                "excluded_candidates": excluded,
+                "manual": {
+                    "status": routing["manual"]["status"],
+                    "sheet_row": routing["manual"]["sheet_row"],
+                    "user_genre": routing["manual"]["user_genre"],
+                    "user_subgenre": routing["manual"]["user_subgenre"],
+                    "locked_genre": routing["manual"]["locked_genre"],
+                    "locked_subgenre": routing["manual"]["locked_subgenre"],
+                    "snapshot": routing["manual"]["snapshot"],
+                },
+                "decision_digest": routing["decision_digest"],
+                "subgenre_relocation": "separate_follow_up_plan",
+                "move_authorized": False,
+                "executable": False,
+            }
+        )
+
+    plan: Dict[str, Any] = {
+        "plan_version": BATCH_PLAN_VERSION,
+        "mode": PARENT_ROUTE_BATCH_MODE,
+        "contract_version": CONTRACT_VERSION,
+        "created_utc": _utc_iso(),
+        "scope": scope,
+        "source_folder_id": source_folder_id,
+        "vault_folder_id": vault_folder_id,
+        "max_items": int(max_items),
+        "default_items": BATCH_DEFAULT_ITEMS,
+        "hard_cap_items": BATCH_HARD_CAP_ITEMS,
+        "allowlist_folder_ids": sorted(allowlist) if allowlist else [],
+        "requested_file_ids": list(pool),
+        "manual_snapshot": {
+            "mode": str(manual_snapshot.get("mode") or ""),
+            "digest": str(manual_snapshot.get("digest") or ""),
+            "sheet_checked": bool(manual_snapshot.get("sheet_checked")),
+        },
+        "move_authorized": False,
+        "executable": False,
+        "items": items,
+        "holds": holds,
+        "already_correct": already_correct,
+        "deferred": deferred,
+        "counts": {
+            "candidates": len(pool),
+            "items": len(items),
+            "source_to_vault": sum(1 for i in items if i["route_kind"] == ROUTE_SOURCE_TO_VAULT),
+            "vault_correction": sum(1 for i in items if i["route_kind"] == ROUTE_VAULT_CORRECTION),
+            "already_correct": len(already_correct),
+            "nested_already_correct": sum(
+                1 for a in already_correct if a["placement"] == "nested_under_destination"
+            ),
+            "holds": len(holds),
+            "holds_by_reason": {
+                r: sum(1 for h in holds if h["reason"] == r) for r in sorted({h["reason"] for h in holds})
+            },
+            "deferred": len(deferred),
+            "explicit_review_required": sum(1 for i in items if i["explicit_review_required"]),
+        },
+        "safety": {
+            "exact_ids_only": True,
+            "scope_expansion": False,
+            "folders_created": False,
+            "deletes_or_renames": False,
+            "flattens_correct_subfolders": False,
+            "one_attempt_per_file": True,
+            "journal_before_attempt": True,
+            "default_items": BATCH_DEFAULT_ITEMS,
+            "hard_cap_items": BATCH_HARD_CAP_ITEMS,
+            "legacy_pilot_cap_unchanged": True,
+            "requires": (
+                "a fresh read-only plan, the exact plan digest, an explicit --approve-file-id for "
+                "every item, and a journal path"
+            ),
+        },
+        "limitations": [
+            "The plan is not an authorization: move_authorized and executable are always false.",
+            "A single-source MEDIUM parent is executable only through explicit per-ID approval.",
+            "No lock spans Google Sheets and Drive: execution re-reads both before each move, and a "
+            "Sheet edit after that read cannot roll back a Drive mutation.",
+            "An unknown transport outcome is reconciled from the journal, never retried automatically.",
+            "Subgenre relocation into a sub-folder remains a separate, separately approved plan.",
+        ],
+        "notes": (
+            "Every item is bound to the routing contract version, its content version, the exact "
+            "origin parent, the exact existing Vault destination and a decision digest computed "
+            "from its current evidence."
+        ),
+    }
+    plan["plan_sha256"] = compute_parent_batch_sha256(plan)
+    return plan
+
+
+# ---------------------------------------------------------------------------
+# Execute
+# ---------------------------------------------------------------------------
+
+
+def _pinned_file_ids(plan: Mapping[str, Any]) -> List[str]:
+    return [str(i.get("file_id") or "") for i in (plan.get("items") or [])]
+
+
+def _collect_approved(approve_file_ids: Optional[Sequence[str]]) -> set:
+    return {str(f).strip() for f in (approve_file_ids or []) if str(f).strip()}
+
+
+def execute_parent_route_batch_plan(
+    config: Config,
+    db: Database,
+    drive: Any,
+    plan: Dict[str, Any],
+    confirm_sha256: str,
+    *,
+    approve_file_ids: Sequence[str],
+    journal_path: Optional[Path] = None,
+    sheets: Any = None,
+    manual_snapshot: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Execute exactly the approved batch items, revalidating each one immediately before use.
+
+    One attempt per file; no scope expansion; approvals must name exactly the planned items;
+    every item is re-read (file identity, parent chain, Sheet authority, routing digest) directly
+    before its single PATCH. A verified move is committed to local membership and a local commit
+    failure leaves a pending-repair marker instead of a second remote attempt.
+    """
+    if not isinstance(plan, dict):
+        raise RuntimeError("Refusing parent-route batch: plan must be a parsed JSON object.")
+    if plan.get("mode") != PARENT_ROUTE_BATCH_MODE:
+        raise RuntimeError(
+            "Refusing parent-route batch: plan mode is not a drive_parent_route_batch_plan."
+        )
+    if int(plan.get("plan_version") or 0) != BATCH_PLAN_VERSION:
+        raise RuntimeError("Refusing parent-route batch: unsupported plan_version.")
+    if str(plan.get("contract_version") or "") != CONTRACT_VERSION:
+        raise RuntimeError(
+            "Refusing parent-route batch: plan was built under a different routing contract."
+        )
+    if plan.get("move_authorized") is not False or plan.get("executable") is not False:
+        raise RuntimeError(
+            "Refusing parent-route batch: a plan must carry move_authorized=False and executable=False."
+        )
+    if str(plan.get("scope") or "") not in _VALID_SCOPES:
+        raise RuntimeError("Refusing parent-route batch: plan scope is invalid.")
+    if str(plan.get("source_folder_id") or "") != config.source_folder_id:
+        raise RuntimeError("Refusing parent-route batch: plan source folder does not match configuration.")
+    if str(plan.get("vault_folder_id") or "") != config.vault_folder_id:
+        raise RuntimeError("Refusing parent-route batch: plan Vault folder does not match configuration.")
+    items = list(plan.get("items") or [])
+    if not items:
+        raise RuntimeError("Refusing parent-route batch: plan has no executable items.")
+    declared_cap = int(plan.get("max_items") or 0)
+    if declared_cap < 1:
+        raise RuntimeError("Refusing parent-route batch: plan max_items is missing.")
+    limit = min(declared_cap, BATCH_HARD_CAP_ITEMS)
+    if len(items) > limit:
+        raise RuntimeError(
+            f"Refusing parent-route batch: plan has {len(items)} items, limit is {limit}."
+        )
+    if len({str(i.get("file_id")) for i in items}) != len(items):
+        raise RuntimeError("Refusing parent-route batch: plan contains duplicate file IDs.")
+    for item in items:
+        if str(item.get("route_kind") or "") not in (ROUTE_SOURCE_TO_VAULT, ROUTE_VAULT_CORRECTION):
+            raise RuntimeError(
+                f"Refusing parent-route batch: unknown route_kind for {item.get('file_id')}."
+            )
+        if str(item.get("origin_root") or "") not in (ORIGIN_SOURCE, ORIGIN_VAULT):
+            raise RuntimeError(
+                f"Refusing parent-route batch: unknown origin_root for {item.get('file_id')}."
+            )
+    approved = _collect_approved(approve_file_ids)
+    item_ids = {str(i.get("file_id")) for i in items}
+    if approved != item_ids:
+        missing = sorted(item_ids - approved)
+        unknown = sorted(approved - item_ids)
+        raise RuntimeError(
+            "Refusing parent-route batch: approvals must name exactly the planned items "
+            f"(missing={missing}, unknown={unknown})."
+        )
+    expected = str(plan.get("plan_sha256") or "").strip()
+    given = str(confirm_sha256 or "").strip()
+    if not expected or given != expected or compute_parent_batch_sha256(plan) != expected:
+        raise RuntimeError(
+            "Refusing parent-route batch: --confirm-sha256 does not match the approved plan digest."
+        )
+
+    from .artist_rules import load_artist_rules
+
+    artist_rules = load_artist_rules(db=db, config=config, active_only=True)
+    hdrr_policy = hdrr_policy_from_config(config)
+    disabled = _disabled_families(config)
+    tracks = {t.file_id: t for t in db.get_all_tracks(live_only=False)}
+    vault_folders = drive.get_children_folders(str(plan["vault_folder_id"])) or {}
+    live_folder_ids = {str(fid) for ids in vault_folders.values() for fid in ids}
+    plan_allowlist = [str(a) for a in (plan.get("allowlist_folder_ids") or []) if str(a)] or None
+    for item in items:
+        if str(item.get("destination_parent_id")) not in live_folder_ids:
+            raise RuntimeError(
+                f"Refusing parent-route batch: destination {item.get('destination_parent_id')} for "
+                f"{item.get('file_id')} no longer exists in the Vault (stale plan)."
+            )
+    if manual_snapshot is None:
+        manual_snapshot = build_manual_snapshot(
+            db,
+            sheets=sheets,
+            spreadsheet_id=str(getattr(config, "sheet_id", "") or ""),
+            file_ids=_pinned_file_ids(plan),
+        )
+
+    manifest_id = f"{BATCH_JOURNAL_KIND}_{expected[:12]}"
+    existing = db.get_rollback_manifest(manifest_id) or {}
+    journal: Dict[str, Any] = {
+        "manifest_id": manifest_id,
+        "kind": BATCH_JOURNAL_KIND,
+        "mode": PARENT_ROUTE_BATCH_MODE,
+        "contract_version": CONTRACT_VERSION,
+        "plan_sha256": expected,
+        "scope": str(plan.get("scope") or ""),
+        "source_folder_id": plan["source_folder_id"],
+        "vault_folder_id": plan["vault_folder_id"],
+        "created_utc": existing.get("created_utc") or _utc_iso(),
+        "updated_utc": _utc_iso(),
+        "status": "in_progress",
+        "items": dict(existing.get("items") or {}),
+    }
+    _write_journal(db, manifest_id, journal, journal_path)
+
+    ancestry_cache: Dict[str, List[str]] = {}
+    for item in items:
+        fid = str(item["file_id"])
+        prior = journal["items"].get(fid) or {}
+        if prior.get("state") in _MOVED_STATES:
+            continue
+        record: Dict[str, Any] = {
+            "file_id": fid,
+            "name": str(item.get("name") or ""),
+            "state": "planned",
+            "attempts": 0,
+            "route_kind": str(item.get("route_kind") or ""),
+            "origin_root": str(item.get("origin_root") or ""),
+            "original_parents": list(prior.get("original_parents") or []),
+            "source_parent_id": str(item.get("source_parent_id") or ""),
+            "destination_parent_id": str(item.get("destination_parent_id") or ""),
+            "decision_digest": str(item.get("decision_digest") or ""),
+            "detail": "",
+        }
+        journal["items"][fid] = record
+
+        try:
+            info = drive.inspect_file(fid)
+        except Exception as exc:
+            record.update(state="failed", detail=f"pre-flight inspect failed: {config.redact(exc)}")
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
+        if info.get("trashed"):
+            record.update(state="failed", detail="file is trashed")
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
+        parents = [str(p) for p in (info.get("parents") or []) if str(p)]
+        if str(item["destination_parent_id"]) in parents:
+            record.update(state="already_correct", detail="file is already at the destination")
+            record["local_membership"] = "not_required"
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
+        if len(parents) != 1:
+            record.update(state="conflict", detail=f"current parents {parents} are not a single parent")
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
+        if str(item["source_parent_id"]) not in parents:
+            record.update(
+                state="conflict",
+                detail=f"current parents {parents} do not include the planned origin parent",
+            )
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
+        if str(info.get("name") or "") != str(item.get("name") or ""):
+            record.update(
+                state="stale_plan",
+                detail="the file name changed since the plan was approved; re-preview and re-approve",
+            )
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
+
+        lineage = _ancestry(
+            drive,
+            parents,
+            source_folder_id=str(plan["source_folder_id"]),
+            vault_folder_id=str(plan["vault_folder_id"]),
+            cache=ancestry_cache,
+        )
+        if str(lineage.get("origin") or "") != str(item.get("origin_root") or ""):
+            record.update(
+                state="stale_plan",
+                detail=(
+                    "the live parent chain no longer resolves to "
+                    f"{item.get('origin_root')} ({lineage.get('reason') or 'origin_changed'}); "
+                    "re-preview and re-approve"
+                ),
+            )
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
+        if str(item["destination_parent_id"]) in lineage.get("chain", []):
+            record.update(
+                state="already_correct",
+                detail="file is already inside the resolved destination folder tree",
+            )
+            record["local_membership"] = "not_required"
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
+
+        track = tracks.get(fid)
+        if track is None:
+            record.update(state="stale_plan", detail="track is no longer in the inventory")
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
+        manual_record = snapshot_record(manual_snapshot, fid)
+        if not manual_record or str(manual_record.get("status") or "") != "ok":
+            record.update(
+                state="held_recheck",
+                detail=(
+                    "manual authority re-read failed: "
+                    f"{str((manual_record or {}).get('reason') or 'manual_sheet_unavailable')} "
+                    f"{str((manual_record or {}).get('detail') or '')}".strip()
+                ),
+            )
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
+        approved_manual = str((item.get("manual") or {}).get("snapshot") or "")
+        if approved_manual and approved_manual != str(manual_record.get("snapshot") or ""):
+            record.update(
+                state="stale_plan",
+                detail=(
+                    "the Sheet classification changed since the plan was approved; "
+                    "re-preview and re-approve"
+                ),
+            )
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
+        routing = assess_route(
+            track,
+            db.get_candidates(fid),
+            disabled_families=disabled,
+            artist_rules=artist_rules,
+            hdrr_policy=hdrr_policy,
+            manual_state=manual_record,
+            manual_require_sheet=True,
+            research_state=_research_state(track),
+            source_folder_id=str(item["source_parent_id"]),
+            parents=parents,
+            vault_folders=vault_folders,
+            allowlist_folder_ids=plan_allowlist,
+        )
+        if str(routing["decision_digest"]) != str(item.get("decision_digest") or ""):
+            record.update(
+                state="stale_plan",
+                detail=(
+                    "the routing decision changed since the plan was approved; "
+                    "re-preview and re-approve"
+                ),
+            )
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
+        if not routing["execution"]["eligible"]:
+            record.update(
+                state="held_recheck",
+                detail=f"execution re-check failed: {routing['execution']['reason']}",
+            )
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
+
+        record["original_parents"] = parents
+        record["state"] = "in_progress"
+        record["attempts"] = 1
+        record["updated_utc"] = _utc_iso()
+        _write_journal(db, manifest_id, journal, journal_path)
+
+        try:
+            drive.move_file(
+                fid,
+                str(item["destination_parent_id"]),
+                str(item["source_parent_id"]),
+                allow_live_writes=True,
+            )
+        except Exception as exc:
+            # One attempt only: reconcile what the server actually holds, never repeat the PATCH.
+            reconciled = _readback_state(drive, item)
+            if reconciled == "already_correct":
+                record.update(state="moved", detail=f"reconciled after transport error: {exc}")
+            elif reconciled == "failed":
+                record.update(state="failed", detail=f"file is no longer usable: {exc}")
+            elif reconciled == "conflict":
+                record.update(state="conflict", detail=f"file no longer under the planned origin: {exc}")
+            else:
+                record.update(
+                    state="unknown_needs_reconcile",
+                    detail=f"transport error, not retried: {config.redact(exc)}",
+                )
+            if record["state"] in _MOVED_STATES and record.get("local_membership") != "updated":
+                _finalize_local_membership(
+                    db,
+                    config,
+                    journal,
+                    manifest_id,
+                    journal_path,
+                    record,
+                    item,
+                    name=str(item.get("name") or ""),
+                )
+                if record.get("local_membership") == "failed":
+                    record["needs_local_repair"] = True
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
+
+        try:
+            after = drive.inspect_file(fid)
+        except Exception as exc:
+            record.update(
+                state="unknown_needs_reconcile",
+                detail=f"readback failed: {config.redact(exc)}",
+            )
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
+        after_parents = [str(p) for p in (after.get("parents") or [])]
+        if (
+            str(item["destination_parent_id"]) in after_parents
+            and str(item["source_parent_id"]) not in after_parents
+            and str(after.get("id") or fid) == fid
+            and str(after.get("name") or "") == str(item.get("name") or "")
+            and not after.get("trashed")
+        ):
+            record.update(state="moved", detail="verified by readback")
+            if record.get("local_membership") != "updated":
+                _finalize_local_membership(
+                    db,
+                    config,
+                    journal,
+                    manifest_id,
+                    journal_path,
+                    record,
+                    item,
+                    name=str(item.get("name") or ""),
+                )
+                if record.get("local_membership") == "failed":
+                    record["needs_local_repair"] = True
+        else:
+            record.update(
+                state="unknown_needs_reconcile",
+                detail="readback did not confirm the exact destination parent",
+            )
+        record["updated_utc"] = _utc_iso()
+        _write_journal(db, manifest_id, journal, journal_path)
+
+    counts = {
+        "moved": 0,
+        "already_correct": 0,
+        "conflict": 0,
+        "failed": 0,
+        "stale_plan": 0,
+        "held_recheck": 0,
+        "unknown_needs_reconcile": 0,
+    }
+    for rec in journal["items"].values():
+        state = str(rec.get("state") or "")
+        if state in counts:
+            counts[state] += 1
+    unresolved = (
+        counts["conflict"]
+        + counts["failed"]
+        + counts["stale_plan"]
+        + counts["held_recheck"]
+        + counts["unknown_needs_reconcile"]
+    )
+    if counts["moved"] and unresolved:
+        status = "partial"
+    elif counts["moved"]:
+        status = "applied"
+    elif unresolved:
+        status = "failed"
+    else:
+        status = "noop"
+    journal["status"] = status
+    journal["counts"] = counts
+    journal["updated_utc"] = _utc_iso()
+    _write_journal(db, manifest_id, journal, journal_path)
+    moved_records = [rec for fid, rec in journal["items"].items() if rec.get("state") == "moved"]
+    return {
+        "manifest_id": manifest_id,
+        "status": status,
+        "plan_sha256": expected,
+        "counts": counts,
+        "needs_local_repair": sorted(
+            str(rec.get("file_id")) for rec in moved_records if rec.get("needs_local_repair")
+        ),
+        "items": [
+            journal["items"][str(i["file_id"])]
+            for i in items
+            if str(i["file_id"]) in journal["items"]
+        ],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Rollback
+# ---------------------------------------------------------------------------
+
+
+def build_batch_rollback_plan(db: Database, manifest_id: str) -> Dict[str, Any]:
+    """Build a reviewed rollback plan from a batch journal, including internal Vault moves.
+
+    Only files the journal verified as ``moved`` are included. The original parent comes from the
+    journal's verified pre-move read; a file that started with several parents is skipped rather
+    than guessed at. ``restore_kind`` tells the executor whether restoring means "back to the source
+    root" (local source membership) or "back to the original Vault folder" (local destination
+    membership), so an internal Vault move is never relabelled as a source track.
+    """
+    journal = db.get_rollback_manifest(str(manifest_id or "")) or {}
+    if not journal or journal.get("kind") != BATCH_JOURNAL_KIND:
+        raise RuntimeError(f"No parent-route batch journal named '{manifest_id}'.")
+    items: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+    for fid, record in (journal.get("items") or {}).items():
+        state = str((record or {}).get("state") or "")
+        if state not in _MOVED_STATES:
+            skipped.append({"file_id": str(fid), "reason": f"journal_state_{state or 'unknown'}"})
+            continue
+        originals = list((record or {}).get("original_parents") or [])
+        if len(originals) != 1:
+            skipped.append(
+                {
+                    "file_id": str(fid),
+                    "reason": "original_parents_not_unique",
+                    "original_parents": originals,
+                }
+            )
+            continue
+        route_kind = str((record or {}).get("route_kind") or "")
+        items.append(
+            {
+                "file_id": str(fid),
+                "current_parent_id": str((record or {}).get("destination_parent_id") or ""),
+                "original_parent_id": str(originals[0]),
+                "route_kind": route_kind,
+                "restore_kind": "vault_parent" if route_kind == ROUTE_VAULT_CORRECTION else "source_parent",
+            }
+        )
+    plan: Dict[str, Any] = {
+        "plan_version": BATCH_PLAN_VERSION,
+        "mode": PARENT_ROUTE_BATCH_ROLLBACK_MODE,
+        "created_utc": _utc_iso(),
+        "source_journal": str(manifest_id),
+        "move_plan_sha256": str(journal.get("plan_sha256") or ""),
+        "items": items,
+        "skipped": skipped,
+    }
+    plan["plan_sha256"] = compute_rollback_sha256(plan)
+    return plan
+
+
+def _finalize_rollback_membership(
+    db: Database,
+    config: Config,
+    journal: Dict[str, Any],
+    manifest_id: str,
+    journal_path: Optional[Path],
+    record: Dict[str, Any],
+    item: Mapping[str, Any],
+    *,
+    name: str = "",
+) -> None:
+    """Commit a verified rollback locally, keeping an internal Vault file inside the Vault."""
+    fid = str(item.get("file_id") or record.get("file_id") or "")
+    original_parent = str(item.get("original_parent_id") or "")
+    record["local_membership"] = "pending"
+    record["local_membership_updated_utc"] = _utc_iso()
+    _write_journal(db, manifest_id, journal, journal_path)
+    try:
+        if str(item.get("restore_kind") or "") == "vault_parent":
+            # Back into a Vault folder: destination membership at the original parent, not a
+            # source membership.
+            result = db.mark_track_moved(
+                fid,
+                source_root_id=config.source_folder_id,
+                vault_root_id=config.vault_folder_id,
+                destination_parent_id=original_parent,
+                name=name,
+            )
+        else:
+            result = db.mark_track_restored(
+                fid,
+                source_root_id=config.source_folder_id,
+                vault_root_id=config.vault_folder_id,
+                original_parent_id=original_parent,
+                name=name,
+            )
+        record["local_membership"] = "updated"
+        record["local_membership_detail"] = result
+    except Exception as exc:
+        record["local_membership"] = "failed"
+        record["local_membership_error"] = config.redact(exc)
+        record["needs_local_repair"] = True
+    record["local_membership_updated_utc"] = _utc_iso()
+
+
+def execute_batch_rollback_plan(
+    config: Config,
+    db: Database,
+    drive: Any,
+    rollback_plan: Dict[str, Any],
+    confirm_sha256: str,
+    *,
+    journal_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Move approved batch files back to their journal-verified original parents.
+
+    A separate plan with its own digest. One attempt per file, no deletion, and an item whose live
+    parents no longer match the journal is skipped rather than forced.
+    """
+    if not isinstance(rollback_plan, dict) or rollback_plan.get("mode") != PARENT_ROUTE_BATCH_ROLLBACK_MODE:
+        raise RuntimeError(
+            "Refusing batch rollback: plan mode is not a drive_parent_route_batch_rollback."
+        )
+    items = list(rollback_plan.get("items") or [])
+    if not items:
+        raise RuntimeError("Refusing batch rollback: plan has no items.")
+    if len({str(i.get("file_id")) for i in items}) != len(items):
+        raise RuntimeError("Refusing batch rollback: plan contains duplicate file IDs.")
+    expected = str(rollback_plan.get("plan_sha256") or "").strip()
+    given = str(confirm_sha256 or "").strip()
+    if not expected or given != expected or compute_rollback_sha256(rollback_plan) != expected:
+        raise RuntimeError(
+            "Refusing batch rollback: --confirm-sha256 does not match the approved rollback digest."
+        )
+    for item in items:
+        if str(item.get("restore_kind") or "") not in ("vault_parent", "source_parent"):
+            raise RuntimeError(
+                f"Refusing batch rollback: unknown restore_kind for {item.get('file_id')}."
+            )
+
+    manifest_id = f"{BATCH_ROLLBACK_JOURNAL_KIND}_{expected[:12]}"
+    journal: Dict[str, Any] = {
+        "manifest_id": manifest_id,
+        "kind": BATCH_ROLLBACK_JOURNAL_KIND,
+        "mode": PARENT_ROUTE_BATCH_ROLLBACK_MODE,
+        "plan_sha256": expected,
+        "source_journal": str(rollback_plan.get("source_journal") or ""),
+        "created_utc": _utc_iso(),
+        "updated_utc": _utc_iso(),
+        "status": "in_progress",
+        "items": {},
+    }
+    _write_journal(db, manifest_id, journal, journal_path)
+
+    for item in items:
+        fid = str(item["file_id"])
+        current_parent = str(item.get("current_parent_id") or "")
+        original_parent = str(item.get("original_parent_id") or "")
+        record: Dict[str, Any] = {
+            "file_id": fid,
+            "state": "planned",
+            "attempts": 0,
+            "route_kind": str(item.get("route_kind") or ""),
+            "original_parent_id": original_parent,
+            "destination_parent_id": current_parent,
+            "source_parent_id": current_parent,
+            "detail": "",
+        }
+        journal["items"][fid] = record
+        try:
+            info = drive.inspect_file(fid)
+        except Exception as exc:
+            record.update(state="failed", detail=f"inspect failed: {config.redact(exc)}")
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
+        if info.get("trashed"):
+            record.update(state="failed", detail="file is trashed")
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
+        parents = [str(p) for p in (info.get("parents") or [])]
+        name = str(info.get("name") or "")
+        if original_parent in parents:
+            record.update(state="already_correct", detail="file is already back at the original parent")
+            _finalize_rollback_membership(
+                db, config, journal, manifest_id, journal_path, record, item, name=name
+            )
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
+        if current_parent not in parents:
+            record.update(
+                state="skipped_current_state_changed", detail=f"current parents {parents}"
+            )
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
+
+        record["state"] = "in_progress"
+        record["attempts"] = 1
+        record["original_parents"] = parents
+        _write_journal(db, manifest_id, journal, journal_path)
+        try:
+            drive.move_file(fid, original_parent, current_parent, allow_live_writes=True)
+        except Exception as exc:
+            reconciled = _readback_state(drive, item)
+            if reconciled == "already_correct":
+                record.update(state="restored", detail=f"reconciled after transport error: {exc}")
+            elif reconciled == "failed":
+                record.update(state="failed", detail=f"file is no longer usable: {exc}")
+            elif reconciled == "conflict":
+                record.update(
+                    state="skipped_current_state_changed",
+                    detail=f"file no longer at the recorded destination: {exc}",
+                )
+            else:
+                record.update(
+                    state="unknown_needs_reconcile",
+                    detail=f"transport error, not retried: {config.redact(exc)}",
+                )
+            if record["state"] in _MOVED_STATES and record.get("local_membership") != "updated":
+                _finalize_rollback_membership(
+                    db, config, journal, manifest_id, journal_path, record, item, name=name
+                )
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
+        try:
+            after = drive.inspect_file(fid)
+        except Exception as exc:
+            record.update(
+                state="unknown_needs_reconcile", detail=f"readback failed: {config.redact(exc)}"
+            )
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
+        after_parents = [str(p) for p in (after.get("parents") or [])]
+        if (
+            original_parent in after_parents
+            and current_parent not in after_parents
+            and str(after.get("id") or fid) == fid
+            and not after.get("trashed")
+        ):
+            record.update(state="restored", detail="verified by readback")
+            _finalize_rollback_membership(
+                db, config, journal, manifest_id, journal_path, record, item, name=name
+            )
+        else:
+            record.update(
+                state="unknown_needs_reconcile", detail="readback did not confirm the original parent"
+            )
+        record["updated_utc"] = _utc_iso()
+        _write_journal(db, manifest_id, journal, journal_path)
+
+    counts = {
+        "restored": 0,
+        "already_correct": 0,
+        "skipped_current_state_changed": 0,
+        "failed": 0,
+        "unknown_needs_reconcile": 0,
+    }
+    for rec in journal["items"].values():
+        state = str(rec.get("state") or "")
+        if state in counts:
+            counts[state] += 1
+    if counts["restored"] and (
+        counts["failed"] or counts["unknown_needs_reconcile"] or counts["skipped_current_state_changed"]
+    ):
+        status = "partial"
+    elif counts["restored"]:
+        status = "applied"
+    elif counts["failed"] or counts["unknown_needs_reconcile"] or counts["skipped_current_state_changed"]:
+        status = "failed"
+    else:
+        status = "noop"
+    journal["status"] = status
+    journal["counts"] = counts
+    journal["updated_utc"] = _utc_iso()
+    _write_journal(db, manifest_id, journal, journal_path)
+    return {
+        "manifest_id": manifest_id,
+        "status": status,
+        "plan_sha256": expected,
+        "counts": counts,
+        "items": list(journal["items"].values()),
+    }

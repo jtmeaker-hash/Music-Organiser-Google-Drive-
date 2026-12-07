@@ -2443,16 +2443,38 @@ class Database:
             return tracks_out
 
     @staticmethod
-    def _work_scope(process_run: Optional[Tuple[int, int]], stage: str, claimed_only: bool = False) -> str:
+    def _work_scope(
+        process_run: Optional[Tuple[int, int]],
+        stage: str,
+        claimed_only: bool = False,
+        scope: str = "source",
+    ) -> str:
+        """WHERE-clause selecting engine work, optionally across the whole library.
+
+        ``scope`` defaults to ``source`` so every legacy mutating caller keeps the exact
+        pre-v2.1.7 behaviour (``is_live_source = 1``, or the claimed ``process_work`` run). Only an
+        explicit ``vault``/``all`` adds the ``root_membership`` filter, and that filter is additive:
+        quarantine, staleness and version predicates still apply.
+        """
+        from .core.library_scope import SCOPE_SOURCE, membership_sql_literal, normalize_scope
+
+        canonical = normalize_scope(scope, default=SCOPE_SOURCE)
         if process_run is None:
-            return "is_live_source = 1"
+            if canonical == SCOPE_SOURCE:
+                return "is_live_source = 1"
+            # A Vault-only record is never a live source record, so the legacy flag must not be
+            # ANDed into an explicit wider scope: membership is the authority there.
+            return membership_sql_literal(canonical)
         run_id, epoch = map(int, process_run)
         claimed = f"AND w.hydrated={epoch}" if claimed_only else ""
-        return f"""EXISTS (
+        base = f"""EXISTS (
             SELECT 1 FROM process_work w
             WHERE w.run_id={run_id} AND w.file_id=tracks.file_id
               AND w.version=tracks.version AND w.{stage} != {epoch} {claimed}
         )"""
+        if canonical == SCOPE_SOURCE:
+            return base
+        return f"({base}) AND {membership_sql_literal(canonical)}"
 
     def get_live_tracks_for_hydration(
         self,
@@ -2463,6 +2485,7 @@ class Database:
         use_sheet_uninspected: bool = False,
         process_run: Optional[Tuple[int, int]] = None,
         count_only: bool = False,
+        scope: str = "source",
     ) -> List[Track] | int:
         """
         Select live source tracks needing metadata hydration or retry.
@@ -2470,7 +2493,7 @@ class Database:
         file version unless force_rehydrate=True or sheet identity lookup is newly requested.
         """
         now = _utc_iso()
-        live_clause = self._work_scope(process_run, "hydrated")
+        live_clause = self._work_scope(process_run, "hydrated", scope=scope)
         with self._get_connection() as conn:
             if force_rehydrate:
                 rows = conn.execute(
@@ -2546,13 +2569,14 @@ class Database:
         enrichment_condition: str = "0",
         only_enrichment: bool = False,
         claimed_only: bool = False,
+        scope: str = "source",
     ) -> List[Track] | int:
         """
         Select next batch of live, non-stale tracks with searchable identity for online research.
         Includes pending tracks, version-changed tracks, due retryable_failure tracks, and
         incomplete tracks (research_incomplete=1) whose retry deadline has arrived.
         """
-        live_clause = self._work_scope(process_run, "researched", claimed_only)
+        live_clause = self._work_scope(process_run, "researched", claimed_only, scope=scope)
         first_pass = "(research_status = 'pending' AND research_attempts = 0 AND research_deferrals = 0 AND research_last_utc = '')"
         queue_filter = {"first": first_pass, "retry": f"NOT {first_pass}"}.get(queue_class, "1")
         retry_order = "COALESCE(NULLIF(research_last_utc, ''), research_next_retry_utc), " if queue_class == "retry" else ""

@@ -194,6 +194,7 @@ def _walk(
     pages = 0
     pagination_exposed = True
     depth_limited: List[str] = []
+    raw_item_rows = 0
 
     frontier: List[Tuple[str, int]] = [(root_id, 0)]
     visited: Set[str] = set()
@@ -218,6 +219,7 @@ def _walk(
         pages += page_count
         pagination_exposed = pagination_exposed and exposed
         for item in items:
+            raw_item_rows += 1
             audio.setdefault(item["id"], {**item, "depth": depth, "folder_id": folder_id})
         for folder in child_folders:
             folders.setdefault(folder["id"], {**folder, "depth": depth + 1})
@@ -234,6 +236,8 @@ def _walk(
         "pages": pages,
         "pagination_exposed": pagination_exposed,
         "depth_limited_folders": sorted(depth_limited),
+        "raw_item_rows": raw_item_rows,
+        "duplicate_item_rows": max(0, raw_item_rows - len(audio)),
     }
 
 
@@ -392,9 +396,13 @@ def classify_source_membership(
 
     inventory_ids = set(inventory)
     direct_ids = set(direct_audio)
+    direct_raw_rows = len(direct_items)
+    direct_duplicate_rows = max(0, direct_raw_rows - len(direct_ids))
     matched_direct = inventory_ids & direct_ids
     matched_recursive_only = (inventory_ids & recursive_ids) - direct_ids
     unmatched = sorted(inventory_ids - direct_ids)
+    vault_ids = set(vault_walk["audio"])
+    union_listing_ids = direct_ids | recursive_ids | vault_ids
 
     listing_errors = ([direct_error] if direct_error else []) + list(source_walk["errors"]) + list(vault_walk["errors"])
     if not direct_pages_exposed:
@@ -466,6 +474,22 @@ def classify_source_membership(
         "sampled_classifications": classified_counts,
         "sampled_unknown": classified_counts.get("unknown", 0),
         "reconciled": len(matched_direct) + len(unmatched) == len(inventory_ids),
+        # v2.1.7: raw listing rows vs unique IDs, so a raw/unique gap is never read as extra tracks.
+        "direct_listing_rows_raw": direct_raw_rows,
+        "direct_listing_duplicate_rows": direct_duplicate_rows,
+        "recursive_listing_rows_raw": int(source_walk["raw_item_rows"]),
+        "recursive_listing_duplicate_rows": int(source_walk["duplicate_item_rows"]),
+        "vault_recursive_listing_audio_items": len(vault_ids),
+        "vault_recursive_listing_rows_raw": int(vault_walk["raw_item_rows"]),
+        "union_listing_audio_items": len(union_listing_ids),
+        "unique_ids_accounted_for": len(inventory_ids | union_listing_ids),
+        "listing_scope_counts": {
+            "source_direct": len(direct_ids),
+            "source_recursive": len(recursive_ids),
+            "source_recursive_only": len(recursive_ids - direct_ids),
+            "vault_recursive": len(vault_ids),
+            "union_unique": len(union_listing_ids),
+        },
     }
 
     return {
@@ -508,6 +532,32 @@ def classify_source_membership(
             "validation_and_planner": (
                 "validation evaluates the stored library; move-plan evaluates only audio children the "
                 "live direct listing returns, so an ID absent from that listing cannot appear in a plan"
+            ),
+            "raw_vs_unique": (
+                "Every *_rows_raw count is listing rows as returned; the matching audio-item count is "
+                "unique Drive IDs. They differ only when the same ID was returned more than once "
+                "(the difference is reported as *_duplicate_rows), so a raw/unique gap is never "
+                "counted as an extra track or as a missing one."
+            ),
+            "scopes": (
+                "source_direct, source_recursive and vault_recursive are separate scopes. "
+                "union_unique is their deduplicated ID union; no scope overwrites another."
+            ),
+        },
+        "count_semantics": {
+            "inventory_source_tracks": "unique stored source IDs, not listing rows",
+            "direct_listing_audio_items": "unique audio IDs that are direct children of the source folder",
+            "recursive_listing_audio_items": "unique audio IDs anywhere under the source tree",
+            "matched_recursive_only": (
+                "stored IDs found under the source tree but not in the direct listing; these are "
+                "nested, not missing"
+            ),
+            "inventory_not_listed_total": (
+                "stored source IDs the direct listing did not return; classified in the capped sample, "
+                "never removed from inventory"
+            ),
+            "listed_not_in_inventory_total": (
+                "live direct-listing IDs with no stored record; reported, not auto-imported"
             ),
         },
     }

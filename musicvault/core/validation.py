@@ -863,13 +863,15 @@ def evaluate_track(
 # --------------------------------------------------------------------------------------------
 
 def _scope_filter(scope: str) -> Tuple[str, ...]:
-    if scope in ("vault", "destination"):
-        return (LOCATION_DESTINATION, LOCATION_BOTH)
-    if scope == "source":
-        return (LOCATION_SOURCE, LOCATION_BOTH)
-    # Library scope is the whole reconciled inventory: unknown/stale-root memberships are reported
-    # explicitly as excluded rather than disappearing from the totals.
-    return (LOCATION_SOURCE, LOCATION_DESTINATION, LOCATION_BOTH, LOCATION_UNMAPPED, LOCATION_STALE_ROOT)
+    """Location buckets for a scope, via the shared v2.1.7 library-scope contract.
+
+    ``library`` stays a working alias for ``all`` and an unknown spelling raises instead of
+    silently widening to the whole library. All-library includes the unknown/stale-root buckets so
+    those memberships are reported explicitly as excluded rather than disappearing from the totals.
+    """
+    from .library_scope import scope_locations
+
+    return scope_locations(scope)
 
 
 def plan_validation(

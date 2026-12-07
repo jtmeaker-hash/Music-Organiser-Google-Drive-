@@ -12,7 +12,10 @@ from .commands import (
     run_benchmark,
     run_hydrate,
     run_inventory_reconcile,
+    run_library_audit,
+    run_parent_route_batch_plan,
     run_parent_route_plan,
+    run_sheet_row_repair,
     run_preview,
     run_manual_classify,
     run_reconcile_id_sets,
@@ -75,10 +78,13 @@ def main_menu(config: Config, db: Database) -> None:
             print("  S. Preview Machine Suggestions for Tracks (Read-Only)")
             print("  V. Reconcile Source Membership vs Live Drive (Read-Only)")
             print("  P. Build Parent-Only Route Plan (Read-Only; exact IDs)")
+            print("  L. Audit the Whole Library, Source + Vault (Read-Only, 0 writes)")
+            print("  M. Preview Missing Tracks Rows (Read-Only; apply is separate)")
+            print("  K. Build Bulk Parent Route Plan (Read-Only; source + Vault)")
             print("  0. Exit")
             print("=" * width)
 
-            choice = input("Select an option [0-9, R, U, G, I, T, S, V, P]: ").strip().lower()
+            choice = input("Select an option [0-9, R, U, G, I, T, S, V, P, L, M, K]: ").strip().lower()
 
             if choice == "1":
                 run_benchmark(config, db, sample_size=10)
@@ -159,12 +165,31 @@ def main_menu(config: Config, db: Database) -> None:
                 except Exception as exc:
                     print(f"[!] Parent-route plan failed: {config.redact(exc)}")
                 input("\nPress ENTER to return to menu...")
+            elif choice in ("l", "audit", "library-audit"):
+                try:
+                    run_library_audit(config, db, scope="all")
+                except Exception as exc:
+                    print(f"[!] Library audit failed: {config.redact(exc)}")
+                input("\nPress ENTER to return to menu...")
+            elif choice in ("m", "missing-rows", "sheet-row-repair"):
+                try:
+                    run_sheet_row_repair(config, db, scope="all")
+                except Exception as exc:
+                    print(f"[!] Missing-row preview failed: {config.redact(exc)}")
+                input("\nPress ENTER to return to menu...")
+            elif choice in ("k", "bulk-route", "parent-route-batch-plan"):
+                try:
+                    run_parent_route_batch_plan(config, db, scope="all", max_items=10)
+                except Exception as exc:
+                    print(f"[!] Bulk parent-route plan failed: {config.redact(exc)}")
+                input("\nPress ENTER to return to menu...")
             elif choice in ("0", "q", "exit"):
                 print("\nExiting Music Vault Manager. Goodbye!\n")
                 break
             else:
                 print(
-                    f"[!] Invalid option. Enter 0-9, R, U, G, I or T (writes still need a separate approved command in v{__version__})."
+                    f"[!] Invalid option. Enter 0-9, R, U, G, I, T, S, V, P, L, M or K "
+                    f"(writes still need a separate approved command in v{__version__})."
                 )
         except (KeyboardInterrupt, EOFError):
             print("\n[i] Interrupted cleanly. Checkpoints preserved. Goodbye!\n")

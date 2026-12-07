@@ -631,15 +631,21 @@ def load_artist_rules(
     config: Optional[Any] = None,
     sheet_rules: Optional[List[ArtistRule]] = None,
     active_only: bool = False,
+    seed_defaults: bool = True,
 ) -> List[ArtistRule]:
     """
     Load merged artist rules from SQLite, optional `ARTIST_RULES_JSON` config, and optional
     `Artist_Rules` sheet rows (sheet rows take precedence by `rule_id` when present).
+
+    ``seed_defaults=False`` is the strictly read-only mode used by audit surfaces: it never inserts
+    or upgrades the default rule, so a report can promise it performed no database write. Existing
+    seeded rules are still read normally.
     """
     by_id: Dict[str, ArtistRule] = {}
 
     if db is not None:
-        ensure_default_artist_rules(db)
+        if seed_defaults:
+            ensure_default_artist_rules(db)
         with closing(db._get_connection()) as conn:
             rows = conn.execute("SELECT * FROM artist_rules ORDER BY rule_id ASC").fetchall()
         for r in rows:

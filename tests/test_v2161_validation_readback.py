@@ -571,5 +571,10 @@ def test_transport_security_is_unchanged_and_never_relaxed():
 
 
 def test_version_and_setup_fingerprint_version_are_the_hotfix():
-    assert package_version == "2.1.6.1"
+    # The package version moves on with later releases; the sheet-setup contract version is the
+    # hotfix's, so every v2.1.6.1 approval fingerprint stays valid across v2.1.7.
+    def _parts(value: str):
+        return tuple(int(part) for part in str(value).split("."))
+
+    assert _parts(package_version) >= (2, 1, 6, 1)
     assert SHEET_SETUP_VERSION == "v2.1.6.1"

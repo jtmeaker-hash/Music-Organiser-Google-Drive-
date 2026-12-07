@@ -1,6 +1,65 @@
 # Changelog
 
-## 2.1.6.1 — dropdown read-back hotfix (local only, unpublished at time of writing)
+## 2.1.7 — full-library organisation and practical workflow (local candidate)
+
+The library is not a source folder plus an assumed-complete Vault. v2.1.7 adds one explicit scope
+contract, a read-only audit that covers **both** populations, a separately approved missing-Sheet-row
+recovery path, and a bounded bulk parent-route workflow that can also correct a wrong **internal**
+Vault parent. Schema stays **3**, the acoustic analyzer stays **2.0.7**, and the sheet-setup contract
+version stays `v2.1.6.1`, so previously approved setup fingerprints remain valid. No live scan,
+provider call, download, Sheet write, Drive move, credential change or production DB change was made
+while developing this release.
+
+- **P0A — one library-scope contract.** New `musicvault/core/library_scope.py` normalises every
+existing spelling (`source`, `vault`/`destination`, `all`/`library`/`both`) onto three roles and
+rejects an unknown value instead of widening scope silently. `validation._scope_filter` now delegates
+to it (`library` stays a working alias for `all`).
+- **Source-only filters traced and made explicit.** `Database._work_scope` returned `is_live_source = 1`
+  whenever no process run was claimed, which quietly restricted hydration and research to the source
+  root. `get_live_tracks_for_hydration` and `get_live_tracks_for_research` now accept an explicit
+  `scope=` argument; the default stays `source`, so no legacy mutating command changed behaviour. An
+  explicit `vault`/`all` uses `root_membership` (role-based, deduplicated) and remains additive to the
+  quarantine/staleness/version predicates.
+- **P0A — read-only full-library audit.** `musicvault/core/library_audit.py` (`library-audit`)
+  reports every exact ID with root/path, current parent, suggested parent/subgenre with confidence and
+  provenance, identity, manual authority (locks-only unless a Sheet snapshot is supplied),
+  destination status, placement decision, outstanding metadata/BPM/key/filename checks and hold
+  reasons. Axes stay separate: `parent_correct`, `parent_correct_nested` (a correct subgenre folder,
+  never flattened), `parent_correction_needed`, `source_ready`, `source_held`,
+  `overlap_source_and_vault`, `outside_authorized_roots`, `unknown_placement`. Unknown Vault
+  placement is never reported as correct, overlaps are reported once and never double-counted, and
+  completion is stated against an explicit denominator. JSON + CSV export and a compact summary.
+- **Read-only rule loading.** `load_artist_rules(..., seed_defaults=False)` lets the audit read
+  existing rules without inserting the default rule, so the audit genuinely performs zero database
+  writes on a fresh database.
+- **P0B — missing Sheet row recovery.** `musicvault/core/sheet_row_recovery.py`
+  (`sheet-row-repair`) previews additive identity rows for genuinely missing exact IDs across source
+  and Vault, bound to a digest of the exact IDs, payloads, header/state digests and grid. `--apply`
+  needs the exact hash, a journal, per-ID approval and `DRY_RUN=false`; it re-reads first (a newly
+  present ID is held, never duplicated), writes one bounded append, and reconciles an unknown outcome
+  instead of retrying.
+- **P0C — bounded bulk parent routing.** `musicvault/core/parent_route_batch.py`
+  (`parent-route-batch-plan/execute/rollback`) is a distinct workflow from the 2-ID pilot, which is
+  unchanged. It supports direct/nested source → existing Vault parent and verified wrong internal
+  Vault parent → correct existing Vault parent, treats a correctly nested descendant as a no-op,
+  defaults to a 10-item batch with a 25-item hard cap, revalidates each item immediately before its
+  single PATCH, journals before the attempt, verifies ID/name/exact parent on read-back, commits local
+  membership, leaves `needs_local_repair` when the local commit fails, and rolls back exactly the
+  journal-bound moves (internal Vault moves restore the original Vault parent, never relabelling the
+  file as a source track).
+- **Reporting corrections.** `move-repair-membership` no longer reports `would_update` for an
+  already-converged file: it compares stored role/parent/membership rows against the verified remote
+  parent and reports `already_consistent`, `would_update` only for a genuine local repair, and
+  `conflict`/`unknown_state` when ambiguous (apply stays local-only and idempotent). Inventory
+  reconciliation now states recursive vs direct listing semantics and raw-vs-unique counts, and
+  `route-compare` separates `validation_not_eligible` from real divergence.
+- **P2 — menu surface.** The menu gains `L` (whole-library audit), `M` (missing-row preview) and `K`
+  (bulk parent-route plan). All three are read-only and no menu choice launches a scan or a write.
+- **Deferred (explicitly, not silently).** Filename-cleanup plans, the manual-subgenre relocation
+  plan, suggestion writing for Vault-heavy libraries, and the full seven-item workflow menu remain
+  v2.1.8 work; each needs its own digest/journal/read-back and a reviewed device acceptance step.
+
+## 2.1.6.1 — dropdown read-back hotfix
 
 The live v2.1.6 apply wrote both dropdown columns but its journal recorded `outcome=unknown`. The
 read-back fetched a whole 3,099-row column in one `spreadsheets.get`/`includeGridData` response:

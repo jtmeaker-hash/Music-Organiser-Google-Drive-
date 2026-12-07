@@ -1,5 +1,5 @@
 """
-Package CLI entrypoint for Music Vault Manager v2.1.6.1.
+Package CLI entrypoint for Music Vault Manager v2.1.7.
 """
 import argparse
 import sys
@@ -18,12 +18,17 @@ from .cli.commands import (
     run_diagnose,
     run_hydrate,
     run_inventory_reconcile,
+    run_library_audit,
     run_move_execute,
     run_move_plan,
     run_move_repair_membership,
     run_move_rollback,
+    run_parent_route_batch_execute,
+    run_parent_route_batch_plan,
+    run_parent_route_batch_rollback,
     run_parent_route_execute,
     run_parent_route_plan,
+    run_sheet_row_repair,
     run_manual_classify,
     run_pilot_reconcile,
     run_reconcile_id_sets,
@@ -584,6 +589,99 @@ def build_parser() -> argparse.ArgumentParser:
     pre_p.add_argument("--approve-file-id", action="append", default=[], help="Explicit per-ID approval (repeatable)")
     pre_p.add_argument("--max-items", type=int, default=2, help="Pilot cap (1-2, default: 2)")
     pre_p.add_argument("--journal", type=str, required=True, help="UTF-8 JSON journal path (required)")
+
+    # v2.1.7: full-library audit, missing Sheet rows and bounded bulk parent routing.
+    la_p = subparsers.add_parser(
+        "library-audit",
+        help="Read-only full-library audit of source AND Vault (scope all by default)",
+        description=(
+            "Audit the deduplicated exact-ID union of the configured source root and the Vault "
+            "(including nested folders). Reports placement, metadata, BPM/key, filename, manual "
+            "authority and hold reasons as separate axes with explicit denominators. Performs no "
+            "scan, download, provider call, Sheet write, Drive move or database write."
+        ),
+    )
+    la_p.add_argument(
+        "--scope", choices=("source", "vault", "all"), default="all", help="Library scope (default: all)"
+    )
+    la_p.add_argument("--file-id", action="append", default=[], help="Exact full Drive file ID (repeatable)")
+    la_p.add_argument("--ids-file", type=str, default="", help="UTF-8 file with one exact file ID per line")
+    la_p.add_argument("--export-json", type=str, default="", help="Export the audit to UTF-8 JSON")
+    la_p.add_argument("--export-csv", type=str, default="", help="Export one CSV row per exact ID")
+    la_p.add_argument("--sample-limit", type=int, default=10, help="Sample IDs retained per placement (default: 10)")
+    la_p.add_argument(
+        "--no-vault-map",
+        action="store_true",
+        help="Skip the read-only Vault folder map (placement is then reported as unknown)",
+    )
+    la_p.add_argument("--folder-limit", type=int, default=40, help="Max Vault folders inspected (default: 40)")
+
+    srr_p = subparsers.add_parser(
+        "sheet-row-repair",
+        help="Preview, then separately approve, appending genuinely missing Tracks rows",
+        description=(
+            "Compare the stored library (source and Vault) with a freshly indexed Tracks sheet and "
+            "propose additive identity rows for genuinely missing exact IDs. Existing rows, order, "
+            "formulas, formatting, dropdown rules and manual cells are never overwritten. --apply "
+            "requires the exact preview hash, a journal, an explicit per-ID approval, DRY_RUN=false "
+            "and no concurrent sheet editing; rejected/unknown writes are reconciled, never retried."
+        ),
+    )
+    srr_p.add_argument("--scope", choices=("source", "vault", "all"), default="all", help="Library scope (default: all)")
+    srr_p.add_argument("--file-id", action="append", default=[], help="Exact full Drive file ID (repeatable)")
+    srr_p.add_argument("--ids-file", type=str, default="", help="UTF-8 file with one exact file ID per line")
+    srr_p.add_argument("--apply", action="store_true", help="Append the approved missing rows (one bounded write)")
+    srr_p.add_argument("--approval-hash", type=str, default="", help="Exact preview digest being approved")
+    srr_p.add_argument("--approve-file-id", action="append", default=[], help="Explicit per-ID approval (repeatable)")
+    srr_p.add_argument("--journal", type=str, default="", help="UTF-8 JSON journal path (required to apply)")
+    srr_p.add_argument("--max-items", type=int, default=None, help="Propose at most this many rows")
+    srr_p.add_argument("--export-json", type=str, default="", help="Export the proposal/apply report")
+
+    prb_p = subparsers.add_parser(
+        "parent-route-batch-plan",
+        help="Read-only bounded bulk parent plan: source -> Vault and wrong Vault parent -> correct",
+        description=(
+            "One bounded batch workflow, separate from the 2-ID pilot. Supports direct/nested source "
+            "-> existing Vault parent and verified wrong Vault parent -> correct existing Vault "
+            "parent. Correctly placed descendants are no-ops. Default batch 10, hard cap 25. "
+            "Nothing is moved: the plan is non-authorising and bound to an exact digest."
+        ),
+    )
+    prb_p.add_argument("--scope", choices=("source", "vault", "all"), default="all", help="Candidate scope (default: all)")
+    prb_p.add_argument("--file-id", action="append", default=[], help="Exact full Drive file ID (repeatable)")
+    prb_p.add_argument("--ids-file", type=str, default="", help="UTF-8 file with one exact file ID per line")
+    prb_p.add_argument("--max-items", type=int, default=10, help="Batch size (1-25, default: 10)")
+    prb_p.add_argument("--allow-folder-id", action="append", default=[], help="Restrict destinations to these Vault folder IDs")
+    prb_p.add_argument("--export-json", type=str, default="", help="Save the exact plan to review and approve")
+    prb_p.add_argument("--verbose", action="store_true", help="Show full Drive file IDs")
+
+    prbe_p = subparsers.add_parser(
+        "parent-route-batch-execute",
+        help="Execute exactly one approved bulk parent plan (digest + per-ID approval)",
+        description=(
+            "Revalidate every item immediately before its single PATCH, journal before the attempt, "
+            "verify the exact destination on read-back, then commit local membership. Partial local "
+            "failure leaves a pending repair state; an unknown outcome is reconciled, never retried."
+        ),
+    )
+    prbe_p.add_argument("--plan", type=str, required=True, help="Path to the approved bulk plan JSON")
+    prbe_p.add_argument("--confirm-sha256", type=str, required=True, help="Exact plan digest being approved")
+    prbe_p.add_argument("--approve-file-id", action="append", default=[], help="Explicit per-ID approval (repeatable)")
+    prbe_p.add_argument("--journal", type=str, required=True, help="UTF-8 JSON journal path (required)")
+
+    prbr_p = subparsers.add_parser(
+        "parent-route-batch-rollback",
+        help="Preview or execute the exact journal-bound rollback of a bulk batch",
+        description=(
+            "Restore exactly the moves recorded in one bulk journal, including internal Vault moves "
+            "whose original parent is verified from the journal (never guessed). Read-only until "
+            "--confirm-sha256 matches the rollback digest."
+        ),
+    )
+    prbr_p.add_argument("--journal-manifest", type=str, required=True, help="Bulk journal manifest ID")
+    prbr_p.add_argument("--confirm-sha256", type=str, default="", help="Rollback digest to execute")
+    prbr_p.add_argument("--journal", type=str, default="", help="UTF-8 JSON journal path for the rollback")
+    prbr_p.add_argument("--export-json", type=str, default="", help="Export the rollback preview/report")
 
     irc_p = subparsers.add_parser(
         "inventory-reconcile",
@@ -1264,6 +1362,84 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
             if pre_res.get("mode") == "error":
                 return 1
             return 1 if pre_res.get("status") in ("failed", "partial") else 0
+        elif args.command == "library-audit":
+            run_library_audit(
+                config,
+                db,
+                scope=args.scope,
+                file_ids=args.file_id,
+                ids_file=args.ids_file,
+                export_json=Path(args.export_json) if args.export_json else None,
+                export_csv=Path(args.export_csv) if args.export_csv else None,
+                sample_limit=args.sample_limit,
+                include_vault_map=not args.no_vault_map,
+                folder_limit=args.folder_limit,
+            )
+            return 0
+        elif args.command == "sheet-row-repair":
+            srr_res = run_sheet_row_repair(
+                config,
+                db,
+                scope=args.scope,
+                file_ids=args.file_id,
+                ids_file=args.ids_file,
+                apply=args.apply,
+                approval_hash=args.approval_hash,
+                approve_file_ids=args.approve_file_id,
+                journal_path=Path(args.journal) if args.journal else None,
+                export_json=Path(args.export_json) if args.export_json else None,
+                max_items=args.max_items,
+            )
+            if args.apply:
+                apply_res = (srr_res or {}).get("apply") or {}
+                return 1 if apply_res.get("status") in (
+                    "failed",
+                    "partial",
+                    "stale_plan",
+                    "held_recheck",
+                    "unknown_needs_reconcile",
+                ) else 0
+            return 0
+        elif args.command == "parent-route-batch-plan":
+            prb_res = run_parent_route_batch_plan(
+                config,
+                db,
+                scope=args.scope,
+                file_ids=args.file_id,
+                ids_file=args.ids_file,
+                max_items=args.max_items,
+                allowlist_folder_ids=args.allow_folder_id or None,
+                export_json=Path(args.export_json) if args.export_json else None,
+                verbose=args.verbose,
+            )
+            if prb_res.get("mode") == "error":
+                return 1
+            return 0 if (prb_res.get("counts") or {}).get("items") else 1
+        elif args.command == "parent-route-batch-execute":
+            prbe_res = run_parent_route_batch_execute(
+                config,
+                db,
+                plan_path=Path(args.plan),
+                confirm_sha256=args.confirm_sha256,
+                approve_file_ids=args.approve_file_id,
+                journal_path=Path(args.journal),
+            )
+            if prbe_res.get("mode") == "error":
+                return 1
+            return 1 if prbe_res.get("status") in ("failed", "partial") else 0
+        elif args.command == "parent-route-batch-rollback":
+            prbr_res = run_parent_route_batch_rollback(
+                config,
+                db,
+                manifest_id=args.journal_manifest,
+                export_json=Path(args.export_json) if args.export_json else None,
+                confirm_sha256=args.confirm_sha256,
+                journal_path=Path(args.journal) if args.journal else None,
+            )
+            if args.confirm_sha256:
+                apply_res = (prbr_res or {}).get("apply") or {}
+                return 1 if apply_res.get("status") in ("failed", "partial", "unknown_needs_reconcile") else 0
+            return 0
         elif args.command == "inventory-reconcile":
             irc_res = run_inventory_reconcile(
                 config,

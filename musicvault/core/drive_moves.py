@@ -896,6 +896,108 @@ def rollback_move_plan(
     return {"manifest_id": manifest_id, "status": status, "plan_sha256": expected, "counts": counts, "items": list(journal["items"].values())}
 
 
+def _stored_membership(db: Any, file_id: str) -> Optional[List[Dict[str, str]]]:
+    """Read-only view of the stored ``root_membership`` rows for one exact ID.
+
+    Returns ``None`` when the membership table cannot be read, so a caller never treats an
+    unreadable local state as "already consistent". An empty list means the table exists but holds
+    no row for this ID (for example a legacy record), which is reported as such.
+    """
+    getter = getattr(db, "_get_connection", None)
+    if getter is None:
+        return None
+    try:
+        with getter() as conn:
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='root_membership'"
+            ).fetchone()
+            if not has_table:
+                return []
+            rows = conn.execute(
+                "SELECT role, root_id, parent_id FROM root_membership WHERE file_id = ?",
+                (file_id,),
+            ).fetchall()
+    except Exception:
+        return None
+    return [
+        {
+            "role": str(row[0] or ""),
+            "root_id": str(row[1] or ""),
+            "parent_id": str(row[2] or ""),
+        }
+        for row in rows
+    ]
+
+
+def _local_membership_alignment(
+    db: Any,
+    config: Config,
+    file_id: str,
+    target_parent: str,
+    *,
+    reverse: bool,
+) -> Dict[str, Any]:
+    """Compare stored membership/location with the journal's verified remote parent.
+
+    The v2.1.6 pilot showed the defect this replaces: after a committed move the read-only repair
+    reported ``would_update`` for every live target match, because it never looked at local state.
+    ``consistent`` now means the stored role, parent and (when present) ``root_membership`` row all
+    already record the verified parent, so nothing needs repairing.
+    """
+    track = db.get_track(file_id)
+    if track is None:
+        return {"state": "unknown", "detail": "the track is not in the local inventory"}
+    membership = _stored_membership(db, file_id)
+    if membership is None:
+        return {"state": "unknown", "detail": "stored root membership could not be read"}
+    roles = sorted({row["role"] for row in membership if row["role"]})
+    stored = {
+        "is_live_source": bool(getattr(track, "is_live_source", False)),
+        "configured_source_id": str(getattr(track, "configured_source_id", "") or ""),
+        "parent_id": str(getattr(track, "parent_id", "") or ""),
+        "observed_parent_id": str(getattr(track, "observed_parent_id", "") or ""),
+        "membership_roles": roles,
+        "membership_parents": sorted({row["parent_id"] for row in membership if row["parent_id"]}),
+    }
+    if bool(getattr(track, "location_ambiguous", False)) or len(roles) > 1:
+        return {
+            "state": "conflict",
+            "detail": "stored membership is ambiguous (more than one root role)",
+            "stored": stored,
+        }
+    # A row for the pre-move role is a repair still to do, not ambiguity: only conflicting roles
+    # (handled above) or an unreadable table make local state a conflict.
+    if reverse:
+        destination_rows = [row for row in membership if row["role"] == "destination"]
+        source_rows = [row for row in membership if row["role"] == "source"]
+        role_ok = bool(getattr(track, "is_live_source", False)) and stored["configured_source_id"] in (
+            "",
+            str(config.source_folder_id),
+        )
+        membership_ok = not destination_rows and (
+            not source_rows or any(row["parent_id"] == target_parent for row in source_rows)
+        )
+    else:
+        source_rows = [row for row in membership if row["role"] == "source"]
+        destination_rows = [row for row in membership if row["role"] == "destination"]
+        role_ok = not bool(getattr(track, "is_live_source", False)) and not stored["configured_source_id"]
+        membership_ok = not source_rows and (
+            not destination_rows or any(row["parent_id"] == target_parent for row in destination_rows)
+        )
+    stored_parent = stored["observed_parent_id"] or stored["parent_id"]
+    parent_ok = stored_parent == target_parent
+    if role_ok and parent_ok and membership_ok:
+        return {"state": "consistent", "detail": "stored membership matches", "stored": stored}
+    reasons: List[str] = []
+    if not role_ok:
+        reasons.append("stored root role does not match the verified move")
+    if not parent_ok:
+        reasons.append(f"stored parent {stored_parent or '(none)'} differs from {target_parent}")
+    if not membership_ok:
+        reasons.append("stored root_membership parent differs from the verified move")
+    return {"state": "needs_repair", "detail": "; ".join(reasons), "stored": stored}
+
+
 def repair_local_membership(
     config: Config,
     db: Database,
@@ -911,6 +1013,12 @@ def repair_local_membership(
     Reads live parents and only updates local membership when the server state matches the journal's
     verified destination/original parent. It never calls ``move_file``: a repair cannot repeat, reverse
     or widen a move. Without ``apply`` it reports what it would do and writes nothing.
+
+    v2.1.7: a live target match is not by itself a repair. The stored root role, stored parent and
+    the ``root_membership`` row are compared with the verified remote parent, so a journal whose
+    local commit already happened (the v2.1.6 pilot case) now reports ``already_consistent``
+    instead of a misleading ``would_update``. ``would_update``/``updated`` mean a local repair is
+    genuinely needed; ``conflict``/``unknown_state`` mean local state is ambiguous or unreadable.
     """
     journal_id = str(journal_id or "").strip()
     journal = db.get_rollback_manifest(journal_id) or {}
@@ -971,7 +1079,33 @@ def repair_local_membership(
 
         if target_parent and target_parent in parents:
             row["action"] = action
-            if apply:
+            alignment = _local_membership_alignment(
+                db, config, fid, target_parent, reverse=reverse
+            )
+            row["local_state"] = alignment["state"]
+            row["stored"] = alignment.get("stored") or {}
+            if alignment["state"] == "conflict":
+                row.update(status="conflict", detail=alignment["detail"])
+                counts["conflict"] += 1
+            elif alignment["state"] == "unknown":
+                row.update(status="unknown_state", detail=alignment["detail"])
+                counts["unknown_state"] += 1
+            elif alignment["state"] == "consistent":
+                # Both the live parent and the stored local state already agree: no repair needed.
+                row.update(
+                    status="already_consistent",
+                    detail="live parent and stored local membership already match",
+                )
+                counts["already_consistent"] += 1
+                if apply and rec.get("local_membership") != "updated":
+                    # Only the journal marker is converged; no local row and no remote file changes.
+                    rec["local_membership"] = "updated"
+                    rec["local_membership_repaired_utc"] = _utc_iso()
+                    row["detail"] = (
+                        "already consistent; journal local_membership marker converged to the "
+                        "stored membership"
+                    )
+            elif apply:
                 try:
                     if reverse:
                         db.mark_track_restored(
@@ -997,7 +1131,10 @@ def repair_local_membership(
                     row.update(status="conflict", detail=f"local commit failed: {config.redact(exc)}")
                     counts["conflict"] += 1
             else:
-                row.update(status="would_update", detail="live parent matches the journal; local repair is safe")
+                row.update(
+                    status="would_update",
+                    detail=f"live parent matches the journal and a local repair is needed: {alignment['detail']}",
+                )
                 counts["would_update"] += 1
         elif other_parent and other_parent in parents:
             row.update(status="pending_remote", detail="live parent still shows the pre-move location")

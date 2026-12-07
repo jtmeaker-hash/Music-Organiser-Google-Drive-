@@ -4418,3 +4418,371 @@ def run_suggestion_sync(
         export_safe_json(export_json, payload, config.known_secrets())
         print(f"[✓] Exported suggestion report to {export_json}")
     return payload
+
+
+# ---------------------------------------------------------------------------
+# v2.1.7: full-library audit, missing Sheet rows, bounded bulk parent routing
+# ---------------------------------------------------------------------------
+
+
+def _resolve_sheets_service(config: Config, override: Optional[Any] = None) -> Optional[Any]:
+    """Read-only Sheets service, or ``None`` when Google authentication is unavailable."""
+    if override is not None:
+        return override
+    creds = GoogleAuthManager(config).get_credentials()
+    if not creds:
+        return None
+    return SheetsService(creds)
+
+
+def _collect_vault_folder_map(
+    drive: Any, vault_root: str, *, limit: int = 40
+) -> Dict[str, Any]:
+    """Bounded, read-only Vault folder map for placement checks.
+
+    Returns ``{"folders": {name: [ids]}, "parents": {child_id: parent_id}}`` describing the Vault
+    root's direct folders and, for at most ``limit`` of them, their direct subfolders. It creates,
+    renames and moves nothing. Deeper nesting stays ``unknown`` rather than being guessed.
+    """
+    folders = drive.get_children_folders(vault_root) or {}
+    parents: Dict[str, str] = {}
+    checked = 0
+    for _name, ids in folders.items():
+        for folder_id in list(ids)[:limit]:
+            if checked >= limit:
+                break
+            checked += 1
+            try:
+                children = drive.get_children_folders(str(folder_id)) or {}
+            except Exception:
+                continue
+            for child_ids in children.values():
+                for child_id in list(child_ids)[:limit]:
+                    parents[str(child_id)] = str(folder_id)
+        if checked >= limit:
+            break
+    return {"folders": {str(k): [str(i) for i in v] for k, v in folders.items()}, "parents": parents}
+
+
+def run_library_audit(
+    config: Config,
+    db: Database,
+    *,
+    scope: str = "all",
+    file_ids: Optional[List[str]] = None,
+    ids_file: str = "",
+    export_json: Optional[Path] = None,
+    export_csv: Optional[Path] = None,
+    sample_limit: int = 10,
+    include_vault_map: bool = True,
+    drive_override: Optional[Any] = None,
+    folder_limit: int = 40,
+) -> Dict[str, Any]:
+    """Read-only full-library audit across source and Vault (zero writes, zero provider calls)."""
+    from ..core.library_audit import audit_summary_lines, build_library_audit, write_audit_exports
+
+    wanted = _load_exact_ids(file_ids, ids_file)
+    vault_folders: Optional[Dict[str, Any]] = None
+    vault_parents: Dict[str, str] = {}
+    vault_map_note = "no Drive service; Vault placement reported as unknown"
+    if include_vault_map:
+        drive = _resolve_drive_service(config, drive_override)
+        if drive is not None:
+            try:
+                folder_map = _collect_vault_folder_map(
+                    drive, config.vault_folder_id, limit=max(1, int(folder_limit))
+                )
+                vault_folders = folder_map["folders"] or None
+                vault_parents = folder_map["parents"]
+                vault_map_note = (
+                    f"Vault folders read: {sum(len(v) for v in (vault_folders or {}).values())}, "
+                    f"subfolders mapped: {len(vault_parents)}"
+                )
+            except Exception as exc:
+                vault_map_note = f"Vault folder read failed: {config.redact(exc)}"
+
+    report = build_library_audit(
+        db,
+        config,
+        scope=scope,
+        file_ids=wanted or None,
+        vault_folders=vault_folders,
+        vault_folder_parents=vault_parents,
+        sample_limit=sample_limit,
+    )
+    print("\n=== FULL-LIBRARY AUDIT (READ-ONLY) ===")
+    for line in audit_summary_lines(report):
+        print(line)
+    print(f"  Vault folder map: {vault_map_note}")
+    if export_json or export_csv:
+        written = write_audit_exports(report, json_path=export_json, csv_path=export_csv)
+        if written["json"]:
+            print(f"[✓] Exported audit JSON to {written['json']} ({written['records']} records)")
+        if written["csv"]:
+            print(f"[✓] Exported audit CSV to {written['csv']}")
+    else:
+        print("  [!] Preview only. Save it with --export-json / --export-csv.")
+    return report
+
+
+def run_sheet_row_repair(
+    config: Config,
+    db: Database,
+    *,
+    scope: str = "all",
+    file_ids: Optional[List[str]] = None,
+    ids_file: str = "",
+    apply: bool = False,
+    approval_hash: str = "",
+    approve_file_ids: Optional[List[str]] = None,
+    journal_path: Optional[Path] = None,
+    export_json: Optional[Path] = None,
+    max_items: Optional[int] = None,
+    sheets_override: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Preview (default) or separately approved append of genuinely missing Tracks rows."""
+    from ..core.sheet_row_recovery import (
+        build_row_recovery_plan,
+        execute_row_recovery_plan,
+    )
+
+    sheets = _resolve_sheets_service(config, sheets_override)
+    if sheets is None:
+        raise RuntimeError(
+            "Google authentication is required to read the Tracks sheet; missing rows are never "
+            "inferred from an unread Sheet."
+        )
+    wanted = _load_exact_ids(file_ids, ids_file)
+    plan = build_row_recovery_plan(
+        config,
+        db,
+        sheets,
+        scope=scope,
+        file_ids=wanted or None,
+        max_items=max_items,
+    )
+    counts = plan.get("counts") or {}
+    print("\n=== MISSING SHEET ROW RECOVERY (READ-ONLY PREVIEW) ===")
+    print(f"  Scope:                      {scope}")
+    print(f"  Status:                     {plan.get('status')}")
+    print(f"  Plan digest:                {plan.get('plan_sha256')}")
+    print(f"  Missing rows proposed:      {counts.get('items', len(plan.get('items') or []))}")
+    print(f"  Holds:                      {counts.get('holds', len(plan.get('holds') or []))}")
+    if plan.get("target_range"):
+        print(f"  Target range:               {plan.get('target_range')}")
+    for hold in (plan.get("holds") or [])[:5]:
+        print(f"    held {hold.get('file_id')}: {hold.get('reason')}")
+    payload: Dict[str, Any] = plan
+    if apply:
+        if journal_path is None:
+            raise RuntimeError("--apply requires --journal (durable intent before the append).")
+        if not str(approval_hash or "").strip():
+            raise RuntimeError("--apply requires --approval-hash from this exact preview.")
+        result = execute_row_recovery_plan(
+            config,
+            db,
+            sheets,
+            plan,
+            str(approval_hash).strip(),
+            approve_file_ids=list(approve_file_ids or []),
+            journal_path=str(journal_path),
+        )
+        payload = {"preview": plan, "apply": result}
+        print("\n=== MISSING SHEET ROW RECOVERY (APPLY) ===")
+        print(f"  Status:                     {result.get('status')}")
+        print(f"  Journal manifest:           {result.get('manifest_id')}")
+        print(f"  Rows appended:              {(result.get('counts') or {}).get('appended', 0)}")
+        if result.get("status") in ("stale_plan", "held_recheck"):
+            print("  [!] Nothing was appended: re-preview and re-approve.")
+        if result.get("status") == "unknown_needs_reconcile":
+            print("  [!] Unknown write outcome: reconcile the IDs before any retry.")
+    else:
+        print("  [!] Preview only. Save it with --export-json before requesting approval.")
+    if export_json:
+        export_safe_json(export_json, payload, config.known_secrets())
+        print(f"[✓] Exported row-recovery report to {export_json}")
+    return payload
+
+
+def run_parent_route_batch_plan(
+    config: Config,
+    db: Database,
+    *,
+    scope: str = "all",
+    file_ids: Optional[List[str]] = None,
+    ids_file: str = "",
+    max_items: int = 10,
+    allowlist_folder_ids: Optional[List[str]] = None,
+    export_json: Optional[Path] = None,
+    verbose: bool = False,
+    drive_override: Optional[Any] = None,
+    sheets_override: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Build the read-only bounded bulk parent-route plan (source and existing Vault)."""
+    from ..core.manual_state import build_manual_snapshot
+    from ..core.parent_route_batch import (
+        BATCH_HARD_CAP_ITEMS,
+        build_parent_route_batch_plan,
+    )
+
+    if not (1 <= int(max_items) <= BATCH_HARD_CAP_ITEMS):
+        raise RuntimeError(f"--max-items must be between 1 and {BATCH_HARD_CAP_ITEMS}.")
+    drive = _resolve_drive_service(config, drive_override)
+    if drive is None:
+        print("[✗] Google authentication is required to build a bulk parent-route plan.")
+        return {"mode": "error", "error": "authentication_required"}
+    sheets = _resolve_sheets_service(config, sheets_override)
+    if sheets is None:
+        raise RuntimeError(
+            "Google authentication is required to read the Tracks sheet; manual authority is never "
+            "assumed from an unread Sheet."
+        )
+    wanted = _load_exact_ids(file_ids, ids_file)
+    manual_snapshot = None
+    if wanted:
+        manual_snapshot = build_manual_snapshot(
+            db, sheets=sheets, spreadsheet_id=config.sheet_id, file_ids=wanted
+        )
+    else:
+        # Scope discovery still needs manual authority for every candidate the planner considers.
+        manual_snapshot = build_manual_snapshot(db, sheets=sheets, spreadsheet_id=config.sheet_id)
+    plan = build_parent_route_batch_plan(
+        config,
+        db,
+        drive,
+        scope=scope,
+        file_ids=wanted or None,
+        max_items=int(max_items),
+        manual_snapshot=manual_snapshot,
+        allowlist_folder_ids=allowlist_folder_ids or None,
+    )
+    counts = plan.get("counts") or {}
+    print("\n=== BULK PARENT ROUTE PLAN (READ-ONLY) ===")
+    print(f"  Scope:                      {plan.get('scope', scope)}")
+    print(f"  Items / already correct:    {counts.get('items', 0)} / {counts.get('already_correct', 0)}")
+    print(f"  Holds / deferred:           {counts.get('holds', 0)} / {counts.get('deferred', 0)}")
+    print(f"  Batch cap:                  {plan.get('max_items')} (hard cap 25)")
+    print(f"  Plan digest:                {plan.get('plan_sha256')}")
+    for item in (plan.get("items") or [])[:10]:
+        fid = item.get("file_id") if verbose else _mask_file_id(item.get("file_id"))
+        print(
+            f"    {item.get('route_kind')}: {fid} -> {item.get('destination_name') or item.get('destination_parent_id')}"
+        )
+    for hold in (plan.get("holds") or [])[:5]:
+        print(f"    held {hold.get('file_id')}: {hold.get('reason')}")
+    print("  [!] Preview only: nothing is moved. Approve the exact digest and IDs separately.")
+    if export_json:
+        export_safe_json(export_json, plan, config.known_secrets())
+        print(f"[✓] Exported bulk plan to {export_json}")
+    return plan
+
+
+def run_parent_route_batch_execute(
+    config: Config,
+    db: Database,
+    *,
+    plan_path: Optional[Path],
+    confirm_sha256: str,
+    approve_file_ids: Optional[List[str]] = None,
+    journal_path: Optional[Path] = None,
+    drive_override: Optional[Any] = None,
+    sheets_override: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Execute exactly one approved bulk plan; one attempt per file, unknown never retried."""
+    from ..core.manual_state import build_manual_snapshot
+    from ..core.parent_route_batch import execute_parent_route_batch_plan
+
+    if plan_path is None or not Path(plan_path).is_file():
+        raise RuntimeError("parent-route-batch-execute requires an existing --plan JSON file.")
+    if not str(confirm_sha256 or "").strip():
+        raise RuntimeError("parent-route-batch-execute requires --confirm-sha256 of the approved plan.")
+    if not (approve_file_ids or []):
+        raise RuntimeError("parent-route-batch-execute requires --approve-file-id for every item.")
+    if journal_path is None:
+        raise RuntimeError("parent-route-batch-execute requires --journal.")
+    plan = json.loads(Path(plan_path).read_text(encoding="utf-8"))
+    drive = _resolve_drive_service(config, drive_override)
+    if drive is None:
+        print("[✗] Google authentication is required to execute a bulk parent route.")
+        return {"mode": "error", "error": "authentication_required"}
+    sheets = _resolve_sheets_service(config, sheets_override)
+    if sheets is None:
+        raise RuntimeError(
+            "Google authentication is required to re-read the Tracks sheet before executing."
+        )
+    item_ids = [str(i.get("file_id")) for i in (plan.get("items") or [])]
+    manual_snapshot = build_manual_snapshot(
+        db, sheets=sheets, spreadsheet_id=config.sheet_id, file_ids=item_ids
+    )
+    result = execute_parent_route_batch_plan(
+        config,
+        db,
+        drive,
+        plan,
+        str(confirm_sha256).strip(),
+        approve_file_ids=list(approve_file_ids or []),
+        journal_path=journal_path,
+        sheets=sheets,
+        manual_snapshot=manual_snapshot,
+    )
+    counts = result.get("counts") or {}
+    print("\n=== BULK PARENT ROUTE EXECUTION ===")
+    print(f"  Journal manifest:           {result.get('manifest_id')}")
+    print(f"  Status:                     {result.get('status')}")
+    print(f"  Moved / already correct:    {counts.get('moved', 0)} / {counts.get('already_correct', 0)}")
+    print(f"  Stale / recheck-held:       {counts.get('stale_plan', 0)} / {counts.get('held_recheck', 0)}")
+    print(f"  Conflicts / failed:         {counts.get('conflict', 0)} / {counts.get('failed', 0)}")
+    print(f"  Needs local repair:         {counts.get('needs_local_repair', 0)}")
+    print(f"  Unknown (reconcile):        {counts.get('unknown_needs_reconcile', 0)}")
+    if counts.get("unknown_needs_reconcile"):
+        print("  [!] An unknown outcome is never retried automatically. Reconcile from the journal first.")
+    return result
+
+
+def run_parent_route_batch_rollback(
+    config: Config,
+    db: Database,
+    *,
+    manifest_id: str,
+    export_json: Optional[Path] = None,
+    confirm_sha256: str = "",
+    journal_path: Optional[Path] = None,
+    drive_override: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Preview (default) or execute the exact journal-bound rollback of a bulk batch."""
+    from ..core.parent_route_batch import build_batch_rollback_plan, execute_batch_rollback_plan
+
+    plan = build_batch_rollback_plan(db, str(manifest_id or "").strip())
+    print("\n=== BULK PARENT ROUTE ROLLBACK (READ-ONLY PREVIEW) ===")
+    print(f"  Journal manifest:           {plan.get('manifest_id')}")
+    print(f"  Items:                      {len(plan.get('items') or [])}")
+    print(f"  Rollback digest:            {plan.get('plan_sha256')}")
+    for item in (plan.get("items") or [])[:10]:
+        print(
+            f"    {_mask_file_id(item.get('file_id'))}: restore to {item.get('original_parent_id')} "
+            f"({item.get('restore_kind')})"
+        )
+    payload: Dict[str, Any] = plan
+    if str(confirm_sha256 or "").strip():
+        drive = _resolve_drive_service(config, drive_override)
+        if drive is None:
+            raise RuntimeError("Google authentication is required to execute a rollback.")
+        result = execute_batch_rollback_plan(
+            config,
+            db,
+            drive,
+            plan,
+            str(confirm_sha256).strip(),
+            journal_path=journal_path,
+        )
+        payload = {"plan": plan, "apply": result}
+        print("\n=== BULK PARENT ROUTE ROLLBACK (APPLY) ===")
+        print(f"  Status:                     {result.get('status')}")
+        print(f"  Restored / unknown:         {(result.get('counts') or {}).get('restored', 0)} / "
+              f"{(result.get('counts') or {}).get('unknown_needs_reconcile', 0)}")
+    else:
+        print("  [!] Preview only. Pass --confirm-sha256 to execute exactly this digest.")
+    if export_json:
+        export_safe_json(export_json, payload, config.known_secrets())
+        print(f"[✓] Exported rollback report to {export_json}")
+    return payload

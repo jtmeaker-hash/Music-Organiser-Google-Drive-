@@ -89,6 +89,26 @@ def classify_pair(validation: Mapping[str, Any], plan_state: Mapping[str, Any]) 
     return "not_in_live_plan_scope"
 
 
+def divergence_class(category: str) -> str:
+    """Group a category by what the difference actually tells the reader.
+
+    Only ``planner_*`` categories and unexplained categories are divergences between the two
+    exports. ``validation_not_eligible`` describes a record the validation side itself did not deem
+    eligible, and ``not_in_live_plan_scope`` is a known scope boundary, so neither is evidence of a
+    routing conflict.
+    """
+    name = str(category or "")
+    if name == "consistent":
+        return "consistent"
+    if name == "validation_not_eligible":
+        return "outside_validation_routing_scope"
+    if name == "not_in_live_plan_scope":
+        return "outside_live_plan_scope"
+    if name.startswith("planner_"):
+        return "planner_hold"
+    return "unexplained_divergence"
+
+
 def compare_exports(validation: Mapping[str, Any], plan: Mapping[str, Any], *, sample_limit: int = 25) -> Dict[str, Any]:
     """Join two exports by exact ID and classify every difference.
 
@@ -137,6 +157,16 @@ def compare_exports(validation: Mapping[str, Any], plan: Mapping[str, Any], *, s
 
     total = len(validation_records)
     consistent = categories.get("consistent", 0)
+    grouped: Dict[str, int] = {}
+    planner_holds: Dict[str, int] = {}
+    unexplained: Dict[str, int] = {}
+    for category, count in categories.items():
+        bucket = divergence_class(category)
+        grouped[bucket] = grouped.get(bucket, 0) + count
+        if bucket == "planner_hold":
+            planner_holds[category] = count
+        elif bucket == "unexplained_divergence":
+            unexplained[category] = count
     return {
         "report_version": REPORT_VERSION,
         "mode": "read_only_export_comparison",
@@ -154,7 +184,24 @@ def compare_exports(validation: Mapping[str, Any], plan: Mapping[str, Any], *, s
             "differing": total - consistent,
             "not_in_plan_scope": categories.get("not_in_live_plan_scope", 0),
             "validation_not_eligible": categories.get("validation_not_eligible", 0),
+            "planner_holds": sum(planner_holds.values()),
+            "unexplained_divergence": sum(unexplained.values()),
+            "not_a_divergence": grouped.get("outside_validation_routing_scope", 0)
+            + grouped.get("outside_live_plan_scope", 0),
             "plan_only_exact_ids": len(plan_only),
+        },
+        "divergence": {
+            "outside_validation_routing_scope": grouped.get("outside_validation_routing_scope", 0),
+            "outside_live_plan_scope": grouped.get("outside_live_plan_scope", 0),
+            "planner_hold_total": sum(planner_holds.values()),
+            "planner_holds": {k: planner_holds[k] for k in sorted(planner_holds)},
+            "unexplained_total": sum(unexplained.values()),
+            "unexplained": {k: unexplained[k] for k in sorted(unexplained)},
+            "interpretation": (
+                "Only planner holds and unexplained categories are differences between the two "
+                "exports. A record the validation side did not deem eligible, or one outside the "
+                "live plan listing, is a scope boundary and is not reported as a conflict."
+            ),
         },
         "categories": {k: categories[k] for k in sorted(categories)},
         "plan_only_categories": {k: plan_only_categories[k] for k in sorted(plan_only_categories)},
@@ -173,14 +220,23 @@ def compare_exports(validation: Mapping[str, Any], plan: Mapping[str, Any], *, s
 def summarize(comparison: Mapping[str, Any]) -> Sequence[str]:
     """Short lines for the CLI."""
     counts = comparison.get("counts") or {}
+    divergence = comparison.get("divergence") or {}
     lines = [
         f"validation records: {counts.get('validation_records', 0)}",
         f"consistent: {counts.get('consistent', 0)}",
-        f"differing: {counts.get('differing', 0)} "
-        f"(not in live plan scope: {counts.get('not_in_plan_scope', 0)})",
+        f"differing: {counts.get('differing', 0)}",
+        "  not a divergence (scope boundaries): "
+        f"validation not eligible {divergence.get('outside_validation_routing_scope', 0)}, "
+        f"outside live plan scope {divergence.get('outside_live_plan_scope', 0)}",
+        f"  planner holds: {divergence.get('planner_hold_total', 0)}",
     ]
-    for category, count in (comparison.get("categories") or {}).items():
-        if category in ("consistent", "validation_not_eligible"):
-            continue
-        lines.append(f"  {category}: {count}")
+    for category, count in (divergence.get("planner_holds") or {}).items():
+        lines.append(f"    {category}: {count}")
+    unexplained = divergence.get("unexplained") or {}
+    if unexplained:
+        lines.append(f"  unexplained divergence: {divergence.get('unexplained_total', 0)}")
+        for category, count in unexplained.items():
+            lines.append(f"    {category}: {count}")
+    elif not divergence.get("planner_hold_total"):
+        lines.append("  no routing divergence: the remaining differences are scope boundaries")
     return lines
