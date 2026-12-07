@@ -4585,9 +4585,24 @@ def run_sheet_row_repair(
         max_items=max_items,
     )
     counts = plan.get("counts") or {}
+    from ..services.sheets import _col_letter
+
     print("\n=== MISSING SHEET ROW RECOVERY (READ-ONLY PREVIEW) ===")
     print(f"  Scope:                      {scope}")
     print(f"  Status:                     {plan.get('status')}")
+    if plan.get("refused_reason"):
+        print(f"  Refused reason:             {plan.get('refused_reason')}")
+        print(f"  Refused detail:             {plan.get('refused_detail')}")
+    identity = plan.get("identity_columns") or {}
+    actual = identity.get("actual") or {}
+    if actual:
+        print(
+            "  Identity columns:           "
+            + ", ".join(
+                f"{role}={_col_letter(int(position) + 1)}" for role, position in actual.items()
+            )
+            + f" (expected A, B, O; Drive ID={_col_letter(int(actual.get('drive_id', 14)) + 1)})"
+        )
     print(f"  Plan digest:                {plan.get('plan_sha256')}")
     print(f"  Missing rows proposed:      {counts.get('items', len(plan.get('items') or []))}")
     print(f"  Holds:                      {counts.get('holds', len(plan.get('holds') or []))}")

@@ -180,7 +180,52 @@ no rename is proposed — cleanup remains a separate reviewed exact-ID plan.
 * The terminal summary prints route readiness, blockers, acoustic workload, optional gaps, research
   vs metadata totals and the key progress axes.
 
-## 9. Preserved safeguards
+## 9. P0 — live Sheet row recovery compatibility
+
+**Defect.** The live preview refused with `sheet_identity_columns_missing` on a sheet that every other
+reader accepted: 2,295 unique inventory IDs, 2,268 unique Sheet IDs, exactly 27 missing rows (all
+source), zero missing Vault rows, zero duplicate / ID-less / Sheets-only IDs, zero quarantined or
+stale exclusions, a 3,100 × 35 grid, last data row 2,269, and no mutation of any kind.
+
+Row recovery was the only path that required the identity headers at the *canonical indices*
+(`if 0 not in columns or 1 not in columns`), and its writer defaulted an unresolved slot to A/B/O.
+The shared contract (`resolve_tracks_headers`) maps the optional identity slots only when a known
+alias matches and otherwise leaves them unmapped while still reporting `schema_valid = true`;
+`normalize_tracks_row` then blanks the unmapped slot, which is why ID reconciliation, Sheet sync and
+the audit all worked on the same header row. So a valid layout whose A/B labels are not in the small
+alias table both indexed correctly and refused recovery.
+
+**Fix.**
+
+* New `services.sheets.resolve_identity_columns()` reuses `resolve_tracks_headers` and applies the
+  same canonical-slot rule that contract already applies to Genre/Subgenre/BPM/Key/Drive ID: an
+  alias match wins wherever the column sits in the row; otherwise the canonical slot is that field's
+  position **when it carries a real header and no other mapped field claims it**. No column is moved
+  and nothing is written to a guessed column.
+* `core/sheet_row_recovery.py` no longer requires indices 0/1 and never defaults a slot. Its plan and
+  writer take the resolved Title/Artist/Drive ID positions; only those three cells of a new row are
+  written (`A`..`O`-width payload, widened only if a resolved position sits further right).
+* **Refusals stay refusals**: a blank identity header, a canonical slot claimed by another mapped
+  field, or an ambiguous/overlapping header layout still refuses (`sheet_identity_columns_missing`
+  or `sheet_schema_invalid`).
+* **Diagnostics name positions.** Every plan — preview and refusal alike — now carries
+  `identity_columns`: `expected` (canonical A/B/O indices), `actual` (resolved indices), `labels`
+  (the header text actually found), `resolved_by` (`header_alias` or `canonical_slot`), `missing`,
+  `conflicts` and a bounded human `detail` (e.g. "expected Title at column 1 (A), Artist at column 2
+  (B) and Drive ID at column 15 (O) …; resolved title=column 1 (A) 'Track' via canonical_slot; …").
+  The CLI prints an `Identity columns` line and, on refusal, `Refused reason` / `Refused detail`.
+* `SHEET_ROW_RECOVERY_VERSION` stays `v1` and `SHEET_SETUP_VERSION` stays `v2.1.6.1`: existing plan digests and approval fingerprints remain valid, and the digest still binds the payload, header
+  digest and state digest only.
+* Preserved: existing cells, formulas, formatting, validation rules and the user-owned dropdown
+  columns are never touched; the 25-item default cap and 50 hard cap are unchanged; grid-limit,
+  duplicate, quarantine, staleness, ambiguity and manual-conflict holds all behave as before;
+  journal-before-attempt, bounded read-back and exact-digest + exact-ID approval are untouched.
+
+**Two-batch recovery of the 27 rows** (runbook section C): preview → 25 items plus 2
+`batch_limit` holds → apply the reviewed digest → preview **again** (a fresh plan and digest, now 2
+items at the next rows) → apply → a third preview reports `noop`. No plan is reused across batches.
+
+## 10. Preserved safeguards
 
 Unchanged: HDRR subgenre preference and its gates; optional-subgenre policy; manual locks and
 `USER_LOCKED` authority; exact-ID allowlists and per-ID approvals; plan digests and `decision_digest`
@@ -189,12 +234,16 @@ reconciliation without retry; separate rollback digests; no automatic repair; no
 read-only behaviour of the audit (no scan, download, provider call, Sheet write, Drive move or
 database write — verified by an unchanged SQLite `iterdump()` digest).
 
-## 10. Files changed
+## 11. Files changed
 
 | File | Change |
 | --- | --- |
 | `musicvault/core/validation.py` | `OPTIONAL_CORE_FIELDS`, `ACTION_OPTIONAL`, `optional_field_gaps()`, optional-aware readiness and field actions; contract parent exposed in `parent_route_contract` |
 | `musicvault/core/library_audit.py` | structured reason tokens, per-field holds + dedupe, optional gaps, destination delegation, route readiness, acoustic workload, per-axis progress, compact summary export |
+| `musicvault/services/sheets.py` | `resolve_identity_columns()` — identity positions from the existing header contract, with expected/actual diagnostics |
+| `musicvault/core/sheet_row_recovery.py` | identity positions from the shared contract (no canonical 0/1 requirement, no A/B/O defaults), `identity_columns` in every plan and refusal |
+| `musicvault/cli/commands.py` | identity-column and refusal detail in the `sheet-row-repair` output |
+| `tests/test_v217_sheet_row_recovery.py` | new v2.1.7.1 fixtures: 35-column expanded grid with dropdown columns, alternate identity labels, aliased positions, blank/conflicting refusals, 27-row two-batch flow, formula/dropdown preservation |
 | `musicvault/cli/commands.py` | `--export-summary`, merged top-level/nested Vault folder names |
 | `musicvault/__main__.py` | `library-audit --export-summary` wiring, version |
 | `musicvault/__init__.py`, `setup.py`, `install.sh` | version `2.1.7.1` |
@@ -205,24 +254,34 @@ database write — verified by an unchanged SQLite `iterdump()` digest).
 Schema **3**, analyzer **2.0.7**, `SHEET_SETUP_VERSION = "v2.1.6.1"` and every existing approval
 fingerprint are unchanged.
 
-## 11. Verification (offline gate)
+## 12. Verification (offline gate)
 
 | Check | Result |
 | --- | --- |
 | `python -m compileall -q musicvault` | exit 0 |
-| Full `pytest -q` | **781 passed, 0 failed, 0 skipped** (427.98 s) |
+| Full `pytest -q` | **789 passed, 0 failed, 0 skipped** (433.86 s) |
 | Version | `musicvault 2.1.7.1`; `setup.py` and all installer banners agree |
-| Constants | `SCHEMA_VERSION = 3`, `ACOUSTIC_ANALYZER_VERSION = 2.0.7`, `SHEET_SETUP_VERSION = v2.1.6.1` |
+| Constants | `SCHEMA_VERSION = 3`, `ACOUSTIC_ANALYZER_VERSION = 2.0.7`, `SHEET_SETUP_VERSION = v2.1.6.1`, `SHEET_ROW_RECOVERY_VERSION = v1`; row-recovery default cap 25, hard cap 50 |
 | CLI | 48/48 subcommands `--help` exit 0; `library-audit --help` shows `--export-summary` |
 | Installer | `./install.sh --dry-run --system-editable` exit 0 |
 
 Baseline was 765 passing tests; the new offline suite adds 16 regressions covering optional-subgenre
 readiness (3), reason parsing/holds (3), classification-vs-route readiness (2), destination aliases
-(1), filename titles (1), acoustic workload (4) and progress/summary export (2).
+(1), filename titles (1), acoustic workload (4) and progress/summary export (2), plus 8 v2.1.7.1
+row-recovery regressions (expanded 35-column grid with dropdown columns, alternate identity labels,
+aliased positions elsewhere in the row, blank and conflicting refusals with position diagnostics, the
+27-row two-batch flow with fresh plans, formula/dropdown preservation, and the contract-version/
+fingerprint guard).
 
-## 12. Not run (explicitly)
+## 13. Not run (explicitly)
 
 No live scan, hydration, research, acoustic analysis, Sheet read/write, Drive listing or move, and
 no production database access. The corrected live counts (including the 54 optional-subgenre tracks
 and the 108/76/16/16 reconciliation) are **predictions to be confirmed by a fresh device audit**, not
 observed results. The TUI menu and installer were exercised only through `--help`/`--dry-run`.
+
+The live Tracks header row was never read, so the exact live labels at A/B remain unobserved. The
+row-recovery fix is verified against fixtures that model the reported shape (3,100 × 35 grid, the
+two dropdown columns, aliased and unaliased identity labels) and against the runbook's two-batch
+procedure; the first device `sheet-row-repair` preview after installing this candidate is the proof,
+and it must be reviewed before any apply.

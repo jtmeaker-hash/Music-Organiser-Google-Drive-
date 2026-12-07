@@ -36,7 +36,11 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ..config import Config
 from ..db import Database
-from ..services.sheets import _col_letter, validate_and_index_tracks_sheet
+from ..services.sheets import (
+    _col_letter,
+    resolve_identity_columns,
+    validate_and_index_tracks_sheet,
+)
 from .manual_state import (
     REASON_PAIR_CONFLICT,
     REASON_ROW_DUPLICATE,
@@ -186,6 +190,7 @@ def _read_sheet_state(sheets: Any, spreadsheet_id: str, tab: str = TRACKS_TAB) -
         "duplicate_ids": {},
         "missing_id_rows": [],
         "columns": {},
+        "identity": {},
         "drive_id_column": 14,
         "grid": {"checked": False, "row_count": 0, "column_count": 0, "sheet_id": None, "error": ""},
         "rows": [],
@@ -201,6 +206,7 @@ def _read_sheet_state(sheets: Any, spreadsheet_id: str, tab: str = TRACKS_TAB) -
     index = validate_and_index_tracks_sheet(headers, rows)
     state["headers"] = [str(h or "") for h in headers]
     state["header_digest"] = _digest([str(h or "").strip() for h in headers])
+    state["identity"] = resolve_identity_columns(state["headers"])
     state["grid"] = _read_grid(sheets, spreadsheet_id, tab)
     if not index.schema_valid:
         state["error"] = "sheet_schema_invalid"
@@ -326,12 +332,17 @@ def _hold(file_id: str, name: str, reason: str, detail: str = "") -> Dict[str, A
     return {"file_id": str(file_id), "name": str(name or ""), "reason": str(reason), "detail": str(detail)}
 
 
-def _row_slot(columns: Dict[int, int]) -> Dict[str, int]:
-    """The three additive identity positions a recovered row writes, in canonical order."""
+def _row_slot(identity: Dict[str, Any]) -> Dict[str, int]:
+    """The three additive identity positions a recovered row writes.
+
+    Taken from the resolved identity contract (aliases anywhere, canonical layout otherwise); never
+    defaulted to A/B/O, because writing identity into a guessed column would corrupt a real cell.
+    """
+    actual = identity.get("actual") or {}
     return {
-        "title": int(columns.get(0, 0)),
-        "artist": int(columns.get(1, 1)),
-        "drive_id": int(columns.get(14, 14)),
+        "title": int(actual["title"]),
+        "artist": int(actual["artist"]),
+        "drive_id": int(actual["drive_id"]),
     }
 
 
@@ -423,15 +434,18 @@ def build_row_recovery_plan(
         base["plan_sha256"] = compute_row_recovery_sha256(base)
         return base
 
-    columns = state["columns"]
-    if 0 not in columns or 1 not in columns:
+    sheet_identity = state.get("identity") or resolve_identity_columns(state.get("headers") or [])
+    base["identity_columns"] = sheet_identity
+    if not sheet_identity.get("ok"):
+        # Never write identity into a guessed column: a blank or conflicting identity header is a
+        # refusal, and the diagnostics name both the expected and the actual positions.
         base.update(
             {
                 "status": "refused",
                 "refused_reason": "sheet_identity_columns_missing",
                 "refused_detail": (
-                    "the Title/Artist headers are not in their canonical positions, so a recovered "
-                    "row cannot carry identity without guessing"
+                    str(sheet_identity.get("detail") or "")
+                    or "the Title/Artist identity columns cannot be resolved without guessing"
                 ),
                 "items": [],
                 "holds": [],
@@ -547,7 +561,7 @@ def build_row_recovery_plan(
             }
         )
 
-    slot = _row_slot(columns)
+    slot = _row_slot(sheet_identity)
     width = max(
         _TARGET_WIDTH_MIN,
         slot["title"] + 1,

@@ -94,6 +94,35 @@ the exact preview being applied. A newly present ID is held, never duplicated. A
 outcome is reconciled before anything is retried. Dropdown rules are not reinstalled by this command;
 if appended rows need dropdown coverage, that is the separate, already-verified `sheet-setup` path.
 
+**Identity columns.** The preview reports where Title, Artist and Drive ID actually are, for example
+`Identity columns: title=A, artist=B, drive_id=O (expected A, B, O)` and, in the JSON,
+`identity_columns` with `expected`, `actual`, `labels`, `resolved_by`, `missing` and `conflicts`.
+Header aliases are honoured wherever the column sits (so a layout with Title/Artist further right
+needs no rearrangement), and a canonical slot is used when it carries a real header that no other
+field owns. Only three cells of a new row are written — Title, Artist and the exact Drive ID. A blank
+or conflicting identity header still refuses with `sheet_identity_columns_missing`; the refusal names
+the expected and actual positions. Do not rename, move or add headers to make it pass: fix the header
+row deliberately, then re-preview.
+
+**More than 25 missing rows.** The reviewed batch is capped at 25 (hard cap 50). Never raise the cap
+to sweep a bigger gap; run batches and preview again in between:
+
+```bash
+# 1) preview (27 missing -> 25 items + 2 holds reason=batch_limit)
+musicvault sheet-row-repair --scope all --export-json ~/mv_v217/batch_a_preview.json
+# 2) apply exactly that plan
+musicvault sheet-row-repair --scope all --apply \
+  --approval-hash <plan_sha256 from batch_a_preview.json> \
+  --approve-file-id <ID> ... --journal ~/mv_v217/batch_a.journal.jsonl \
+  --export-json ~/mv_v217/batch_a_apply.json
+# 3) FRESH preview: now 2 items at the next rows, new digest
+musicvault sheet-row-repair --scope all --export-json ~/mv_v217/batch_b_preview.json
+# 4) apply the fresh plan, then preview once more: status must be noop
+```
+
+A plan is never reused across batches: the second apply would fail on the digest anyway, and the
+fresh preview is what proves the first batch landed and where the next rows start.
+
 ## D. Bulk parent routing (plan → review → exact approval)
 
 ```bash

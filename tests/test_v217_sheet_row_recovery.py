@@ -756,3 +756,207 @@ def test_plan_is_read_only_and_digest_stable_between_identical_previews(tmp_path
     assert first["safety"]["additive_only"] is True
     assert first["safety"]["drive_operations"] is False
     assert any("no cross-writer lock" in note for note in first["limitations"])
+
+
+# ---------------------------------------------------------------------------------------------
+# v2.1.7.1 — live expanded-sheet compatibility (35 columns, dropdowns, non-canonical labels)
+# ---------------------------------------------------------------------------------------------
+
+# The expanded Tracks layout: the canonical 27 review columns plus the eight user-owned dropdown
+# columns that sheet-setup appends (User Genre at AB/28, User Subgenre at AF/32).
+_CANONICAL_27_HEADERS = [
+    "Title", "Artist", "Genre", "Subgenre", "BPM", "Key", "Album", "Year", "Duration",
+    "Bitrate", "Link", "Processing Status", "Analysis Confidence", "Date Added", "Drive ID",
+    "Notes", "Review Star", "Review Reasons", "BPM State", "Key State", "Genre State",
+    "Subgenre State", "Metadata Lock JSON", "Metadata Evidence Summary", "Last Review UTC",
+    "Review Status", "Secondary Influence",
+]
+_USER_DROPDOWN_HEADERS = [
+    "User Genre", "Suggested Genre", "Genre Source", "Genre Sync State",
+    "User Subgenre", "Suggested Subgenre", "Subgenre Source", "Subgenre Sync State",
+]
+EXPANDED_HEADERS = _CANONICAL_27_HEADERS + _USER_DROPDOWN_HEADERS
+
+
+def _expanded_headers(*, title: str = "Title", artist: str = "Artist"):
+    headers = list(EXPANDED_HEADERS)
+    headers[0], headers[1] = title, artist
+    return headers
+
+
+def test_v2171_expanded_35_column_sheet_resolves_identity_without_rearrangement(tmp_path):
+    source = [(f"SRC_LIVE_{n:03d}", f"Title {n}", f"Artist {n}") for n in range(27)]
+    config, db, sheets = _setup(
+        tmp_path,
+        source=source,
+        sheet_rows=[
+            _row("Existing One", "Artist One", "EXISTING_ID_1"),
+            _row("Existing Two", "Artist Two", "EXISTING_ID_2"),
+        ],
+        headers=_expanded_headers(),
+        row_count=3100,
+    )
+    plan = build_row_recovery_plan(config, db, sheets, scope="all")
+
+    assert plan["status"] == "preview"
+    identity = plan["identity_columns"]
+    assert identity["ok"] is True
+    assert identity["expected"] == {"title": 0, "artist": 1, "drive_id": 14}
+    assert identity["actual"] == {"title": 0, "artist": 1, "drive_id": 14}
+    assert identity["labels"] == {"title": "Title", "artist": "Artist", "drive_id": "Drive ID"}
+    assert plan["sheet"]["grid_column_count"] == 35
+    # 25-row maximum: the remaining two rows are held for a second, freshly generated plan.
+    assert len(plan["items"]) == 25
+    assert plan["counts"]["holds_by_reason"]["batch_limit"] == 2
+    assert plan["target_range"] == f"'{TAB}'!A4:O28"
+    item = plan["items"][0]
+    assert item["row_values"][0] == item["title"]
+    assert item["row_values"][1] == item["artist"]
+    assert item["row_values"][14] == item["file_id"]
+    assert sheets.write_count == 0
+
+
+def test_v2171_unaliased_but_canonical_identity_headers_still_resolve(tmp_path):
+    # The live sheet's labels are valid identity headers but not in the alias table: the canonical
+    # slot is the field's position exactly as it already is for Genre/Subgenre/BPM/Key/Drive ID.
+    source = [("SRC_LIVE_001", "Alpha", "Artist One")]
+    config, db, sheets = _setup(
+        tmp_path,
+        source=source,
+        sheet_rows=[],
+        headers=_expanded_headers(title="Track", artist="Artist Name"),
+    )
+    plan = build_row_recovery_plan(config, db, sheets, scope="all")
+
+    assert plan["status"] == "preview"
+    identity = plan["identity_columns"]
+    assert identity["actual"] == {"title": 0, "artist": 1, "drive_id": 14}
+    assert identity["resolved_by"]["title"] == "canonical_slot"
+    assert identity["resolved_by"]["artist"] == "canonical_slot"
+    assert identity["labels"] == {"title": "Track", "artist": "Artist Name", "drive_id": "Drive ID"}
+    assert plan["items"][0]["row_values"][:2] == ["Alpha", "Artist One"]
+
+
+def test_v2171_aliased_identity_columns_elsewhere_need_no_column_moves(tmp_path):
+    # Pilot-style layout: the filename lives in A, and Title/Artist sit in H/G. The shared alias
+    # contract already resolves that layout; a recovered row must write there, not to A/B.
+    headers = _expanded_headers()
+    headers[0], headers[1] = "Track Name", "Folder"
+    headers[6], headers[7] = "Artist", "Title"
+    source = [("SRC_LIVE_001", "Alpha", "Artist One")]
+    config, db, sheets = _setup(tmp_path, source=source, sheet_rows=[], headers=headers)
+    plan = build_row_recovery_plan(config, db, sheets, scope="all")
+
+    assert plan["status"] == "preview"
+    identity = plan["identity_columns"]
+    assert identity["actual"]["title"] == 7 and identity["actual"]["artist"] == 6
+    assert identity["resolved_by"]["title"] == "header_alias"
+    item = plan["items"][0]
+    assert item["row_values"][7] == "Alpha"
+    assert item["row_values"][6] == "Artist One"
+    assert item["row_values"][0] == ""
+    assert item["columns"] == {"title": 7, "artist": 6, "drive_id": 14}
+
+
+def test_v2171_blank_identity_header_refuses_with_actual_and_expected_positions(tmp_path):
+    source = [("SRC_LIVE_001", "Alpha", "Artist One")]
+    headers = _expanded_headers()
+    headers[0] = ""
+    config, db, sheets = _setup(tmp_path, source=source, sheet_rows=[], headers=headers)
+    plan = build_row_recovery_plan(config, db, sheets, scope="all")
+
+    assert plan["status"] == "refused"
+    assert plan["refused_reason"] == "sheet_identity_columns_missing"
+    identity = plan["identity_columns"]
+    assert identity["expected"] == {"title": 0, "artist": 1, "drive_id": 14}
+    assert identity["actual"] == {"artist": 1, "drive_id": 14}
+    assert identity["missing"] == ["title"]
+    detail = plan["refused_detail"]
+    assert "expected Title at column 1 (A)" in detail
+    assert "column 2 (B) 'Artist'" in detail
+    assert "no identity header found for title" in detail
+    assert plan["items"] == [] and sheets.write_count == 0
+
+
+def test_v2171_conflicting_identity_slot_is_refused_never_guessed(tmp_path):
+    # Notes is mapped onto column A (its own P slot is blank); writing Title there would overwrite
+    # a notes cell in every recovered row, so this is a conflict, not a fallback.
+    source = [("SRC_LIVE_001", "Alpha", "Artist One")]
+    headers = _expanded_headers()
+    headers[0] = "Notes"
+    headers[15] = ""
+    config, db, sheets = _setup(tmp_path, source=source, sheet_rows=[], headers=headers)
+    plan = build_row_recovery_plan(config, db, sheets, scope="all")
+
+    assert plan["status"] == "refused"
+    assert plan["refused_reason"] == "sheet_identity_columns_missing"
+    assert plan["identity_columns"]["conflicts"] == ["title"]
+    assert "claimed by another mapped field" in plan["refused_detail"]
+    assert sheets.write_count == 0
+
+
+def test_v2171_two_batch_recovery_of_27_rows_uses_a_fresh_plan_each_time(tmp_path):
+    source = [(f"SRC_LIVE_{n:03d}", f"Title {n}", f"Artist {n}") for n in range(27)]
+    config, db, sheets = _setup(
+        tmp_path,
+        source=source,
+        sheet_rows=[_row("Existing", "Artist", "EXISTING_ID_1")],
+        headers=_expanded_headers(),
+        row_count=3100,
+    )
+
+    first = build_row_recovery_plan(config, db, sheets, scope="all")
+    assert len(first["items"]) == 25
+    assert [i["target_row"] for i in first["items"]] == list(range(3, 28))
+    first_result = _execute(config, db, sheets, first)
+    assert first_result["status"] == "applied"
+    assert first_result["counts"]["appended"] == 25
+
+    second = build_row_recovery_plan(config, db, sheets, scope="all")
+    assert second["plan_sha256"] != first["plan_sha256"]
+    assert len(second["items"]) == 2
+    assert second["counts"]["holds"] == 0
+    assert [i["target_row"] for i in second["items"]] == [28, 29]
+    second_result = _execute(config, db, sheets, second)
+    assert second_result["status"] == "applied"
+    assert second_result["counts"]["appended"] == 2
+
+    third = build_row_recovery_plan(config, db, sheets, scope="all")
+    assert third["status"] == "noop" and third["items"] == []
+    # Every one of the 27 identities is present exactly once.
+    ids = [str(row[14]) for row in sheets.rows if len(row) > 14 and str(row[14]).strip()]
+    assert len(ids) == 28 and len(set(ids)) == 28
+
+
+def test_v2171_existing_formulas_and_user_dropdown_cells_survive_apply(tmp_path):
+    source = [("SRC_LIVE_001", "Alpha", "Artist One")]
+    existing = _row("Existing", "Artist", "EXISTING_ID_1")
+    existing[10] = "=A2&B2"
+    existing[27] = "Hardstyle"
+    existing[31] = "Rawstyle"
+    headers = _expanded_headers()
+    config, db, sheets = _setup(tmp_path, source=source, sheet_rows=[existing], headers=headers)
+    before_header = copy.deepcopy(sheets.headers)
+    before_row = copy.deepcopy(sheets.rows[0])
+
+    plan = build_row_recovery_plan(config, db, sheets, scope="all")
+    result = _execute(config, db, sheets, plan)
+
+    assert result["status"] == "applied"
+    assert sheets.headers == before_header
+    assert sheets.rows[0] == before_row
+    assert sheets.rows[0][10] == "=A2&B2"
+    assert sheets.rows[0][27] == "Hardstyle" and sheets.rows[0][31] == "Rawstyle"
+    # A new row asserts identity only; the user-owned dropdown cells stay blank for the human.
+    assert sheets.rows[1][27] == "" and sheets.rows[1][31] == ""
+    assert sheets.batch_updates == []
+
+
+def test_v2171_approval_fingerprints_and_identity_contract_versions_are_unchanged():
+    from musicvault.core.sheet_setup import SHEET_SETUP_VERSION
+
+    assert SHEET_SETUP_VERSION == "v2.1.6.1"
+    assert SHEET_ROW_RECOVERY_VERSION == "v1"
+    assert compute_row_recovery_sha256({"version": "v1"}) == compute_row_recovery_sha256(
+        {"version": "v1"}
+    )
