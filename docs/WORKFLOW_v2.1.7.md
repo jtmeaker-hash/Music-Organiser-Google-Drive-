@@ -94,15 +94,29 @@ the exact preview being applied. A newly present ID is held, never duplicated. A
 outcome is reconciled before anything is retried. Dropdown rules are not reinstalled by this command;
 if appended rows need dropdown coverage, that is the separate, already-verified `sheet-setup` path.
 
-**Identity columns.** The preview reports where Title, Artist and Drive ID actually are, for example
-`Identity columns: title=A, artist=B, drive_id=O (expected A, B, O)` and, in the JSON,
-`identity_columns` with `expected`, `actual`, `labels`, `resolved_by`, `missing` and `conflicts`.
-Header aliases are honoured wherever the column sits (so a layout with Title/Artist further right
-needs no rearrangement), and a canonical slot is used when it carries a real header that no other
-field owns. Only three cells of a new row are written — Title, Artist and the exact Drive ID. A blank
-or conflicting identity header still refuses with `sheet_identity_columns_missing`; the refusal names
-the expected and actual positions. Do not rename, move or add headers to make it pass: fix the header
-row deliberately, then re-preview.
+**Row payload columns.** The preview prints exactly which columns a recovered row writes, from the
+headers that are actually on the sheet, for example:
+
+```
+Row payload columns:        original_filename=A (Original Filename), source_folder=B (Source Folder), drive_url=N (Drive File URL), drive_id=O (Drive File ID) [layout=original_filename]
+```
+
+`identity_columns` in the JSON carries the same information (`layout`, `positions`, `labels`,
+`writes`, `missing`, `conflicts`, `detail`). **There is no positional fallback**: a column is written
+only when its own header says what it holds, so the live sheet's A (`Original Filename`) and B
+(`Source Folder`) can never receive a track title or artist.
+
+* `layout=original_filename` (the live sheet): A = the original filename from Drive, extension
+  preserved; B = the verified source folder from the source membership path (blank for a root-level
+  or Vault-only row); N = `Drive File URL` (blank today — the inventory has no established URL
+  source); O = the exact Drive ID. Title/Artist are **not** written, because there are no such
+  columns; no metadata is invented.
+* `layout=title_artist`: a sheet with explicit `Title` and `Artist` columns gets those values.
+* Missing, duplicated or overlapping payload headers still refuse with
+  `sheet_identity_columns_missing`, and the refusal names the actual headers it found
+  (`Original Filename=none; Source Folder=column 2 (B) 'Source Folder'; layout=unresolved`).
+
+Do not rename, move or add headers to force a pass: fix the header row deliberately, then re-preview.
 
 **More than 25 missing rows.** The reviewed batch is capped at 25 (hard cap 50). Never raise the cap
 to sweep a bigger gap; run batches and preview again in between:

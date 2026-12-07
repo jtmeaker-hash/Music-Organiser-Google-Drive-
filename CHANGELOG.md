@@ -53,25 +53,31 @@ are the **input evidence**, not this release's results.
   measured vs unmeasured; new `library-audit --export-summary` writes a compact JSON beside the
   detailed JSON/CSV. The terminal summary prints route readiness, blockers, acoustic workload,
   optional gaps and the key axes.
-- **P0 — row recovery accepted the sheet the rest of the engine already accepted.** `sheet-row-repair`
-  refused with `sheet_identity_columns_missing` on a valid 3,100 × 35 Tracks sheet (2,295 inventory
-  IDs, 2,268 Sheet IDs, exactly 27 missing source rows, no duplicates/ID-less/Sheets-only IDs). It was
-  the only path requiring Title/Artist at canonical indices 0/1, while the shared header contract
-  leaves optional identity slots unmapped and still reports the schema valid — so indexing, sync and
-  the audit worked and recovery alone refused. New `services.sheets.resolve_identity_columns()`
-  reuses that contract: an alias wins wherever the column sits, otherwise the canonical slot is used
-  when it holds a real header no other field claims. Recovery writes only those resolved Title/
-  Artist/Drive ID cells; blank, conflicting or ambiguous headers still refuse, now with
-  `identity_columns` diagnostics naming the expected and actual positions (`label`, `resolved_by`,
-  `missing`, `conflicts`). 25-item cap, holds, journal, read-back, exact-digest/ID approval, and the
-  existing cells, formulas, validation and user dropdown columns are all unchanged.
+- **P0 — row recovery now writes the live sheet's real columns.** `sheet-row-repair` refused with
+  `sheet_identity_columns_missing` on the live Tracks sheet, which has **no Title or Artist columns**
+  (2,295 inventory IDs, 2,268 Sheet IDs, exactly 27 missing source rows, 3,100 × 35 grid). It was the
+  only path requiring Title/Artist at canonical indices 0/1. A positional fallback is unsafe — A is
+  `Original Filename` and B is `Source Folder` — so it was withdrawn, not shipped: new
+  `services.sheets.resolve_row_payload_columns()` maps every role from its **own explicit header**
+  (Original Filename, Source Folder, Drive File URL, Drive File ID, Title, Artist), and recovery
+  writes only those cells. On the live layout a row carries A = the original filename with its
+  extension, B = the verified source folder from the source membership path (blank when there is
+  none), N = `Drive File URL` (blank: no established URL source exists), O = the exact Drive ID —
+  never a title or artist in A/B, and no invented metadata. Title/Artist are written only when those
+  headers exist; missing, duplicated or overlapping headers still refuse, now with `identity_columns`
+  diagnostics naming the actual headers. 25-item cap, holds, journal, read-back, exact-digest/ID
+  approval, existing cells, formulas, formatting, validation, dropdowns and metadata locks are all
+  unchanged.
 - **Tests/docs.** New offline suite `tests/test_v2171_live_audit_corrections.py` (16 regressions built
-  from the live evidence shapes, sanitised IDs) plus new v2.1.7.1 row-recovery fixtures in
-  `tests/test_v217_sheet_row_recovery.py` (expanded 35-column grid with dropdown columns, alternate
-  identity labels, aliased positions, blank/conflicting refusals, the 27-row two-batch flow, and
-  formula/dropdown preservation). `docs/HANDOVER_v2.1.7.1.md`; runbook updated with the identity
-  diagnostics and the two-batch procedure. Version `2.1.7.1`; previous approval fingerprints,
-  `SHEET_ROW_RECOVERY_VERSION = v1`, schema and analyzer stay valid.
+  from the live evidence shapes, sanitised IDs) plus 9 v2.1.7.1 row-recovery fixtures in
+  `tests/test_v217_sheet_row_recovery.py` built from the **exact 35 live headers**: legacy
+  filename/folder payload, explicit no-leak assertions for A/B, verified-or-blank source folder,
+  explicit Title/Artist layout, missing/duplicate-header refusals with actual-header diagnostics, the
+  27-row two-batch flow with fresh digests, and formula/metadata-lock/dropdown preservation.
+  `docs/HANDOVER_v2.1.7.1.md` (including the verified remote ancestry and the three publication
+  review points); runbook updated with the payload-column diagnostics and the two-batch procedure.
+  Version `2.1.7.1`; previous approval fingerprints, `SHEET_ROW_RECOVERY_VERSION = v1`, schema and
+  analyzer stay valid.
 
 ## 2.1.7 — full-library organisation and practical workflow (local candidate)
 

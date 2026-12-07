@@ -4594,15 +4594,20 @@ def run_sheet_row_repair(
         print(f"  Refused reason:             {plan.get('refused_reason')}")
         print(f"  Refused detail:             {plan.get('refused_detail')}")
     identity = plan.get("identity_columns") or {}
-    actual = identity.get("actual") or {}
-    if actual:
+    positions = identity.get("positions") or {}
+    if positions:
+        labels = identity.get("labels") or {}
         print(
-            "  Identity columns:           "
+            "  Row payload columns:        "
             + ", ".join(
-                f"{role}={_col_letter(int(position) + 1)}" for role, position in actual.items()
+                f"{role}={_col_letter(int(position) + 1)}"
+                + (f" ({labels[role]})" if labels.get(role) else "")
+                for role, position in positions.items()
             )
-            + f" (expected A, B, O; Drive ID={_col_letter(int(actual.get('drive_id', 14)) + 1)})"
+            + f" [layout={identity.get('layout') or 'unresolved'}]"
         )
+    if identity.get("missing"):
+        print(f"  Missing payload headers:    {', '.join(identity.get('missing') or [])}")
     print(f"  Plan digest:                {plan.get('plan_sha256')}")
     print(f"  Missing rows proposed:      {counts.get('items', len(plan.get('items') or []))}")
     print(f"  Holds:                      {counts.get('holds', len(plan.get('holds') or []))}")

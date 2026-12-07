@@ -38,7 +38,7 @@ from ..config import Config
 from ..db import Database
 from ..services.sheets import (
     _col_letter,
-    resolve_identity_columns,
+    resolve_row_payload_columns,
     validate_and_index_tracks_sheet,
 )
 from .manual_state import (
@@ -206,7 +206,7 @@ def _read_sheet_state(sheets: Any, spreadsheet_id: str, tab: str = TRACKS_TAB) -
     index = validate_and_index_tracks_sheet(headers, rows)
     state["headers"] = [str(h or "") for h in headers]
     state["header_digest"] = _digest([str(h or "").strip() for h in headers])
-    state["identity"] = resolve_identity_columns(state["headers"])
+    state["identity"] = resolve_row_payload_columns(state["headers"])
     state["grid"] = _read_grid(sheets, spreadsheet_id, tab)
     if not index.schema_valid:
         state["error"] = "sheet_schema_invalid"
@@ -289,6 +289,15 @@ def _collect_inventory(db: Database, config: Config, scope: str) -> Dict[str, An
         path: List[str] = []
         if authorized:
             path = [str(p) for p in (authorized[0].get("path") or [])]
+        source_path: List[str] = []
+        source_members = [
+            m
+            for m in authorized
+            if str(m.get("role") or "") == "source"
+            and str(m.get("root_id") or "") == str(config.source_folder_id or "")
+        ]
+        if len(source_members) == 1:
+            source_path = [str(p) for p in (source_members[0].get("path") or [])]
         records.append(
             {
                 "file_id": str(fid),
@@ -299,6 +308,7 @@ def _collect_inventory(db: Database, config: Config, scope: str) -> Dict[str, An
                 "in_scope": bool(in_scope),
                 "current_parent_id": str(parent or ""),
                 "current_path": path,
+                "source_path": source_path,
                 "authorized_memberships": len(authorized),
                 "ambiguous": bool(ambiguous or not authorized),
             }
@@ -313,13 +323,29 @@ def _collect_inventory(db: Database, config: Config, scope: str) -> Dict[str, An
     return {"records": records, "counts": counts}
 
 
-def _identity_values(record: Dict[str, Any]) -> Dict[str, str]:
+def _source_folder_value(record: Dict[str, Any], name: str) -> str:
+    """The verified source folder path recorded for this exact ID, or blank.
+
+    Only the stored source membership's own path is used, with the trailing file name dropped when it
+    matches. A root-level file or a Vault-only row has no verified source folder, so the cell stays
+    blank instead of being invented.
+    """
+    parts = [str(p) for p in (record.get("source_path") or [])]
+    if parts and name and parts[-1].strip() == name.strip():
+        parts = parts[:-1]
+    return " / ".join(_cell_text(part) for part in parts if _cell_text(part))
+
+
+def _payload_values(record: Dict[str, Any], name: str) -> Dict[str, str]:
+    """Every value a recovered row may carry; unavailable values stay empty strings."""
     track = record["track"]
-    title = _cell_text(getattr(track.metadata, "title", "") or "")
-    artist = _cell_text(getattr(track.metadata, "artist", "") or "")
     return {
-        "title": title,
-        "artist": artist,
+        "original_filename": _cell_text(name),
+        "source_folder": _source_folder_value(record, name),
+        "title": _cell_text(getattr(track.metadata, "title", "") or ""),
+        "artist": _cell_text(getattr(track.metadata, "artist", "") or ""),
+        # The inventory stores no Drive share URL; there is no established builder, so it stays blank.
+        "drive_url": "",
         "drive_id": str(track.file_id),
     }
 
@@ -332,27 +358,22 @@ def _hold(file_id: str, name: str, reason: str, detail: str = "") -> Dict[str, A
     return {"file_id": str(file_id), "name": str(name or ""), "reason": str(reason), "detail": str(detail)}
 
 
-def _row_slot(identity: Dict[str, Any]) -> Dict[str, int]:
-    """The three additive identity positions a recovered row writes.
+def _row_positions(payload: Dict[str, Any]) -> Dict[str, int]:
+    """The exact columns a recovered row writes, from the resolved explicit-header contract.
 
-    Taken from the resolved identity contract (aliases anywhere, canonical layout otherwise); never
-    defaulted to A/B/O, because writing identity into a guessed column would corrupt a real cell.
+    Never defaulted to A/B/O: a column is written only when its own header says what it holds, so
+    the live sheet's A (Original Filename) and B (Source Folder) can never receive a title or artist.
     """
-    actual = identity.get("actual") or {}
-    return {
-        "title": int(actual["title"]),
-        "artist": int(actual["artist"]),
-        "drive_id": int(actual["drive_id"]),
-    }
+    return {role: int(position) for role, position in (payload.get("positions") or {}).items()}
 
 
-def _build_row_values(identity: Dict[str, str], slot: Dict[str, int]) -> Tuple[List[str], int]:
-    width = max(_TARGET_WIDTH_MIN, slot["title"] + 1, slot["artist"] + 1, slot["drive_id"] + 1)
-    values = [""] * width
-    values[slot["title"]] = identity["title"]
-    values[slot["artist"]] = identity["artist"]
-    values[slot["drive_id"]] = identity["drive_id"]
-    return values, width
+def _build_row_values(values: Dict[str, str], positions: Dict[str, int]) -> Tuple[List[str], int]:
+    """One additive row: only the mapped cells, everything else left blank for the sheet's own cells."""
+    width = max([_TARGET_WIDTH_MIN] + [int(position) + 1 for position in positions.values()])
+    row = [""] * width
+    for role, position in positions.items():
+        row[int(position)] = str(values.get(role) or "")
+    return row, width
 
 
 def build_row_recovery_plan(
@@ -434,18 +455,18 @@ def build_row_recovery_plan(
         base["plan_sha256"] = compute_row_recovery_sha256(base)
         return base
 
-    sheet_identity = state.get("identity") or resolve_identity_columns(state.get("headers") or [])
+    sheet_identity = state.get("identity") or resolve_row_payload_columns(state.get("headers") or [])
     base["identity_columns"] = sheet_identity
     if not sheet_identity.get("ok"):
-        # Never write identity into a guessed column: a blank or conflicting identity header is a
-        # refusal, and the diagnostics name both the expected and the actual positions.
+        # Never write into a column just because it is nonblank: an unrecognised, duplicate or
+        # conflicting header is a refusal, and the diagnostics name the actual headers.
         base.update(
             {
                 "status": "refused",
                 "refused_reason": "sheet_identity_columns_missing",
                 "refused_detail": (
                     str(sheet_identity.get("detail") or "")
-                    or "the Title/Artist identity columns cannot be resolved without guessing"
+                    or "the row-payload columns cannot be resolved from explicit headers"
                 ),
                 "items": [],
                 "holds": [],
@@ -528,16 +549,20 @@ def build_row_recovery_plan(
         if not _DRIVE_ID_TOKEN_RE.fullmatch(fid):
             holds.append(_hold(fid, name, HOLD_INVALID_DRIVE_ID, "the stored file ID is not a valid Drive ID"))
             continue
-        identity = _identity_values(record)
-        if not identity["title"] or not identity["artist"]:
-            holds.append(
-                _hold(
-                    fid,
-                    name,
-                    HOLD_IDENTITY_INCOMPLETE,
-                    "the stored title/artist is incomplete; resolve identity before adding a Sheet row",
-                )
+        values = _payload_values(record, name)
+        payload_layout = str(sheet_identity.get("layout") or "")
+        if payload_layout == "original_filename":
+            identity_ready = bool(values["original_filename"])
+            identity_detail = (
+                "the original filename is unavailable; this layout identifies a row by it"
             )
+        else:
+            identity_ready = bool(values["title"] and values["artist"])
+            identity_detail = (
+                "the stored title/artist is incomplete; resolve identity before adding a Sheet row"
+            )
+        if not identity_ready:
+            holds.append(_hold(fid, name, HOLD_IDENTITY_INCOMPLETE, identity_detail))
             continue
         if manual_snapshot is not None:
             manual = snapshot_record(manual_snapshot, fid) or {}
@@ -554,20 +579,15 @@ def build_row_recovery_plan(
         candidates.append(
             {
                 "record": record,
-                "identity": identity,
+                "identity": values,
                 "current_parent_id": record["current_parent_id"],
                 "current_path": record["current_path"],
                 "location": record["location"],
             }
         )
 
-    slot = _row_slot(sheet_identity)
-    width = max(
-        _TARGET_WIDTH_MIN,
-        slot["title"] + 1,
-        slot["artist"] + 1,
-        slot["drive_id"] + 1,
-    )
+    positions = _row_positions(sheet_identity)
+    width = max([_TARGET_WIDTH_MIN] + [position + 1 for position in positions.values()])
     items: List[Dict[str, Any]] = []
     next_row = int(state["last_data_row"]) + 1
     grid_rows = int(grid.get("row_count") or 0)
@@ -602,11 +622,13 @@ def build_row_recovery_plan(
                 )
             )
             continue
-        values, _width = _build_row_values(candidate["identity"], slot)
+        row_values, _width = _build_row_values(candidate["identity"], positions)
         items.append(
             {
                 "file_id": fid,
                 "name": name,
+                "original_filename": candidate["identity"]["original_filename"],
+                "source_folder": candidate["identity"]["source_folder"],
                 "title": candidate["identity"]["title"],
                 "artist": candidate["identity"]["artist"],
                 "scope_membership": candidate["location"],
@@ -614,15 +636,14 @@ def build_row_recovery_plan(
                 "current_path": candidate["current_path"],
                 "target_row": int(next_row),
                 "target_range": f"'{TRACKS_TAB}'!A{next_row}:{_col_letter(width)}{next_row}",
-                "row_values": values,
-                "columns": {
-                    "title": slot["title"],
-                    "artist": slot["artist"],
-                    "drive_id": slot["drive_id"],
-                },
+                "row_values": row_values,
+                "columns": dict(positions),
                 "provenance": {
-                    "title": "inventory:track.metadata.title",
-                    "artist": "inventory:track.metadata.artist",
+                    "original_filename": "inventory:track.name (Drive file name, extension preserved)",
+                    "source_folder": "inventory:root_membership(source).path",
+                    "title": "inventory:track.metadata.title" if "title" in positions else "not written (no Title header)",
+                    "artist": "inventory:track.metadata.artist" if "artist" in positions else "not written (no Artist header)",
+                    "drive_url": "blank (no established URL builder in the inventory)",
                     "drive_id": "inventory:track.file_id",
                     "metadata_deferred": "genre/BPM/key are not asserted by row recovery; suggestion sync owns them",
                 },

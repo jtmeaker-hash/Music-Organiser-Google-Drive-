@@ -85,97 +85,133 @@ def resolve_tracks_headers(header_row: List[Any]) -> VerifiedSheetIndex:
     return VerifiedSheetIndex(True, headers=headers, drive_id_col=columns[14], columns=columns)
 
 
-# Canonical identity slots of the Tracks layout. Title/Artist are optional to the *indexing* contract
-# (a row is joined by exact Drive ID), but a recovered row must write them somewhere real.
-IDENTITY_HEADER_SLOTS = {"title": 0, "artist": 1, "drive_id": 14}
+# Explicit identity / row-payload headers of the Tracks layouts the engine accepts.
+#
+# There is deliberately NO positional fallback for Title or Artist. The live library's A and B are
+# "Original Filename" and "Source Folder": a nonblank header means exactly what it says, so those
+# columns can never receive a track title or artist name.
+ROW_PAYLOAD_HEADER_ALIASES = {
+    "original_filename": {"originalfilename", "originalname", "originalfile", "filename"},
+    "source_folder": {"sourcefolder", "sourcepath", "originalfolder", "sourcefolderpath"},
+    "drive_url": {"drivefileurl", "driveurl", "fileurl", "googlefileurl"},
+    "title": {"title", "tracktitle", "songtitle"},
+    "artist": {"artist", "artists", "primaryartist", "artistname", "performer", "performers"},
+}
+
+# Roles a recovered row may carry, in write order, with the human label used in diagnostics.
+ROW_PAYLOAD_ROLE_LABELS = {
+    "original_filename": "Original Filename",
+    "source_folder": "Source Folder",
+    "title": "Title",
+    "artist": "Artist",
+    "drive_url": "Drive File URL",
+    "drive_id": "Drive File ID",
+}
+
+ROW_PAYLOAD_LAYOUTS = {
+    "original_filename": "the legacy Tracks layout, which carries an Original Filename column",
+    "title_artist": "a Tracks layout with explicit Title and Artist columns",
+}
 
 
-def resolve_identity_columns(header_row: List[Any]) -> Dict[str, Any]:
-    """Resolve the exact Title / Artist / Drive ID columns a recovered row must use.
+def resolve_row_payload_columns(header_row: List[Any]) -> Dict[str, Any]:
+    """Resolve exactly which cells a recovered row may write, from explicit headers only.
 
-    Reuses :func:`resolve_tracks_headers` — the same contract every other reader uses — and adds the
-    one rule that contract already applies to Genre/Subgenre/BPM/Key/Drive ID: when a canonical slot
-    carries a real header and no other mapped field claims it, that slot *is* the field's position.
-    So a sheet whose Title/Artist labels are valid but spelled differently (or that keeps Title and
-    Artist elsewhere, e.g. the pilot's ``Track Name / … / Artist / Title`` layout) resolves without
-    rearranging any column. A blank slot, a slot claimed by another field, or a schema-ambiguous
-    header stays a refusal; nothing is guessed.
+    Reuses :func:`resolve_tracks_headers` for the schema check and the Drive ID slot, then maps each
+    payload role from its own header aliases. Two layouts are supported:
 
-    Returns ``ok``, ``schema_valid``, ``expected``/``actual`` slot indices, the header ``labels``
-    actually found, how each role was ``resolved_by``, the unresolved ``missing`` roles, any
-    ``conflicts`` and a bounded human ``detail`` naming both the expected and actual positions.
+    * ``original_filename`` — an ``Original Filename`` column exists (the live sheet). The row carries
+      the original filename, the verified source folder, the exact Drive ID and whatever else has an
+      explicit header; blank metadata stays blank.
+    * ``title_artist`` — explicit ``Title`` *and* ``Artist`` columns exist.
+
+    Nothing is inferred from a column's position: a nonblank header that is not a recognised alias is
+    simply not written. Missing, duplicated or overlapping headers are refusals with the actual
+    headers named in ``detail``.
     """
     index = resolve_tracks_headers(header_row)
     headers = [str(value or "").strip() for value in header_row]
-    expected = dict(IDENTITY_HEADER_SLOTS)
+    normalized = [norm(value) for value in headers]
     out: Dict[str, Any] = {
         "ok": False,
         "schema_valid": bool(index.schema_valid),
         "schema_error": str(index.schema_error or ""),
-        "expected": expected,
-        "actual": {},
+        "layout": "",
+        "positions": {},
         "labels": {},
-        "resolved_by": {},
+        "writes": {},
         "missing": [],
         "conflicts": [],
         "detail": "",
     }
     if not index.schema_valid:
-        out["missing"] = list(expected)
+        out["missing"] = list(ROW_PAYLOAD_ROLE_LABELS)
         out["detail"] = str(index.schema_error or "the Tracks header layout is not recognised")
         return out
 
-    mapped = {int(k): int(v) for k, v in (index.columns or {}).items()}
-    claimed: Dict[int, List[int]] = {}
-    for canonical, position in mapped.items():
-        claimed.setdefault(int(position), []).append(int(canonical))
-    for role, slot in expected.items():
-        position = mapped.get(slot)
-        if position is not None:
-            out["actual"][role] = int(position)
-            out["resolved_by"][role] = "header_alias"
-            continue
-        label = headers[slot] if slot < len(headers) else ""
-        owners = [owner for owner in claimed.get(slot, []) if owner != slot]
-        if not label:
-            out["missing"].append(role)
-        elif owners:
+    found: Dict[str, int] = {}
+    for role, accepted in ROW_PAYLOAD_HEADER_ALIASES.items():
+        matches = [i for i, label in enumerate(normalized) if label in accepted]
+        if len(matches) > 1:
             out["conflicts"].append(role)
-        else:
-            out["actual"][role] = int(slot)
-            out["resolved_by"][role] = "canonical_slot"
+        elif matches:
+            found[role] = int(matches[0])
 
-    for role, position in out["actual"].items():
-        out["labels"][role] = headers[position] if 0 <= position < len(headers) else ""
-    if len(set(out["actual"].values())) != len(out["actual"]):
-        out["conflicts"] = sorted(set(out["conflicts"]) | set(expected))
+    positions = dict(found)
+    # The Drive ID slot comes from the shared contract: an explicit header, or the documented legacy
+    # O slot that the index already validates against sample values.
+    drive_position = int(index.drive_id_col)
+    for role, position in positions.items():
+        if int(position) == drive_position:
+            out["conflicts"].append(role)
+    positions["drive_id"] = drive_position
+
+    if "original_filename" in found:
+        out["layout"] = "original_filename"
+    elif "title" in found and "artist" in found:
+        out["layout"] = "title_artist"
+    else:
+        if "original_filename" not in found:
+            out["missing"].append("original_filename")
+        if "title" not in found:
+            out["missing"].append("title")
+        if "artist" not in found:
+            out["missing"].append("artist")
+
+    out["positions"] = {role: int(pos) for role, pos in positions.items()}
+    out["labels"] = {
+        role: (headers[pos] if 0 <= pos < len(headers) else "")
+        for role, pos in out["positions"].items()
+    }
+    out["writes"] = {
+        role: _col_letter(pos + 1) for role, pos in out["positions"].items()
+    }
 
     def _where(role: str) -> str:
-        if role not in out["actual"]:
+        if role not in out["positions"]:
             return "none"
-        position = int(out["actual"][role])
+        position = out["positions"][role]
         label = out["labels"].get(role) or "(blank header)"
-        return (
-            f"column {position + 1} ({_col_letter(position + 1)}) {label!r} "
-            f"via {out['resolved_by'].get(role)}"
-        )
+        return f"column {position + 1} ({_col_letter(position + 1)}) {label!r}"
 
     parts = [
-        "expected Title at column 1 (A), Artist at column 2 (B) and Drive ID at column 15 (O) "
-        "in the canonical Tracks layout",
-        f"resolved title={_where('title')}",
-        f"artist={_where('artist')}",
-        f"drive_id={_where('drive_id')}",
+        "no positional fallback is used: " + ", ".join(
+            f"{ROW_PAYLOAD_ROLE_LABELS[role]}={_where(role)}" for role in ROW_PAYLOAD_ROLE_LABELS
+        ),
+        "layout=" + (out["layout"] or "unresolved"),
     ]
     if out["missing"]:
-        parts.append("no identity header found for " + ", ".join(out["missing"]))
+        out["missing"] = [role for role in out["missing"] if role]
+        parts.append(
+            "a row needs either an 'Original Filename' column or both 'Title' and 'Artist' columns; "
+            "none was found for " + ", ".join(out["missing"])
+        )
     if out["conflicts"]:
         parts.append(
-            "the canonical slot is claimed by another mapped field for "
-            + ", ".join(out["conflicts"])
+            "duplicate or overlapping headers for " + ", ".join(out["conflicts"])
         )
     out["detail"] = "; ".join(parts)
-    out["ok"] = not out["missing"] and not out["conflicts"]
+    out["ok"] = bool(out["layout"]) and not out["conflicts"] and not out["missing"]
     return out
 
 

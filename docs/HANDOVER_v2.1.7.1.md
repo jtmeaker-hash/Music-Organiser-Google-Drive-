@@ -1,7 +1,8 @@
 # MusicVault v2.1.7.1 — live full-library audit correction
 
 Branch `freebuff/v217-full-library` · Version `2.1.7.1` · Schema **3** · Acoustic analyzer **2.0.7**
-· Sheet-setup contract `v2.1.6.1` (unchanged) · Baseline `c1e3544` (published v2.1.7).
+· Sheet-setup contract `v2.1.6.1` (unchanged) · Baseline `c1e3544` (v2.1.7 candidate, local only;
+see §14 for the verified remote state).
 
 This release fixes defects that the first **live** full-library audit exposed and that synthetic
 fixtures had not covered. No scan, download, provider call, Sheet write, Drive move, credential
@@ -180,50 +181,67 @@ no rename is proposed — cleanup remains a separate reviewed exact-ID plan.
 * The terminal summary prints route readiness, blockers, acoustic workload, optional gaps, research
   vs metadata totals and the key progress axes.
 
-## 9. P0 — live Sheet row recovery compatibility
+## 9. P0 — live Sheet row recovery compatibility (verified live schema)
 
-**Defect.** The live preview refused with `sheet_identity_columns_missing` on a sheet that every other
-reader accepted: 2,295 unique inventory IDs, 2,268 unique Sheet IDs, exactly 27 missing rows (all
-source), zero missing Vault rows, zero duplicate / ID-less / Sheets-only IDs, zero quarantined or
-stale exclusions, a 3,100 × 35 grid, last data row 2,269, and no mutation of any kind.
+**Live evidence (read-only, independently verified).** The Tracks header row is 35 columns and has
+**no Title or Artist column**. A is `Original Filename`, B is `Source Folder`, C–F are
+Genre/Subgenre/BPM (full)/Camelot Key, N is `Drive File URL`, O is `Drive File ID`, P–AA are the
+review columns, and AB–AI are the eight user dropdown/suggestion columns. Grid 3,100 × 35. The
+recovery preview refused with `sheet_identity_columns_missing` while ID reconciliation, sync and the
+audit accepted the same sheet.
 
-Row recovery was the only path that required the identity headers at the *canonical indices*
-(`if 0 not in columns or 1 not in columns`), and its writer defaulted an unresolved slot to A/B/O.
-The shared contract (`resolve_tracks_headers`) maps the optional identity slots only when a known
-alias matches and otherwise leaves them unmapped while still reporting `schema_valid = true`;
-`normalize_tracks_row` then blanks the unmapped slot, which is why ID reconciliation, Sheet sync and
-the audit all worked on the same header row. So a valid layout whose A/B labels are not in the small
-alias table both indexed correctly and refused recovery.
+**Cause.** Recovery was the only path requiring Title/Artist at canonical indices 0/1. The shared
+contract (`resolve_tracks_headers`) maps the optional identity slots only on a known alias, leaves
+them unmapped otherwise, and still reports `schema_valid = true`; `normalize_tracks_row` then blanks
+the unmapped slot, which is why ID reconciliation and every reader worked while recovery refused.
 
-**Fix.**
+**Why a positional fallback is unsafe (withdrawn).** A nonblank A/B does **not** mean Title/Artist on
+the live sheet: writing identity there would put a title into `Original Filename` and an artist into
+`Source Folder`. That fallback is removed. No cell is written because a column happens to be nonblank.
 
-* New `services.sheets.resolve_identity_columns()` reuses `resolve_tracks_headers` and applies the
-  same canonical-slot rule that contract already applies to Genre/Subgenre/BPM/Key/Drive ID: an
-  alias match wins wherever the column sits in the row; otherwise the canonical slot is that field's
-  position **when it carries a real header and no other mapped field claims it**. No column is moved
-  and nothing is written to a guessed column.
-* `core/sheet_row_recovery.py` no longer requires indices 0/1 and never defaults a slot. Its plan and
-  writer take the resolved Title/Artist/Drive ID positions; only those three cells of a new row are
-  written (`A`..`O`-width payload, widened only if a resolved position sits further right).
-* **Refusals stay refusals**: a blank identity header, a canonical slot claimed by another mapped
-  field, or an ambiguous/overlapping header layout still refuses (`sheet_identity_columns_missing`
-  or `sheet_schema_invalid`).
-* **Diagnostics name positions.** Every plan — preview and refusal alike — now carries
-  `identity_columns`: `expected` (canonical A/B/O indices), `actual` (resolved indices), `labels`
-  (the header text actually found), `resolved_by` (`header_alias` or `canonical_slot`), `missing`,
-  `conflicts` and a bounded human `detail` (e.g. "expected Title at column 1 (A), Artist at column 2
-  (B) and Drive ID at column 15 (O) …; resolved title=column 1 (A) 'Track' via canonical_slot; …").
-  The CLI prints an `Identity columns` line and, on refusal, `Refused reason` / `Refused detail`.
-* `SHEET_ROW_RECOVERY_VERSION` stays `v1` and `SHEET_SETUP_VERSION` stays `v2.1.6.1`: existing plan digests and approval fingerprints remain valid, and the digest still binds the payload, header
-  digest and state digest only.
-* Preserved: existing cells, formulas, formatting, validation rules and the user-owned dropdown
-  columns are never touched; the 25-item default cap and 50 hard cap are unchanged; grid-limit,
-  duplicate, quarantine, staleness, ambiguity and manual-conflict holds all behave as before;
-  journal-before-attempt, bounded read-back and exact-digest + exact-ID approval are untouched.
+**Fix — explicit payload contract.** New `services.sheets.resolve_row_payload_columns()` reuses
+`resolve_tracks_headers` (schema + Drive ID slot) and maps every payload role **only** from its own
+explicit header aliases:
 
-**Two-batch recovery of the 27 rows** (runbook section C): preview → 25 items plus 2
-`batch_limit` holds → apply the reviewed digest → preview **again** (a fresh plan and digest, now 2
-items at the next rows) → apply → a third preview reports `noop`. No plan is reused across batches.
+| Role | Accepted headers | Written as |
+| --- | --- | --- |
+| `original_filename` | Original Filename, Original Name, Original File, Filename | Drive file name, **extension preserved** |
+| `source_folder` | Source Folder, Source Path, Original Folder, Source Folder Path | verified source membership path, ` / `-joined |
+| `drive_url` | Drive File URL, Drive URL, File URL, Google File URL | blank (no established URL source in the inventory) |
+| `drive_id` | ID/File ID/Drive ID/Drive File ID … or the documented legacy O slot | exact Drive file ID |
+| `title` | Title, Track Title, Song Title | written **only when this header exists** |
+| `artist` | Artist, Artists, Primary Artist, Artist Name, Performer(s) | written **only when this header exists** |
+
+The layout is `original_filename` when an Original Filename column exists, otherwise `title_artist`
+when both Title and Artist exist. The former needs only the filename to identify a row; the latter
+needs both. Unavailable values stay blank — nothing is inferred.
+
+**What a recovered live row contains.** A = the original filename from the Drive inventory
+(`track.name`, extension kept), B = the verified source folder from the source membership path (or
+blank for a root-level/Vault-only row), N = blank (no URL builder exists), O = the exact Drive ID.
+Title and Artist are **not** written anywhere, because the sheet has no such columns.
+
+**Refusals stay refusals.** A missing identity layout, a duplicated/overlapping role header, or an
+unrecognised schema still refuses (`sheet_identity_columns_missing` / `sheet_schema_invalid`). Every
+plan, preview or refusal, carries `identity_columns` with `layout`, `positions`, `labels`, `writes`,
+`missing`, `conflicts` and a `detail` that names the **actual** headers (e.g.
+`Source Folder=column 2 (B) 'Source Folder'`). The CLI prints the resolved payload columns and, on
+refusal, the reason and detail.
+
+**Normalisation / sync audit (no second mismatch).** `verified_identities` is populated only when
+`0` and `1` are *mapped* (`services/sheets.py`), so it is empty for this layout and no sheet row is
+ever read as a Title/Artist pair. `normalize_tracks_row` leaves canonical slots 0/1 holding the raw
+A/B text, and no writer targets them: Sheet sync writes only planned field cells (2–5, 11–15, review
+columns), and `inspect_sheet_row_semantics` reads only 2–5, 11, 12 and 15. Row recovery is now the
+only writer that touches 0/1, and only with filename/folder values.
+
+**Preserved.** Existing cells, formulas, formatting, dropdown rules, manual overrides and
+`Metadata Lock JSON` are untouched (one additive append, no `batchUpdate`); the 25-row default cap,
+50 hard cap, all holds, journal-before-attempt, bounded read-back, exact-digest and exact-ID approval
+are unchanged. `SHEET_ROW_RECOVERY_VERSION` stays `v1`; `SHEET_SETUP_VERSION` stays `v2.1.6.1`.
+
+**Two-batch recovery of the 27 rows** (runbook §C): preview → 25 items + 2 `batch_limit` holds →
+apply the reviewed digest → **fresh** preview (new digest, 2 rows) → apply → third preview `noop`.
 
 ## 10. Preserved safeguards
 
@@ -240,11 +258,10 @@ database write — verified by an unchanged SQLite `iterdump()` digest).
 | --- | --- |
 | `musicvault/core/validation.py` | `OPTIONAL_CORE_FIELDS`, `ACTION_OPTIONAL`, `optional_field_gaps()`, optional-aware readiness and field actions; contract parent exposed in `parent_route_contract` |
 | `musicvault/core/library_audit.py` | structured reason tokens, per-field holds + dedupe, optional gaps, destination delegation, route readiness, acoustic workload, per-axis progress, compact summary export |
-| `musicvault/services/sheets.py` | `resolve_identity_columns()` — identity positions from the existing header contract, with expected/actual diagnostics |
-| `musicvault/core/sheet_row_recovery.py` | identity positions from the shared contract (no canonical 0/1 requirement, no A/B/O defaults), `identity_columns` in every plan and refusal |
-| `musicvault/cli/commands.py` | identity-column and refusal detail in the `sheet-row-repair` output |
-| `tests/test_v217_sheet_row_recovery.py` | new v2.1.7.1 fixtures: 35-column expanded grid with dropdown columns, alternate identity labels, aliased positions, blank/conflicting refusals, 27-row two-batch flow, formula/dropdown preservation |
-| `musicvault/cli/commands.py` | `--export-summary`, merged top-level/nested Vault folder names |
+| `musicvault/services/sheets.py` | `resolve_row_payload_columns()` — explicit-header payload contract (Original Filename / Source Folder / Drive URL / Drive ID / Title / Artist), no positional fallback |
+| `musicvault/core/sheet_row_recovery.py` | filename/folder/ID payload for the live layout, title/artist only when those headers exist, layout-aware identity holds, `identity_columns` diagnostics in every plan and refusal |
+| `musicvault/cli/commands.py` | payload-column, missing-header and refusal detail in the `sheet-row-repair` output; `--export-summary`, merged top-level/nested Vault folder names |
+| `tests/test_v217_sheet_row_recovery.py` | new v2.1.7.1 fixtures: the exact 35 live headers, no-leak assertions for A/B, verified-or-blank source folder, explicit Title/Artist layout, missing/duplicate refusals, 27-row two-batch flow, formula/lock/dropdown preservation |
 | `musicvault/__main__.py` | `library-audit --export-summary` wiring, version |
 | `musicvault/__init__.py`, `setup.py`, `install.sh` | version `2.1.7.1` |
 | `tests/test_v2171_live_audit_corrections.py` | 16 offline regressions from the live evidence shapes |
@@ -259,7 +276,7 @@ fingerprint are unchanged.
 | Check | Result |
 | --- | --- |
 | `python -m compileall -q musicvault` | exit 0 |
-| Full `pytest -q` | **789 passed, 0 failed, 0 skipped** (433.86 s) |
+| Full `pytest -q` | **790 passed, 0 failed, 0 skipped** (441.43 s) |
 | Version | `musicvault 2.1.7.1`; `setup.py` and all installer banners agree |
 | Constants | `SCHEMA_VERSION = 3`, `ACOUSTIC_ANALYZER_VERSION = 2.0.7`, `SHEET_SETUP_VERSION = v2.1.6.1`, `SHEET_ROW_RECOVERY_VERSION = v1`; row-recovery default cap 25, hard cap 50 |
 | CLI | 48/48 subcommands `--help` exit 0; `library-audit --help` shows `--export-summary` |
@@ -267,21 +284,78 @@ fingerprint are unchanged.
 
 Baseline was 765 passing tests; the new offline suite adds 16 regressions covering optional-subgenre
 readiness (3), reason parsing/holds (3), classification-vs-route readiness (2), destination aliases
-(1), filename titles (1), acoustic workload (4) and progress/summary export (2), plus 8 v2.1.7.1
-row-recovery regressions (expanded 35-column grid with dropdown columns, alternate identity labels,
-aliased positions elsewhere in the row, blank and conflicting refusals with position diagnostics, the
-27-row two-batch flow with fresh plans, formula/dropdown preservation, and the contract-version/
-fingerprint guard).
+(1), filename titles (1), acoustic workload (4) and progress/summary export (2), plus 9 v2.1.7.1
+row-recovery regressions: the legacy filename/folder/ID payload, explicit no-leak assertions that a
+title or artist can never reach A/B, the verified-or-blank source folder, the explicit Title/Artist
+layout, missing and duplicated payload-header refusals with actual-header diagnostics, the 27-row
+two-batch flow with fresh digests, formula/metadata-lock/dropdown preservation, and the
+contract-version/fingerprint guard. The constants line above was verified separately after the gate
+script's own inline snippet used a stale import path (`musicvault.core.schema`); `musicvault.db`
+exports `SCHEMA_VERSION` and reports `schema=3`.
 
-## 13. Not run (explicitly)
+## 13. Publication review points
 
-No live scan, hydration, research, acoustic analysis, Sheet read/write, Drive listing or move, and
-no production database access. The corrected live counts (including the 54 optional-subgenre tracks
-and the 108/76/16/16 reconciliation) are **predictions to be confirmed by a fresh device audit**, not
-observed results. The TUI menu and installer were exercised only through `--help`/`--dry-run`.
+**(a) Optional subgenre across executable workflows — consistent.** A blank optional subgenre never
+blocks the routing contract: `parent_route` eligibility is proven from parent/identity/evidence, the
+`(genre, subgenre)` pair is validated only when a subgenre value exists
+(`routing.assess_route`: `if parent and sub`), and `execution.eligible` requires approval eligibility
+plus exactly one resolved destination — none of which consults subgenre completeness.
+`subgenre_review_outstanding` is a **reporting** flag: it is echoed by
+`drive_moves`/`parent_route_batch` items and counted by the CLI, and setting
+`parent_route_subgenre_review` in `validation.py` only annotates the record. Sheet sync writes a cell
+only for a decided field value, so a blank subgenre produces no write, never an empty overwrite. A
+*conflicting*, *provisional* or *retained* subgenre remains a blocking state, manual locks keep
+authority, and incompatible `(genre, subgenre)` pairs still hold.
 
-The live Tracks header row was never read, so the exact live labels at A/B remain unobserved. The
-row-recovery fix is verified against fixtures that model the reported shape (3,100 × 35 grid, the
-two dropdown columns, aliased and unaliased identity labels) and against the runbook's two-batch
-procedure; the first device `sheet-row-repair` preview after installing this candidate is the proof,
-and it must be reviewed before any apply.
+**(b) Acoustic workload selection versus reporting — the automated path is narrower, by design.**
+The audit's `acoustic.workload` reports only *required* work (`no_work_fields_resolved` for records
+whose BPM and key are already resolved). The executor's own gate is currency-based
+(`scan_orchestrator.execute_acoustic_batch` → `assess_acoustic_evidence` + `acoustic_work_gate`), so a
+standalone, explicitly scoped `analyze-acoustic` still analyses what the operator named. In the
+automated pipeline the stage only receives records whose `pending_stage == "acoustic"`, which
+validation sets only when a BPM/key field is genuinely unresolved, so a resolved track is never
+downloaded for analysis. No DSP, threshold, budget or retry rule changed.
+
+**(c) Nested destination resolution and compatible ancestry — safe.** `destination_layer()` resolves
+only an **existing** Vault folder, refuses creation or guessing, and holds
+`held_missing_destination` / `held_ambiguous_destination` / `held_unexpected_parent` /
+`held_destination_equals_source` (and `held_not_allowlisted` when an allowlist is supplied).
+Second-level folder *names* are merged into the map for the **read-only audit** so an existing genre
+folder one level deeper is not reported as missing; the execution paths
+(`drive_moves`, `parent_route_batch`) still read only top-level Vault folders via
+`get_children_folders(vault_root)`, so an audit-only resolution cannot retarget a move — and if the
+map ever disagreed, the re-decided `decision_digest` fails and the item is written off as
+`stale_plan` instead of being moved. `parent_route_batch` proves origin with a bounded ancestry walk
+that refuses cycles, excessive depth, read failures, trashed parents and multiple parents, and
+re-reads the Sheet manual snapshot before every apply.
+
+## 14. Remote ancestry verification (read-only; no reset, rewrite, force-push or merge)
+
+Fetched `origin` and inspected the refs without changing anything:
+
+| Fact | Value |
+| --- | --- |
+| `origin/main` after fetch | `1c9499000e89a5f502452a2d9f4dcf382be50b4e` ("Revise README with known issues and data sources") |
+| Remote branch history | 5 commits: `1c94990` ← `5775f07` ← `6b552c2` ← `37e1cd7` ← `f098376` |
+| `c1e3544` in remote | **No** — it exists locally only, on `freebuff/v217-full-library` |
+| `c1e3544` vs `origin/main` | Diverged; merge-base is `37e1cd7` ("Change project name to 'Music Vault Manager'") |
+| Diff `c1e3544` → `origin/main` | 171 files, 84,565 deletions (the remote tip is a README-only state) |
+| `74518e1` / `e20be18` in remote | **No** (local candidate commits) |
+| Highest remote MusicVault branch | `origin/freebuff/v216-practical-execution` = `37bf24e` (v2.1.6) |
+
+So the previous "baseline `c1e3544` (published v2.1.7)" and "remote untouched at `c1e3544`" statements
+were **wrong about the remote**: `origin/main` has never contained the v2.1.7/v2.1.7.1 commits, and it
+diverged from this line of work at `37e1cd7`. Publishing this candidate is therefore a decision for
+the maintainer (push a dedicated branch, or reconcile `main` deliberately); nothing was merged,
+reset, rewritten or forced here, and the discrepancy is recorded rather than papered over.
+
+## 15. Not run (explicitly)
+
+No live scan, hydration, research, acoustic analysis, Sheet read/write, row-recovery apply, Drive
+listing or move, and no production database access. The corrected live counts (including the 54
+optional-subgenre tracks and the 108/76/16/16 reconciliation) remain **predictions to be confirmed by
+a fresh device audit**. The TUI menu and installer were exercised only through `--help`/`--dry-run`.
+
+The live header row was verified only through the read-only inspection quoted in §9 (labels, grid and
+sample rows); no live `sheet-row-repair` preview has been run against it, so the first device preview
+after installing this candidate is the proof and must be reviewed before any apply.
