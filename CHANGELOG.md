@@ -1,5 +1,39 @@
 # Changelog
 
+## 2.1.7.2 — row-recovery apply reaches the controlled writer (local candidate)
+
+The first live `sheet-row-repair --apply` was refused by the executor's own guard: the command
+resolved a read-only `SheetsService` for the preview *and* for the approved append, so
+`write_values_raw` was never available. Previews were already correct; only the write path was
+mis-wired. This hotfix changes no plan, payload, digest or journal contract — schema stays **3**, the
+analyzer stays **2.0.7**, `SHEET_SETUP_VERSION` stays `v2.1.6.1` and `SHEET_ROW_RECOVERY_VERSION`
+stays `v1`, so every v2.1.7.1 preview digest and fingerprint remains valid.
+
+- **P0 — the approved append resolves `ControlledSheetsService`.** New
+  `_resolve_controlled_sheets_service()` is called only inside the `--apply` branch, after the
+  journal path and approval digest are present and after `DRY_RUN=false` is confirmed. Previews keep
+  the read-only service, so no preview path can reach a write-capable client. An explicit
+  `controlled_sheets_override`, or an injected `sheets_override` that itself provides
+  `write_values_raw`, still wins where a caller supplies one.
+- **The refusal guard is unchanged.** `execute_row_recovery_plan` still refuses any service without
+  `write_values_raw`; the fix supplies the correct service instead of relaxing the check.
+- **P1 — the one-attempt transport is now real.** `ControlledSheetsService.write_values_raw` asks
+  the client for `num_retries=3`, so a 429/5xx would have been retried transparently while the
+  journal claimed `write_requests=1, retried=false`. New `write_values_raw_once()` performs exactly
+  one attempt (the range write itself is an idempotent overwrite, so retries were a reporting
+  inaccuracy rather than a duplicate-row risk); the executor prefers it, and the journal plus the
+  apply report record `write_transport=single_attempt` — or `service_default` when an older writer
+  is supplied. Every other caller keeps the retrying method.
+- **Tests.** `tests/test_v2172_row_recovery_cli_apply.py` (5) drives the real command handler with
+  the default service resolution and no injected writer: preview constructs no write-capable client;
+  the approved apply appends exactly once through the controlled writer and returns an apply report;
+  `DRY_RUN=true`, a missing journal, a missing or wrong digest, and an incomplete or over-broad ID
+  set each cannot write; the executor still refuses a read-only service; and the single-attempt
+  method sends no `num_retries`.
+- **Version `2.1.7.2`** in `musicvault/__init__.py`, `setup.py` and every `install.sh` banner.
+
+See `docs/HANDOVER_v2.1.7.2.md`.
+
 ## 2.1.7.1 — live full-library audit correction (local candidate)
 
 The first live full-library audit exposed defects that synthetic fixtures had not covered. This patch

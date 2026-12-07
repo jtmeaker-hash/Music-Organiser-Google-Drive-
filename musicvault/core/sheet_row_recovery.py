@@ -1057,9 +1057,16 @@ def execute_row_recovery_plan(
     last_row = expected_rows[-1]
     width = max(len(row) for row in block)
     range_name = f"'{TRACKS_TAB}'!A{first_row}:{_col_letter(width)}{last_row}"
+    # ``write_values_raw`` retries transport failures (num_retries=3); the controlled service also
+    # offers a strictly one-attempt write, which is what this executor's journal promises. Prefer
+    # it when present so "one attempt, never retried" is a fact rather than an assumption.
+    write_transport = (
+        "single_attempt" if hasattr(sheets, "write_values_raw_once") else "service_default"
+    )
     journal["status"] = "in_progress"
     journal["intended_range"] = range_name
     journal["intended_rows"] = len(block)
+    journal["write_transport"] = write_transport
     for item in remaining:
         journal["items"][str(item["file_id"])]["state"] = "in_progress"
     journal["updated_utc"] = _utc_iso()
@@ -1067,7 +1074,10 @@ def execute_row_recovery_plan(
 
     write_error: Optional[BaseException] = None
     try:
-        sheets.write_values_raw(sheet_id, range_name, block)
+        if write_transport == "single_attempt":
+            sheets.write_values_raw_once(sheet_id, range_name, block)
+        else:
+            sheets.write_values_raw(sheet_id, range_name, block)
         journal["wrote"] = True
     except Exception as exc:  # one attempt only: classify, never blindly retry
         write_error = exc
@@ -1158,6 +1168,7 @@ def execute_row_recovery_plan(
         "write_error": _safe_error(write_error, sheet_id) if write_error else "",
         "write_requests": 1,
         "retried": False,
+        "write_transport": write_transport,
         "prior_ids_checked": len(fresh["unique_ids"]),
     }
     journal["validation_coverage"] = _validation_coverage(

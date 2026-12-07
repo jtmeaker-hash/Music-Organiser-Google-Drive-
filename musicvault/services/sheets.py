@@ -605,6 +605,25 @@ class ControlledSheetsService:
             body={"values": values},
         ).execute(num_retries=3)
 
+    def write_values_raw_once(
+        self, spreadsheet_id: str, range_name: str, values: List[List[Any]]
+    ) -> Dict[str, Any]:
+        """Exactly one transport attempt of the same RAW range write, with no automatic retry.
+
+        ``write_values_raw`` asks the client for ``num_retries=3``, so a 429/5xx response is
+        retried transparently and the caller cannot claim a single attempt. A caller that journals
+        one intended append and then reconciles an ambiguous outcome by reading the Sheet back (the
+        row-recovery executor) uses this instead, so its "one attempt, never retried" claim is
+        true. Callers that treat the write as a plain idempotent range overwrite keep the retrying
+        method.
+        """
+        return self.service.spreadsheets().values().update(
+            spreadsheetId=spreadsheet_id,
+            range=range_name,
+            valueInputOption="RAW",
+            body={"values": values},
+        ).execute()
+
     def batch_update(self, spreadsheet_id: str, requests: List[Dict[str, Any]]) -> Dict[str, Any]:
         """Apply one ordered, atomic `spreadsheets.batchUpdate`.
 

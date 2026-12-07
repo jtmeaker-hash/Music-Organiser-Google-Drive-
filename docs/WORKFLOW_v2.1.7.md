@@ -1,6 +1,8 @@
-# MusicVault v2.1.7.1 — device workflow
+# MusicVault v2.1.7.2 — device workflow
 
-Branch: `freebuff/v217-full-library` · Version `2.1.7.1` · Schema 3 · Analyzer 2.0.7.
+Branch: `freebuff/v217-full-library` · Version `2.1.7.2` · Schema 3 · Analyzer 2.0.7.
+(v2.1.7.2 is the row-recovery writer hotfix; the audit, plan, payload and digest contracts described
+here are unchanged from v2.1.7.1.)
 Every command below was checked against the real `--help` of the candidate. Nothing here is run
 automatically, and no step in this document is a live write unless it explicitly says `--apply`.
 
@@ -11,10 +13,10 @@ cd /root/Music-Organiser-Google-Drive-
 git status --porcelain
 git fetch origin
 git checkout freebuff/v217-full-library
-git rev-parse HEAD          # expect the approved v2.1.7.1 candidate commit
+git rev-parse HEAD          # expect the approved v2.1.7.2 candidate commit
 ./install.sh --system-editable --dry-run
 ./install.sh --system-editable
-musicvault --version        # musicvault 2.1.7.1
+musicvault --version        # musicvault 2.1.7.2
 ```
 
 If `git status` lists modified tracked files, stop and report them. Exports, journals and the
@@ -91,7 +93,13 @@ musicvault sheet-row-repair --scope all \
 
 Requirements: `DRY_RUN=false`, no concurrent editing of the Tracks sheet, and an approval hash from
 the exact preview being applied. A newly present ID is held, never duplicated. An unknown write
-outcome is reconciled before anything is retried. Dropdown rules are not reinstalled by this command;
+outcome is reconciled before anything is retried.
+
+v2.1.7.2 wires this apply to the controlled Sheets writer (v2.1.7.1 refused it: "writes require the
+controlled Sheets service"). The preview still reads through the read-only service, and the apply
+block now prints `Write transport: single_attempt (no client retries)`, which is what the journal
+records as `write_transport`. A `service_default` transport means an older injected writer was
+used and its client retries were not disabled. Dropdown rules are not reinstalled by this command;
 if appended rows need dropdown coverage, that is the separate, already-verified `sheet-setup` path.
 
 **Row payload columns.** The preview prints exactly which columns a recovered row writes, from the

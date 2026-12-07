@@ -4435,6 +4435,19 @@ def _resolve_sheets_service(config: Config, override: Optional[Any] = None) -> O
     return SheetsService(creds)
 
 
+def _resolve_controlled_sheets_service(config: Config) -> Optional[Any]:
+    """Write-capable Sheets service for a separately approved apply, or ``None`` without auth.
+
+    Previews never resolve this: only an ``--apply`` path that already carries the exact preview
+    digest, a journal and per-ID approvals asks for the controlled service, and the executor still
+    refuses any service without ``write_values_raw``.
+    """
+    creds = GoogleAuthManager(config).get_credentials()
+    if not creds:
+        return None
+    return ControlledSheetsService(creds)
+
+
 def _collect_vault_folder_map(
     drive: Any, vault_root: str, *, limit: int = 40
 ) -> Dict[str, Any]:
@@ -4562,6 +4575,7 @@ def run_sheet_row_repair(
     export_json: Optional[Path] = None,
     max_items: Optional[int] = None,
     sheets_override: Optional[Any] = None,
+    controlled_sheets_override: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Preview (default) or separately approved append of genuinely missing Tracks rows."""
     from ..core.sheet_row_recovery import (
@@ -4621,10 +4635,28 @@ def run_sheet_row_repair(
             raise RuntimeError("--apply requires --journal (durable intent before the append).")
         if not str(approval_hash or "").strip():
             raise RuntimeError("--apply requires --approval-hash from this exact preview.")
+        if bool(getattr(config, "dry_run", True)):
+            raise RuntimeError(
+                "Refusing row recovery: DRY_RUN is enabled; a live append needs DRY_RUN=false."
+            )
+        # The preview service is read-only by design. The approved append needs the controlled
+        # writer, resolved here (never earlier) so no preview path can reach a write-capable client.
+        write_sheets = controlled_sheets_override
+        if write_sheets is None and sheets_override is not None and hasattr(
+            sheets_override, "write_values_raw"
+        ):
+            write_sheets = sheets_override
+        if write_sheets is None:
+            write_sheets = _resolve_controlled_sheets_service(config)
+        if write_sheets is None:
+            raise RuntimeError(
+                "Google authentication is required to append Tracks rows; an approved append is "
+                "never attempted without the controlled Sheets service."
+            )
         result = execute_row_recovery_plan(
             config,
             db,
-            sheets,
+            write_sheets,
             plan,
             str(approval_hash).strip(),
             approve_file_ids=list(approve_file_ids or []),
@@ -4635,6 +4667,11 @@ def run_sheet_row_repair(
         print(f"  Status:                     {result.get('status')}")
         print(f"  Journal manifest:           {result.get('manifest_id')}")
         print(f"  Rows appended:              {(result.get('counts') or {}).get('appended', 0)}")
+        transport = (result.get("verification") or {}).get("write_transport")
+        if transport == "single_attempt":
+            print("  Write transport:            single_attempt (no client retries)")
+        elif transport:
+            print(f"  Write transport:            {transport} (client retries allowed)")
         if result.get("status") in ("stale_plan", "held_recheck"):
             print("  [!] Nothing was appended: re-preview and re-approve.")
         if result.get("status") == "unknown_needs_reconcile":
