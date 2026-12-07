@@ -57,6 +57,12 @@ from .progress import (
 
 VALIDATION_VERSION = "v2.1.0"
 
+# Optional core fields may be blank without blocking core completion. A blank subgenre is reported
+# as an optional gap, never as a problem; a conflict, provisional or retained subgenre value is
+# still a genuine evidence state and stays a readiness reason.
+OPTIONAL_CORE_FIELDS: Tuple[str, ...] = ("subgenre",)
+ACTION_OPTIONAL = "optional_blank"
+
 LOCATION_SOURCE = "source_only"
 LOCATION_DESTINATION = "destination_only"
 LOCATION_BOTH = "both"
@@ -196,18 +202,31 @@ def _confidence_accepted(confidence: str) -> bool:
     return (confidence or "").upper() in ("HIGH", "MEDIUM")
 
 
+def optional_field_gaps(fields: Dict[str, DisplayField]) -> List[str]:
+    """Blank optional fields, reported separately from problems (never a hold or a failure)."""
+    gaps: List[str] = []
+    for name in OPTIONAL_CORE_FIELDS:
+        item = fields.get(name)
+        if item is None or not item.value:
+            gaps.append(f"{name}:missing_optional")
+    return gaps
+
+
 def core_fields_readiness(fields: Dict[str, DisplayField]) -> Tuple[bool, str]:
-    """Read-only acceptance rule for the four core fields (shared with research exports).
+    """Read-only acceptance rule for the core fields (shared with research exports).
 
     Only HIGH/MEDIUM confidence is production-acceptable; retained embedded tags, provisional
-    low-confidence values and conflicts are explicitly not ready. This is a validation view, never
-    a write authorization.
+    low-confidence values and conflicts are explicitly not ready. A *blank optional* field
+    (``OPTIONAL_CORE_FIELDS``) is not a problem: it is reported by ``optional_field_gaps`` so a
+    missing optional subgenre can never on its own make core completion false. This is a validation
+    view, never a write authorization.
     """
     problems: List[str] = []
     for name in FIELD_ORDER:
         item = fields.get(name)
         if item is None or not item.value:
-            problems.append(f"{name}:missing")
+            if name not in OPTIONAL_CORE_FIELDS:
+                problems.append(f"{name}:missing")
             continue
         if item.state == STATE_CONFLICT:
             problems.append(f"{name}:conflict")
@@ -256,6 +275,10 @@ def field_action_plan(
             action, reason = ACTION_COMPLETE, "field_resolved_by_evidence"
         elif item.state == STATE_CONFLICT:
             action, reason = ACTION_HOLD, "conflicting_evidence_review"
+        elif name in OPTIONAL_CORE_FIELDS and not item.value:
+            # Optional field left blank: nothing is missing that a workflow must recover, so no
+            # research, provider or acoustic action may be demanded on its behalf.
+            action, reason = ACTION_OPTIONAL, "optional_field_blank"
         elif research_stage_state == RESEARCH_DEFERRED:
             action, reason = "waiting_provider", "research_deferred_retry"
         elif research_pending:
@@ -1026,6 +1049,9 @@ def plan_validation(
                     )
                     record["parent_route_contract"] = {
                         "contract_version": routing["contract_version"],
+                        # The parent the contract actually decided on, so a read-only report
+                        # resolves the destination from the same value the planner would use.
+                        "parent": str((routing.get("parent_route") or {}).get("parent") or ""),
                         "excluded": (routing.get("evidence") or {}).get("excluded") or {},
                         "decision_digest": routing["decision_digest"],
                     }

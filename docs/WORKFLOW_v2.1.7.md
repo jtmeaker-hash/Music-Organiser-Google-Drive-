@@ -1,6 +1,6 @@
-# MusicVault v2.1.7 — device workflow
+# MusicVault v2.1.7.1 — device workflow
 
-Branch: `freebuff/v217-full-library` · Version `2.1.7` · Schema 3 · Analyzer 2.0.7.
+Branch: `freebuff/v217-full-library` · Version `2.1.7.1` · Schema 3 · Analyzer 2.0.7.
 Every command below was checked against the real `--help` of the candidate. Nothing here is run
 automatically, and no step in this document is a live write unless it explicitly says `--apply`.
 
@@ -11,10 +11,10 @@ cd /root/Music-Organiser-Google-Drive-
 git status --porcelain
 git fetch origin
 git checkout freebuff/v217-full-library
-git rev-parse HEAD          # expect the published v2.1.7 candidate commit
+git rev-parse HEAD          # expect the approved v2.1.7.1 candidate commit
 ./install.sh --system-editable --dry-run
 ./install.sh --system-editable
-musicvault --version        # musicvault 2.1.7
+musicvault --version        # musicvault 2.1.7.1
 ```
 
 If `git status` lists modified tracked files, stop and report them. Exports, journals and the
@@ -25,14 +25,33 @@ database live outside tracked files and are not touched by checkout.
 ```bash
 mkdir -p ~/mv_v217
 musicvault library-audit --scope all \
-  --export-json ~/mv_v217/library_audit.json \
-  --export-csv  ~/mv_v217/library_audit.csv
+  --export-json    ~/mv_v217/library_audit.json \
+  --export-csv     ~/mv_v217/library_audit.csv \
+  --export-summary ~/mv_v217/library_audit_summary.json
 ```
 
 Expect: `scope=all (source + vault)`, `union = source + vault - overlap`, placement buckets
 (`parent_correct`, `parent_correct_nested`, `parent_correction_needed`, `source_ready`,
 `source_held`, `unknown_placement`, `overlap_source_and_vault`), a `Fully verified n/N` line and a
 list of outstanding metadata/BPM/key/filename checks. `unmeasured` is printed separately from passes.
+
+v2.1.7.1 adds four lines that must be read before any repair plan:
+
+- `Route readiness: classification_ready=… route_ready=… without_destination=… held_with_destination=…`
+  — only `route_ready` tracks have both an accepted parent route and one existing Vault folder.
+  `held_with_destination` tracks are deliberately **not** routable until their own hold clears.
+- `Route blockers` — why the rest are not route-ready (`destination_missing_folder`,
+  `parent_route_held`, …). A missing folder is never created by any command.
+- `Acoustic work` — `no_work_fields_resolved` (BPM/key already resolved, no download needed),
+  `analysis_due_missing_evidence`, `reanalysis_due_stale_*` and `blocked_*`. Only the `*_due_*`
+  categories are executable work; `blocked_*` is held until a new analyzer version or an explicit
+  operator decision.
+- `Progress:` — per-axis `numerator/denominator (percent)`, split by population in the exports
+  (`progress.by_scope.source` / `.vault` / `.overlap`). A terminal research outcome is reported
+  separately from resolved metadata and is not completion.
+
+A blank optional subgenre is reported as an **optional gap**, never as a hold or a metadata
+outstanding item. A present-but-unverified (retained) or conflicting subgenre is still a hold.
 
 Useful variants:
 
@@ -44,7 +63,8 @@ musicvault library-audit --file-id <ID>      # exact-ID allowlist (repeatable)
 ```
 
 Anything reported as `unknown_placement` is not a pass. A `parent_correct_nested` file already sits in
-its correct subgenre folder and must not be flattened.
+its correct subgenre folder and must not be flattened. `route_ready` describes an existing destination
+folder; it authorises no move and is not a substitute for the plan/approval flow in section D.
 
 By default the audit also lists the Vault's folders (bounded by `--folder-limit`, metadata only: no
 audio download, no provider call, no write) so nested placement can be classified. Pass

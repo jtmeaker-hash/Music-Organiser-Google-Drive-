@@ -1,5 +1,62 @@
 # Changelog
 
+## 2.1.7.1 — live full-library audit correction (local candidate)
+
+The first live full-library audit exposed defects that synthetic fixtures had not covered. This patch
+corrects the *reporting and decision-consistency* layer only: schema stays **3**, the analyzer stays
+**2.0.7**, the sheet-setup contract stays `v2.1.6.1`, and no scan, download, provider call, Sheet
+write, Drive move or production database change was performed while developing it. Live counts below
+are the **input evidence**, not this release's results.
+
+- **P0 — readiness reasons were iterated as characters.** `readiness_reasons` is a comma-joined
+  string; the audit's outstanding-check builder walked it as a sequence, producing 123,623
+  single-character `metadata:` holds over 2,270 tracks. Reasons are now parsed into complete
+  `field:detail` tokens, one structured hold per failing field (with `field`, `action`, `reason` and
+  `code`), de-duplicated per track. The verdict hold uses the first complete token instead of the raw
+  comma string.
+- **P0 — a blank optional subgenre is not a failure.** `subgenre` was treated as required:
+  `subgenre:missing` alone made `core_fields_ready` false, blocked `verdict=verified`, and produced a
+  `held` field action that the audit counted as outstanding metadata — while the audit already
+  declared `optional_subgenre_blank_is_not_a_failure`. New `OPTIONAL_CORE_FIELDS`/
+  `optional_field_gaps()`; a blank optional field is reported as `subgenre:missing_optional` and gets
+  the `optional_blank` action in every research state. Genuine subgenre `conflict`, `provisional` and
+  `retained_unverified` values still block, manual authority is unchanged, and incompatible
+  `(genre, subgenre)` pairs still hold.
+- **P0 — classification-ready separated from route-ready.** 108 source tracks were reported ready but
+  only 76 had a resolved destination (16 unresolved parents, 16 missing folders), while 208 held
+  tracks already had an accepted parent and a destination. The audit now resolves the destination
+  from the parent the decision actually used (routing contract → `accepted_parent` → display
+  resolver, recorded as `route_parent_source`), and reports `classification_ready`, `route_ready`, a
+  single `route_blocker` and an explicit `routing.source` reconciliation (including
+  `held_with_resolved_destination`). No hold is bypassed and no confidence rule changed.
+- **P1 — one destination contract.** The audit's private folder normaliser ignored the router's
+  taxonomy spelling aliases, so `DnB`/`Drum and Bass`/`Drum & Bass` were different strings and an
+  existing folder read as missing (221 unresolved destinations). `_destination_status` now delegates
+  to `routing.destination_layer()` and separates the audit status from the contract status; the
+  bounded Vault map also exposes second-level folder names so a nested genre folder resolves. No
+  folder is created, renamed or guessed.
+- **P1 — acoustic workload is the work that is required.** Missing `acoustic_analyses` rows were
+  counted as outstanding BPM/key work even when both fields were already resolved. Records are now
+  classified as `no_work_fields_resolved`, `analysis_due_missing_evidence`,
+  `reanalysis_due_stale_analyzer`, `reanalysis_due_stale_content`, `blocked_current_failure` or
+  `blocked_current_insufficient`, with per-field resolution, retained embedded values and a
+  `required_total`. The automated path already avoided redundant downloads (the acoustic stage only
+  receives `pending_stage=acoustic` tracks); no DSP, threshold, budget or retry rule changed.
+- **P1 — filename false positives.** `\b_?final_?(mix|master)?\b` matched the English word "final",
+  flagging titles such as **Final Call**, **Final Impact** and **Final Verdict**. Detection now
+  requires a genuine marker (`_final`/`-final`, `(final)`/`[Final Master]`, or `final mix`/`final
+  master`). Titles and mix/remix/edit information are preserved; cleanup remains a separate plan.
+- **P1 — completion reporting.** New `progress.axes` (numerator/denominator/percent for placement,
+  metadata core, route readiness, research terminal, acoustic fields resolved, filename, manual Sheet
+  measured, destination and fully verified) and `progress.by_scope` for source/Vault/overlap
+  separately; `research` separates terminal outcomes from `core_metadata_resolved`; `manual` states
+  measured vs unmeasured; new `library-audit --export-summary` writes a compact JSON beside the
+  detailed JSON/CSV. The terminal summary prints route readiness, blockers, acoustic workload,
+  optional gaps and the key axes.
+- **Tests/docs.** New offline suite `tests/test_v2171_live_audit_corrections.py` (16 regressions built
+  from the live evidence shapes, sanitised IDs). `docs/HANDOVER_v2.1.7.1.md`; runbook updated.
+  Version `2.1.7.1`; previous approval fingerprints, schema and analyzer stay valid.
+
 ## 2.1.7 — full-library organisation and practical workflow (local candidate)
 
 The library is not a source folder plus an assumed-complete Vault. v2.1.7 adds one explicit scope

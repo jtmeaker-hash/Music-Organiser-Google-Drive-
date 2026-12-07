@@ -4440,12 +4440,16 @@ def _collect_vault_folder_map(
 ) -> Dict[str, Any]:
     """Bounded, read-only Vault folder map for placement checks.
 
-    Returns ``{"folders": {name: [ids]}, "parents": {child_id: parent_id}}`` describing the Vault
-    root's direct folders and, for at most ``limit`` of them, their direct subfolders. It creates,
-    renames and moves nothing. Deeper nesting stays ``unknown`` rather than being guessed.
+    Returns ``{"folders": {name: [ids]}, "subfolders": {name: [ids]}, "parents": {child: parent}}``
+    describing the Vault root's direct folders and, for at most ``limit`` of them, their direct
+    subfolders. Second-level *names* are exposed so an existing genre folder that lives one level
+    deeper still resolves (instead of being reported as a missing destination); subgenre folders
+    never match a parent-genre key because the shared routing contract normalises both sides. It
+    creates, renames and moves nothing, and deeper nesting stays ``unknown`` rather than guessed.
     """
     folders = drive.get_children_folders(vault_root) or {}
     parents: Dict[str, str] = {}
+    subfolders: Dict[str, List[str]] = {}
     checked = 0
     for _name, ids in folders.items():
         for folder_id in list(ids)[:limit]:
@@ -4456,12 +4460,19 @@ def _collect_vault_folder_map(
                 children = drive.get_children_folders(str(folder_id)) or {}
             except Exception:
                 continue
-            for child_ids in children.values():
+            for child_name, child_ids in children.items():
+                bucket = subfolders.setdefault(str(child_name), [])
                 for child_id in list(child_ids)[:limit]:
                     parents[str(child_id)] = str(folder_id)
+                    if str(child_id) not in bucket:
+                        bucket.append(str(child_id))
         if checked >= limit:
             break
-    return {"folders": {str(k): [str(i) for i in v] for k, v in folders.items()}, "parents": parents}
+    return {
+        "folders": {str(k): [str(i) for i in v] for k, v in folders.items()},
+        "subfolders": subfolders,
+        "parents": parents,
+    }
 
 
 def run_library_audit(
@@ -4477,6 +4488,7 @@ def run_library_audit(
     include_vault_map: bool = True,
     drive_override: Optional[Any] = None,
     folder_limit: int = 40,
+    export_summary: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Read-only full-library audit across source and Vault (zero writes, zero provider calls)."""
     from ..core.library_audit import audit_summary_lines, build_library_audit, write_audit_exports
@@ -4492,10 +4504,17 @@ def run_library_audit(
                 folder_map = _collect_vault_folder_map(
                     drive, config.vault_folder_id, limit=max(1, int(folder_limit))
                 )
-                vault_folders = folder_map["folders"] or None
+                merged: Dict[str, List[str]] = {}
+                for source_map in (folder_map["folders"], folder_map.get("subfolders") or {}):
+                    for name, ids in source_map.items():
+                        bucket = merged.setdefault(str(name), [])
+                        for folder_id in ids:
+                            if str(folder_id) not in bucket:
+                                bucket.append(str(folder_id))
+                vault_folders = merged or None
                 vault_parents = folder_map["parents"]
                 vault_map_note = (
-                    f"Vault folders read: {sum(len(v) for v in (vault_folders or {}).values())}, "
+                    f"Vault folders read: {sum(len(v) for v in (folder_map['folders'] or {}).values())}, "
                     f"subfolders mapped: {len(vault_parents)}"
                 )
             except Exception as exc:
@@ -4514,14 +4533,18 @@ def run_library_audit(
     for line in audit_summary_lines(report):
         print(line)
     print(f"  Vault folder map: {vault_map_note}")
-    if export_json or export_csv:
-        written = write_audit_exports(report, json_path=export_json, csv_path=export_csv)
+    if export_json or export_csv or export_summary:
+        written = write_audit_exports(
+            report, json_path=export_json, csv_path=export_csv, summary_path=export_summary
+        )
         if written["json"]:
             print(f"[✓] Exported audit JSON to {written['json']} ({written['records']} records)")
         if written["csv"]:
             print(f"[✓] Exported audit CSV to {written['csv']}")
+        if written["summary"]:
+            print(f"[✓] Exported compact audit summary to {written['summary']} (no per-record rows)")
     else:
-        print("  [!] Preview only. Save it with --export-json / --export-csv.")
+        print("  [!] Preview only. Save it with --export-json / --export-csv / --export-summary.")
     return report
 
 

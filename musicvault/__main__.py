@@ -1,5 +1,5 @@
 """
-Package CLI entrypoint for Music Vault Manager v2.1.7.
+Package CLI entrypoint for Music Vault Manager v2.1.7.1.
 """
 import argparse
 import sys
@@ -608,6 +608,12 @@ def build_parser() -> argparse.ArgumentParser:
     la_p.add_argument("--ids-file", type=str, default="", help="UTF-8 file with one exact file ID per line")
     la_p.add_argument("--export-json", type=str, default="", help="Export the audit to UTF-8 JSON")
     la_p.add_argument("--export-csv", type=str, default="", help="Export one CSV row per exact ID")
+    la_p.add_argument(
+        "--export-summary",
+        type=str,
+        default="",
+        help="Export a compact summary (counts and per-axis percentages, no per-record rows)",
+    )
     la_p.add_argument("--sample-limit", type=int, default=10, help="Sample IDs retained per placement (default: 10)")
     la_p.add_argument(
         "--no-vault-map",
@@ -1371,6 +1377,7 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 ids_file=args.ids_file,
                 export_json=Path(args.export_json) if args.export_json else None,
                 export_csv=Path(args.export_csv) if args.export_csv else None,
+                export_summary=Path(args.export_summary) if args.export_summary else None,
                 sample_limit=args.sample_limit,
                 include_vault_map=not args.no_vault_map,
                 folder_limit=args.folder_limit,
