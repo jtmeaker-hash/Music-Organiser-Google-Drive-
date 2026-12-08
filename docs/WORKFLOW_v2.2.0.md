@@ -34,9 +34,10 @@ python -m pytest -q
 
 Acceptance:
 
-- All tests pass except (on a machine without ffmpeg) the two `test_v206_acoustic_*` FLAC tests and
-  the environment-specific installer dry-run test.
-- No new failure in `tests/test_v220_roadtrip.py`; that file must be 36/36.
+- All tests pass. The two `test_v206_acoustic_*` FLAC tests need `imageio-ffmpeg` (already a
+  dependency used by the acoustic path), and the installer dry-run test needs no pre-installed
+  packages.
+- `tests/test_v220_roadtrip.py` must be 36/36 and `tests/test_v220_acceptance.py` 16/16.
 - Record the exact counts in the acceptance log.
 
 ## 2. Schema migration

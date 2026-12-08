@@ -232,6 +232,7 @@ def test_acoustic_high_key_is_verified_alone():
             "acoustic_key": "8A",
             "acoustic_confidence": "HIGH",
             "acoustic_status": "completed",
+            "analyzer_version": "2.2.0",
         },
         [],
     )
@@ -248,6 +249,7 @@ def test_conflicting_acoustic_and_provider_keys_are_held_not_applied():
             "acoustic_key": "8A",
             "acoustic_confidence": "HIGH",
             "acoustic_status": "completed",
+            "analyzer_version": "2.2.0",
         },
         [_candidate("8B")],
     )
@@ -265,7 +267,13 @@ def test_missing_key_never_blocks_parent_routing():
 
 def test_manual_lock_wins_and_records_disagreement():
     state = evaluate_key_state(
-        {"file_id": "f1", "acoustic_key": "8A", "acoustic_confidence": "HIGH", "acoustic_status": "completed"},
+        {
+            "file_id": "f1",
+            "acoustic_key": "8A",
+            "acoustic_confidence": "HIGH",
+            "acoustic_status": "completed",
+            "analyzer_version": "2.2.0",
+        },
         [],
         {"value": "8b", "source": "sheet"},
     )
@@ -276,7 +284,7 @@ def test_manual_lock_wins_and_records_disagreement():
 
 def test_key_coverage_is_counted_separately_from_accuracy():
     states = [
-        evaluate_key_state({"file_id": "a", "acoustic_key": "8A", "acoustic_confidence": "HIGH", "acoustic_status": "completed"}, []),
+        evaluate_key_state({"file_id": "a", "acoustic_key": "8A", "acoustic_confidence": "HIGH", "acoustic_status": "completed", "analyzer_version": "2.2.0"}, []),
         evaluate_key_state({"file_id": "b"}, []),
     ]
     coverage = key_coverage(states)
@@ -382,13 +390,17 @@ def test_folder_plan_deduplicates_case_and_detects_duplicate_folders():
         ],
         existing_folders={
             "HARDSTYLE": ["hardstyle-id"],
-            "rawstyle": ["rawstyle-id"],
+            # A same-named root folder must NOT satisfy a nested subgenre destination.
+            "rawstyle": ["wrong-root-id"],
+            "Hardstyle/Rawstyle": ["rawstyle-id"],
             "House": ["house-1", "house-2"],
         },
     )
     by_name = {item["folder_name"]: item for item in plan["items"]}
     assert by_name["Hardstyle"]["status"] == "exists"
     assert by_name["Rawstyle"]["status"] == "exists"
+    assert by_name["Rawstyle"]["path"] == "Hardstyle/Rawstyle"
+    assert by_name["Rawstyle"]["folder_id"] == "rawstyle-id"
     assert by_name["Techno"]["status"] == "create_on_apply"
     assert by_name["House"]["status"] == "duplicate_existing_conflict"
     assert plan["counts"]["create"] == 1

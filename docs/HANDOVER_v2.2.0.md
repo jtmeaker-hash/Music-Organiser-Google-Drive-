@@ -15,7 +15,7 @@ Status: **candidate on `freebuff/v220-roadtrip`**, built from `freebuff/v217-ful
 | Sheet key sync | `musicvault/core/key_sync.py` | User Key validation, holds, locks, machine-column updates |
 | Vault folders | `musicvault/core/vault_folders.py` | canonical destinations, dedupe, gated creation |
 | Reliability | `musicvault/core/reliability.py` | stall causes, revisit guard, honest progress, phantom-run reconciliation |
-| Acoustic key | `musicvault/core/acoustic.py` | tuning-corrected chroma, analyzer 2.2.0 |
+| Acoustic key | `musicvault/core/acoustic.py`, `core/acoustic_evidence.py` | tuning-corrected chroma, analyzer 2.2.0, field-specific evidence compatibility |
 | Schema | `musicvault/db.py` | version 4, additive tables, verified `pre_v220_schema4` backup |
 | CLI | `musicvault/cli/commands.py`, `cli/menu.py`, `__main__.py` | new commands and regrouped menu |
 | Sheet setup | `musicvault/core/sheet_setup.py` | opt-in key headers + 24-value dropdown |
@@ -58,14 +58,54 @@ musicvault reliability                    # stalls, phantom runs, progress hones
 musicvault key-recovery [--apply ...]     # plan / apply key recovery
 musicvault key-override --file-id ... --key 8A | --clear
 musicvault key-sync [--apply ...]         # User Key validation and locks
-musicvault vault-folder-plan              # canonical folder plan (read-only)
-musicvault vault-folder-execute --apply ... # create approved missing folders
+musicvault vault-folder-plan [--mapping map.json]  # canonical/nested folder plan (read-only)
+musicvault vault-folder-execute --apply ... # create approved missing folders, parents first
 musicvault sheet-setup [--key-columns]    # opt-in key headers + Camelot dropdown
 musicvault progress                       # read-only live monitor
 ```
 
 `sheet-setup` without `--key-columns` behaves exactly like v2.1.7.3: eight manual-classification
 headers and two dropdowns. The key columns are never added to a live sheet implicitly.
+
+## Analyzer 2.0.7 -> 2.2.0 transition
+
+2.2.0 changed only the harmonic key path (tuning correction before chroma folding). BPM analysis is
+unchanged since 2.0.7, so evidence compatibility is now **per field**:
+
+- A 2.0.7 analysis keeps a valid BPM (`bpm_currency=current`); its key is
+  `stale_analyzer` and is excluded from key recovery and live key writes until a targeted key
+  reanalysis at 2.2.0.
+- `sheets_sync` no longer drops the whole local-acoustic candidate: a 2.0.7 candidate is written as
+  BPM-only (key removed) and reported as `stale_acoustic_key_fields_skipped`.
+- If a 2.2.0 reanalysis produces no promotable key, a previously accepted BPM from compatible
+  evidence is preserved (key removed) instead of marking the whole candidate stale.
+- `acoustic-audit` and `library-audit` report BPM and key currency separately and only schedule
+  reanalysis for the field that actually needs it.
+- No stored analysis row is deleted; all research candidates, field decisions, manual locks and
+  provenance survive the schema 3 -> 4 migration (tested with a populated database, a verified
+  backup, and an idempotent second open).
+
+## Vault folder nesting and operator mapping
+
+`vault-folder-plan` now plans nested destinations (`Vault/<Parent>/<Subgenre>`) as two items with a
+parent link, and `vault-folder-execute` creates the parent first, resolves its real Drive id and
+creates the subgenre **inside it** — not under the Vault root. A same-named root folder does not
+satisfy a nested destination. Existing nested folders are discovered by listing only the canonical
+parents the plan mentions (bounded Drive reads).
+
+Ambiguous destinations can be resolved with an operator-approved mapping file:
+
+```json
+{"aliases": {"Hardstyle X": "Hardstyle/Rawstyle"}}
+```
+
+or `{"aliases": {"Alias": {"parent": "Hardstyle", "subgenre": "Rawstyle"}}}`. Mappings are
+validated (real parent, subgenre must belong to it), echoed into the plan and bound into its preview
+hash, so an approval cannot silently change destination.
+
+File **moves** remain a separate approved route execution and still resolve direct
+`Vault/<Parent>` destinations; moving into a nested subgenre folder is not enabled in this
+candidate (see known issues).
 
 ## Safety properties
 
@@ -81,20 +121,23 @@ headers and two dropdowns. The key columns are never added to a live sheet impli
 ## Verification performed
 
 - Baseline v2.1.7.3 suite in this worktree: 811 passed, 3 failed.
-- Final v2.2.0 suite: **847 passed, 3 failed** (see below).
-- New v2.2.0 regressions: 36 passed (`tests/test_v220_roadtrip.py`).
+- Final v2.2.0 suite: **866 passed, 0 failed** (`pytest -q`, 280 s).
+- New v2.2.0 regressions: 52 passed (`tests/test_v220_roadtrip.py` 36 +
+  `tests/test_v220_acceptance.py` 16).
 - Functional smoke run earlier in development: v3->v4 migration, conflict held (acoustic 8A vs
   provider 8B), manual lock applied, folder alias dedupe, stall classification.
 
-The three failures are the same environment-bound failures as the untouched baseline, not silent
-passes:
+The three baseline failures were environment-bound and are resolved without weakening assertions:
 
-1. `test_stage1_installer.py::test_installer_dry_run_system_editable_and_preserves_config` —
-   editable-install path in this sandbox.
-2. `test_v206_acoustic_licensing_and_orchestration.py` — two tests need a working `ffmpeg` to build
-   FLAC fixtures; no ffmpeg is installed here.
+1. `test_stage1_installer.py::test_installer_dry_run_system_editable_and_preserves_config` — a
+   dry run now checks only the interpreter, because it has deliberately installed no packages.
+2. `test_v206_acoustic_licensing_and_orchestration.py` — the two FLAC-fixture tests now decode with
+   the `imageio-ffmpeg` binary installed in `.venv`.
 
-There are no ffmpeg-dependent tests in the new file, and no behavioural assertion was weakened.
+One sandbox-specific note: `test_stage0_safety.py::test_gitignore_covers_sensitive_and_generated_files`
+needs `safe.directory` for this worktree because the VM reports “dubious ownership”. Supplying it to
+child Git processes makes the test pass; it is not a repository change. On a normal checkout no
+environment override is needed.
 
 ## Known issues
 
@@ -105,10 +148,13 @@ There are no ffmpeg-dependent tests in the new file, and no behavioural assertio
   attribution stored in candidate metadata wherever a GetSongBPM key/BPM is shown.
 - AcousticBrainz is frozen at 2022 and its hard-dance coverage is weak; it is an optional backfill,
   not a primary key source.
-- Bumping the analyzer to 2.2.0 marks all stored acoustic evidence for reanalysis. That is correct
-  but costly on a full library; run it as a bounded, resumable job.
-- `vault-folder-execute` creates only direct children of the Vault root (parent and subgenre
-  segments are not nested inside each other). That matches the existing routing model.
+- The 2.2.0 analyzer marks the **key** field of 2.0.7 evidence for reanalysis; BPM is preserved.
+  Reanalysis still decodes audio, so run it as a bounded, resumable job after the current scan.
+- `vault-folder-execute` now creates nested parent/subgenre folders, but the move executors still
+  target a direct `Vault/<Parent>` folder. Moving files into a nested subgenre folder is not yet
+  enabled; do not describe nested folder creation as nested file routing.
+- Operator mapping is per-plan: a saved plan keeps the mapping it was built with, and editing the
+  mapping requires a new plan and a new approval hash.
 - `key-sync` machine-column writes are implemented but the live Sheet does not have the key columns
   until someone runs `sheet-setup --key-columns`, which is deliberately not automatic.
 

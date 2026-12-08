@@ -240,13 +240,15 @@ print(f'[✓] Verified Python {sys.version.split()[0]} and musicvault v{musicvau
     fi
 else
     echo "[DRY-RUN] Skipping live import check; verifying target interpreter ($TARGET_PY)..."
+    # A dry run installs nothing, so it must not require the runtime packages to already exist.
+    # Only the interpreter capability is verified here; the live branch above performs the strict
+    # import check after the real install.
     "$TARGET_PY" -c "
 import sys
 if sys.version_info < (3, 11):
     sys.stderr.write(f'[✗] Unsupported Python {sys.version.split()[0]}; Python 3.11+ is required.\n')
     sys.exit(1)
-for mod in ('mutagen', 'requests', 'googleapiclient', 'google.auth', 'google_auth_oauthlib', 'google_auth_httplib2'):
-    __import__(mod)
+print(f'[DRY-RUN] Python {sys.version.split()[0]} satisfies the 3.11+ requirement')
 "
 fi
 

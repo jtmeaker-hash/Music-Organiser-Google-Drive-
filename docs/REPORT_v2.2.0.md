@@ -50,7 +50,7 @@ Apply is gated by: exact preview fingerprint, `DRY_RUN=false`, `KEY_RECOVERY_APP
 a journal path, and re-collection of state at apply time. Any disagreement re-appears as a conflict
 rather than being force-written.
 
-## 4. Acoustic key detection change
+## 4. Acoustic key detection change and 2.0.7 evidence compatibility
 
 `estimate_tuning_cents()` estimates a global offset from spectral peaks (62 Hz–2 kHz, local maxima,
 magnitude-weighted circular mean). Chroma weights are rebuilt per 2-cent bucket and the offset is
@@ -71,9 +71,34 @@ Measured on this implementation (synthetic, deterministic):
 | Heavy noise (0.15) | May abstain to LOW; never promoted to a wrong key |
 
 **Accuracy on real hardstyle/hardcore is not measured.** No independently labelled reference audio
-was supplied, and this sandbox has no ffmpeg to decode any. The synthetic fixtures prove the
-estimator and the conflict safeguards work; they are not evidence of real-world accuracy. The
-`benchmark-key` workflow remains the way to measure it on a device with labelled tracks.
+was supplied. The synthetic fixtures prove the estimator and the conflict safeguards work; they are
+not evidence of real-world accuracy. `docs/BENCHMARK_v2.2.0.md` and
+`docs/benchmark_reference_template.csv` define the exact-ID, read-only comparison against 2.0.7 and
+2.2.0 measurements; the result remains provisional until that runs on labelled device tracks.
+
+### Field-specific compatibility
+
+Analyzer 2.2.0 changed only the key path, so evidence compatibility is per field:
+
+| Field | Minimum analyzer | 2.0.7 row | 2.2.0 row |
+| --- | --- | --- | --- |
+| BPM | 2.0.7 | current | current |
+| Key | 2.2.0 | stale for key only | current |
+
+Consequences implemented and tested:
+
+- Sheet write previews keep a 2.0.7 BPM and drop only its key (`stale_acoustic_key_fields_skipped`).
+- Key recovery refuses a pre-2.2.0 acoustic key (`acoustic_key_requires_targeted_reanalysis`).
+- A completed 2.2.0 analysis with no promotable key preserves a previously accepted BPM instead of
+  invalidating it (`bpm_evidence_preserved`).
+- `acoustic-audit` reports `bpm_stale_analyzer_version` and `key_stale_analyzer_version` separately,
+  plus `files_requiring_targeted_key_reanalysis`.
+- `library-audit` only schedules work for the unresolved field whose own currency is stale/missing;
+  a compatible BPM gap is held, not reanalyzed.
+
+No stored evidence is deleted. Schema 3 -> 4 migration is tested with populated candidates, field
+decisions and tracks; the pre-migration backup is verified with `PRAGMA integrity_check`, and a
+second open does not migrate again or create a second backup.
 
 ## 5. Coverage vs accuracy vs eligibility
 
@@ -90,12 +115,17 @@ estimator and the conflict safeguards work; they are not evidence of real-world 
 
 `plan_folder_creation` canonicalises parent/subgenre, drops a subgenre that does not belong to the
 parent, deduplicates case/alias variants, detects two existing folders with the same canonical name,
-and never proposes a move. `execute_folder_creation` requires:
+and never proposes a move. Nested destinations are planned as parent + child items, and an
+operator-approved `folder_mapping` resolves ambiguous aliases; the mapping is echoed into the plan
+and bound into its preview hash. `execute_folder_creation` requires:
 
 - exact plan fingerprint and an explicit `approved_folder_keys` set equal to the plan’s create set;
 - `DRY_RUN=false` and `VAULT_FOLDER_APPLY_ENABLED=true`;
 - a journal path and a per-run folder cap;
-- one `create_folder_once` attempt per folder, with parent listing before and read-back after.
+- one `create_folder_once` attempt per folder, with parent listing before and read-back after;
+- parents created first, then children inside the resolved parent id (a same-named root folder does
+  not satisfy a nested destination); a child whose parent could not be resolved is held as
+  `unknown`, never created under the root by accident.
 
 An exception during create is recorded as `unknown` and is **not** retried automatically. Moves stay
 in the existing approved route execution, so creating a folder cannot move a file.
@@ -115,12 +145,22 @@ in the existing approved route execution, so creating a folder cannot move a fil
 ## 8. Tests and verification
 
 - Baseline (v2.1.7.3, untouched): 811 passed, 3 failed.
-- Candidate: **847 passed, 3 failed**. The three failures are the baseline environment-bound
-  installer and ffmpeg-fixture cases; the analyzer-version assertions that initially failed were
-  updated to 2.2.0 and now pass.
+- Candidate: **866 passed, 0 failed** (`pytest -q`, 280 s). The three baseline failures were
+  environment-bound, not product defects, and are resolved:
+  - the two `test_v206_acoustic_*` FLAC cases now decode with `imageio-ffmpeg`;
+  - `test_stage1_installer.py::test_installer_dry_run_system_editable_and_preserves_config` passes
+    because `install.sh --dry-run` verifies only the interpreter, not packages it has not installed.
+  The sandbox also needs `safe.directory` supplied to child Git processes for the `.gitignore` probe;
+  that is a worktree-ownership quirk of this VM, not a code change (the test passes on a normal
+  checkout).
 - New: `tests/test_v220_roadtrip.py` (36 tests) covering Camelot, registry licensing/selection,
   GetSongBPM/AcousticBrainz parsing, key states/conflicts/locks, Sheet key sync holds, folder
   dedupe/creation, reliability, schema 3→4 migration, tuning correction and detuned key detection.
+- New: `tests/test_v220_acceptance.py` (16 tests) covering field-specific 2.0.7/2.2.0 evidence,
+  BPM-only Sheet candidates, preserved BPM after a keyless reanalysis, provider-family unification
+  and pacing, no-repeat provider work, independent HIGH/MEDIUM field writes, parent-first nested
+  folder creation, mapping-hash binding, backup verification and migration idempotency, and every
+  documented CLI command.
 - Superseded assertions changed deliberately: schema version 3→4, analyzer version 2.0.7→2.2.0,
   `SHEET_SETUP_VERSION` v2.1.6.1→v2.2.0, menu labels, version 2.2.0. No behavioural assertion was
   weakened.
@@ -130,9 +170,11 @@ in the existing approved route execution, so creating a folder cannot move a fil
 1. Real hardstyle/hardcore accuracy unmeasured (see §4).
 2. GetSongBPM attribution must be visible wherever its values are displayed.
 3. AcousticBrainz coverage is weak for hard dance and frozen since 2022.
-4. Analyzer 2.2.0 marks all stored acoustic evidence for reanalysis; run it bounded and resumable.
-5. Vault folder creation is limited to direct children of the Vault root; nested parent/subgenre
-   trees are not created.
-6. Machine key columns require an explicit `sheet-setup --key-columns` before `key-sync` can write
+4. Analyzer 2.2.0 marks the **key** of stored 2.0.7 evidence for targeted reanalysis; BPM is
+   preserved. Reanalysis still decodes audio, so run it bounded and resumable.
+5. Nested folder **creation** is implemented parent-first; the route/move executors still target a
+   direct `Vault/<Parent>` folder, so files are not yet moved into a nested subgenre folder.
+6. Real accuracy remains unmeasured until `docs/BENCHMARK_v2.2.0.md` runs with independent labels.
+7. Machine key columns require an explicit `sheet-setup --key-columns` before `key-sync` can write
    them.
-7. The staged commits are local to the candidate branch; nothing has been pushed or published.
+8. The staged commits are local to the candidate branch; nothing has been pushed or published.

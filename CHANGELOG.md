@@ -35,8 +35,11 @@ must be reviewed before any install or publish.
   peaks and the chroma weights are rebuilt per window, so a detuned master is folded onto the correct
   semitone instead of splitting one pitch class across two. A 5-cent dead band means estimator noise
   on degraded material is never "corrected" (that regressed the noise calibration by a tier in
-  testing). Analyzer version 2.2.0 marks stored 2.0.7 evidence for refresh; old acoustic results are
-  never deleted, only reported as due for reanalysis.
+  testing). Analyzer compatibility is now **per field**: 2.2.0 changed only the key path, so a 2.0.7
+  BPM stays current while only its key is marked for targeted reanalysis. Sheet writes keep the BPM
+  and drop the stale key (`stale_acoustic_key_fields_skipped`); key recovery refuses a pre-2.2.0
+  acoustic key; a 2.2.0 run with no promotable key preserves an already accepted BPM instead of
+  invalidating it. Old acoustic results are never deleted.
 - **P2 — metadata intelligence.** Provider plans are built from missing fields and capabilities;
   completed research is not repeated; HDRR remains the preferred harder-styles subgenre suggestion
   source; integer BPM, half-time and recording-identity safeguards are untouched. Coverage is
@@ -45,8 +48,11 @@ must be reviewed before any install or publish.
   do not belong to the parent, treats a subgenre as optional, deduplicates by case/alias and refuses
   when two existing folders share a canonical name. Missing folders are created by a separate,
   explicitly approved `vault-folder-plan` -> `vault-folder-execute` step with `create_folder_once`,
-  read-back verification and one attempt per folder; moves remain a separate approved route
-  execution, so folder creation can never move a file.
+  read-back verification and one attempt per folder. Nested destinations are created parent-first
+  inside the resolved parent id (a same-named root folder does not satisfy them), and an
+  operator-approved `--mapping` resolves ambiguous aliases into the plan and its preview hash.
+  Moves remain a separate approved route execution, so folder creation can never move a file;
+  moving into a nested subgenre folder is not yet enabled.
 - **P4 — Google Sheets.** Key columns (User Key, Suggested Key, Key Source, Key Sync State) and the
   24-value Camelot `User Key` dropdown are **opt-in** via `musicvault sheet-setup --key-columns`, so
   the running v2.1.7.3 scan's sheet is not widened by default. `key_sync.py` validates explicit User
@@ -58,9 +64,20 @@ must be reviewed before any install or publish.
   collision is gone. New commands: `providers`, `reliability`, `key-recovery`, `key-override`,
   `key-sync`, `vault-folder-plan`, `vault-folder-execute`, `progress`. Every routine operation has a
   native entry point; no external Python script is required.
-- **P6 — tests and docs.** 36 new offline regressions cover Camelot, provider licensing/selection,
+- **P1 — licensing verified from official pages.** GetSongBPM and GetSongKEY are treated as one
+  provider family sharing the `api.getsong.co` credential: CC BY 4.0 data, visible backlink
+  mandatory, 3,000 requests/hour, key blocked for one hour on excess. The client enforces a 1.25 s
+  delay, persists only fields it is permitted to store, records the attribution requirement and
+  redacts the credential from diagnostics. A provider with no completed work at the current content
+  version is queried once; completed work is not repeated.
+- **P4 — environment-bound tests resolved.** `imageio-ffmpeg` supplies the decoder used by the
+  acoustic tests, and `install.sh --dry-run` now verifies only the interpreter instead of importing
+  packages it has deliberately not installed. The complete offline suite passes.
+- **P6 — tests and docs.** 52 new offline regressions cover Camelot, provider licensing/selection,
   provider parsing, key states/conflicts/locks, Sheet key sync holds, folder dedupe/creation gating,
-  reliability classification, schema 3 -> 4 migration and detuned kick-heavy key detection. See
+  nested parent-first creation and mapping, field-specific evidence compatibility, schema 3 -> 4
+  migration with backup verification and idempotency, and detuned kick-heavy key detection.
+  `docs/BENCHMARK_v2.2.0.md` defines the exact-ID 2.0.7 vs 2.2.0 comparison. See
   `docs/REPORT_v2.2.0.md` for the full report, provider links, benchmark caveats and known issues, and
   `docs/WORKFLOW_v2.2.0.md` for the device acceptance runbook.
 
