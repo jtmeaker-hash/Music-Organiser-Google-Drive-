@@ -21,12 +21,14 @@ CAPABILITIES = {
     "discogs": {"identity", "genre", "subgenre", "label", "duration", "edition"},
     "hdrr": {"identity", "genre", "subgenre", "edition", "isrc"},
     "audiometa": {"identity", "bpm", "key", "duration", "isrc"},
+    "getsongbpm": {"identity", "bpm", "key", "isrc"},
     "sonovault": {"identity", "bpm", "key", "genre", "subgenre", "label", "duration", "isrc"},
 }
 AUDIT_NAMES = {
     "musicbrainz": "MusicBrainz",
     "sonovault": "SonoVault",
     "audiometa": "AudioMeta",
+    "getsongbpm": "GetSongBPM",
     "discogs": "Discogs",
     "hdrr": "HDRR",
 }
