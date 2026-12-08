@@ -1,5 +1,69 @@
 # Changelog
 
+## 2.2.0 — Roadtrip: key recovery, metadata intelligence, Vault routing and CLI overhaul
+
+A substantial feature release. Schema moves **3 -> 4** (additive tables only, verified backup first),
+the acoustic analyzer moves **2.0.7 -> 2.2.0** (tuning-corrected chroma), and
+`SHEET_SETUP_VERSION` moves to **v2.2.0**. The live v2.1.7.3 environment is untouched; this candidate
+must be reviewed before any install or publish.
+
+- **P0 — engine reliability.** New `musicvault reliability` diagnostics classify every hydration row
+  (`pending_never_attempted`, `past_retry_without_attempt`, `deferral_loop`, `version_mismatch`),
+  prove which `process_runs` rows are phantom by reading the process table, and report progress with
+  `None` rather than a fabricated zero when no denominator or throughput exists. Phantom runs are
+  only marked abandoned by an explicit, journaled `--abandon-run` after the process table proves them
+  dead; no process is signalled and no research row is touched. `research_revisit_guard` keeps
+  terminal research at the current content version from being re-queried unless a provider enrichment
+  is due, the content version changed, or `--force` is explicit.
+- **P1 — dedicated key recovery.** New `camelot.py` owns the 24-value vocabulary (canonicalisation,
+  musical conversion, relations, conflicts). New `key_recovery.py` resolves each track to locked /
+  verified / provisional / conflict / missing, retains provenance and confidence, reports conflicts
+  instead of silently tie-breaking, and exposes gated `plan` -> `apply` with an exact fingerprint and
+  a JSONL journal. A missing key is contractually never a parent-routing blocker. Manual overrides
+  (`musicvault key-override`) lock a value against later runs and can be cleared without deleting
+  research.
+- **P1 — providers, verified before integration.** `provider_registry.py` records availability,
+  licence, persistence permission, identity level, hard-dance coverage and attribution per provider.
+  Integrated: **GetSongBPM** (CC BY 4.0 data, visible backlink required, persistence permitted with
+  attribution, exact recording/song identity) and **AcousticBrainz** (CC0, optional MBID-keyed
+  backfill; frozen 2022, weak hard-dance coverage). **Beatport** requires a partner agreement and
+  forbids storing API data, and **TuneBat** has no public API (values are Spotify-sourced), so
+  neither is integrated or contacted. Each key provider supplies only the fields it actually has;
+  provider selection follows the missing field, never a fixed list, and local acoustic analysis
+  always leads because it measures the actual file.
+- **P1 — acoustic key detection.** `estimate_tuning_cents()` measures a global offset from spectral
+  peaks and the chroma weights are rebuilt per window, so a detuned master is folded onto the correct
+  semitone instead of splitting one pitch class across two. A 5-cent dead band means estimator noise
+  on degraded material is never "corrected" (that regressed the noise calibration by a tier in
+  testing). Analyzer version 2.2.0 marks stored 2.0.7 evidence for refresh; old acoustic results are
+  never deleted, only reported as due for reanalysis.
+- **P2 — metadata intelligence.** Provider plans are built from missing fields and capabilities;
+  completed research is not repeated; HDRR remains the preferred harder-styles subgenre suggestion
+  source; integer BPM, half-time and recording-identity safeguards are untouched. Coverage is
+  reported per field, separately from accuracy.
+- **P3 — Vault routing.** New `vault_folders.py` derives canonical destinations, drops subgenres that
+  do not belong to the parent, treats a subgenre as optional, deduplicates by case/alias and refuses
+  when two existing folders share a canonical name. Missing folders are created by a separate,
+  explicitly approved `vault-folder-plan` -> `vault-folder-execute` step with `create_folder_once`,
+  read-back verification and one attempt per folder; moves remain a separate approved route
+  execution, so folder creation can never move a file.
+- **P4 — Google Sheets.** Key columns (User Key, Suggested Key, Key Source, Key Sync State) and the
+  24-value Camelot `User Key` dropdown are **opt-in** via `musicvault sheet-setup --key-columns`, so
+  the running v2.1.7.3 scan's sheet is not widened by default. `key_sync.py` validates explicit User
+  Key cells, holds invalid or duplicate-header rows, previews machine-column suggestions, and only
+  writes User Key locks or machine columns through a separate gated, journaled apply. Manual edits and
+  locks are preserved; unresolved, suggested and verified values stay distinct.
+- **P5 — CLI and menu.** The interactive menu was rewritten into grouped, numbered sections (pipeline,
+  research, key recovery, acoustic, Sheets, Vault, reliability, providers, progress) and the old `S`
+  collision is gone. New commands: `providers`, `reliability`, `key-recovery`, `key-override`,
+  `key-sync`, `vault-folder-plan`, `vault-folder-execute`, `progress`. Every routine operation has a
+  native entry point; no external Python script is required.
+- **P6 — tests and docs.** 36 new offline regressions cover Camelot, provider licensing/selection,
+  provider parsing, key states/conflicts/locks, Sheet key sync holds, folder dedupe/creation gating,
+  reliability classification, schema 3 -> 4 migration and detuned kick-heavy key detection. See
+  `docs/REPORT_v2.2.0.md` for the full report, provider links, benchmark caveats and known issues, and
+  `docs/WORKFLOW_v2.2.0.md` for the device acceptance runbook.
+
 ## 2.1.7.3 — research telemetry, eligibility and progress correction (local candidate)
 
 Run #5 reported "immediate eligible research: 0" while 1,240 tracks held overdue retry stamps, a
