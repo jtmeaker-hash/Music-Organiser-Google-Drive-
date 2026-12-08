@@ -134,6 +134,7 @@ class Config:
             self.sonovault_api_key,
             self.audiometa_api_key,
             self.discogs_token,
+            self.getsongbpm_api_key,
         ]
         raw_contact = (self.get("MUSICBRAINZ_CONTACT") or "").strip()
         if raw_contact and raw_contact != DEFAULT_CONTACT:
@@ -151,6 +152,7 @@ class Config:
             "SONOVAULT_API_KEY",
             "AUDIOMETA_API_KEY",
             "DISCOGS_TOKEN",
+            "GETSONGBPM_API_KEY",
             "SOURCE_FOLDER_ID",
             "VAULT_FOLDER_ID",
             "SHEET_ID",
@@ -168,6 +170,7 @@ class Config:
             f"SONOVAULT_API_KEY={self._data.get('SONOVAULT_API_KEY', '')}",
             f"AUDIOMETA_API_KEY={self._data.get('AUDIOMETA_API_KEY', '')}",
             f"DISCOGS_TOKEN={self._data.get('DISCOGS_TOKEN', '')}",
+            f"GETSONGBPM_API_KEY={self._data.get('GETSONGBPM_API_KEY', '')}",
             "",
             "# Google Drive and Sheets IDs",
             f"SOURCE_FOLDER_ID={self._data.get('SOURCE_FOLDER_ID', DEFAULT_SOURCE_FOLDER_ID)}",
@@ -215,6 +218,27 @@ class Config:
     @property
     def discogs_token(self) -> Optional[str]:
         return self.get("DISCOGS_TOKEN")
+
+    @property
+    def getsongbpm_api_key(self) -> Optional[str]:
+        return self.get("GETSONGBPM_API_KEY")
+
+    @property
+    def acousticbrainz_enabled(self) -> bool:
+        """Optional CC0 key/BPM backfill keyed by MusicBrainz recording ID."""
+        return self.get_bool("ACOUSTICBRAINZ_ENABLED", False)
+
+    @property
+    def key_recovery_apply_enabled(self) -> bool:
+        return self.get_bool("KEY_RECOVERY_APPLY_ENABLED", False)
+
+    @property
+    def key_sync_apply_enabled(self) -> bool:
+        return self.get_bool("KEY_SYNC_APPLY_ENABLED", False)
+
+    @property
+    def vault_folder_apply_enabled(self) -> bool:
+        return self.get_bool("VAULT_FOLDER_APPLY_ENABLED", False)
 
     @property
     def source_folder_id(self) -> str:

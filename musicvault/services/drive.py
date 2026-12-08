@@ -418,7 +418,42 @@ class DriveService:
         return found
 
     def ensure_folder(self, parent_id: str, folder_name: str, allow_live_writes: bool = False) -> str:
-        raise RuntimeError("Live Google Drive folder creation is disabled in Music Vault v2.0.1 and later.")
+        raise RuntimeError(
+            "Generic live Google Drive folder creation is disabled in Music Vault v2.0.1 and later; "
+            "use create_folder_once from an approved folder plan (musicvault vault-folder-execute) "
+            "so creation is journaled and deduplicated."
+        )
+
+    def create_folder_once(
+        self, parent_id: str, folder_name: str, allow_live_writes: bool = False
+    ) -> str:
+        """Create exactly one folder under ``parent_id`` and return its Drive ID.
+
+        One attempt, no automatic retry: the caller must reconcile an unknown outcome instead of
+        creating a possible duplicate. Refuses unless the caller explicitly opts in, so previews and
+        reports can never create anything.
+        """
+        if not allow_live_writes:
+            raise RuntimeError("Live Google Drive folder creation requires explicit approval.")
+        if not getattr(self, "credentials", None) or getattr(self, "service", None) is None:
+            raise RuntimeError("Drive folder client is not initialised (no credentials/service).")
+        if not str(parent_id or "").strip() or not str(folder_name or "").strip():
+            raise ValueError("create_folder_once requires a parent_id and a folder_name")
+        if any(ch in str(folder_name) for ch in ("/", "\\", "\x00")):
+            raise ValueError("folder_name must be a single path segment")
+        created = self.service.files().create(
+            body={
+                "name": str(folder_name).strip(),
+                "mimeType": "application/vnd.google-apps.folder",
+                "parents": [str(parent_id).strip()],
+            },
+            fields="id, name, parents, mimeType",
+            supportsAllDrives=True,
+        ).execute()
+        folder_id = str((created or {}).get("id") or "")
+        if not folder_id:
+            raise RuntimeError("Drive did not return an ID for the created folder")
+        return folder_id
 
     def inspect_file(self, file_id: str) -> Dict[str, Any]:
         """Fetch file metadata for pre-flight verification (read-only)."""

@@ -15,7 +15,7 @@ from .core.matcher import extract_version_tokens, norm, parse_artists
 from .models import Candidate, Track, TrackMetadata
 from .providers.base import canonical_provider_family
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _AUDIO_EXTENSIONS = (
     ".mp3", ".wav", ".flac", ".aiff", ".aif",
@@ -580,6 +580,107 @@ class Database:
         pw_cols = {r["name"] for r in conn.execute("PRAGMA table_info(process_work)").fetchall()}
         if pw_cols and "acoustic_done" not in pw_cols:
             conn.execute("ALTER TABLE process_work ADD COLUMN acoustic_done INTEGER NOT NULL DEFAULT 0")
+        self._ensure_v4_tables(conn)
+
+    def _ensure_v4_tables(self, conn: sqlite3.Connection) -> None:
+        """Additive schema 4 (v2.2.0): manual field locks, key recovery runs and folder creations.
+
+        Every statement is ``IF NOT EXISTS`` and additive. No existing row, column or table is
+        rewritten, so a schema 3 database migrates in place and a fresh database gets the same shape.
+        """
+        for statement in (
+            """CREATE TABLE IF NOT EXISTS manual_field_locks (
+                file_id TEXT NOT NULL,
+                field_name TEXT NOT NULL,
+                value TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT 'manual',
+                note TEXT NOT NULL DEFAULT '',
+                actor TEXT NOT NULL DEFAULT 'user',
+                created_utc TEXT NOT NULL,
+                updated_utc TEXT NOT NULL,
+                PRIMARY KEY (file_id, field_name)
+            )""",
+            """CREATE INDEX IF NOT EXISTS idx_manual_field_locks_field
+               ON manual_field_locks(field_name, value)""",
+            """CREATE TABLE IF NOT EXISTS key_research_runs (
+                run_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                mode TEXT NOT NULL,
+                scope TEXT NOT NULL DEFAULT 'library',
+                status TEXT NOT NULL DEFAULT 'running',
+                selection_json TEXT NOT NULL DEFAULT '{}',
+                summary_json TEXT NOT NULL DEFAULT '{}',
+                started_utc TEXT NOT NULL,
+                updated_utc TEXT NOT NULL
+            )""",
+            """CREATE TABLE IF NOT EXISTS key_research_work (
+                run_id INTEGER NOT NULL,
+                file_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                status TEXT NOT NULL,
+                value TEXT NOT NULL DEFAULT '',
+                confidence TEXT NOT NULL DEFAULT '',
+                provenance TEXT NOT NULL DEFAULT '',
+                detail_json TEXT NOT NULL DEFAULT '{}',
+                updated_utc TEXT NOT NULL,
+                PRIMARY KEY (run_id, file_id, provider)
+            )""",
+            """CREATE INDEX IF NOT EXISTS idx_key_research_work_file
+               ON key_research_work(file_id, provider)""",
+            """CREATE TABLE IF NOT EXISTS vault_folder_creations (
+                folder_key TEXT PRIMARY KEY,
+                parent_id TEXT NOT NULL,
+                folder_name TEXT NOT NULL,
+                folder_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'planned',
+                plan_digest TEXT NOT NULL DEFAULT '',
+                journal_json TEXT NOT NULL DEFAULT '{}',
+                created_utc TEXT NOT NULL,
+                updated_utc TEXT NOT NULL
+            )""",
+            """CREATE INDEX IF NOT EXISTS idx_vault_folder_parent_name
+               ON vault_folder_creations(parent_id, folder_name)""",
+        ):
+            conn.execute(statement)
+
+    def _migrate_v3_to_v4(self) -> None:
+        """Additive schema 3 -> 4 migration after a verified online backup."""
+        now = _utc_iso()
+        conn = self._get_connection(isolation_level=None)
+        try:
+            conn.execute("PRAGMA busy_timeout = 0")
+            conn.execute("BEGIN IMMEDIATE")
+            backup = self.create_verified_backup("pre_v220_schema4")
+            self._ensure_v4_tables(conn)
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_utc, backup_path, notes) VALUES (?, ?, ?, ?)",
+                (4, now, backup.name, "additive_v220_key_recovery_and_folder_creation"),
+            )
+            conn.execute(
+                "INSERT INTO audit_log (event_type, file_id, details_json, created_utc) VALUES (?, ?, ?, ?)",
+                (
+                    "SCHEMA_MIGRATION",
+                    None,
+                    json.dumps(
+                        {
+                            "from_version": 3,
+                            "to_version": 4,
+                            "backup_file": backup.name,
+                            "change": "additive_v220_key_recovery_and_folder_creation",
+                        }
+                    ),
+                    now,
+                ),
+            )
+            conn.execute("PRAGMA user_version = 4")
+            conn.execute("COMMIT")
+        except (Exception, KeyboardInterrupt) as exc:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+            raise DatabaseMigrationError(f"Schema v4 migration aborted: {exc}") from exc
+        finally:
+            conn.close()
 
     def _seed_source_membership(self, conn: sqlite3.Connection) -> None:
         conn.execute("""
@@ -590,6 +691,224 @@ class Database:
             FROM tracks WHERE is_live_source = 1 AND quarantined = 0
                 AND COALESCE(configured_source_id, '') != ''
         """)
+
+    # --- v2.2.0: manual field locks, key recovery runs and folder creation journal ---
+
+    def get_manual_field_locks(
+        self,
+        file_ids: Optional[List[str]] = None,
+        field_name: Optional[str] = None,
+    ) -> Dict[str, Dict[str, Dict[str, Any]]]:
+        """Return ``{file_id: {field: row}}`` for persisted manual locks."""
+        sql = "SELECT * FROM manual_field_locks"
+        clauses: List[str] = []
+        params: List[Any] = []
+        ids = [str(f) for f in (file_ids or []) if str(f).strip()]
+        if ids:
+            clauses.append(f"file_id IN ({','.join('?' for _ in ids)})")
+            params.extend(ids)
+        if field_name:
+            clauses.append("field_name = ?")
+            params.append(str(field_name))
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        out: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        try:
+            with self._get_connection() as conn:
+                rows = conn.execute(sql, params).fetchall()
+        except sqlite3.Error:
+            return {}
+        for row in rows:
+            out.setdefault(str(row["file_id"]), {})[str(row["field_name"])] = dict(row)
+        return out
+
+    def set_manual_field_lock(
+        self,
+        file_id: str,
+        field_name: str,
+        value: str,
+        *,
+        source: str = "manual",
+        note: str = "",
+        actor: str = "user",
+        now_utc: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Create or replace one manual lock, preserving its original creation time."""
+        fid = str(file_id or "").strip()
+        field = str(field_name or "").strip().lower()
+        if not fid or not field:
+            raise ValueError("set_manual_field_lock requires a file_id and a field_name")
+        now = _utc_iso(now_utc)
+        with self._get_connection() as conn:
+            conn.execute(
+                """INSERT INTO manual_field_locks
+                   (file_id, field_name, value, source, note, actor, created_utc, updated_utc)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(file_id, field_name) DO UPDATE SET
+                     value = excluded.value,
+                     source = excluded.source,
+                     note = excluded.note,
+                     actor = excluded.actor,
+                     updated_utc = excluded.updated_utc""",
+                (fid, field, str(value or "").strip(), str(source or "manual"), str(note or "")[:500], str(actor or "user"), now, now),
+            )
+            row = conn.execute(
+                "SELECT * FROM manual_field_locks WHERE file_id = ? AND field_name = ?", (fid, field)
+            ).fetchone()
+        return dict(row) if row else {}
+
+    def clear_manual_field_lock(self, file_id: str, field_name: str) -> bool:
+        """Remove one manual lock. Returns True when a lock existed."""
+        with self._get_connection() as conn:
+            cur = conn.execute(
+                "DELETE FROM manual_field_locks WHERE file_id = ? AND field_name = ?",
+                (str(file_id or "").strip(), str(field_name or "").strip().lower()),
+            )
+        return bool(cur.rowcount)
+
+    def start_key_research_run(
+        self,
+        mode: str,
+        *,
+        scope: str = "library",
+        selection: Optional[Dict[str, Any]] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> int:
+        now = _utc_iso(now_utc)
+        with self._get_connection() as conn:
+            cur = conn.execute(
+                """INSERT INTO key_research_runs
+                   (mode, scope, status, selection_json, summary_json, started_utc, updated_utc)
+                   VALUES (?, ?, 'running', ?, '{}', ?, ?)""",
+                (str(mode or "plan"), str(scope or "library"), json.dumps(selection or {}), now, now),
+            )
+            return int(cur.lastrowid)
+
+    def save_key_research_work(
+        self,
+        run_id: int,
+        file_id: str,
+        provider: str,
+        status: str,
+        *,
+        value: str = "",
+        confidence: str = "",
+        provenance: str = "",
+        detail: Optional[Dict[str, Any]] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> None:
+        now = _utc_iso(now_utc)
+        with self._get_connection() as conn:
+            conn.execute(
+                """INSERT INTO key_research_work
+                   (run_id, file_id, provider, status, value, confidence, provenance, detail_json, updated_utc)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(run_id, file_id, provider) DO UPDATE SET
+                     status = excluded.status,
+                     value = excluded.value,
+                     confidence = excluded.confidence,
+                     provenance = excluded.provenance,
+                     detail_json = excluded.detail_json,
+                     updated_utc = excluded.updated_utc""",
+                (
+                    int(run_id),
+                    str(file_id),
+                    str(provider),
+                    str(status),
+                    str(value or ""),
+                    str(confidence or ""),
+                    str(provenance or ""),
+                    json.dumps(detail or {}, sort_keys=True),
+                    now,
+                ),
+            )
+
+    def finish_key_research_run(
+        self,
+        run_id: int,
+        *,
+        status: str,
+        summary: Optional[Dict[str, Any]] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> None:
+        now = _utc_iso(now_utc)
+        with self._get_connection() as conn:
+            conn.execute(
+                "UPDATE key_research_runs SET status = ?, summary_json = ?, updated_utc = ? WHERE run_id = ?",
+                (str(status), json.dumps(summary or {}, sort_keys=True), now, int(run_id)),
+            )
+
+    def get_key_research_run(self, run_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            if run_id is None:
+                row = conn.execute("SELECT * FROM key_research_runs ORDER BY run_id DESC LIMIT 1").fetchone()
+            else:
+                row = conn.execute("SELECT * FROM key_research_runs WHERE run_id = ?", (int(run_id),)).fetchone()
+            if not row:
+                return None
+            out = dict(row)
+            try:
+                out["selection"] = json.loads(out.pop("selection_json", "{}") or "{}")
+                out["summary"] = json.loads(out.pop("summary_json", "{}") or "{}")
+            except ValueError:
+                out["selection"] = {}
+                out["summary"] = {}
+            return out
+
+    def record_vault_folder_creation(
+        self,
+        folder_key: str,
+        parent_id: str,
+        folder_name: str,
+        *,
+        folder_id: str = "",
+        status: str = "planned",
+        plan_digest: str = "",
+        journal: Optional[Dict[str, Any]] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Record one canonical folder creation so a rerun cannot create it twice."""
+        now = _utc_iso(now_utc)
+        with self._get_connection() as conn:
+            conn.execute(
+                """INSERT INTO vault_folder_creations
+                   (folder_key, parent_id, folder_name, folder_id, status, plan_digest, journal_json, created_utc, updated_utc)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(folder_key) DO UPDATE SET
+                     folder_id = CASE WHEN excluded.folder_id != '' THEN excluded.folder_id ELSE vault_folder_creations.folder_id END,
+                     status = excluded.status,
+                     plan_digest = excluded.plan_digest,
+                     journal_json = excluded.journal_json,
+                     updated_utc = excluded.updated_utc""",
+                (
+                    str(folder_key),
+                    str(parent_id),
+                    str(folder_name),
+                    str(folder_id or ""),
+                    str(status),
+                    str(plan_digest or ""),
+                    json.dumps(journal or {}, sort_keys=True),
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM vault_folder_creations WHERE folder_key = ?", (str(folder_key),)
+            ).fetchone()
+        return dict(row) if row else {}
+
+    def get_vault_folder_creations(self, parent_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            if parent_id:
+                rows = conn.execute(
+                    "SELECT * FROM vault_folder_creations WHERE parent_id = ? ORDER BY folder_name",
+                    (str(parent_id),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM vault_folder_creations ORDER BY parent_id, folder_name"
+                ).fetchall()
+        return [dict(r) for r in rows]
 
     def _migrate_v2_to_v3(self) -> None:
         conn = self._get_connection(isolation_level=None)
@@ -625,7 +944,12 @@ class Database:
         if current_ver == SCHEMA_VERSION:
             self._ensure_additive_v3_extensions()
             return
+        if current_ver == 3:
+            self._migrate_v3_to_v4()
+            return
         if current_ver == 2:
+            # The v2 -> v3 migration creates every later additive table as it goes, so this ends at
+            # the current schema version with the v4 tables present.
             self._migrate_v2_to_v3()
             return
 
@@ -646,6 +970,10 @@ class Database:
             with self._get_connection() as conn:
                 tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
                 needed = not {
+                    "manual_field_locks",
+                    "key_research_runs",
+                    "key_research_work",
+                    "vault_folder_creations",
                     "hdrr_artists",
                     "hdrr_tracks",
                     "hdrr_artist_tracks",

@@ -328,6 +328,14 @@ def canonical_provider_family(provider_name: str) -> str:
         return "musicbrainz"
     if "hdrr" in p or "harddancereleaseradar" in p or "hard dance release radar" in p:
         return "hdrr"
+    if "getsongbpm" in p or "getsongbpm" in p.replace(" ", ""):
+        return "getsongbpm"
+    if "acousticbrainz" in p:
+        return "acousticbrainz"
+    if "beatport" in p:
+        return "beatport"
+    if "tunebat" in p:
+        return "tunebat"
     if "wikidata" in p or "onlineresearch" in p:
         return "wikidata"
     if "local_acoustic" in p or "local acoustic" in p or p == "acoustic":

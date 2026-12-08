@@ -1,0 +1,893 @@
+"""Dedicated key recovery engine (v2.2.0).
+
+The engine answers one question per track: *is this recording's musical key known well enough to use,
+and if not, which licensed source can establish it?* It never fabricates a key and never lets a
+missing key block parent-genre routing.
+
+State model
+-----------
+``locked``      an explicit manual override or user lock; authoritative, preserved across runs
+``verified``    HIGH-confidence evidence for this recording with no material conflict
+``provisional`` MEDIUM/LOW evidence, or a catalogue value whose identity is text-level only
+``conflict``    two independent sources disagree (including an embedded tag); held for review
+``missing``     no usable key evidence at all
+
+Every state carries provenance, confidence and the exact conflict (if any). A plan selects work by
+*missing field* and provider *capability/licence*, not by a fixed provider order. Research already
+completed at the current content version is not repeated unless explicitly requested.
+
+Persistence
+-----------
+``plan_key_recovery`` is read-only. ``apply_key_recovery`` needs the exact plan digest, a journal,
+``DRY_RUN=false`` and ``KEY_RECOVERY_APPLY_ENABLED=true``, and writes only ``field_decisions`` rows
+for keys the stored evidence already supports. It never writes a Sheet cell, moves a file or changes
+an acoustic analysis.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+from ..models import Candidate
+from .camelot import (
+    CAMELOT_DROPDOWN_VALUES,
+    CONFIDENCE_RANK,
+    camelot_relation,
+    camelot_to_musical,
+    canonical_camelot,
+    keys_conflict,
+    stronger_confidence,
+)
+from .library_scope import SCOPE_ALL, SCOPE_SOURCE, SCOPE_VAULT, normalize_scope
+from .provider_registry import (
+    FIELD_BPM,
+    FIELD_KEY,
+    available_providers,
+    get_provider,
+    key_providers,
+    providers_for_missing_fields,
+)
+
+KEY_RECOVERY_VERSION = "v2.2.0"
+KEY_APPLY_ENABLED = "KEY_RECOVERY_APPLY_ENABLED"
+KEY_FIELD = "key"
+KEY_STATES = ("locked", "verified", "provisional", "conflict", "missing")
+_ACCEPTED_CONFIDENCES = ("HIGH", "MEDIUM")
+_STRONG_VERIFICATIONS = ("ISRC supported", "Duration supported")
+_VERIFICATION_RANK = {
+    "ISRC supported": 3,
+    "Duration supported": 2,
+    "Text only": 1,
+    "Title-only review": 0,
+    "Review only (inferred)": 0,
+}
+
+
+def _utc_iso(now: Optional[datetime] = None) -> str:
+    return (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _digest(payload: Any) -> str:
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _confidence(value: Any, default: str = "LOW") -> str:
+    text = str(value or "").strip().upper()
+    return text if text in CONFIDENCE_RANK else default
+
+
+def _scope_clause(scope: str) -> str:
+    canonical = normalize_scope(scope, default=SCOPE_ALL)
+    if canonical == SCOPE_SOURCE:
+        return "(t.is_live_source = 1 OR EXISTS (SELECT 1 FROM root_membership rm WHERE rm.file_id = t.file_id AND rm.role = 'source'))"
+    if canonical == SCOPE_VAULT:
+        return "EXISTS (SELECT 1 FROM root_membership rm WHERE rm.file_id = t.file_id AND rm.role = 'vault')"
+    return (
+        "EXISTS (SELECT 1 FROM root_membership rm WHERE rm.file_id = t.file_id AND rm.role IN ('source','vault'))"
+    )
+
+
+@dataclass
+class KeyState:
+    """One track's current key knowledge and what would resolve it."""
+
+    file_id: str
+    name: str = ""
+    artist: str = ""
+    title: str = ""
+    in_source: bool = False
+    in_vault: bool = False
+    status: str = "missing"
+    current_key: str = ""
+    confidence: str = "LOW"
+    provenance: str = ""
+    accepted: bool = False
+    acoustic_key: str = ""
+    acoustic_confidence: str = ""
+    acoustic_status: str = ""
+    embedded_key: str = ""
+    manual_locked: bool = False
+    candidate_keys: List[Dict[str, Any]] = field(default_factory=list)
+    conflicts: List[Dict[str, Any]] = field(default_factory=list)
+    missing_fields: List[str] = field(default_factory=list)
+    providers: List[str] = field(default_factory=list)
+    reasons: List[str] = field(default_factory=list)
+    routing_blocker: bool = False
+    parent_routing_allowed: bool = True
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "file_id": self.file_id,
+            "name": self.name,
+            "artist": self.artist,
+            "title": self.title,
+            "in_source": self.in_source,
+            "in_vault": self.in_vault,
+            "status": self.status,
+            "current_key": self.current_key,
+            "musical_key": camelot_to_musical(self.current_key),
+            "confidence": self.confidence,
+            "provenance": self.provenance,
+            "accepted": self.accepted,
+            "acoustic_key": self.acoustic_key,
+            "acoustic_confidence": self.acoustic_confidence,
+            "acoustic_status": self.acoustic_status,
+            "embedded_key": self.embedded_key,
+            "manual_locked": self.manual_locked,
+            "candidate_keys": list(self.candidate_keys),
+            "conflicts": list(self.conflicts),
+            "missing_fields": list(self.missing_fields),
+            "providers": list(self.providers),
+            "reasons": list(self.reasons),
+            # Explicit, contract-level statement: a missing key never blocks parent routing.
+            "routing_blocker": False,
+            "parent_routing_allowed": True,
+        }
+
+
+def _load_rows(
+    db: Any,
+    scope: str,
+    file_ids: Optional[Sequence[str]] = None,
+    limit: int = 0,
+) -> List[Dict[str, Any]]:
+    clauses = [_scope_clause(scope), "COALESCE(t.quarantined, 0) = 0"]
+    params: List[Any] = []
+    ids = [str(f).strip() for f in (file_ids or []) if str(f).strip()]
+    if ids:
+        clauses.append(f"t.file_id IN ({','.join('?' for _ in ids)})")
+        params.extend(ids)
+    sql = f"""
+        SELECT t.file_id, t.name, t.artist, t.title, t.embedded_key, t.raw_key, t.version,
+               t.research_status, t.content_stale,
+               EXISTS (SELECT 1 FROM root_membership rm WHERE rm.file_id = t.file_id AND rm.role = 'source') AS in_source,
+               EXISTS (SELECT 1 FROM root_membership rm WHERE rm.file_id = t.file_id AND rm.role = 'vault') AS in_vault,
+               aa.status AS acoustic_status, aa.key AS acoustic_key,
+               aa.key_confidence AS acoustic_confidence, aa.analyzer_version,
+               aa.content_version AS acoustic_content_version, aa.key_reason AS acoustic_reason
+        FROM tracks t
+        LEFT JOIN acoustic_analyses aa ON aa.file_id = t.file_id
+        WHERE {' AND '.join(clauses)}
+        ORDER BY t.file_id
+    """
+    if limit and int(limit) > 0:
+        sql += f" LIMIT {int(limit)}"
+    with db._get_connection() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return [dict(r) for r in rows]
+
+
+def evaluate_key_state(
+    row: Dict[str, Any],
+    candidates: Sequence[Candidate],
+    manual_lock: Optional[Dict[str, Any]] = None,
+    *,
+    config: Any = None,
+    now_utc: Optional[datetime] = None,
+) -> KeyState:
+    """Resolve one track's key state from stored evidence. Pure and side-effect free."""
+    state = KeyState(
+        file_id=str(row.get("file_id") or ""),
+        name=str(row.get("name") or ""),
+        artist=str(row.get("artist") or ""),
+        title=str(row.get("title") or ""),
+        in_source=bool(row.get("in_source")),
+        in_vault=bool(row.get("in_vault")),
+        embedded_key=canonical_camelot(row.get("embedded_key") or row.get("raw_key")),
+    )
+
+    acoustic_key = canonical_camelot(row.get("acoustic_key"))
+    acoustic_status = str(row.get("acoustic_status") or "")
+    acoustic_conf = _confidence(row.get("acoustic_confidence")) if acoustic_key else ""
+    if acoustic_key and acoustic_status and acoustic_status != "completed":
+        acoustic_key = ""
+        acoustic_conf = ""
+    state.acoustic_key = acoustic_key
+    state.acoustic_confidence = acoustic_conf
+    state.acoustic_status = acoustic_status
+
+    active: List[Dict[str, Any]] = []
+    for cand in candidates:
+        if getattr(cand, "is_stale", False):
+            continue
+        key = canonical_camelot(getattr(cand, "key", None))
+        if not key:
+            continue
+        capability = get_provider(getattr(cand, "source_family", "") or getattr(cand, "provider", ""))
+        active.append(
+            {
+                "provider": str(getattr(cand, "provider", "") or ""),
+                "source_family": str(getattr(cand, "source_family", "") or ""),
+                "key": key,
+                "verification": str(getattr(cand, "verification", "") or ""),
+                "attribution": (capability.attribution if capability else ""),
+                "persistence": (capability.persistence if capability else ""),
+                "confidence_ceiling": (capability.key_confidence_ceiling if capability else "MEDIUM"),
+            }
+        )
+    state.candidate_keys = active
+
+    lock_value = canonical_camelot((manual_lock or {}).get("value"))
+    if lock_value:
+        state.manual_locked = True
+        state.status = "locked"
+        state.current_key = lock_value
+        state.confidence = "HIGH"
+        state.provenance = f"manual_lock:{(manual_lock or {}).get('source', 'manual')}"
+        state.accepted = True
+        for item in active:
+            if keys_conflict(item["key"], lock_value):
+                state.conflicts.append(
+                    {
+                        "kind": "manual_vs_provider",
+                        "provider": item["provider"],
+                        "their_key": item["key"],
+                        "relation": camelot_relation(item["key"], lock_value),
+                    }
+                )
+        if acoustic_key and keys_conflict(acoustic_key, lock_value):
+            state.conflicts.append(
+                {
+                    "kind": "manual_vs_acoustic",
+                    "their_key": acoustic_key,
+                    "relation": camelot_relation(acoustic_key, lock_value),
+                }
+            )
+        state.reasons.append("manual override is authoritative and is never overwritten by a run")
+        return state
+
+    provider_keys = {item["key"] for item in active}
+
+    # Choose the best-supported value. Acoustic HIGH/MEDIUM measures the exact file; a catalogue
+    # value is only usable with a recording-level identity.
+    acoustic_usable = acoustic_key and acoustic_conf in _ACCEPTED_CONFIDENCES
+    best_key = acoustic_key if acoustic_usable else ""
+    best_conf = acoustic_conf if acoustic_usable else ""
+    best_source = f"acoustic:{acoustic_conf}" if acoustic_usable else ""
+
+    if not best_key and active:
+        ranked = sorted(
+            active,
+            key=lambda item: (
+                _VERIFICATION_RANK.get(item["verification"], 0),
+                CONFIDENCE_RANK.get(item["confidence_ceiling"], 1),
+            ),
+            reverse=True,
+        )
+        top = ranked[0]
+        best_key = top["key"]
+        strongest_verification = top["verification"]
+        ceiling = _confidence(top["confidence_ceiling"], "LOW")
+        if strongest_verification in _STRONG_VERIFICATIONS:
+            best_conf = ceiling if CONFIDENCE_RANK.get(ceiling, 1) <= 2 else "MEDIUM"
+        else:
+            best_conf = "LOW"
+        attribution = f"; {top['attribution']}" if top.get("attribution") else ""
+        best_source = f"provider:{top['provider']}{attribution}"
+
+    if not best_key:
+        if state.embedded_key:
+            state.status = "provisional"
+            state.current_key = state.embedded_key
+            state.confidence = "LOW"
+            state.provenance = "embedded_tag:reference_only"
+            state.accepted = False
+            state.reasons.append("embedded tag is a reference hint, never sufficient on its own")
+        else:
+            state.status = "missing"
+        state.missing_fields = [FIELD_KEY]
+        state.reasons.append("no recording-level key evidence")
+    else:
+        state.current_key = best_key
+        state.confidence = best_conf or "LOW"
+        state.provenance = best_source
+        state.status = "verified" if state.confidence == "HIGH" else "provisional"
+        state.accepted = state.status == "verified"
+
+    # Material disagreement is always reported; it is never tie-broken silently.
+    disagreeing = sorted({item["key"] for item in active if keys_conflict(item["key"], best_key)})
+    if disagreeing:
+        state.conflicts.append(
+            {
+                "kind": "provider_disagreement",
+                "keys": disagreeing,
+                "chosen": best_key,
+                "relation": camelot_relation(disagreeing[0], best_key),
+            }
+        )
+    if acoustic_key and best_key and keys_conflict(acoustic_key, best_key):
+        state.conflicts.append(
+            {
+                "kind": "acoustic_vs_chosen",
+                "acoustic": acoustic_key,
+                "chosen": best_key,
+                "relation": camelot_relation(acoustic_key, best_key),
+            }
+        )
+    if state.embedded_key and best_key and keys_conflict(state.embedded_key, best_key):
+        state.conflicts.append(
+            {
+                "kind": "embedded_disagreement",
+                "embedded": state.embedded_key,
+                "chosen": best_key,
+                "relation": camelot_relation(state.embedded_key, best_key),
+            }
+        )
+
+    if state.conflicts:
+        hard_conflict = any(
+            c.get("kind") in ("provider_disagreement", "acoustic_vs_chosen", "manual_vs_acoustic", "manual_vs_provider")
+            for c in state.conflicts
+        )
+        if hard_conflict:
+            state.status = "conflict"
+            state.accepted = False
+            state.reasons.append("independent sources disagree; held for review, not auto-applied")
+
+    # Plan providers only for work that is still missing or unverified.
+    if state.status in ("missing", "provisional", "conflict"):
+        selection = providers_for_missing_fields([FIELD_KEY], config)
+        state.providers = [item["provider"] for item in selection.get(FIELD_KEY, [])]
+        if FIELD_KEY not in state.missing_fields:
+            state.missing_fields = [FIELD_KEY]
+        if not state.providers:
+            state.reasons.append(
+                "no licensed key provider is configured; add GETSONGBPM_API_KEY or run local acoustic analysis"
+            )
+    return state
+
+
+def collect_key_states(
+    config: Any,
+    db: Any,
+    *,
+    scope: str = SCOPE_ALL,
+    file_ids: Optional[Sequence[str]] = None,
+    limit: int = 0,
+    now_utc: Optional[datetime] = None,
+) -> List[KeyState]:
+    """Read stored evidence only (no network, no writes) and resolve every in-scope track."""
+    canonical_scope = normalize_scope(scope, default=SCOPE_ALL)
+    rows = _load_rows(db, canonical_scope, file_ids=file_ids, limit=limit)
+    ids = [row["file_id"] for row in rows]
+    locks = db.get_manual_field_locks(file_ids=ids, field_name=KEY_FIELD) if ids else {}
+    candidates = db.get_candidates_map(ids) if ids else {}
+    states: List[KeyState] = []
+    for row in rows:
+        state = evaluate_key_state(
+            row,
+            candidates.get(row["file_id"], []),
+            (locks.get(row["file_id"], {}) or {}).get(KEY_FIELD),
+            config=config,
+            now_utc=now_utc,
+        )
+        if not state.in_source and not state.in_vault and row.get("file_id"):
+            # A legacy record with no membership row is still counted, but labelled honestly.
+            state.reasons.append("record has no source/vault membership row")
+        states.append(state)
+    return states
+
+
+def key_coverage(states: Sequence[KeyState]) -> Dict[str, Any]:
+    """Coverage counted separately from accuracy: usable, provisional, conflicting and absent."""
+    total = len(states)
+    usable = sum(1 for s in states if s.status in ("verified", "locked"))
+    provisional = sum(1 for s in states if s.status == "provisional")
+    conflict = sum(1 for s in states if s.status == "conflict")
+    missing = sum(1 for s in states if s.status == "missing")
+    locked = sum(1 for s in states if s.status == "locked")
+
+    def _pct(numerator: int, denominator: int) -> Optional[float]:
+        return round(100.0 * numerator / denominator, 2) if denominator else None
+
+    return {
+        "total": total,
+        "usable_total": usable,
+        "verified": usable - locked,
+        "locked": locked,
+        "provisional": provisional,
+        "conflict": conflict,
+        "missing": missing,
+        "usable_percent": _pct(usable, total),
+        "evidence_percent": _pct(usable + provisional + conflict, total),
+        "missing_percent": _pct(missing, total),
+        "accuracy_note": (
+            "Usable is a coverage count, not an accuracy claim. Accuracy needs independently labelled "
+            "reference tracks (musicvault benchmark-key)."
+        ),
+    }
+
+
+def _scope_breakdown(states: Sequence[KeyState]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for role, predicate in (
+        ("source", lambda s: s.in_source),
+        ("vault", lambda s: s.in_vault),
+    ):
+        subset = [s for s in states if predicate(s)]
+        out[role] = key_coverage(subset)
+    return out
+
+
+def plan_key_recovery(
+    config: Any,
+    db: Any,
+    *,
+    scope: str = SCOPE_ALL,
+    file_ids: Optional[Sequence[str]] = None,
+    limit: int = 0,
+    now_utc: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Build a read-only key recovery plan (zero network, zero writes)."""
+    canonical_scope = normalize_scope(scope, default=SCOPE_ALL)
+    states = collect_key_states(
+        config, db, scope=canonical_scope, file_ids=file_ids, limit=limit, now_utc=now_utc
+    )
+    work = [
+        s.to_dict()
+        for s in states
+        if s.status in ("missing", "provisional", "conflict") or s.missing_fields
+    ]
+    provider_plan = providers_for_missing_fields([FIELD_KEY, FIELD_BPM], config)
+    capability_order = [p.key for p in key_providers(config)]
+    payload = {
+        "version": KEY_RECOVERY_VERSION,
+        "scope": canonical_scope,
+        "generated_utc": _utc_iso(now_utc),
+        "read_only": True,
+        "camelot_values": CAMELOT_DROPDOWN_VALUES,
+        "capability_order": capability_order,
+        "provider_plan": provider_plan,
+        "work": [
+            {
+                "file_id": item["file_id"],
+                "name": item["name"],
+                "status": item["status"],
+                "current_key": item["current_key"],
+                "confidence": item["confidence"],
+                "providers": item["providers"],
+                "missing_fields": item["missing_fields"],
+            }
+            for item in work
+        ],
+        "coverage": key_coverage(states),
+        "by_scope": _scope_breakdown(states),
+        "routing_policy": {
+            "missing_key_blocks_parent_routing": False,
+            "missing_bpm_blocks_parent_routing": False,
+            "missing_subgenre_blocks_parent_routing": False,
+            "note": "A verified parent may route even when key/BPM/subgenre are unresolved.",
+        },
+    }
+    payload["counts"] = {
+        "tracks": len(states),
+        "work": len(work),
+        "missing": sum(1 for s in states if s.status == "missing"),
+        "provisional": sum(1 for s in states if s.status == "provisional"),
+        "conflict": sum(1 for s in states if s.status == "conflict"),
+        "locked": sum(1 for s in states if s.status == "locked"),
+        "verified": sum(1 for s in states if s.status == "verified"),
+    }
+    payload["preview_hash"] = _digest(payload)
+    payload["preview_hash_basis"] = "version+scope+work+coverage+provider_plan"
+    return payload
+
+
+def _provider_registry_for_research(config: Any, providers_override: Optional[Dict[str, Any]] = None):
+    """Build only the key-capable clients that are licensed, configured and selected for key work."""
+    if providers_override is not None:
+        return providers_override
+    clients: Dict[str, Any] = {}
+    for provider in available_providers(config, field_name=FIELD_KEY):
+        if provider.key == "sonovault":
+            from ..providers.sonovault import SonoVaultProvider
+
+            clients["sonovault"] = SonoVaultProvider(
+                api_key=getattr(config, "sonovault_api_key", None),
+                contact=getattr(config, "contact", ""),
+                max_requests=30,
+                provider_terms_cleared=bool(getattr(config, "provider_terms_cleared", False)),
+            )
+        elif provider.key == "getsongbpm":
+            from ..providers.getsongbpm import GetSongBPMProvider
+
+            clients["getsongbpm"] = GetSongBPMProvider(
+                api_key=getattr(config, "getsongbpm_api_key", None),
+                contact=getattr(config, "contact", ""),
+                max_requests=30,
+            )
+        elif provider.key == "audiometa":
+            from ..providers.audiometa import AudioMetaProvider
+
+            clients["audiometa"] = AudioMetaProvider(
+                api_key=getattr(config, "audiometa_api_key", None),
+                contact=getattr(config, "contact", ""),
+                max_requests=30,
+                provider_terms_cleared=bool(getattr(config, "provider_terms_cleared", False)),
+            )
+        elif provider.key == "acousticbrainz":
+            if bool(getattr(config, "acousticbrainz_enabled", False)):
+                from ..providers.acousticbrainz import AcousticBrainzProvider
+
+                clients["acousticbrainz"] = AcousticBrainzProvider(
+                    contact=getattr(config, "contact", ""), max_requests=30
+                )
+    return clients
+
+
+def research_key_candidates(
+    config: Any,
+    db: Any,
+    *,
+    file_ids: Optional[Sequence[str]] = None,
+    scope: str = SCOPE_ALL,
+    limit: int = 0,
+    providers_override: Optional[Dict[str, Any]] = None,
+    now_utc: Optional[datetime] = None,
+    dry_run: bool = True,
+) -> Dict[str, Any]:
+    """Query the selected key providers for genuinely unresolved tracks, then re-plan.
+
+    Research is opt-in (``dry_run=False``) and bounded by ``limit``. A provider is contacted only
+    when it supplies the missing field and its licence permits persisting the result. Results are
+    saved as candidates at the current content version, so a rerun at that version does not repeat
+    the lookup; previously stored candidates are preserved.
+    """
+    states = collect_key_states(config, db, scope=scope, file_ids=file_ids, limit=limit, now_utc=now_utc)
+    targets = [
+        s for s in states if s.status in ("missing", "provisional", "conflict") and not s.manual_locked
+    ]
+    if int(limit) > 0:
+        targets = targets[: int(limit)]
+    clients = _provider_registry_for_research(config, providers_override)
+    selected = [key for key in clients if key]
+    attempts: List[Dict[str, Any]] = []
+    if dry_run:
+        return {
+            "version": KEY_RECOVERY_VERSION,
+            "dry_run": True,
+            "targets": [s.file_id for s in targets],
+            "providers": selected,
+            "attempts": [],
+            "network_requests": 0,
+            "writes": 0,
+        }
+    if not selected:
+        return {
+            "version": KEY_RECOVERY_VERSION,
+            "dry_run": False,
+            "targets": [s.file_id for s in targets],
+            "providers": [],
+            "attempts": [],
+            "network_requests": 0,
+            "writes": 0,
+            "blocked_reason": "no_licensed_key_provider_configured",
+        }
+
+    for state in targets:
+        existing = db.get_candidates(state.file_id)
+        merged: List[Candidate] = [c for c in existing if getattr(c, "is_stale", False) is False]
+        before_ids = {(c.provider, c.key, c.bpm) for c in merged}
+        per_track: List[Dict[str, Any]] = []
+        for name, client in clients.items():
+            if name == "acousticbrainz":
+                mbid = ""
+                for cand in existing:
+                    meta = getattr(cand, "source_metadata", {}) or {}
+                    if meta.get("mbid"):
+                        mbid = str(meta["mbid"])
+                        break
+                if not mbid:
+                    per_track.append({"provider": name, "status": "skipped_missing_mbid"})
+                    continue
+                try:
+                    found, outcome = client.lookup_mbid(mbid)
+                except Exception as exc:  # transport failure is reported, never guessed
+                    per_track.append({"provider": name, "status": "error", "error": type(exc).__name__})
+                    continue
+            else:
+                if not state.artist or not state.title:
+                    per_track.append({"provider": name, "status": "skipped_missing_identity"})
+                    continue
+                try:
+                    found, outcome = client.search_detailed(state.artist, state.title)
+                except Exception as exc:
+                    per_track.append({"provider": name, "status": "error", "error": type(exc).__name__})
+                    continue
+            usable = [c for c in found if canonical_camelot(getattr(c, "key", None))]
+            merged.extend(usable)
+            per_track.append(
+                {
+                    "provider": name,
+                    "status": getattr(outcome, "status", "").value
+                    if hasattr(getattr(outcome, "status", None), "value")
+                    else str(getattr(outcome, "status", "")),
+                    "candidates": len(found),
+                    "key_candidates": len(usable),
+                    "from_cache": bool(getattr(outcome, "from_cache", False)),
+                    "request_made": bool(getattr(outcome, "request_made", False)),
+                }
+            )
+        added = [
+            c
+            for c in merged
+            if (c.provider, c.key, c.bpm) not in before_ids and canonical_camelot(getattr(c, "key", None))
+        ]
+        if added:
+            db.save_candidates(state.file_id, merged)
+        attempts.append(
+            {
+                "file_id": state.file_id,
+                "providers": per_track,
+                "stored_candidates": len(added),
+                "repeated": not bool(added),
+            }
+        )
+    plan = plan_key_recovery(config, db, scope=scope, file_ids=file_ids, limit=limit, now_utc=now_utc)
+    return {
+        "version": KEY_RECOVERY_VERSION,
+        "dry_run": False,
+        "providers": selected,
+        "attempts": attempts,
+        "network_requests": sum(
+            1
+            for attempt in attempts
+            for p in attempt["providers"]
+            if p.get("request_made")
+        ),
+        "writes": sum(1 for attempt in attempts if attempt["stored_candidates"]),
+        "plan": plan,
+    }
+
+
+def _apply_gate(config: Any) -> bool:
+    if bool(getattr(config, "dry_run", True)):
+        return False
+    if bool(getattr(config, "key_recovery_apply_enabled", False)):
+        return True
+    try:
+        return bool(config.get_bool(KEY_APPLY_ENABLED, False))
+    except Exception:
+        return False
+
+
+def apply_key_recovery(
+    config: Any,
+    db: Any,
+    plan: Dict[str, Any],
+    *,
+    approval_hash: str,
+    journal_path: Optional[Path] = None,
+    now_utc: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Persist supported key decisions after an exact, switch-gated approval."""
+    if str(approval_hash or "").strip() != str(plan.get("preview_hash") or ""):
+        return {
+            "version": KEY_RECOVERY_VERSION,
+            "status": "refused",
+            "applied": False,
+            "reason": "approval hash does not match this plan",
+        }
+    if journal_path is None:
+        return {
+            "version": KEY_RECOVERY_VERSION,
+            "status": "refused",
+            "applied": False,
+            "reason": "a journal path is required",
+        }
+    if not _apply_gate(config):
+        return {
+            "version": KEY_RECOVERY_VERSION,
+            "status": "refused",
+            "applied": False,
+            "reason": "DRY_RUN must be false and KEY_RECOVERY_APPLY_ENABLED=true",
+        }
+
+    states = collect_key_states(
+        config,
+        db,
+        scope=plan.get("scope", SCOPE_ALL),
+        file_ids=None,
+        now_utc=now_utc,
+    )
+    by_id = {s.file_id: s for s in states}
+    now = _utc_iso(now_utc)
+    run_id = db.start_key_research_run(
+        "apply", scope=plan.get("scope", SCOPE_ALL), selection={"approval_hash": approval_hash}, now_utc=now_utc
+    )
+    journal_path = Path(journal_path)
+    journal_path.parent.mkdir(parents=True, exist_ok=True)
+    applied: List[Dict[str, Any]] = []
+    held: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+    for item in plan.get("work", []):
+        file_id = str(item.get("file_id") or "")
+        state = by_id.get(file_id)
+        if state is None:
+            skipped.append({"file_id": file_id, "reason": "no longer in scope"})
+            continue
+        if state.manual_locked or state.status == "locked":
+            skipped.append({"file_id": file_id, "reason": "manual lock preserved"})
+            continue
+        if item.get("status") == "conflict" or state.status == "conflict" or state.conflicts:
+            held.append({"file_id": file_id, "reason": "conflicting evidence needs review"})
+            db.save_key_research_work(
+                run_id,
+                file_id,
+                "engine",
+                "held_conflict",
+                value=state.current_key,
+                confidence=state.confidence,
+                provenance=state.provenance,
+                detail={"conflicts": state.conflicts},
+                now_utc=now_utc,
+            )
+            continue
+        key = canonical_camelot(state.current_key)
+        if not key or state.status not in ("verified", "provisional"):
+            held.append({"file_id": file_id, "reason": "no acceptable key evidence"})
+            continue
+        level = "HIGH" if state.status == "verified" else "MEDIUM"
+        decision_state = "HIGH_LOCKED" if level == "HIGH" else "MEDIUM_PROVISIONAL"
+        with db._get_connection() as conn:
+            existing = conn.execute(
+                "SELECT state, value FROM field_decisions WHERE file_id = ? AND field_name = 'key'",
+                (file_id,),
+            ).fetchone()
+            if existing and str(existing["state"] or "").upper() == "USER_LOCKED":
+                skipped.append({"file_id": file_id, "reason": "existing user-locked decision preserved"})
+                continue
+            conn.execute(
+                "INSERT INTO field_decisions (file_id, field_name, value, level, state, reason, updated_utc) "
+                "VALUES (?, 'key', ?, ?, ?, ?, ?) "
+                "ON CONFLICT(file_id, field_name) DO UPDATE SET "
+                "value=excluded.value, level=excluded.level, state=excluded.state, "
+                "reason=excluded.reason, updated_utc=excluded.updated_utc",
+                (
+                    file_id,
+                    key,
+                    level,
+                    decision_state,
+                    f"key_recovery:{state.provenance}"[:300],
+                    now,
+                ),
+            )
+        record = {
+            "file_id": file_id,
+            "key": key,
+            "level": level,
+            "status": state.status,
+            "provenance": state.provenance,
+        }
+        applied.append(record)
+        db.save_key_research_work(
+            run_id,
+            file_id,
+            "engine",
+            "applied",
+            value=key,
+            confidence=level,
+            provenance=state.provenance,
+            detail={"decision_state": decision_state},
+            now_utc=now_utc,
+        )
+        with journal_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"event": "apply_key_decision", "utc": now, **record}, sort_keys=True) + "\n")
+
+    summary = {
+        "version": KEY_RECOVERY_VERSION,
+        "status": "completed" if not held else "partial",
+        "applied": len(applied),
+        "held": len(held),
+        "skipped": len(skipped),
+        "approval_hash": approval_hash,
+        "journal": str(journal_path),
+        "routing_blocker": False,
+    }
+    db.finish_key_research_run(run_id, status=summary["status"], summary=summary, now_utc=now_utc)
+    with journal_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"event": "apply_key_summary", "utc": now, **summary}, sort_keys=True) + "\n")
+    return {
+        "version": KEY_RECOVERY_VERSION,
+        **summary,
+        "applied_items": applied,
+        "held_items": held,
+        "skipped_items": skipped,
+    }
+
+
+def set_key_override(
+    db: Any,
+    file_id: str,
+    key: str,
+    *,
+    note: str = "",
+    actor: str = "user",
+    now_utc: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Persist an explicit manual key override and lock it against later runs."""
+    canonical = canonical_camelot(key)
+    if not canonical:
+        raise ValueError(f"'{key}' is not a valid key; use one of the 24 Camelot values")
+    now = _utc_iso(now_utc)
+    lock = db.set_manual_field_lock(
+        file_id, KEY_FIELD, canonical, source="manual_override", note=note, actor=actor, now_utc=now_utc
+    )
+    with db._get_connection() as conn:
+        conn.execute(
+            "INSERT INTO field_decisions (file_id, field_name, value, level, state, reason, updated_utc) "
+            "VALUES (?, 'key', ?, 'USER', 'USER_LOCKED', ?, ?) "
+            "ON CONFLICT(file_id, field_name) DO UPDATE SET "
+            "value=excluded.value, level=excluded.level, state=excluded.state, "
+            "reason=excluded.reason, updated_utc=excluded.updated_utc",
+            (str(file_id), canonical, f"manual_key_override:{note or 'user'}"[:300], now),
+        )
+    return {
+        "file_id": str(file_id),
+        "key": canonical,
+        "musical_key": camelot_to_musical(canonical),
+        "locked": True,
+        "lock": lock,
+        "routing_blocker": False,
+    }
+
+
+def clear_key_override(db: Any, file_id: str) -> Dict[str, Any]:
+    """Remove a manual key lock without touching research or acoustic evidence."""
+    removed = db.clear_manual_field_lock(file_id, KEY_FIELD)
+    with db._get_connection() as conn:
+        row = conn.execute(
+            "SELECT state FROM field_decisions WHERE file_id = ? AND field_name = 'key'", (str(file_id),)
+        ).fetchone()
+        if row and str(row["state"] or "").upper() == "USER_LOCKED":
+            conn.execute(
+                "DELETE FROM field_decisions WHERE file_id = ? AND field_name = 'key'", (str(file_id),)
+            )
+    return {"file_id": str(file_id), "cleared": bool(removed), "research_preserved": True}
+
+
+def key_override_report(db: Any) -> Dict[str, Any]:
+    """List every manual key lock with its provenance, for previews and Sheet sync."""
+    locks = db.get_manual_field_locks(field_name=KEY_FIELD)
+    items = []
+    for file_id, fields in sorted(locks.items()):
+        row = fields.get(KEY_FIELD) or {}
+        value = canonical_camelot(row.get("value"))
+        if not value:
+            continue
+        items.append(
+            {
+                "file_id": file_id,
+                "key": value,
+                "musical_key": camelot_to_musical(value),
+                "source": row.get("source", "manual"),
+                "note": row.get("note", ""),
+                "updated_utc": row.get("updated_utc", ""),
+            }
+        )
+    return {"count": len(items), "items": items, "camelot_values": CAMELOT_DROPDOWN_VALUES}
