@@ -19,11 +19,33 @@ import requests
 
 from .. import __version__
 from ..config import DEFAULT_CONTACT, redact_secrets
+from ..core.live_progress import note_rate_limit, note_retry, note_timeout, provider_operation
 
 logger = logging.getLogger("musicvault.providers")
 
 _EPOCH_SECONDS_THRESHOLD = 1_000_000_000.0
 _EPOCH_MILLIS_THRESHOLD = 1_000_000_000_000.0
+
+
+def _progress_endpoint(url: str) -> str:
+    """Short, secret-free label for the HTTP operation shown in live progress."""
+    try:
+        text = str(url or "").split("?", 1)[0]
+        for prefix in ("https://", "http://"):
+            if text.startswith(prefix):
+                text = text[len(prefix):]
+                break
+        return ("GET " + text)[:80]
+    except Exception:
+        return "GET"
+
+
+def _progress_safely(func: Any, *args: Any, **kwargs: Any) -> None:
+    """Report a live-progress event; monitoring must never affect provider behaviour."""
+    try:
+        func(*args, **kwargs)
+    except Exception:
+        pass
 
 _DOCUMENTED_QUOTA_CODES = {
     "quota_exceeded",
@@ -979,6 +1001,7 @@ class BaseProvider:
             self.request_count += 1
             self.stats["calls"] += 1
 
+            _progress_safely(provider_operation, self.name, _progress_endpoint(url), attempt=attempt + 1)
             started = self._clock_mono()
             try:
                 try:
@@ -1137,11 +1160,19 @@ class BaseProvider:
                     wait_s = max(breaker_wait, server_wait or (2.0 * (2 ** attempt)))
                     err_kind = "musicbrainz_503_rate_limit" if is_mb_503_rl else "http_429_rate_limit"
                     self.stats["rate_limited"] += 1
+                    _progress_safely(note_rate_limit, self.name, wait_s)
                     if is_mb_503_rl:
                         self.stats["mb_503_rate_limited"] += 1
 
                     # Retry in-place ONLY if within remaining run cap AND full server wait fits sleep budget
                     if not breaker_wait and attempt < 2 and self.request_count < self.max_requests and self._sleep_bounded(wait_s):
+                        _progress_safely(
+                            note_retry,
+                            self.name,
+                            f"HTTP {code} rate limited",
+                            attempt=attempt + 1,
+                            delay_seconds=wait_s,
+                        )
                         continue
 
                     reason = f"HTTP {code} rate limited (retry after {wait_s:.1f}s)"
@@ -1171,6 +1202,13 @@ class BaseProvider:
                     # Server Retry-After (if any) always wins; jitter applies only to our own backoff.
                     backoff = max(server_wait or 0.0, self._transient_backoff(2.0, attempt))
                     if not breaker_wait and attempt < 2 and self.request_count < self.max_requests and self._sleep_bounded(backoff):
+                        _progress_safely(
+                            note_retry,
+                            self.name,
+                            f"HTTP {code} server error",
+                            attempt=attempt + 1,
+                            delay_seconds=backoff,
+                        )
                         continue
 
                     cd_wait = max(breaker_wait, server_wait or 0.0, 30.0)
@@ -1284,11 +1322,19 @@ class BaseProvider:
 
             except requests.Timeout as exc:
                 self.stats["timeouts"] += 1
+                _progress_safely(note_timeout, self.name, timeout)
                 breaker_wait = self.request_monitor.observe(
                     "temporary_failures", self._clock_mono() - started, self._now_utc_normalized(),
                 ) if self.request_monitor else 0.0
                 backoff = self._transient_backoff(1.5, attempt)
                 if not breaker_wait and attempt < 2 and self.request_count < self.max_requests and self._sleep_bounded(backoff):
+                    _progress_safely(
+                        note_retry,
+                        self.name,
+                        "request timeout",
+                        attempt=attempt + 1,
+                        delay_seconds=backoff,
+                    )
                     continue
                 reason = f"Request timeout ({self._redact(exc)})"
                 cd_utc = self._set_cooldown(
@@ -1316,6 +1362,13 @@ class BaseProvider:
                 ) if self.request_monitor else 0.0
                 backoff = self._transient_backoff(1.5, attempt)
                 if not breaker_wait and attempt < 2 and self.request_count < self.max_requests and self._sleep_bounded(backoff):
+                    _progress_safely(
+                        note_retry,
+                        self.name,
+                        "network error",
+                        attempt=attempt + 1,
+                        delay_seconds=backoff,
+                    )
                     continue
                 reason = f"Network error ({self._redact(exc)})"
                 cd_utc = self._set_cooldown(

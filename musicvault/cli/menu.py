@@ -116,6 +116,10 @@ def _safe(label: str, fn: Any, config: Config) -> None:
 def _pipeline(config: Config, db: Database) -> None:
     """Bounded, resumable full-library pass: scan, hydrate, research, preview."""
     if not _confirm("Run the bounded full-library pass (scan, hydrate, research, preview)"):
+        from ..core.live_progress import operation
+
+        with operation(config, "Full library pass", operation_name="pipeline") as progress:
+            progress.cancel("operator declined before any work")
         print("[i] Cancelled. Nothing was run.")
         return
     run_scan(config, db)
@@ -472,21 +476,38 @@ def _key_only_recovery(config: Config, db: Database) -> None:
 
 
 def _progress(config: Config) -> None:
+    """Live progress monitor: active operations first, then the persisted engine snapshot."""
+    from ..core.live_progress import read_live_operations
     from ..db import Database as _Database
     from .progress_report import run_progress
 
+    live = read_live_operations(config)
+    active = int(live.get("active") or 0)
+    watch = False
+    if active:
+        watch = _confirm(
+            f"{active} active operation(s): watch live until they finish (Ctrl+C to stop)"
+        )
     run_progress(
         config,
         _Database(config.db_path, initialize=False, read_only=True),
-        once=True,
-        watch=False,
+        once=not watch,
+        watch=watch,
         interval=2.0,
         width=0,
         export_json=None,
+        live=True,
+        stop_when_idle=True,
     )
+    if not watch:
+        print("\n[i] A second terminal can follow this live: musicvault progress --live --watch")
 
 
 def _master_progress(config: Config, db: Database) -> None:
+    from ..core.live_progress import read_live_operations, render_live_operations
+
+    print(render_live_operations(read_live_operations(config)))
+    print()
     export = _ask("Export machine-readable progress JSON (blank = screen only)")
     run_master_progress(
         config,

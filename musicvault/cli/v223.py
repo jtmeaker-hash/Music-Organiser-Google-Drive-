@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from ..config import Config
+from ..core import live_progress
+from ..core.live_progress import progress_operation
 from ..db import Database
 from .formatting import export_safe_json
 
@@ -63,8 +65,43 @@ def _read_tracks_sheet(config: Config, sheets: Any) -> Dict[str, Any]:
     return {"index": index, "raw_by_num": raw_by_num, "header": header, "rows": rows}
 
 
+def _live_track_counter(**counters: int):
+    """Per-track callback for core planners: feeds the active live-progress operation."""
+
+    def _callback(index: int, total: int, file_id: str) -> None:
+        live = live_progress.current()
+        if live is None:
+            return
+        if total and live.total != total:
+            live.set_total(total)
+        live.item(str(file_id), counters=counters or None)
+
+    return _callback
+
+
+def _live_stage(stage: str, *, total: Optional[int] = None) -> None:
+    live = live_progress.current()
+    if live is not None:
+        live.set_stage(stage, total=total if total is not None else live.total)
+
+
 def _progress_line(snapshot: Mapping[str, Any]) -> None:
     """One compact, Termux-readable progress line (no full-screen redraw)."""
+    live = live_progress.current()
+    if live is not None:
+        reported: Dict[str, Any] = {
+            "processed": snapshot.get("completed"),
+            "counters": {
+                "recovered": int(snapshot.get("moved") or 0),
+                "held": int(snapshot.get("held") or 0),
+                "failed": int(snapshot.get("failed") or 0),
+                "skipped": int(snapshot.get("skipped") or 0),
+            },
+            "name": f"batch {snapshot.get('current_batch')}/{snapshot.get('batch_total')}",
+        }
+        if snapshot.get("total") is not None:
+            reported["total"] = snapshot.get("total")
+        live.set_progress(**reported)
     eta = snapshot.get("eta_seconds")
     eta_text = "?" if eta is None else f"{int(eta)}s"
     print(
@@ -88,6 +125,7 @@ def _write_json(path: Optional[Path], payload: Any, config: Config) -> None:
 # ---------------------------------------------------------------------------
 
 
+@progress_operation("Parent planning", operation_name="parent_plan")
 def run_master_parent_plan(
     config: Config,
     db: Database,
@@ -163,6 +201,7 @@ def run_master_parent_plan(
     return plan
 
 
+@progress_operation("Parent execution", operation_name="parent_execute")
 def run_master_parent_execute(
     config: Config,
     db: Database,
@@ -239,6 +278,7 @@ def run_master_parent_execute(
     return result
 
 
+@progress_operation("Parent reconciliation", operation_name="parent_reconcile")
 def run_master_parent_reconcile(
     config: Config,
     db: Database,
@@ -267,6 +307,7 @@ def run_master_parent_reconcile(
     return result
 
 
+@progress_operation("Parent rollback", operation_name="parent_rollback")
 def run_master_parent_rollback(
     config: Config,
     db: Database,
@@ -320,6 +361,7 @@ def run_master_parent_rollback(
 # ---------------------------------------------------------------------------
 
 
+@progress_operation("Sheet planning", operation_name="sheet_plan")
 def run_master_sheet_plan(
     config: Config,
     db: Database,
@@ -361,6 +403,7 @@ def run_master_sheet_plan(
     return plan
 
 
+@progress_operation("Sheet execution", operation_name="sheet_execute")
 def run_master_sheet_execute(
     config: Config,
     db: Database,
@@ -415,6 +458,7 @@ def run_master_sheet_execute(
     return result
 
 
+@progress_operation("Sheet rollback", operation_name="sheet_rollback")
 def run_master_sheet_rollback(
     config: Config,
     db: Database,
@@ -461,6 +505,7 @@ def run_master_sheet_rollback(
 # ---------------------------------------------------------------------------
 
 
+@progress_operation("Master execution progress", operation_name="master_progress")
 def run_master_progress(
     config: Config,
     db: Database,
@@ -535,6 +580,7 @@ def run_master_progress(
 # ---------------------------------------------------------------------------
 
 
+@progress_operation("Metadata recovery plan", operation_name="metadata_recovery_plan")
 def run_evidence_recovery_plan(
     config: Config,
     db: Database,
@@ -545,7 +591,14 @@ def run_evidence_recovery_plan(
 ) -> Dict[str, Any]:
     from ..core.evidence_recovery import build_recovery_plan
 
-    plan = build_recovery_plan(db, config, scope=scope, fields=fields)
+    _live_stage("evaluating stored evidence")
+    plan = build_recovery_plan(
+        db,
+        config,
+        scope=scope,
+        fields=fields,
+        progress_callback=_live_track_counter(),
+    )
     counts = plan.get("counts") or {}
     print("\n=== CACHED EVIDENCE RECOVERY PLAN (READ-ONLY) ===")
     print(f"  Tracks evaluated:           {counts.get('tracks_evaluated', 0)}")
@@ -570,6 +623,7 @@ def run_evidence_recovery_plan(
     return plan
 
 
+@progress_operation("Metadata recovery apply", operation_name="metadata_recovery_apply")
 def run_evidence_recovery_apply(
     config: Config,
     db: Database,
@@ -600,12 +654,16 @@ def run_evidence_recovery_apply(
     return result
 
 
+@progress_operation("Key hold audit", operation_name="key_hold_audit")
 def run_key_hold_audit(
     config: Config, db: Database, *, scope: str = "all", export_json: Optional[Path] = None
 ) -> Dict[str, Any]:
     from ..core.key_recovery_audit import classify_key_holds, key_hold_report_lines
 
-    report = classify_key_holds(db, config, scope=scope)
+    _live_stage("classifying key holds")
+    report = classify_key_holds(
+        db, config, scope=scope, progress_callback=_live_track_counter()
+    )
     print("\n=== KEY HOLD AUDIT (READ-ONLY) ===")
     for line in key_hold_report_lines(report, limit=12):
         print(f"  {line}")
@@ -613,6 +671,7 @@ def run_key_hold_audit(
     return report
 
 
+@progress_operation("Key-only recovery", operation_name="key_only_recovery")
 def run_key_only_recovery(
     config: Config,
     db: Database,
@@ -626,7 +685,10 @@ def run_key_only_recovery(
 ) -> Dict[str, Any]:
     from ..core.key_recovery_audit import apply_key_only_recovery, plan_key_only_recovery
 
-    plan = plan_key_only_recovery(db, config, scope=scope)
+    _live_stage("building the key-only plan")
+    plan = plan_key_only_recovery(
+        db, config, scope=scope, progress_callback=_live_track_counter()
+    )
     summary = plan.get("summary") or {}
     reconciliation = plan.get("reconciliation") or {}
     print("\n=== TARGETED KEY-ONLY RECOVERY (READ-ONLY PLAN) ===")
@@ -652,6 +714,7 @@ def run_key_only_recovery(
     print(f"  Plan digest:                {plan.get('plan_sha256')}")
     payload: Dict[str, Any] = plan
     if apply:
+        _live_stage("applying approved keys")
         result = apply_key_only_recovery(
             db,
             config,
@@ -659,6 +722,7 @@ def run_key_only_recovery(
             str(approval_hash or "").strip(),
             journal_path=journal_path,
             allow_local_apply=allow_local_apply,
+            progress_callback=_live_track_counter(),
         )
         payload = {"plan": plan, "apply": result}
         print("\n=== KEY-ONLY RECOVERY (APPLY) ===")
@@ -671,6 +735,7 @@ def run_key_only_recovery(
     return payload
 
 
+@progress_operation("Tempo audit", operation_name="tempo_audit")
 def run_tempo_audit(
     config: Config,
     db: Database,
@@ -689,6 +754,7 @@ def run_tempo_audit(
     return report
 
 
+@progress_operation("HDRR policy audit", operation_name="hdrr_audit")
 def run_hdrr_policy_audit(
     config: Config,
     db: Database,
@@ -771,6 +837,7 @@ def _eligibility_records(config: Config, db: Database, scope: str) -> List[Dict[
     return records
 
 
+@progress_operation("Eligibility comparison", operation_name="eligibility")
 def run_eligibility_comparison(
     config: Config,
     db: Database,
@@ -803,6 +870,7 @@ def run_eligibility_comparison(
     return payload
 
 
+@progress_operation("Completion dashboard", operation_name="completion")
 def run_completion_dashboard(
     config: Config,
     db: Database,
@@ -873,6 +941,7 @@ def run_subgenre_dropdown(
     return body
 
 
+@progress_operation("Subgenre plan", operation_name="subgenre_plan")
 def run_subgenre_plan(
     config: Config,
     db: Database,
@@ -914,6 +983,7 @@ def run_subgenre_plan(
     return plan
 
 
+@progress_operation("Subgenre execution", operation_name="subgenre_execute")
 def run_subgenre_execute(
     config: Config,
     db: Database,
@@ -963,6 +1033,7 @@ def run_subgenre_execute(
     return result
 
 
+@progress_operation("Subgenre rollback", operation_name="subgenre_rollback")
 def run_subgenre_rollback(
     config: Config,
     db: Database,

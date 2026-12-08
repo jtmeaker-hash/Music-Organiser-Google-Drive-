@@ -45,7 +45,7 @@ import hashlib
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 from ..providers.base import canonical_provider_family
 from .acoustic_evidence import analyzer_version_supports_field
@@ -693,8 +693,14 @@ def classify_key_holds(
     *,
     scope: str = "all",
     now_utc: Optional[datetime] = None,
+    progress_callback: Optional[Callable[[int, int, str], None]] = None,
 ) -> Dict[str, Any]:
-    """Attribute every in-scope key hold to exactly one primary category. Read-only."""
+    """Attribute every in-scope key hold to exactly one primary category. Read-only.
+
+    ``progress_callback(index, total, file_id)`` is an optional, purely observational hook for the
+    shared live-progress reporter: one call per in-scope hold with a 1-based index, the exact total
+    and the file ID. A failing callback is ignored and never aborts the audit.
+    """
     canonical_scope = normalize_scope(scope, default="all")
     states = collect_key_states(config, db, scope=canonical_scope, now_utc=now_utc)
     ids = [state.file_id for state in states]
@@ -704,7 +710,13 @@ def classify_key_holds(
     cleared = _cleared_families(config)
 
     holds: List[Dict[str, Any]] = []
-    for state in states:
+    total_states = len(states)
+    for position, state in enumerate(states, start=1):
+        if progress_callback is not None:
+            try:
+                progress_callback(position, total_states, str(state.file_id))
+            except Exception:
+                pass
         comparisons = [
             _candidate_view(
                 candidate,
@@ -867,9 +879,16 @@ def plan_key_only_recovery(
     *,
     scope: str = "all",
     now_utc: Optional[datetime] = None,
+    progress_callback: Optional[Callable[[int, int, str], None]] = None,
 ) -> Dict[str, Any]:
     """Build the immutable, read-only plan of keys recoverable from cached evidence."""
-    audit = classify_key_holds(db, config, scope=scope, now_utc=now_utc)
+    audit = classify_key_holds(
+        db,
+        config,
+        scope=scope,
+        now_utc=now_utc,
+        progress_callback=progress_callback,
+    )
     items: List[Dict[str, Any]] = []
     invalid_camelot: List[Dict[str, str]] = []
     for hold in audit["holds"]:
@@ -1004,6 +1023,7 @@ def apply_key_only_recovery(
     journal_path: Optional[Path] = None,
     allow_local_apply: bool = False,
     now_utc: Optional[datetime] = None,
+    progress_callback: Optional[Callable[[int, int, str], None]] = None,
 ) -> Dict[str, Any]:
     """Persist the approved key decisions locally, revalidating every item first.
 
@@ -1045,7 +1065,9 @@ def apply_key_only_recovery(
         }
 
     scope = str(plan.get("scope") or "all")
-    fresh = classify_key_holds(db, config, scope=scope, now_utc=now_utc)
+    fresh = classify_key_holds(
+        db, config, scope=scope, now_utc=now_utc, progress_callback=progress_callback
+    )
     by_id = {hold["file_id"]: hold for hold in fresh["holds"]}
 
     now = _utc_iso(now_utc)

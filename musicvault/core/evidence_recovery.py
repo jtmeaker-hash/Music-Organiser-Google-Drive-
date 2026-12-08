@@ -35,7 +35,7 @@ from collections import Counter
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from ..db import Database
 from .acoustic_evidence import candidate_field_compatibility
@@ -634,8 +634,14 @@ def classify_evidence_reuse(
     sheet_rows: Optional[Any] = None,
     fields: Optional[Iterable[str]] = None,
     now: Optional[datetime] = None,
+    progress_callback: Optional[Callable[[int, int, str], None]] = None,
 ) -> Dict[str, Any]:
-    """Classify stored evidence that is not yet usable/transferred. Read-only, no network."""
+    """Classify stored evidence that is not yet usable/transferred. Read-only, no network.
+
+    ``progress_callback(index, total, file_id)`` is an optional, purely observational hook for the
+    shared live-progress reporter. It is called once per in-scope track with a 1-based index, the
+    exact in-scope total and the track ID; a failing callback is ignored and never aborts the pass.
+    """
     field_list = _normalise_fields(fields)
     canonical_scope = normalize_scope(scope)
     sheet = _sheet_snapshot(sheet_rows)
@@ -655,7 +661,13 @@ def classify_evidence_reuse(
     entries: List[Dict[str, Any]] = []
     track_stats: Dict[str, Dict[str, Any]] = {}
     errors: List[Dict[str, Any]] = []
-    for track in tracks:
+    total_tracks = len(tracks)
+    for position, track in enumerate(tracks, start=1):
+        if progress_callback is not None:
+            try:
+                progress_callback(position, total_tracks, str(track.file_id))
+            except Exception:
+                pass
         try:
             track_entries, stats = _classify_track(
                 db,
@@ -832,10 +844,17 @@ def build_recovery_plan(
     fields: Optional[Iterable[str]] = None,
     sheet_rows: Optional[Any] = None,
     now: Optional[datetime] = None,
+    progress_callback: Optional[Callable[[int, int, str], None]] = None,
 ) -> Dict[str, Any]:
     """Build the read-only, digest-bound recovery plan (no writes, no network)."""
     classification = classify_evidence_reuse(
-        db, config, scope=scope, sheet_rows=sheet_rows, fields=fields, now=now
+        db,
+        config,
+        scope=scope,
+        sheet_rows=sheet_rows,
+        fields=fields,
+        now=now,
+        progress_callback=progress_callback,
     )
     field_list = list(classification["fields"])
     grouped: Dict[str, Dict[str, Any]] = {}

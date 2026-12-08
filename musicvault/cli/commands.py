@@ -29,8 +29,10 @@ from ..core.sheets_sync import (
     rollback_sheets_manifest,
     sync_artist_rules_to_sheet,
 )
+from ..core import live_progress
 from ..core.hydrator import hydrate_live_inventory
 from ..core.inventory import scan_root
+from ..core.live_progress import progress_operation
 from ..core.organizer import evaluate_live_preview
 from ..core.replay import execute_offline_research_replay
 from ..core.researcher import execute_research_batch
@@ -198,6 +200,7 @@ def run_backup(config: Config, db: Database, label: str = "manual") -> Optional[
         return None
 
 
+@progress_operation("Library scan", operation_name="scan")
 def run_scan(
     config: Config,
     db: Database,
@@ -254,6 +257,7 @@ def run_scan(
     return result
 
 
+@progress_operation("Metadata hydration", operation_name="hydrate")
 def run_hydrate(
     config: Config,
     db: Database,
@@ -325,6 +329,20 @@ def run_hydrate(
     started = time.monotonic()
 
     def _on_progress(i: int, total: int, tr: Track, status: str, used_b: int) -> None:
+        live = live_progress.current()
+        if live is not None:
+            if live.total != total:
+                live.set_total(total)
+            low = str(status or "").lower()
+            if "fail" in low or "error" in low:
+                counters = {"failed": 1}
+            elif "held" in low or "unresolved" in low or "title" in low or "ambiguous" in low:
+                counters = {"held": 1}
+            elif "skip" in low or "preserved" in low:
+                counters = {"skipped": 1}
+            else:
+                counters = {"recovered": 1}
+            live.item(tr.name or tr.file_id, counters=counters)
         if i == 1 or i == total or i % 5 == 0:
             elapsed = time.monotonic() - started
             origin = tr.metadata.identity_origin or "-"
@@ -569,6 +587,7 @@ def _research_report_rows(
     return csv_rows, json_rows
 
 
+@progress_operation("Metadata research", operation_name="research")
 def run_research(
     config: Config,
     db: Database,
@@ -605,6 +624,26 @@ def run_research(
         return reporter_holder["r"]
 
     def _on_progress_event(ev: Any, track: Track) -> None:
+        live = live_progress.current()
+        if live is not None:
+            if live.total != ev.total:
+                live.set_total(ev.total)
+            if ev.kind == "deferred":
+                counters = {"skipped": 1, "deferred": 1}
+            elif ev.status in ("success", "partial"):
+                counters = {"recovered": 1}
+            elif ev.status == "no_match":
+                counters = {"skipped": 1}
+            elif ev.status == "unresolved":
+                counters = {"held": 1}
+            elif ev.status in ("retryable_failure", "permanent_unsupported"):
+                counters = {"failed": 1}
+            else:
+                counters = {}
+            live.item(
+                track.name or ev.file_id,
+                counters=counters or None,
+            )
         if ev.kind == "deferred":
             run_events[ev.file_id] = {
                 "attempt_state": "deferred_without_attempt",
@@ -1728,6 +1767,7 @@ def run_recover_research(
     return masked_report
 
 
+@progress_operation("Library preview", operation_name="preview")
 def run_preview(
     config: Config,
     db: Database,
@@ -2418,6 +2458,7 @@ def run_replay_research(
     return export_payload
 
 
+@progress_operation("Acoustic analysis", operation_name="acoustic")
 def run_analyze_acoustic(
     config: Config,
     db: Database,
@@ -2468,6 +2509,19 @@ def run_analyze_acoustic(
         return {"mode": "error", "error": "missing_google_credentials"}
     drive = DriveService(creds)
 
+    def _on_acoustic(index: int, total: int, track: Any, result: Any) -> None:
+        live = live_progress.current()
+        if live is None:
+            return
+        if live.total != total:
+            live.set_total(total)
+        status = str(getattr(result, "status", "") or "").lower()
+        failed = status not in ("completed", "ok", "success", "")
+        live.item(
+            getattr(track, "name", "") or str(getattr(result, "file_id", "") or ""),
+            counters={"failed": 1} if failed else {"recovered": 1},
+        )
+
     def _exec(work_db: Database) -> Dict[str, Any]:
         return execute_acoustic_batch(
             config,
@@ -2483,6 +2537,7 @@ def run_analyze_acoustic(
             reanalyze_outdated=reanalyze_outdated,
             hydrate_headers=hydrate_headers,
             header_cap_kib=header_cap_kib,
+            progress_callback=_on_acoustic,
         )
 
     if dry_run:
@@ -4479,6 +4534,7 @@ def run_parent_route_execute(
     return result
 
 
+@progress_operation("Inventory reconciliation", operation_name="reconcile")
 def run_inventory_reconcile(
     config: Config,
     db: Database,
@@ -4643,6 +4699,7 @@ def _collect_vault_folder_map(
     }
 
 
+@progress_operation("Library audit", operation_name="audit")
 def run_library_audit(
     config: Config,
     db: Database,

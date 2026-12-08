@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional
 
 from .. import __version__
 from ..config import Config
+from ..core.live_progress import read_live_operations, render_live_operations
 from ..db import Database
 from .formatting import export_safe_json, get_terminal_width
 
@@ -326,7 +327,11 @@ def _join(parts: List[str]) -> str:
     return " | ".join(part for part in parts if part)
 
 
-def render_progress(snapshot: Dict[str, Any], width: int = 0) -> str:
+def render_progress(
+    snapshot: Dict[str, Any],
+    width: int = 0,
+    live: Optional[Dict[str, Any]] = None,
+) -> str:
     """Compact, terminal-friendly rendering. Unknown is printed as ``unknown``, never ``0``."""
     limit = width or min(get_terminal_width(), 100)
     process = snapshot.get("process") or {}
@@ -387,7 +392,11 @@ def render_progress(snapshot: Dict[str, Any], width: int = 0) -> str:
     bpm_yield = acoustic.get("bpm_yield_percent")
     key_yield = acoustic.get("key_yield_percent")
 
-    lines = [
+    lines = []
+    if live is not None:
+        lines.extend(render_live_operations(live).splitlines())
+        lines.append("")
+    lines.extend([
         f"MusicVault {snapshot.get('version', '')} — progress (read-only, no lock, 0 network calls)",
         f"  Engine:     {state}",
         f"  Run:        {run_label}",
@@ -457,7 +466,7 @@ def render_progress(snapshot: Dict[str, Any], width: int = 0) -> str:
         f"  Providers:  {'; '.join(cooldown_parts)}",
         f"  Unknown:    {', '.join(snapshot.get('unknowns') or []) or 'none'}",
         f"  As of:      {snapshot.get('as_of_utc', '')}",
-    ]
+    ])
     # Wrap instead of clipping: a measured value must never disappear because a terminal is
     # narrow. A zero width keeps the lines intact.
     if not limit:
@@ -482,30 +491,61 @@ def render_progress(snapshot: Dict[str, Any], width: int = 0) -> str:
 
 def run_progress(
     config: Config,
-    db: Database,
+    db: Optional[Database],
     *,
     once: bool = False,
     watch: bool = False,
     interval: float = 2.0,
     width: int = 0,
     export_json: Optional[Path] = None,
+    live: bool = False,
+    stop_when_idle: bool = False,
 ) -> int:
-    """Print one snapshot, or refresh it until interrupted. Never takes the writer lock."""
-    if not Path(config.db_path).exists():
+    """Print one snapshot, or refresh it until interrupted. Never takes the writer lock.
+
+    ``live=True`` adds the shared live-operation block (operation, stage, current track/provider,
+    processed/total, rate, ETA, retries/rate-limits/timeouts, stalled flag) read from the progress
+    records written by the running engine. Reading them opens no database connection at all, so the
+    monitor can run beside a write-locked engine and can never mutate the library.
+
+    ``stop_when_idle=True`` ends a live watch once no operation reports as active, which is what the
+    interactive menu uses instead of an endless refresh.
+    """
+    interactive = bool(watch) or (not once and sys.stdout.isatty())
+    live_report = read_live_operations(config) if live else None
+    has_database = Path(config.db_path).exists()
+    if live and not has_database and db is None:
+        # Live monitoring is valid before the first scan: there is simply no database snapshot yet.
+        pass
+    elif not has_database and db is None:
         print("[!] No local database yet: progress is unknown until an inventory scan has run.")
         return 1
-    interactive = bool(watch) or (not once and sys.stdout.isatty())
     try:
         while True:
-            snapshot = collect_progress(db, config)
-            rendered = render_progress(snapshot, width=width)
+            live_report = read_live_operations(config) if live else None
+            if has_database and db is not None:
+                snapshot = collect_progress(db, config)
+                rendered = render_progress(snapshot, width=width, live=live_report)
+                payload: Any = (
+                    {"live": live_report, "snapshot": snapshot} if live else snapshot
+                )
+            else:
+                rendered = render_live_operations(live_report or {}, width=width)
+                # Keep the machine-readable shape identical with and without a database.
+                payload = (
+                    {"live": live_report or {}, "snapshot": None}
+                    if live
+                    else (live_report or {})
+                )
             if interactive:
                 sys.stdout.write("\033[H\033[2J")
             print(rendered, flush=True)
             if export_json:
-                path = export_safe_json(export_json, snapshot, config.known_secrets())
+                path = export_safe_json(export_json, payload, config.known_secrets())
                 print(f"[✓] Exported progress snapshot to {path}")
             if not interactive:
+                break
+            if stop_when_idle and int((live_report or {}).get("active") or 0) == 0:
                 break
             time.sleep(max(0.5, float(interval)))
     except KeyboardInterrupt:

@@ -128,6 +128,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     prg_p.add_argument("--once", action="store_true", help="Print one snapshot and exit")
     prg_p.add_argument(
+        "--live",
+        action="store_true",
+        help=(
+            "Include live operations (stage, current track/provider, processed/total, rate, ETA, "
+            "retries/rate-limits/timeouts, stalled flag) from the running engine's progress records"
+        ),
+    )
+    prg_p.add_argument(
         "--watch",
         action="store_true",
         help="Refresh until interrupted (default: refresh only on an interactive terminal)",
@@ -1288,17 +1296,25 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.command == "progress":
             # Strictly read-only monitor. It deliberately skips `database_lock`, which is exactly
             # what lets it observe a run that holds it: `mode=ro` in Database(read_only=True) makes a
-            # write impossible, and no schema migration or additive extension is attempted.
+            # write impossible, and no schema migration or additive extension is attempted. With
+            # --live it also reads the engine's live progress records, which are plain files, so a
+            # missing database is not an error there.
             from .cli.progress_report import run_progress
 
+            db = (
+                None
+                if args.live and not Path(config.db_path).exists()
+                else Database(config.db_path, initialize=False, read_only=True)
+            )
             return run_progress(
                 config,
-                Database(config.db_path, initialize=False, read_only=True),
+                db,
                 once=args.once,
                 watch=args.watch,
                 interval=args.interval,
                 width=args.width,
                 export_json=Path(args.export_json) if args.export_json else None,
+                live=bool(args.live),
             )
         with database_lock(config.db_path):
             db = Database(config.db_path, initialize=False)
