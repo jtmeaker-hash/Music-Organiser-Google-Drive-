@@ -178,3 +178,56 @@ in the existing approved route execution, so creating a folder cannot move a fil
 7. Machine key columns require an explicit `sheet-setup --key-columns` before `key-sync` can write
    them.
 8. The staged commits are local to the candidate branch; nothing has been pushed or published.
+
+## 10. Device handover — upgrade and rollback
+
+These are the commands to use on the device. They were **not** executed here (no device checkout, no
+live database, no Drive access); the offline equivalents in this worktree were tested.
+
+### Before upgrading
+
+1. Let the running acoustic scan finish: `musicvault progress` should show it idle, or stop it
+   cleanly and let it resume later. Do not install over the active checkout.
+2. Capture the benchmark baseline for the labelled IDs (see `docs/BENCHMARK_v2.2.0.md`):
+   `musicvault validate --scope all --export-json measurements_207.json`.
+3. Take a verified backup outside the candidate checkout:
+   `musicvault backup --label pre_v220`.
+
+### Upgrade in an isolated environment
+
+```bash
+cd ~/musicvault-src            # a clean clone, not the running install
+git fetch origin && git checkout freebuff/v220-roadtrip   # or the reviewed release tag
+python -m venv .venv && . .venv/bin/activate
+pip install -e .
+musicvault --version           # must print 2.2.0
+musicvault status              # reads the existing DB; no network, no writes
+musicvault migrate             # verifies pre_v220_schema4 backup, then schema 3 -> 4
+musicvault status              # confirm schema 4 and intact counts
+```
+
+Then, still without touching Drive:
+
+```bash
+musicvault acoustic-audit --export-json acoustic_audit_220.json
+musicvault library-audit --export-json library_audit_220.json
+```
+
+The audit must show BPM as current for 2.0.7 rows and only key reanalysis outstanding. Run that
+reanalysis bounded and resumable (`musicvault analyze-acoustic --scope all --limit N --apply`),
+then export the 2.2.0 measurements and score both runs.
+
+Only after the audit and the benchmark review: switch the live install to the candidate, then use
+`musicvault sheet-setup --key-columns` (opt-in), `vault-folder-plan --mapping ...`, and the approved
+apply steps. Nothing is written to the Sheet or Drive without its own preview hash and journal.
+
+### Rollback preserving evidence
+
+1. Stop the candidate process; leave `musicvault.db`, `-wal`, `-shm` untouched.
+2. Keep the schema-4 database and every journal (`key_recovery_*.jsonl`, `key_sync_*.jsonl`,
+   folder-creation journals) as evidence.
+3. Restore the verified backup (`musicvault.db.pre_v220_schema4_<timestamp>.sqlite`) as
+   `musicvault.db`, or reinstall v2.1.7.3 and let it open the schema-3 copy. v2.1.7.3 refuses a
+   schema-4 database rather than corrupting it.
+4. Research candidates, manual locks and accepted metadata remain in the restored copy; nothing is
+   reconstructed from logs.
