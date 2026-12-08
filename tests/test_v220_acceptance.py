@@ -183,7 +183,7 @@ def test_library_audit_does_not_reanalyze_a_compatible_bpm_gap():
     assert workload["fields_unresolved"] == ["key"]
 
 
-def test_old_acoustic_key_is_not_usable_until_reanalysed():
+def test_old_acoustic_key_is_retained_and_flagged_for_optional_reanalysis():
     state = evaluate_key_state(
         {
             "file_id": "f1",
@@ -194,10 +194,41 @@ def test_old_acoustic_key_is_not_usable_until_reanalysed():
         },
         [],
     )
-    assert state.status != "verified"
-    assert state.accepted is False
-    assert any("acoustic_key_requires_targeted_reanalysis" in reason for reason in state.reasons)
+    # Historical acceptance is not erased just because a better analyzer exists.
+    assert state.status == "verified"
+    assert state.accepted is True
+    assert state.current_key == "8A"
+    assert state.acoustic_key == "8A"
+    assert state.acoustic_confidence == "HIGH"
+    assert state.acoustic_key_current is False
+    assert state.key_reanalysis_eligible is True
+    assert any("acoustic_key_older_analyzer_reanalysis_available" in reason for reason in state.reasons)
     assert state.routing_blocker is False
+
+
+def test_old_acoustic_key_still_participates_in_conflict_safeguards():
+    state = evaluate_key_state(
+        {
+            "file_id": "f1",
+            "acoustic_key": "8A",
+            "acoustic_confidence": "HIGH",
+            "acoustic_status": "completed",
+            "analyzer_version": "2.0.7",
+        },
+        [
+            Candidate(
+                provider="SonoVault",
+                title="Track",
+                artists=["Artist"],
+                key="8B",
+                source_family="getsongbpm",
+                verification="exact_recording",
+            )
+        ],
+    )
+    assert state.status == "conflict"
+    assert state.accepted is False
+    assert any(c["kind"] == "provider_disagreement" for c in state.conflicts)
 
 
 # ---------------------------------------------------------------------------
@@ -692,3 +723,33 @@ def test_new_provider_recovers_a_terminal_track_without_repeating_completed_work
     ids = {t.file_id for t in selected}
     assert "new" in ids, "a provider that was not configured at research time must get one recovery attempt"
     assert "done" not in ids, "completed provider work must not be repeated"
+
+
+def test_progress_reconciles_the_exact_production_acoustic_counts(tmp_path):
+    from musicvault.cli.progress_report import collect_progress
+
+    db = Database(tmp_path / "lib.db")
+    with db._get_connection() as conn:
+        conn.executemany(
+            "INSERT INTO tracks (file_id, name, is_live_source, quarantined) VALUES (?, ?, 1, 0)",
+            [(f"t{i}", f"Track {i}.flac") for i in range(2295)],
+        )
+        rows = (
+            [(f"c{i}", "completed", "2.2.0") for i in range(1066)]
+            + [(f"o{i}", "completed", "2.0.7") for i in range(45)]
+            + [(f"x{i}", "failed", "2.2.0") for i in range(43)]
+        )
+        conn.executemany(
+            "INSERT INTO acoustic_analyses (file_id, status, analyzer_version) VALUES (?, ?, ?)",
+            rows,
+        )
+    acoustic = collect_progress(
+        db, Config(tmp_path), engine={"available": False, "engine_jobs": []}
+    )["acoustic"]
+    assert acoustic["current_analyzer"] == 1066
+    assert acoustic["older_analyzer"] == 45
+    assert acoustic["failed"] == 43
+    assert acoustic["missing_evidence"] == 1141
+    assert acoustic["library_total"] == 2295
+    assert acoustic["analyses_total"] == 1154
+    assert acoustic["categories_reconcile"] is True

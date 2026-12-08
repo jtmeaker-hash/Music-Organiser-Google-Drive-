@@ -850,3 +850,24 @@ def test_the_journal_kind_is_distinct_from_the_legacy_pilot(tmp_path):
     journal = db.get_rollback_manifest(result["manifest_id"])
     assert journal["kind"] == BATCH_JOURNAL_KIND
     assert result["manifest_id"].startswith(BATCH_JOURNAL_KIND)
+
+
+def test_manual_sheet_subgenre_routes_into_an_existing_nested_folder(tmp_path):
+    config, db, drive = _setup(tmp_path, {"f1": ("Track.flac", ["SOURCE"])})
+    # subgenre-sync/manual-classify persist Sheet intent as durable USER_LOCKED decisions; routing
+    # never treats raw Sheet text as authority on its own.
+    with db._get_connection() as conn:
+        for field, value in (("genre", "Hardstyle"), ("subgenre", "Rawstyle")):
+            conn.execute(
+                "INSERT OR REPLACE INTO field_decisions "
+                "(file_id, field_name, value, level, state, reason, updated_utc) "
+                "VALUES (?, ?, ?, 'USER', 'USER_LOCKED', 'sheet_subgenre_sync', '2026-12-08T00:00:00Z')",
+                ("f1", field, value),
+            )
+    snapshot = _snapshot(config, db, ["f1"], cells={"f1": ("Hardstyle", "Rawstyle")})
+    plan = _plan(config, db, drive, ["f1"], snapshot)
+    assert len(plan["items"]) == 1
+    item = plan["items"][0]
+    assert item["destination_parent_id"] == HS_SUB
+    assert item["destination_nested"] is True
+    assert plan["safety"]["flattens_correct_subfolders"] is False

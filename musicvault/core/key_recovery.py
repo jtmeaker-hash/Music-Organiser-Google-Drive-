@@ -112,6 +112,8 @@ class KeyState:
     acoustic_key: str = ""
     acoustic_confidence: str = ""
     acoustic_status: str = ""
+    acoustic_key_current: bool = False
+    key_reanalysis_eligible: bool = False
     embedded_key: str = ""
     manual_locked: bool = False
     candidate_keys: List[Dict[str, Any]] = field(default_factory=list)
@@ -140,6 +142,8 @@ class KeyState:
             "acoustic_key": self.acoustic_key,
             "acoustic_confidence": self.acoustic_confidence,
             "acoustic_status": self.acoustic_status,
+            "acoustic_key_current": self.acoustic_key_current,
+            "key_reanalysis_eligible": self.key_reanalysis_eligible,
             "embedded_key": self.embedded_key,
             "manual_locked": self.manual_locked,
             "candidate_keys": list(self.candidate_keys),
@@ -212,16 +216,19 @@ def evaluate_key_state(
         acoustic_key = ""
         acoustic_conf = ""
     acoustic_version = str(row.get("analyzer_version") or "").strip()
-    if acoustic_key and acoustic_version and not analyzer_version_supports_field(acoustic_version, "key"):
-        # The 2.2.0 key path changed (tuning correction). An older key measurement is retained in the
-        # analysis row for audit but is not usable as recording-level evidence until a targeted key
-        # reanalysis runs; its BPM is unaffected.
+    state.acoustic_key_current = bool(
+        acoustic_key and analyzer_version_supports_field(acoustic_version, "key")
+    )
+    if acoustic_key and acoustic_version and not state.acoustic_key_current:
+        # The 2.2.0 key path changed (tuning correction), but an already accepted 2.0.7 key is still
+        # historical evidence: it is retained with its confidence and provenance, not deleted or
+        # downgraded. Improved key analysis is a separate, operator-visible opportunity; it is not a
+        # reason to forget what was accepted before. Its BPM is unaffected in either case.
+        state.key_reanalysis_eligible = True
         state.reasons.append(
-            "acoustic_key_requires_targeted_reanalysis:"
+            "acoustic_key_older_analyzer_reanalysis_available:"
             f"{acoustic_version}->{ACOUSTIC_FIELD_MIN_VERSIONS['key']}"
         )
-        acoustic_key = ""
-        acoustic_conf = ""
     state.acoustic_key = acoustic_key
     state.acoustic_confidence = acoustic_conf
     state.acoustic_status = acoustic_status
