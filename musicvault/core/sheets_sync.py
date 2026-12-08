@@ -23,7 +23,7 @@ import stat
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from ..cli.formatting import sanitize_csv_cell
 from ..config import Config
@@ -79,19 +79,62 @@ APPLY_STATE_ROLLBACK_FAILED = "rollback_failed"
 _APPLY_HISTORY_LIMIT = 20
 
 
-def _acoustic_evidence_is_current(candidate: Candidate) -> bool:
-    """
-    Standalone acoustic values may only be written when produced by the current analyzer.
+def _acoustic_evidence_is_current(candidate: Candidate, field_name: str = "") -> bool:
+    """Whole-row (or one field's) local-acoustic analyzer compatibility.
 
-    Acoustic output is versioned because its thresholds change between releases; an old row is not
-    automatically wrong, but it must not be promoted into a live write without a targeted reanalysis.
+    Kept as the canonical predicate for callers that need a yes/no answer; the write builder uses
+    the field-scoped form so a stale key does not discard a still-valid BPM.
     """
     if canonical_provider_family(candidate.source_family or candidate.provider) != "local_acoustic":
         return True
-    # One canonical rule shared with the validation planner and the audit (exact version only).
-    from .acoustic_evidence import candidate_analyzer_version_is_current
+    from .acoustic_evidence import candidate_field_compatibility
 
-    return candidate_analyzer_version_is_current(candidate.source_metadata or {})
+    compat = candidate_field_compatibility(candidate.source_metadata or {})
+    if field_name:
+        return bool(compat.get(field_name))
+    return bool(compat["bpm"] and compat["key"])
+
+
+def _acoustic_candidates_for_write(
+    candidates: Sequence[Candidate],
+) -> Tuple[List[Candidate], int, int]:
+    """Return write-eligible candidates with field-specific analyzer compatibility.
+
+    v2.2.0 changed only the key algorithm, so a 2.0.7 measurement's BPM is still valid evidence.
+    Instead of dropping the whole local-acoustic candidate (which would discard a trustworthy BPM),
+    the key is removed from a stale candidate and only the BPM survives. A candidate that can supply
+    neither field at its analyzer version is excluded entirely. Catalogue candidates are untouched.
+
+    Returns ``(kept, dropped, bpm_only)``.
+    """
+    from dataclasses import replace
+
+    from .acoustic_evidence import candidate_field_compatibility
+
+    kept: List[Candidate] = []
+    dropped = 0
+    bpm_only = 0
+    for candidate in candidates:
+        if canonical_provider_family(candidate.source_family or candidate.provider) != "local_acoustic":
+            kept.append(candidate)
+            continue
+        metadata = candidate.source_metadata or {}
+        compat = candidate_field_compatibility(metadata)
+        if compat["bpm"] and compat["key"]:
+            kept.append(candidate)
+            continue
+        if compat["bpm"] and candidate.bpm is not None:
+            scoped_meta = dict(metadata)
+            scoped_meta["key_dropped_reason"] = (
+                "analyzer_version_stale_for_key:"
+                f"{scoped_meta.get('analyzer_version') or 'missing'}->2.2.0"
+            )
+            scoped_meta["key_confidence"] = ""
+            kept.append(replace(candidate, key=None, source_metadata=scoped_meta))
+            bpm_only += 1
+            continue
+        dropped += 1
+    return kept, dropped, bpm_only
 
 
 def _disabled_provider_families(config: Config) -> Set[str]:
@@ -329,6 +372,7 @@ def build_tracks_write_preview(
         "planned_cell_writes": 0,
         "rows_deferred_by_limit": 0,
         "stale_acoustic_candidates_skipped": 0,
+        "stale_acoustic_key_fields_skipped": 0,
         "catalogue_acoustic_candidates_excluded": 0,
         "mixed_provenance_held": 0,
         "pair_incompatible_fields_held": 0,
@@ -376,8 +420,9 @@ def build_tracks_write_preview(
                 for c in all_cands
                 if canonical_provider_family(c.source_family or c.provider) != "local_acoustic"
             ]
-        cands = [c for c in all_cands if _acoustic_evidence_is_current(c)]
-        counts["stale_acoustic_candidates_skipped"] += len(all_cands) - len(cands)
+        cands, stale_acoustic_dropped, stale_key_fields_dropped = _acoustic_candidates_for_write(all_cands)
+        counts["stale_acoustic_candidates_skipped"] += stale_acoustic_dropped
+        counts["stale_acoustic_key_fields_skipped"] += stale_key_fields_dropped
         proposal = build_track_proposal(
             tr.metadata,
             cands,

@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from ..models import Candidate
+from .acoustic_evidence import ACOUSTIC_FIELD_MIN_VERSIONS, analyzer_version_supports_field
 from .camelot import (
     CAMELOT_DROPDOWN_VALUES,
     CONFIDENCE_RANK,
@@ -102,6 +103,7 @@ class KeyState:
     title: str = ""
     in_source: bool = False
     in_vault: bool = False
+    content_version: str = ""
     status: str = "missing"
     current_key: str = ""
     confidence: str = "LOW"
@@ -128,6 +130,7 @@ class KeyState:
             "title": self.title,
             "in_source": self.in_source,
             "in_vault": self.in_vault,
+            "content_version": self.content_version,
             "status": self.status,
             "current_key": self.current_key,
             "musical_key": camelot_to_musical(self.current_key),
@@ -198,6 +201,7 @@ def evaluate_key_state(
         title=str(row.get("title") or ""),
         in_source=bool(row.get("in_source")),
         in_vault=bool(row.get("in_vault")),
+        content_version=str(row.get("version") or ""),
         embedded_key=canonical_camelot(row.get("embedded_key") or row.get("raw_key")),
     )
 
@@ -205,6 +209,17 @@ def evaluate_key_state(
     acoustic_status = str(row.get("acoustic_status") or "")
     acoustic_conf = _confidence(row.get("acoustic_confidence")) if acoustic_key else ""
     if acoustic_key and acoustic_status and acoustic_status != "completed":
+        acoustic_key = ""
+        acoustic_conf = ""
+    acoustic_version = str(row.get("analyzer_version") or "").strip()
+    if acoustic_key and acoustic_version and not analyzer_version_supports_field(acoustic_version, "key"):
+        # The 2.2.0 key path changed (tuning correction). An older key measurement is retained in the
+        # analysis row for audit but is not usable as recording-level evidence until a targeted key
+        # reanalysis runs; its BPM is unaffected.
+        state.reasons.append(
+            "acoustic_key_requires_targeted_reanalysis:"
+            f"{acoustic_version}->{ACOUSTIC_FIELD_MIN_VERSIONS['key']}"
+        )
         acoustic_key = ""
         acoustic_conf = ""
     state.acoustic_key = acoustic_key
@@ -589,12 +604,70 @@ def research_key_candidates(
             "blocked_reason": "no_licensed_key_provider_configured",
         }
 
+    prior_work = db.get_key_research_work_for_files([s.file_id for s in targets])
+    # A completed provider attempt at the same content version is never repeated, but a provider
+    # that has never attempted this file (a newly integrated source) is still queried exactly once.
+    completed_statuses = {"ok", "empty", "not_found", "no_match"}
+    run_id = db.start_key_research_run(
+        "key_recovery",
+        scope=scope,
+        selection={"file_ids": [s.file_id for s in targets], "providers": selected},
+        now_utc=now_utc,
+    )
+
+    def _content_version_of(prior: Optional[Dict[str, Any]]) -> str:
+        if not prior:
+            return ""
+        try:
+            return str((json.loads(prior.get("detail_json") or "{}") or {}).get("content_version") or "")
+        except (TypeError, ValueError):
+            return ""
+
     for state in targets:
         existing = db.get_candidates(state.file_id)
         merged: List[Candidate] = [c for c in existing if getattr(c, "is_stale", False) is False]
         before_ids = {(c.provider, c.key, c.bpm) for c in merged}
         per_track: List[Dict[str, Any]] = []
+
+        def _record(
+            provider_name: str,
+            status: str,
+            *,
+            found_candidates: Sequence[Candidate] = (),
+            extra: Optional[Dict[str, Any]] = None,
+        ) -> None:
+            usable_key = next(
+                (c for c in found_candidates if canonical_camelot(getattr(c, "key", None))), None
+            )
+            meta = (getattr(usable_key, "source_metadata", {}) or {}) if usable_key else {}
+            db.save_key_research_work(
+                run_id,
+                state.file_id,
+                provider_name,
+                status,
+                value=canonical_camelot(getattr(usable_key, "key", None)) if usable_key else "",
+                confidence=str(meta.get("key_confidence") or ""),
+                provenance=str(getattr(usable_key, "provider", "") or "") if usable_key else "",
+                detail={"content_version": state.content_version, **(extra or {})},
+                now_utc=now_utc,
+            )
+
         for name, client in clients.items():
+            prior = prior_work.get((state.file_id, name))
+            prior_status = str((prior or {}).get("status") or "").strip().lower()
+            if (
+                prior
+                and prior_status in completed_statuses
+                and _content_version_of(prior) == state.content_version
+            ):
+                per_track.append(
+                    {
+                        "provider": name,
+                        "status": "skipped_completed_at_content_version",
+                        "request_made": False,
+                    }
+                )
+                continue
             if name == "acousticbrainz":
                 mbid = ""
                 for cand in existing:
@@ -604,29 +677,48 @@ def research_key_candidates(
                         break
                 if not mbid:
                     per_track.append({"provider": name, "status": "skipped_missing_mbid"})
+                    _record(name, "skipped_missing_mbid", extra={"reason": "no_musicbrainz_mbid"})
                     continue
                 try:
                     found, outcome = client.lookup_mbid(mbid)
                 except Exception as exc:  # transport failure is reported, never guessed
                     per_track.append({"provider": name, "status": "error", "error": type(exc).__name__})
+                    _record(name, "error", extra={"error": type(exc).__name__})
                     continue
             else:
                 if not state.artist or not state.title:
                     per_track.append({"provider": name, "status": "skipped_missing_identity"})
+                    _record(name, "skipped_missing_identity", extra={"reason": "artist_or_title_missing"})
                     continue
                 try:
                     found, outcome = client.search_detailed(state.artist, state.title)
                 except Exception as exc:
                     per_track.append({"provider": name, "status": "error", "error": type(exc).__name__})
+                    _record(name, "error", extra={"error": type(exc).__name__})
                     continue
             usable = [c for c in found if canonical_camelot(getattr(c, "key", None))]
             merged.extend(usable)
+            outcome_status = (
+                getattr(outcome, "status", "").value
+                if hasattr(getattr(outcome, "status", None), "value")
+                else str(getattr(outcome, "status", ""))
+            )
+            normalized_status = str(outcome_status or "").strip().lower() or "unknown"
+            _record(
+                name,
+                normalized_status,
+                found_candidates=usable,
+                extra={
+                    "candidates": len(found),
+                    "key_candidates": len(usable),
+                    "from_cache": bool(getattr(outcome, "from_cache", False)),
+                    "request_made": bool(getattr(outcome, "request_made", False)),
+                },
+            )
             per_track.append(
                 {
                     "provider": name,
-                    "status": getattr(outcome, "status", "").value
-                    if hasattr(getattr(outcome, "status", None), "value")
-                    else str(getattr(outcome, "status", "")),
+                    "status": outcome_status,
                     "candidates": len(found),
                     "key_candidates": len(usable),
                     "from_cache": bool(getattr(outcome, "from_cache", False)),
@@ -649,9 +741,17 @@ def research_key_candidates(
             }
         )
     plan = plan_key_recovery(config, db, scope=scope, file_ids=file_ids, limit=limit, now_utc=now_utc)
+    summary = {
+        "targets": len(targets),
+        "providers": selected,
+        "stored_candidates": sum(1 for attempt in attempts if attempt["stored_candidates"]),
+        "repeated_targets": sum(1 for attempt in attempts if attempt["repeated"]),
+    }
+    db.finish_key_research_run(run_id, status="completed", summary=summary, now_utc=now_utc)
     return {
         "version": KEY_RECOVERY_VERSION,
         "dry_run": False,
+        "run_id": run_id,
         "providers": selected,
         "attempts": attempts,
         "network_requests": sum(
@@ -661,6 +761,7 @@ def research_key_candidates(
             if p.get("request_made")
         ),
         "writes": sum(1 for attempt in attempts if attempt["stored_candidates"]),
+        "summary": summary,
         "plan": plan,
     }
 

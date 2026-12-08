@@ -9,7 +9,7 @@ import stat
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from .core.matcher import extract_version_tokens, norm, parse_artists
 from .models import Candidate, Track, TrackMetadata
@@ -822,6 +822,36 @@ class Database:
                     now,
                 ),
             )
+
+    def get_key_research_work_for_files(
+        self, file_ids: Sequence[str]
+    ) -> Dict[Tuple[str, str], Dict[str, Any]]:
+        """Latest key-research work per ``(file_id, provider)``, across all runs."""
+        ids = [str(f) for f in (file_ids or []) if str(f).strip()]
+        if not ids:
+            return {}
+        placeholders = ",".join("?" for _ in ids)
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT w.* FROM key_research_work w
+                JOIN (
+                    SELECT file_id, provider, MAX(run_id) AS latest_run
+                    FROM key_research_work
+                    WHERE file_id IN ({placeholders})
+                    GROUP BY file_id, provider
+                ) latest
+                  ON latest.file_id = w.file_id
+                 AND latest.provider = w.provider
+                 AND latest.latest_run = w.run_id
+                """,
+                ids,
+            ).fetchall()
+        out: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        for row in rows:
+            record = dict(row)
+            out[(str(record["file_id"]), str(record["provider"]))] = record
+        return out
 
     def finish_key_research_run(
         self,

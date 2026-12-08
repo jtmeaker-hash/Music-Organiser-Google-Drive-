@@ -348,18 +348,31 @@ def _acoustic_workload(record: Mapping[str, Any]) -> Dict[str, Any]:
             if str(entry.get("state") or "") == STATE_RETAINED and str(entry.get("value") or ""):
                 retained.append(name)
 
+    # Compatibility is per field: a 2.0.7 BPM is current while the same row's key needs 2.2.0
+    # reanalysis. Only the unresolved fields may create work, so a stale key can never invalidate a
+    # trusted BPM and vice versa.
+    field_currencies = {
+        name: str(evidence.get(f"{name}_currency") or currency) for name in ("bpm", "key")
+    }
+    retry_fields = [
+        name
+        for name in unresolved
+        if field_currencies[name] in ("missing", "stale_analyzer", "stale_content")
+    ]
     if not unresolved:
         category = ACOUSTIC_NO_WORK
-    elif currency == "stale_analyzer":
-        category = ACOUSTIC_REANALYSIS_ANALYZER
-    elif currency == "stale_content":
+    elif any(field_currencies[name] == "stale_content" for name in unresolved):
         category = ACOUSTIC_REANALYSIS_CONTENT
-    elif currency == "failed":
-        category = ACOUSTIC_BLOCKED_FAILURE
-    elif currency == "current":
-        category = ACOUSTIC_BLOCKED_INSUFFICIENT
-    else:
+    elif retry_fields and all(field_currencies[name] == "stale_analyzer" for name in retry_fields):
+        category = ACOUSTIC_REANALYSIS_ANALYZER
+    elif retry_fields:
         category = ACOUSTIC_ANALYSIS_DUE
+    elif any(field_currencies[name] == "failed" for name in unresolved):
+        category = ACOUSTIC_BLOCKED_FAILURE
+    else:
+        # Current/compatible evidence exists for every unresolved field and will not be retried at
+        # the same analyzer version.
+        category = ACOUSTIC_BLOCKED_INSUFFICIENT
 
     reasons: List[str] = []
     if category != ACOUSTIC_NO_WORK:
@@ -370,6 +383,7 @@ def _acoustic_workload(record: Mapping[str, Any]) -> Dict[str, Any]:
         "required": category != ACOUSTIC_NO_WORK,
         "retry_eligible": category in _ACOUSTIC_ACTIONABLE,
         "currency": currency,
+        "field_currencies": field_currencies,
         "fields_resolved": resolved,
         "fields_unresolved": unresolved,
         "retained_values": retained,
@@ -738,6 +752,7 @@ def build_library_audit(
     acoustic_currency: Counter = Counter()
     acoustic_workload: Counter = Counter()
     acoustic_field_counts: Counter = Counter()
+    acoustic_field_currency: Dict[str, Counter] = {"bpm": Counter(), "key": Counter()}
     research_states: Counter = Counter()
     research_terminal_statuses: Counter = Counter()
     progress_counts: Dict[str, Counter] = {bucket: Counter() for bucket in _PROGRESS_BUCKETS}
@@ -784,6 +799,8 @@ def build_library_audit(
             optional_gap_counts[str(gap.get("reason") or gap.get("field") or "optional")] += 1
         acoustic_currency[workload["currency"]] += 1
         acoustic_workload[workload["category"]] += 1
+        for name in ("bpm", "key"):
+            acoustic_field_currency[name][workload["field_currencies"][name]] += 1
         for name in workload["fields_resolved"]:
             acoustic_field_counts[f"{name}_resolved"] += 1
         for name in workload["fields_unresolved"]:
@@ -1054,6 +1071,13 @@ def build_library_audit(
         "optional_gaps": dict(optional_gap_counts.most_common()),
         "acoustic": {
             "currency": {name: int(acoustic_currency.get(name, 0)) for name in ("missing", "current", "stale_analyzer", "stale_content", "failed")},
+            "field_currency": {
+                field_name: {
+                    name: int(acoustic_field_currency[field_name].get(name, 0))
+                    for name in ("missing", "current", "stale_analyzer", "stale_content", "failed")
+                }
+                for field_name in ("bpm", "key")
+            },
             "workload": {name: int(acoustic_workload.get(name, 0)) for name in ACOUSTIC_ORDER},
             "required_total": int(sum(acoustic_workload.get(name, 0) for name in ACOUSTIC_ORDER if name != ACOUSTIC_NO_WORK)),
             "fields": dict(acoustic_field_counts.most_common()),

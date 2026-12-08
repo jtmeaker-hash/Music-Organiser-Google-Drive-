@@ -17,6 +17,7 @@ from __future__ import annotations
 import time
 from collections import Counter
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -501,16 +502,42 @@ def execute_acoustic_batch(
                 stats["candidates_promoted"] += 1
             elif res.status == "completed":
                 # A completed current-analyzer result that is not promotable (LOW) must not leave an
-                # older `local_acoustic` candidate looking current. It is retained for audit as
-                # stale (never promoted) instead of deleted; acquisition/decode failures leave prior
-                # candidates untouched because they are not a measurement downgrade.
-                conn.execute(
-                    """
-                    UPDATE candidates SET is_stale = 1, updated_utc = ?
-                    WHERE file_id = ? AND lower(COALESCE(source_family, provider)) LIKE '%acoustic%'
-                    """,
-                    (_utc_iso(), tr.file_id),
-                )
+                # older `local_acoustic` candidate looking current. Its key is stale, but a previously
+                # accepted BPM from compatible evidence measures the same file and is NOT invalidated
+                # by a key-algorithm change: keep that BPM (key removed) instead of discarding it.
+                from .acoustic_evidence import analyzer_version_supports_field
+
+                preserved_cands = []
+                for prior in db.get_candidates(tr.file_id):
+                    if canonical_provider_family(prior.source_family or prior.provider) != "local_acoustic":
+                        continue
+                    meta = prior.source_metadata or {}
+                    prior_version = str(meta.get("analyzer_version") or "")
+                    prior_content = str(prior.content_version or meta.get("content_version") or "")
+                    bpm_accepted = str(meta.get("bpm_confidence") or "").upper() in ("HIGH", "MEDIUM")
+                    if (
+                        prior.bpm is not None
+                        and bpm_accepted
+                        and analyzer_version_supports_field(prior_version, "bpm")
+                        and (not prior_content or not ver or prior_content == ver)
+                    ):
+                        scoped_meta = dict(meta)
+                        scoped_meta["key_dropped_reason"] = "reanalysis_completed_key_not_promotable"
+                        scoped_meta["key_confidence"] = ""
+                        preserved_cands.append(
+                            replace(prior, key=None, content_version=ver or prior.content_version, source_metadata=scoped_meta)
+                        )
+                if preserved_cands:
+                    db._merge_candidates_conn(conn, tr.file_id, ver, preserved_cands, _utc_iso())
+                    stats["bpm_evidence_preserved"] += 1
+                else:
+                    conn.execute(
+                        """
+                        UPDATE candidates SET is_stale = 1, updated_utc = ?
+                        WHERE file_id = ? AND lower(COALESCE(source_family, provider)) LIKE '%acoustic%'
+                        """,
+                        (_utc_iso(), tr.file_id),
+                    )
 
         stats["attempted"] += 1
         stats["range_requests"] += int(res.range_requests or 0)
@@ -592,6 +619,7 @@ def execute_acoustic_batch(
         },
         "skip_reason_counts": dict(reason_counts),
         "candidates_promoted": stats["candidates_promoted"],
+        "bpm_evidence_preserved": stats["bpm_evidence_preserved"],
         "hydrated_tracks": stats["hydrated_tracks"],
         "cached_hydration_reused": stats["cached_hydration_reused"],
         "hydration_bytes": stats["hydration_bytes"],
