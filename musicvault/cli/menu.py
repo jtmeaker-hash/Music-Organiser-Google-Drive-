@@ -36,7 +36,6 @@ from .commands import (
     run_scan,
     run_sheet_setup,
     run_status,
-    run_subgenre_sync,
     run_suggestion_sync,
     run_vault_folder_execute,
     run_vault_folder_plan,
@@ -218,7 +217,7 @@ def _parent_route_execute(config: Config, db: Database) -> None:
         plan_path=Path(plan_path),
         confirm_sha256=digest,
         approve_file_ids=ids,
-        journal=Path(journal),
+        journal_path=Path(journal),
     )
 
 

@@ -1,5 +1,29 @@
 # Changelog
 
+## 2.2.2.1 — Interactive parent-route execution hotfix
+
+Fixes the confirmed production failure on Termux where menu option **25** (execute an approved
+parent plan) stopped with `TypeError: run_parent_route_batch_execute() got an unexpected keyword
+argument 'journal'` after the operator had already confirmed the batch.
+
+- **Menu option 25 executes again.** `musicvault/cli/menu.py` now passes `journal_path=`, the name
+  the command has always declared (`run_parent_route_batch_execute` in `musicvault/cli/commands.py`,
+  and `musicvault/__main__.py` already did). An approved plan resumes organisation without
+  re-scanning, re-hydrating, re-researching or re-planning.
+- **Every interactive action audited against its command signature.** A regression test binds every
+  resolvable call in `menu.py` — including the lambdas inside `main_menu` — to the real function
+  signature, and asserts that every command the menu imports is covered by the audit. Running it
+  against the v2.2.2 code reproduces the production `TypeError`; the audit also found one command
+  imported by the menu but never wired to an action (`run_subgenre_sync`), which is now removed
+  from the menu imports. The CLI `subgenre-sync` command is unchanged.
+- **End-to-end regression coverage.** Menu confirmation, journal creation, exact digest approval,
+  per-ID approval, execution and local membership read-back are exercised through the real menu →
+  command → executor path with local Drive/Sheet fakes.
+- **No routing protection changed.** Preview-first planning, digest binding, journal-before-attempt,
+  one attempt per file, holds/deferred handling, reconciliation, rollback and the 10/25 batch caps
+  are untouched. No classification policy, safety check, database content or metadata decision was
+  modified, and no schema migration is involved.
+
 ## 2.2.2 — Execution and organisation
 
 Turns existing evidence into controlled Sheet and Drive work. No schema change, no broad research
