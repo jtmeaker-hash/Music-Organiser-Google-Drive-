@@ -589,7 +589,7 @@ def test_remediation_8_v1_to_v3_seeds_memberships_source_change_clears_ghosts_an
         )
         c2.commit()
     db_v2 = Database(v2_path)
-    assert db_v2.get_schema_version() == 3
+    assert db_v2.get_schema_version() == 4
     assert db_v2.get_inventory_summary()["source_membership_tracks"] == 1
 
 
@@ -871,7 +871,7 @@ def test_remediation_13_cli_pre_migration_status_backup_and_explicit_migrate_wor
     # 3. Explicit migration upgrades to schema v3, creates verified backup, and seeds membership
     assert cli_main(["migrate", "--confirm-stopped"]) == 0
     migrated = Database(cfg.db_path, initialize=False)
-    assert migrated.get_schema_version() == 3
+    assert migrated.get_schema_version() == 4
     inv = migrated.get_inventory_summary()
     assert inv["live_source_tracks"] == 1
     assert inv["source_membership_tracks"] == 1

@@ -113,11 +113,11 @@ def test_acoustic_audit_reports_current_analyzer_and_exports(tmp_path):
 
     payload = run_acoustic_audit(config, db, export_json=out)
 
-    assert payload["analyzer_version"] == "2.0.7"
+    assert payload["analyzer_version"] == "2.2.0"
     assert payload["analyses"]["total"] == 0
     assert payload["candidates"]["blocked_from_live_writes"] is False
     saved = json.loads(out.read_text(encoding="utf-8"))
-    assert saved["analyzer_version"] == "2.0.7"
+    assert saved["analyzer_version"] == "2.2.0"
 
 
 def test_database_migration_is_compatible_with_existing_state(tmp_path):

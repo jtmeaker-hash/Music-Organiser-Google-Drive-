@@ -991,7 +991,7 @@ def test_v2171_live_apply_preserves_formulas_dropdowns_locks_and_validation(tmp_
 def test_v2171_fingerprints_and_contract_versions_are_unchanged():
     from musicvault.core.sheet_setup import SHEET_SETUP_VERSION
 
-    assert SHEET_SETUP_VERSION == "v2.1.6.1"
+    assert SHEET_SETUP_VERSION == "v2.2.0"
     assert SHEET_ROW_RECOVERY_VERSION == "v1"
     assert compute_row_recovery_sha256({"version": "v1"}) == compute_row_recovery_sha256(
         {"version": "v1"}

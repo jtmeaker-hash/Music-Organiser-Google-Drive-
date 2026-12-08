@@ -168,9 +168,9 @@ def test_menu_shows_the_new_read_only_entries_and_does_not_scan(tmp_path, monkey
     with redirect_stdout(buffer):
         main_menu(config, db)
     text = buffer.getvalue()
-    assert "Audit the Whole Library" in text
-    assert "Preview Missing Tracks Rows" in text
-    assert "Build Bulk Parent Route Plan" in text
+    assert "Whole-library audit" in text
+    assert "Reliability diagnostics" in text
+    assert "Provider registry & licensing" in text
     assert "no automatic apply on menu launch" in text
 
     with db._get_connection() as conn:

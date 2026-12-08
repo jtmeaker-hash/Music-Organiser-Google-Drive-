@@ -585,8 +585,8 @@ def test_bounded_execution_interruption_and_resume(tmp_path):
 def test_validation_tables_are_additive_and_do_not_bump_the_schema_version(tmp_path):
     cfg = _cfg(tmp_path)
     db = _db(cfg)
-    assert SCHEMA_VERSION == 3
-    assert db.get_schema_version() == 3
+    assert SCHEMA_VERSION == 4
+    assert db.get_schema_version() == 4
 
     _sql(db, "DROP TABLE validation_work")
     _sql(db, "DROP TABLE validation_runs")
@@ -602,7 +602,7 @@ def test_validation_tables_are_additive_and_do_not_bump_the_schema_version(tmp_p
     # build can still open the database (it simply ignores the new tables).
     run_id = db.start_validation_run(scope="library", mode="applied_checkpointed")
     assert run_id > 0
-    assert db.get_schema_version() == 3
+    assert db.get_schema_version() == 4
     db.save_validation_work(run_id, [("fid", "research", "ran", {"attempted": 1})])
     db.finish_validation_run(run_id, status="completed", summary={"verdicts": {"verified": 0}})
     saved = db.get_validation_run(run_id)

@@ -37,7 +37,7 @@ def test_v202_wal_migration_preserves_rows_and_restores(tmp_path):
     with closing(seed_database(path)):
         assert path.with_name(path.name + "-wal").is_file()
         db = Database(path)
-    assert db.get_schema_version() == 3
+    assert db.get_schema_version() == 4
     assert db.last_backup_path is not None
     assert Database(path).last_backup_path is None
     restored = tmp_path / "rehearsal.db"

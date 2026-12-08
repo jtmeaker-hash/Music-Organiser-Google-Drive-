@@ -309,7 +309,7 @@ def test_agreeing_embedded_tag_alone_never_reaches_high():
 
 def test_analyzer_version_is_bumped_for_versioned_reanalysis():
     """Outputs changed, so analyses are versioned; reanalysis stays opt-in via --reanalyze-outdated."""
-    assert ACOUSTIC_ANALYZER_VERSION == "2.0.7"
+    assert ACOUSTIC_ANALYZER_VERSION == "2.2.0"
 
 
 def test_corroborated_catalogue_path_keeps_its_thresholds():

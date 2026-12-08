@@ -577,4 +577,4 @@ def test_version_and_setup_fingerprint_version_are_the_hotfix():
         return tuple(int(part) for part in str(value).split("."))
 
     assert _parts(package_version) >= (2, 1, 6, 1)
-    assert SHEET_SETUP_VERSION == "v2.1.6.1"
+    assert SHEET_SETUP_VERSION == "v2.2.0"
