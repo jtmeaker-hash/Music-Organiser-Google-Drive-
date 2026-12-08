@@ -1,5 +1,35 @@
 # Changelog
 
+## 2.2.1 — Live recovery corrections
+
+Focused correction release on schema 4. No schema change, no acoustic rescan, no Sheet/Drive writes.
+
+- **Full-library scope.** Key recovery now uses the shared `root_membership` contract, whose Vault role
+  is `destination`. The previous `vault` literal excluded every Vault-only track (production: 900 of
+  2,295 assessed, 1,395 excluded). `source`, `vault`/`destination` and `all` now reconcile exactly.
+- **Provider history reuse.** A provider lookup already completed by general research at the current
+  content version is skipped by the dedicated key engine instead of being repeated. Failed and
+  budget-exhausted work remains eligible for retry.
+- **MusicBrainz recording identity.** AcousticBrainz lookups now discover an identity-verified
+  MusicBrainz recording ID (ISRC or duration match) when no cached ID exists, persist it with the
+  candidate provenance, and reuse it on later runs. Text-only/title-only IDs are never used.
+- **Resolver parity.** A MEDIUM-confidence key is usable when it comes from the exact file or a
+  recording with verified identity and its persistence is licensed, matching the library resolver.
+  Confidence is not inflated. Text-only identity, terms-gated SonoVault/AudioMeta persistence and
+  genuine disagreements remain provisional/conflict, and conflicts are never auto-applied.
+- **Conflict diagnostics.** Conflicting evidence now carries the competing Camelot values, provider,
+  recording identity, confidence, content version, verification and explicit accept/reject reason.
+- **Bounded advancement.** Research reads the whole scope before applying `--limit`, excludes only
+  completed work, and orders never-attempted then least-recently-attempted files. A later 25-track run
+  advances instead of selecting the same first 25 IDs; retry and budget-exhaustion state is retained.
+- **Research-only execution.** `key-recovery --execute-research` performs bounded provider lookups and
+  candidate persistence while global `DRY_RUN=true`; it does not apply field decisions, write a Sheet
+  or move files. `--apply` keeps its separate gates.
+- **Provider reconciliation.** Provider reporting includes GetSongBPM and AcousticBrainz; disabled
+  providers are excluded from key research; SonoVault free-tier results are queryable for preview but
+  are not accepted as durable keys without cleared terms or a paid plan. GetSongBPM remains optional
+  and may stay unconfigured.
+
 ## 2.2.0 — Roadtrip: key recovery, metadata intelligence, Vault routing and CLI overhaul
 
 A substantial feature release. Schema moves **3 -> 4** (additive tables only, verified backup first),

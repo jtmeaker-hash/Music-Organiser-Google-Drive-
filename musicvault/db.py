@@ -3423,7 +3423,7 @@ class Database:
                 ver = (tr["version"] or "") if tr else ""
             conn.execute("DELETE FROM candidates WHERE file_id = ? AND COALESCE(is_stale, 0) = 0", (file_id,))
             for c in candidates:
-                conn.execute(
+                cursor = conn.execute(
                     """
                     INSERT INTO candidates (
                         file_id, provider, title, artists_json, duration,
@@ -3438,6 +3438,14 @@ class Database:
                         c.url, c.verification,
                         now, c.content_version or ver, c.match_confidence, c.source_family,
                     ),
+                )
+                self._upsert_candidate_provenance_conn(
+                    conn,
+                    int(cursor.lastrowid),
+                    list(c.raw_source_genre or []),
+                    c.release_year,
+                    c.genre_evidence_kind or "",
+                    dict(c.source_metadata or {}),
                 )
 
     def get_candidates(self, file_id: str, include_stale: bool = False) -> List[Candidate]:

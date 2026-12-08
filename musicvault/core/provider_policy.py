@@ -22,6 +22,7 @@ CAPABILITIES = {
     "hdrr": {"identity", "genre", "subgenre", "edition", "isrc"},
     "audiometa": {"identity", "bpm", "key", "duration", "isrc"},
     "getsongbpm": {"identity", "bpm", "key", "isrc"},
+    "acousticbrainz": {"bpm", "key"},
     "sonovault": {"identity", "bpm", "key", "genre", "subgenre", "label", "duration", "isrc"},
 }
 AUDIT_NAMES = {
@@ -29,6 +30,7 @@ AUDIT_NAMES = {
     "sonovault": "SonoVault",
     "audiometa": "AudioMeta",
     "getsongbpm": "GetSongBPM",
+    "acousticbrainz": "AcousticBrainz",
     "discogs": "Discogs",
     "hdrr": "HDRR",
 }
@@ -565,7 +567,12 @@ def provider_report(conn, config=None):
         has_acoustic = bool(
             conn.execute("SELECT COUNT(*) FROM candidates WHERE COALESCE(source_family,'')='local_acoustic'").fetchone()[0]
         )
-    families = {**CAPABILITIES, "wikidata": set(), **({"local_acoustic": {"bpm", "key"}} if has_acoustic else {})}
+    families = {
+        **CAPABILITIES,
+        "acousticbrainz": {"bpm", "key"},
+        "wikidata": set(),
+        **({"local_acoustic": {"bpm", "key"}} if has_acoustic else {}),
+    }
     rows = conn.execute("SELECT provider,metric,value FROM provider_metrics")
     disabled = set()
     if config is not None:
@@ -582,7 +589,9 @@ def provider_report(conn, config=None):
             for name, configured in (
                 ("sonovault", config.sonovault_api_key),
                 ("audiometa", config.audiometa_api_key),
+                ("getsongbpm", config.getsongbpm_api_key),
                 ("discogs", config.discogs_token),
+                ("acousticbrainz", config.acousticbrainz_enabled),
             )
             if configured and name not in disabled
         )

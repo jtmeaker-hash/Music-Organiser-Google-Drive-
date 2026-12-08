@@ -43,7 +43,13 @@ from .camelot import (
     keys_conflict,
     stronger_confidence,
 )
-from .library_scope import SCOPE_ALL, SCOPE_SOURCE, SCOPE_VAULT, normalize_scope
+from .library_scope import (
+    SCOPE_ALL,
+    SCOPE_SOURCE,
+    SCOPE_VAULT,
+    membership_sql_literal,
+    normalize_scope,
+)
 from .provider_registry import (
     FIELD_BPM,
     FIELD_KEY,
@@ -53,7 +59,7 @@ from .provider_registry import (
     providers_for_missing_fields,
 )
 
-KEY_RECOVERY_VERSION = "v2.2.0"
+KEY_RECOVERY_VERSION = "v2.2.1"
 KEY_APPLY_ENABLED = "KEY_RECOVERY_APPLY_ENABLED"
 KEY_FIELD = "key"
 KEY_STATES = ("locked", "verified", "provisional", "conflict", "missing")
@@ -83,14 +89,8 @@ def _confidence(value: Any, default: str = "LOW") -> str:
 
 
 def _scope_clause(scope: str) -> str:
-    canonical = normalize_scope(scope, default=SCOPE_ALL)
-    if canonical == SCOPE_SOURCE:
-        return "(t.is_live_source = 1 OR EXISTS (SELECT 1 FROM root_membership rm WHERE rm.file_id = t.file_id AND rm.role = 'source'))"
-    if canonical == SCOPE_VAULT:
-        return "EXISTS (SELECT 1 FROM root_membership rm WHERE rm.file_id = t.file_id AND rm.role = 'vault')"
-    return (
-        "EXISTS (SELECT 1 FROM root_membership rm WHERE rm.file_id = t.file_id AND rm.role IN ('source','vault'))"
-    )
+    """Use the shared root-membership contract (Vault role is ``destination``)."""
+    return membership_sql_literal(scope, table_alias="t", file_column="file_id")
 
 
 @dataclass
@@ -104,6 +104,10 @@ class KeyState:
     in_source: bool = False
     in_vault: bool = False
     content_version: str = ""
+    isrc: str = ""
+    duration: float = 0.0
+    provider_calls_json: str = ""
+    research_version: str = ""
     status: str = "missing"
     current_key: str = ""
     confidence: str = "LOW"
@@ -118,6 +122,8 @@ class KeyState:
     manual_locked: bool = False
     candidate_keys: List[Dict[str, Any]] = field(default_factory=list)
     conflicts: List[Dict[str, Any]] = field(default_factory=list)
+    acceptance_reason: str = ""
+    rejection_reason: str = ""
     missing_fields: List[str] = field(default_factory=list)
     providers: List[str] = field(default_factory=list)
     reasons: List[str] = field(default_factory=list)
@@ -148,6 +154,8 @@ class KeyState:
             "manual_locked": self.manual_locked,
             "candidate_keys": list(self.candidate_keys),
             "conflicts": list(self.conflicts),
+            "acceptance_reason": self.acceptance_reason,
+            "rejection_reason": self.rejection_reason,
             "missing_fields": list(self.missing_fields),
             "providers": list(self.providers),
             "reasons": list(self.reasons),
@@ -171,9 +179,10 @@ def _load_rows(
         params.extend(ids)
     sql = f"""
         SELECT t.file_id, t.name, t.artist, t.title, t.embedded_key, t.raw_key, t.version,
-               t.research_status, t.content_stale,
+               t.isrc, t.duration,
+               t.research_status, t.research_version, t.provider_calls_json, t.content_stale,
                EXISTS (SELECT 1 FROM root_membership rm WHERE rm.file_id = t.file_id AND rm.role = 'source') AS in_source,
-               EXISTS (SELECT 1 FROM root_membership rm WHERE rm.file_id = t.file_id AND rm.role = 'vault') AS in_vault,
+               EXISTS (SELECT 1 FROM root_membership rm WHERE rm.file_id = t.file_id AND rm.role = 'destination') AS in_vault,
                aa.status AS acoustic_status, aa.key AS acoustic_key,
                aa.key_confidence AS acoustic_confidence, aa.analyzer_version,
                aa.content_version AS acoustic_content_version, aa.key_reason AS acoustic_reason
@@ -206,6 +215,10 @@ def evaluate_key_state(
         in_source=bool(row.get("in_source")),
         in_vault=bool(row.get("in_vault")),
         content_version=str(row.get("version") or ""),
+        isrc=str(row.get("isrc") or ""),
+        duration=float(row.get("duration") or 0.0),
+        provider_calls_json=str(row.get("provider_calls_json") or ""),
+        research_version=str(row.get("research_version") or ""),
         embedded_key=canonical_camelot(row.get("embedded_key") or row.get("raw_key")),
     )
 
@@ -233,6 +246,28 @@ def evaluate_key_state(
     state.acoustic_confidence = acoustic_conf
     state.acoustic_status = acoustic_status
 
+    def _persistence_allowed(capability: Any, family: str) -> bool:
+        if capability is None or capability.persistence != "terms_gated":
+            return True
+        if config is None:
+            return False
+        if bool(getattr(config, "provider_terms_cleared", False)):
+            return True
+        try:
+            from .licensing import resolve_cleared_families
+
+            cleared, _audit = resolve_cleared_families(config)
+            return family in cleared
+        except Exception:
+            return False
+
+    def _recording_id(meta: Dict[str, Any]) -> str:
+        for field_name in ("mbid", "recording_id", "musicbrainz_recording_id", "recording_mbid"):
+            value = str(meta.get(field_name) or "").strip()
+            if value:
+                return value
+        return ""
+
     active: List[Dict[str, Any]] = []
     for cand in candidates:
         if getattr(cand, "is_stale", False):
@@ -240,16 +275,43 @@ def evaluate_key_state(
         key = canonical_camelot(getattr(cand, "key", None))
         if not key:
             continue
-        capability = get_provider(getattr(cand, "source_family", "") or getattr(cand, "provider", ""))
+        family = str(getattr(cand, "source_family", "") or getattr(cand, "provider", ""))
+        capability = get_provider(family) or get_provider(str(getattr(cand, "provider", "") or ""))
+        meta = getattr(cand, "source_metadata", {}) or {}
+        verification = str(getattr(cand, "verification", "") or "")
+        content_version = str(getattr(cand, "content_version", "") or "")
+        version_compatible = not (content_version and state.content_version) or content_version == state.content_version
+        identity_verified = verification in _STRONG_VERIFICATIONS and version_compatible
+        confidence = _confidence(meta.get("key_confidence") or (capability.key_confidence_ceiling if capability else "MEDIUM"))
+        persistence_allowed = _persistence_allowed(capability, family)
+        accepted = identity_verified and persistence_allowed and confidence in _ACCEPTED_CONFIDENCES
         active.append(
             {
                 "provider": str(getattr(cand, "provider", "") or ""),
-                "source_family": str(getattr(cand, "source_family", "") or ""),
+                "source_family": family,
                 "key": key,
-                "verification": str(getattr(cand, "verification", "") or ""),
-                "attribution": (capability.attribution if capability else ""),
+                "verification": verification,
+                "confidence": confidence,
+                "content_version": content_version,
+                "version_compatible": version_compatible,
+                "identity_verified": identity_verified,
                 "persistence": (capability.persistence if capability else ""),
-                "confidence_ceiling": (capability.key_confidence_ceiling if capability else "MEDIUM"),
+                "persistence_allowed": persistence_allowed,
+                "attribution": (capability.attribution if capability else ""),
+                "licence": (capability.licence if capability else ""),
+                "recording_id": _recording_id(meta),
+                "candidate_title": str(getattr(cand, "title", "") or ""),
+                "candidate_artists": list(getattr(cand, "artists", []) or []),
+                "accepted": accepted,
+                "decision": (
+                    "accepted"
+                    if accepted
+                    else "identity_not_verified"
+                    if not identity_verified
+                    else "terms_gated_not_cleared"
+                    if not persistence_allowed
+                    else f"confidence_{confidence}_below_gate"
+                ),
             }
         )
     state.candidate_keys = active
@@ -269,17 +331,30 @@ def evaluate_key_state(
                         "kind": "manual_vs_provider",
                         "provider": item["provider"],
                         "their_key": item["key"],
+                        "chosen": lock_value,
                         "relation": camelot_relation(item["key"], lock_value),
+                        "evidence": item,
+                        "reason": "manual lock is authoritative; provider value is retained for review",
                     }
                 )
         if acoustic_key and keys_conflict(acoustic_key, lock_value):
-            state.conflicts.append(
-                {
-                    "kind": "manual_vs_acoustic",
-                    "their_key": acoustic_key,
-                    "relation": camelot_relation(acoustic_key, lock_value),
-                }
-            )
+                            state.conflicts.append(
+                    {
+                        "kind": "manual_vs_acoustic",
+                        "their_key": acoustic_key,
+                        "chosen": lock_value,
+                        "relation": camelot_relation(acoustic_key, lock_value),
+                        "evidence": {
+                            "provider": "Local Acoustic DSP",
+                            "key": acoustic_key,
+                            "confidence": acoustic_conf,
+                            "content_version": str(row.get("acoustic_content_version") or ""),
+                            "analyzer_version": acoustic_version,
+                            "acoustic_key_current": state.acoustic_key_current,
+                        },
+                        "reason": "manual lock is authoritative; acoustic value is retained for review",
+                    }
+                )
         state.reasons.append("manual override is authoritative and is never overwritten by a run")
         return state
 
@@ -296,21 +371,19 @@ def evaluate_key_state(
         ranked = sorted(
             active,
             key=lambda item: (
+                1 if item.get("identity_verified") else 0,
+                1 if item.get("persistence_allowed") else 0,
                 _VERIFICATION_RANK.get(item["verification"], 0),
-                CONFIDENCE_RANK.get(item["confidence_ceiling"], 1),
+                CONFIDENCE_RANK.get(item["confidence"], 1),
             ),
             reverse=True,
         )
         top = ranked[0]
         best_key = top["key"]
-        strongest_verification = top["verification"]
-        ceiling = _confidence(top["confidence_ceiling"], "LOW")
-        if strongest_verification in _STRONG_VERIFICATIONS:
-            best_conf = ceiling if CONFIDENCE_RANK.get(ceiling, 1) <= 2 else "MEDIUM"
-        else:
-            best_conf = "LOW"
+        best_conf = top["confidence"] if top.get("identity_verified") else "LOW"
         attribution = f"; {top['attribution']}" if top.get("attribution") else ""
         best_source = f"provider:{top['provider']}{attribution}"
+        state.acceptance_reason = str(top.get("decision") or "")
 
     if not best_key:
         if state.embedded_key:
@@ -319,27 +392,47 @@ def evaluate_key_state(
             state.confidence = "LOW"
             state.provenance = "embedded_tag:reference_only"
             state.accepted = False
+            state.rejection_reason = "embedded_tag_reference_only"
             state.reasons.append("embedded tag is a reference hint, never sufficient on its own")
         else:
             state.status = "missing"
+            state.rejection_reason = "no_recording_level_key_evidence"
         state.missing_fields = [FIELD_KEY]
         state.reasons.append("no recording-level key evidence")
     else:
         state.current_key = best_key
         state.confidence = best_conf or "LOW"
         state.provenance = best_source
-        state.status = "verified" if state.confidence == "HIGH" else "provisional"
-        state.accepted = state.status == "verified"
+        # Align with the library resolver: HIGH *and* MEDIUM are usable when recording identity is
+        # verified (or the measurement is the exact file) and no conflict exists. Confidence is
+        # never inflated; a MEDIUM value stays MEDIUM while being accepted. Weak/text-only identity
+        # and terms-gated persistence remain provisional, and conflicts remain conflicts.
+        state.accepted = bool(
+            state.confidence in _ACCEPTED_CONFIDENCES
+            and (acoustic_usable or (active and best_key == top["key"] and top.get("identity_verified") and top.get("persistence_allowed")))
+        )
+        state.status = "verified" if state.accepted else "provisional"
+        if state.accepted:
+            if acoustic_usable and best_key == acoustic_key:
+                state.acceptance_reason = f"acoustic_{acoustic_conf}_exact_file"
+            elif state.acceptance_reason == "accepted":
+                state.acceptance_reason = f"provider_{top['verification']}_{state.confidence}_identity_verified"
+        elif not state.acceptance_reason:
+            state.acceptance_reason = "provisional_identity_or_persistence_gate"
 
     # Material disagreement is always reported; it is never tie-broken silently.
-    disagreeing = sorted({item["key"] for item in active if keys_conflict(item["key"], best_key)})
+    competing = [item for item in active if keys_conflict(item["key"], best_key)]
+    disagreeing = sorted({item["key"] for item in competing})
     if disagreeing:
         state.conflicts.append(
             {
                 "kind": "provider_disagreement",
                 "keys": disagreeing,
                 "chosen": best_key,
+                "chosen_confidence": state.confidence,
                 "relation": camelot_relation(disagreeing[0], best_key),
+                "competing": competing,
+                "reason": "independent recording evidence disagrees; held for review, not auto-applied",
             }
         )
     if acoustic_key and best_key and keys_conflict(acoustic_key, best_key):
@@ -349,6 +442,15 @@ def evaluate_key_state(
                 "acoustic": acoustic_key,
                 "chosen": best_key,
                 "relation": camelot_relation(acoustic_key, best_key),
+                "evidence": {
+                    "provider": "Local Acoustic DSP",
+                    "key": acoustic_key,
+                    "confidence": acoustic_conf,
+                    "content_version": str(row.get("acoustic_content_version") or ""),
+                    "analyzer_version": acoustic_version,
+                    "acoustic_key_current": state.acoustic_key_current,
+                },
+                "reason": "acoustic measurement and catalogue value disagree; neither is auto-applied",
             }
         )
     if state.embedded_key and best_key and keys_conflict(state.embedded_key, best_key):
@@ -358,6 +460,14 @@ def evaluate_key_state(
                 "embedded": state.embedded_key,
                 "chosen": best_key,
                 "relation": camelot_relation(state.embedded_key, best_key),
+                "evidence": {
+                    "provider": "embedded tag",
+                    "key": state.embedded_key,
+                    "confidence": "LOW",
+                    "content_version": state.content_version,
+                    "accepted": False,
+                },
+                "reason": "embedded tag is a reference hint, never authoritative",
             }
         )
 
@@ -369,6 +479,7 @@ def evaluate_key_state(
         if hard_conflict:
             state.status = "conflict"
             state.accepted = False
+            state.rejection_reason = "independent_sources_disagree"
             state.reasons.append("independent sources disagree; held for review, not auto-applied")
 
     # Plan providers only for work that is still missing or unverified.
@@ -379,7 +490,7 @@ def evaluate_key_state(
             state.missing_fields = [FIELD_KEY]
         if not state.providers:
             state.reasons.append(
-                "no licensed key provider is configured; add GETSONGBPM_API_KEY or run local acoustic analysis"
+                "no licensed key provider is configured; run local acoustic analysis or configure an available catalogue provider (GetSongBPM is optional and may remain unconfigured)"
             )
     return state
 
@@ -427,9 +538,14 @@ def key_coverage(states: Sequence[KeyState]) -> Dict[str, Any]:
     def _pct(numerator: int, denominator: int) -> Optional[float]:
         return round(100.0 * numerator / denominator, 2) if denominator else None
 
+    accepted_by_confidence = {"HIGH": 0, "MEDIUM": 0, "LOW": 0}
+    for state in states:
+        if state.status in ("verified", "locked"):
+            accepted_by_confidence[state.confidence if state.confidence in accepted_by_confidence else "LOW"] += 1
     return {
         "total": total,
         "usable_total": usable,
+        "accepted_by_confidence": accepted_by_confidence,
         "verified": usable - locked,
         "locked": locked,
         "provisional": provisional,
@@ -525,7 +641,17 @@ def _provider_registry_for_research(config: Any, providers_override: Optional[Di
     if providers_override is not None:
         return providers_override
     clients: Dict[str, Any] = {}
+    raw_disabled = ""
+    try:
+        raw_disabled = str(config.get("DISABLED_RESEARCH_PROVIDERS", "") or "")
+    except Exception:
+        raw_disabled = ""
+    disabled = {
+        str(token).strip().lower() for token in raw_disabled.split(",") if str(token).strip()
+    }
     for provider in available_providers(config, field_name=FIELD_KEY):
+        if provider.key in disabled:
+            continue
         if provider.key == "sonovault":
             from ..providers.sonovault import SonoVaultProvider
 
@@ -562,6 +688,68 @@ def _provider_registry_for_research(config: Any, providers_override: Optional[Di
     return clients
 
 
+_PROVIDER_AUDIT_NAMES = {
+    "getsongbpm": "GetSongBPM",
+    "sonovault": "SonoVault",
+    "audiometa": "AudioMeta",
+    "acousticbrainz": "AcousticBrainz",
+    "musicbrainz": "MusicBrainz",
+}
+_COMPLETED_PROVIDER_STATUSES = {"ok", "empty", "no_match", "not_found", "success"}
+
+
+def _provider_history_completed(state: KeyState, family: str) -> bool:
+    """True when general research already completed this provider at this content version."""
+    if not state.research_version or state.research_version != state.content_version:
+        return False
+    try:
+        payload = json.loads(state.provider_calls_json or "{}")
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    audit = payload.get(_PROVIDER_AUDIT_NAMES.get(family, family)) or payload.get(family)
+    if not isinstance(audit, dict):
+        return False
+    status = str(audit.get("status") or "").strip().lower()
+    return status in _COMPLETED_PROVIDER_STATUSES or bool(audit.get("lookup_completed"))
+
+
+def _recording_mbid(
+    candidates: Sequence[Candidate],
+    content_version: str,
+    *,
+    local_isrc: str = "",
+    local_duration: float = 0.0,
+) -> str:
+    """Return only an identity-verified MusicBrainz recording ID (never a text-only guess)."""
+    for cand in candidates:
+        if getattr(cand, "is_stale", False):
+            continue
+        family = str(getattr(cand, "source_family", "") or getattr(cand, "provider", ""))
+        if family.lower() not in ("musicbrainz", "musicbrainz_recording"):
+            continue
+        verification = str(getattr(cand, "verification", "") or "")
+        cand_isrc = str(getattr(cand, "isrc", "") or "").strip()
+        isrc_match = bool(local_isrc and cand_isrc and local_isrc.strip().upper() == cand_isrc.upper())
+        duration_match = bool(
+            local_duration > 0
+            and getattr(cand, "duration", None)
+            and abs(float(cand.duration) - float(local_duration)) <= 2.0
+        )
+        if verification not in _STRONG_VERIFICATIONS and not (isrc_match or duration_match):
+            continue
+        stored_version = str(getattr(cand, "content_version", "") or "")
+        if stored_version and content_version and stored_version != content_version:
+            continue
+        meta = getattr(cand, "source_metadata", {}) or {}
+        for field_name in ("mbid", "recording_id", "musicbrainz_recording_id", "recording_mbid"):
+            value = str(meta.get(field_name) or "").strip()
+            if value:
+                return value
+    return ""
+
+
 def research_key_candidates(
     config: Any,
     db: Any,
@@ -570,8 +758,10 @@ def research_key_candidates(
     scope: str = SCOPE_ALL,
     limit: int = 0,
     providers_override: Optional[Dict[str, Any]] = None,
+    musicbrainz_override: Optional[Any] = None,
     now_utc: Optional[datetime] = None,
     dry_run: bool = True,
+    execute_research: bool = False,
 ) -> Dict[str, Any]:
     """Query the selected key providers for genuinely unresolved tracks, then re-plan.
 
@@ -580,30 +770,40 @@ def research_key_candidates(
     saved as candidates at the current content version, so a rerun at that version does not repeat
     the lookup; previously stored candidates are preserved.
     """
-    states = collect_key_states(config, db, scope=scope, file_ids=file_ids, limit=limit, now_utc=now_utc)
+    # Read the whole in-scope set first. Applying LIMIT here selected the same first file IDs on
+    # every run; bounded research must advance through eligible unfinished work instead.
+    states = collect_key_states(config, db, scope=scope, file_ids=file_ids, now_utc=now_utc)
     targets = [
         s for s in states if s.status in ("missing", "provisional", "conflict") and not s.manual_locked
     ]
-    if int(limit) > 0:
-        targets = targets[: int(limit)]
     clients = _provider_registry_for_research(config, providers_override)
     selected = [key for key in clients if key]
+    mb_client = musicbrainz_override
+    if mb_client is None and "acousticbrainz" in clients and providers_override is None:
+        from ..providers.musicbrainz import MusicBrainzProvider
+
+        mb_client = MusicBrainzProvider(
+            db=db,
+            contact=str(getattr(config, "contact", "") or ""),
+            default_delay=float(getattr(config, "musicbrainz_delay_seconds", 1.5) or 1.5),
+        )
     attempts: List[Dict[str, Any]] = []
-    if dry_run:
+    if dry_run and not execute_research:
         return {
             "version": KEY_RECOVERY_VERSION,
             "dry_run": True,
-            "targets": [s.file_id for s in targets],
+            "targets": [s.file_id for s in targets[: int(limit)]] if int(limit) > 0 else [s.file_id for s in targets],
             "providers": selected,
             "attempts": [],
             "network_requests": 0,
             "writes": 0,
+            "research_only": bool(execute_research),
         }
     if not selected:
         return {
             "version": KEY_RECOVERY_VERSION,
             "dry_run": False,
-            "targets": [s.file_id for s in targets],
+            "targets": [s.file_id for s in targets[: int(limit)]] if int(limit) > 0 else [s.file_id for s in targets],
             "providers": [],
             "attempts": [],
             "network_requests": 0,
@@ -612,6 +812,44 @@ def research_key_candidates(
         }
 
     prior_work = db.get_key_research_work_for_files([s.file_id for s in targets])
+
+    def _last_attempt(state: KeyState) -> str:
+        stamps = [
+            str(row.get("updated_utc") or "")
+            for (fid, _provider), row in prior_work.items()
+            if fid == state.file_id
+        ]
+        return max(stamps) if stamps else ""
+
+    def _prior_completed(prior: Optional[Dict[str, Any]], state: KeyState) -> bool:
+        if not prior:
+            return False
+        if str(prior.get("status") or "").lower() not in _COMPLETED_PROVIDER_STATUSES:
+            return False
+        try:
+            detail = json.loads(prior.get("detail_json") or "{}")
+        except (TypeError, ValueError):
+            detail = {}
+        return str((detail or {}).get("content_version") or "") == state.content_version
+
+    def _eligible(state: KeyState) -> bool:
+        # Every selected provider already completed at this content version (general research or a
+        # previous dedicated run): nothing to repeat for this file.
+        if selected and all(
+            _provider_history_completed(state, name)
+            or _prior_completed(prior_work.get((state.file_id, name)), state)
+            for name in selected
+        ):
+            return False
+        return True
+
+    targets = [state for state in targets if _eligible(state)]
+    # Never-attempted files first, then the least recently attempted. This is stable and ensures a
+    # bounded run advances instead of re-selecting the same 25 IDs. Failed/budget-exhausted work is
+    # not "completed", so it remains eligible on a later run.
+    targets.sort(key=lambda state: (_last_attempt(state), state.file_id))
+    if int(limit) > 0:
+        targets = targets[: int(limit)]
     # A completed provider attempt at the same content version is never repeated, but a provider
     # that has never attempted this file (a newly integrated source) is still queried exactly once.
     completed_statuses = {"ok", "empty", "not_found", "no_match"}
@@ -634,6 +872,7 @@ def research_key_candidates(
         existing = db.get_candidates(state.file_id)
         merged: List[Candidate] = [c for c in existing if getattr(c, "is_stale", False) is False]
         before_ids = {(c.provider, c.key, c.bpm) for c in merged}
+        identity_added = False
         per_track: List[Dict[str, Any]] = []
 
         def _record(
@@ -662,7 +901,7 @@ def research_key_candidates(
         for name, client in clients.items():
             prior = prior_work.get((state.file_id, name))
             prior_status = str((prior or {}).get("status") or "").strip().lower()
-            if (
+            if _provider_history_completed(state, name) or (
                 prior
                 and prior_status in completed_statuses
                 and _content_version_of(prior) == state.content_version
@@ -670,21 +909,76 @@ def research_key_candidates(
                 per_track.append(
                     {
                         "provider": name,
-                        "status": "skipped_completed_at_content_version",
+                        "status": "skipped_completed_provider_history",
                         "request_made": False,
                     }
                 )
                 continue
             if name == "acousticbrainz":
-                mbid = ""
-                for cand in existing:
-                    meta = getattr(cand, "source_metadata", {}) or {}
-                    if meta.get("mbid"):
-                        mbid = str(meta["mbid"])
-                        break
+                mbid = _recording_mbid(
+                    merged, state.content_version, local_isrc=state.isrc, local_duration=state.duration
+                )
+                mb_prior = prior_work.get((state.file_id, "musicbrainz"))
+                if (
+                    not mbid
+                    and mb_client is not None
+                    and not _prior_completed(mb_prior, state)
+                    and state.artist
+                    and state.title
+                ):
+                    try:
+                        mb_found, mb_outcome = mb_client.search_detailed(state.artist, state.title)
+                    except Exception as exc:
+                        per_track.append(
+                            {"provider": "musicbrainz", "status": "error", "error": type(exc).__name__}
+                        )
+                        _record("musicbrainz", "error", extra={"error": type(exc).__name__})
+                    else:
+                        mb_found = [
+                            c
+                            for c in mb_found
+                            if str(getattr(c, "source_family", "") or "") == "musicbrainz"
+                        ]
+                        if mb_found:
+                            merged.extend(mb_found)
+                            identity_added = True
+                        mbid = _recording_mbid(
+                            mb_found,
+                            state.content_version,
+                            local_isrc=state.isrc,
+                            local_duration=state.duration,
+                        )
+                        mb_status = (
+                            getattr(mb_outcome, "status", "").value
+                            if hasattr(getattr(mb_outcome, "status", None), "value")
+                            else str(getattr(mb_outcome, "status", ""))
+                        )
+                        _record(
+                            "musicbrainz",
+                            str(mb_status or "unknown").lower(),
+                            found_candidates=mb_found,
+                            extra={
+                                "candidates": len(mb_found),
+                                "recording_id_found": bool(mbid),
+                                "request_made": bool(getattr(mb_outcome, "request_made", False)),
+                            },
+                        )
+                        per_track.append(
+                            {
+                                "provider": "musicbrainz",
+                                "status": mb_status,
+                                "candidates": len(mb_found),
+                                "recording_id_found": bool(mbid),
+                                "request_made": bool(getattr(mb_outcome, "request_made", False)),
+                            }
+                        )
                 if not mbid:
-                    per_track.append({"provider": name, "status": "skipped_missing_mbid"})
-                    _record(name, "skipped_missing_mbid", extra={"reason": "no_musicbrainz_mbid"})
+                    per_track.append({"provider": name, "status": "skipped_no_verified_mbid"})
+                    _record(
+                        name,
+                        "skipped_no_verified_mbid",
+                        extra={"reason": "no_identity_verified_musicbrainz_recording_id"},
+                    )
                     continue
                 try:
                     found, outcome = client.lookup_mbid(mbid)
@@ -737,7 +1031,7 @@ def research_key_candidates(
             for c in merged
             if (c.provider, c.key, c.bpm) not in before_ids and canonical_camelot(getattr(c, "key", None))
         ]
-        if added:
+        if added or identity_added:
             db.save_candidates(state.file_id, merged)
         attempts.append(
             {
@@ -760,6 +1054,7 @@ def research_key_candidates(
         "dry_run": False,
         "run_id": run_id,
         "providers": selected,
+        "targets": [state.file_id for state in targets],
         "attempts": attempts,
         "network_requests": sum(
             1
@@ -768,6 +1063,7 @@ def research_key_candidates(
             if p.get("request_made")
         ),
         "writes": sum(1 for attempt in attempts if attempt["stored_candidates"]),
+        "research_only": bool(execute_research),
         "summary": summary,
         "plan": plan,
     }

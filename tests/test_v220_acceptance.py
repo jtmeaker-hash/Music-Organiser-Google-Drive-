@@ -364,7 +364,7 @@ class _FakeKeyProvider:
                     source_family="getsongbpm",
                     verification="ISRC supported",
                     match_confidence="exact",
-                    source_metadata={"licence": "CC BY 4.0", "key_confidence": "MEDIUM"},
+                    source_metadata={"licence": "CC BY 4.0", "key_confidence": "LOW"},
                 )
             ],
             ProviderCallOutcome(
@@ -406,7 +406,8 @@ def test_completed_provider_work_is_not_repeated_but_a_new_provider_is_tried(tmp
         config, db, providers_override={"getsongbpm": second}, dry_run=False
     )
     assert second.calls == 0, "completed provider work at the same content version must not repeat"
-    assert result["attempts"][0]["providers"][0]["status"] == "skipped_completed_at_content_version"
+    assert result["targets"] == [], "a fully completed file is not re-selected by a later run"
+    assert result["attempts"] == []
 
     # A newly introduced provider has no work row, so it is queried exactly once.
     newcomer = _FakeKeyProvider("8B")

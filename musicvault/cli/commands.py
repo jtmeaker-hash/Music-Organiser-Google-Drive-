@@ -5006,6 +5006,7 @@ def run_key_recovery(
     file_ids: Optional[List[str]] = None,
     limit: int = 0,
     research: bool = False,
+    execute_research: bool = False,
     apply: bool = False,
     approval_hash: str = "",
     journal: Optional[Path] = None,
@@ -5028,7 +5029,10 @@ def run_key_recovery(
             scope=scope,
             limit=limit,
             providers_override=providers_override,
-            dry_run=bool(getattr(config, "dry_run", True)),
+            # Research-only execution is an explicit exception to the global dry-run gate. It
+            # persists candidate evidence only; apply/Sheet/Drive gates remain untouched.
+            dry_run=bool(getattr(config, "dry_run", True)) and not execute_research,
+            execute_research=bool(execute_research),
         )
     plan = (
         research_report.get("plan")

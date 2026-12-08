@@ -912,6 +912,14 @@ def build_parser() -> argparse.ArgumentParser:
     kr_p.add_argument("--file-id", action="append", default=[], help="Exact full Drive file ID (repeatable)")
     kr_p.add_argument("--limit", type=int, default=0, help="Maximum tracks to research (0 for all)")
     kr_p.add_argument("--research", action="store_true", help="Query the selected licensed key providers")
+    kr_p.add_argument(
+        "--execute-research",
+        action="store_true",
+        help=(
+            "Research-only execution: perform bounded provider lookups and persist candidates even "
+            "when global DRY_RUN=true. Never applies field decisions, writes a Sheet or moves files."
+        ),
+    )
     kr_p.add_argument("--apply", action="store_true", help="Persist decisions the stored evidence already supports")
     kr_p.add_argument("--approval-hash", type=str, default="", help="Exact preview hash")
     kr_p.add_argument("--journal", type=str, default="", help="UTF-8 JSONL journal path (required to apply)")
@@ -1721,7 +1729,8 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 scope=args.scope,
                 file_ids=args.file_id or None,
                 limit=args.limit,
-                research=args.research,
+                research=bool(args.research or args.execute_research),
+                execute_research=args.execute_research,
                 apply=args.apply,
                 approval_hash=args.approval_hash,
                 journal=Path(args.journal) if args.journal else None,
