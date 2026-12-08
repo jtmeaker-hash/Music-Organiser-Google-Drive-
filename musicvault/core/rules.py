@@ -4,9 +4,10 @@ credible BPM clustering with corroborated octave reconciliation, granular subgen
 and conservative spreadsheet row planning.
 """
 import json
+import math
 import re
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from ..models import Candidate, TrackMetadata
 from ..providers.base import canonical_provider_family
@@ -897,6 +898,36 @@ def candidate_field_values(
     return out
 
 
+#: Canonical shape of one stored BPM measurement (the ``raw_measurements`` output contract).
+#: Every consumer reads ``raw_bpm``; a measurement entry is never a bare number.
+BPM_MEASUREMENT_FAMILY_KEY = "family"
+BPM_MEASUREMENT_VALUE_KEY = "raw_bpm"
+BPM_MEASUREMENT_VERIFICATION_KEY = "verification"
+
+
+def bpm_measurement_value(measurement: Any) -> Optional[float]:
+    """Return the numeric BPM carried by one stored ``raw_measurements`` entry, else ``None``.
+
+    ``cluster_bpm_candidates`` stores structured measurements
+    (``{"family": ..., "raw_bpm": ..., "verification": ...}``), not bare floats, so consumers must
+    read ``raw_bpm`` instead of coercing the entry itself. A bare number or a numeric string is
+    still accepted for evidence serialised by an older release. Anything else -- a mapping without
+    ``raw_bpm``, ``None``, a non-numeric string, NaN or infinity -- returns ``None`` so the caller
+    can report the entry as excluded evidence instead of inventing a value.
+    """
+    if isinstance(measurement, Mapping):
+        measurement = measurement.get(BPM_MEASUREMENT_VALUE_KEY)
+    if isinstance(measurement, bool) or not isinstance(measurement, (int, float, str)):
+        return None
+    try:
+        value = float(measurement)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value):
+        return None
+    return value
+
+
 def cluster_bpm_candidates(
     candidates: List[Candidate],
     meta: Optional[TrackMetadata] = None,
@@ -916,6 +947,10 @@ def cluster_bpm_candidates(
       measurements and provenance.
     - Never auto-doubles uncorroborated slow tempos or non-DJ genres (Pop, Rock, Country, etc.);
       keeps genuine slow-tempo Hardstyle intact.
+
+    Contract: every entry of ``raw_measurements`` is a structured measurement
+    ``{"family", "raw_bpm", "verification"}``. Consumers read the number through
+    :func:`bpm_measurement_value`; they must never call ``float()`` on the entry itself.
     """
     q_meta = query_meta
     if q_meta is None and meta is not None:

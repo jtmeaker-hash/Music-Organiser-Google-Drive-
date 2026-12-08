@@ -1,5 +1,35 @@
 # Changelog
 
+## 2.2.3.1 — BPM measurement contract hotfix
+
+Production hotfix for menu 6 ("Targeted metadata recovery plan") crashing with
+`TypeError: float() argument must be a string or a real number, not 'dict'` on scope `all`.
+No schema change, no research reset, no Sheet write, no Drive movement.
+
+### Fixed
+
+- **BPM measurement contract.** `cluster_bpm_candidates` stores structured measurements
+  (`{"family", "raw_bpm", "verification"}`), but `evidence_recovery._disagreement_values` coerced
+  each entry with `float(entry)`. It now reads the number through the documented
+  `rules.bpm_measurement_value()` accessor, so conflicting BPM candidates are classified instead
+  of crashing the whole preview.
+- **Malformed evidence is excluded, never invented.** A measurement with no usable numeric
+  `raw_bpm` is skipped and reported (`excluded_measurements`, `counts.excluded_bpm_measurements`,
+  `blocks: malformed_bpm_measurement`); it can never become a proposed value.
+- **One bad record cannot abort a plan.** A track whose stored evidence cannot be evaluated at all
+  is excluded and named in `errors` / `counts.excluded_tracks`; the rest of the library is still
+  classified and planned.
+- **Consumer audit.** `coverage._resolve_col_provenance` credits a BPM family only when its
+  measurement carries a numeric `raw_bpm`. No other module coerces a measurement entry.
+
+### Unchanged
+
+- Integer BPM display, half/double-tempo corroboration, confidence levels and provenance.
+- The plan digest basis (`mode`, `version`, `scope`, `fields`, proposed values) and the
+  local-only apply gate: existing v2.2.3 plans still validate and apply.
+- Manual locks, verified decisions, journals, cached candidates and completed research.
+- Option 36 (key-only recovery) does not share this path: it never reads BPM measurements.
+
 ## 2.2.3 — Full-library execution and metadata recovery
 
 Turns the verified v2.2.2.1 engines into a whole-library workbench. No schema change, no

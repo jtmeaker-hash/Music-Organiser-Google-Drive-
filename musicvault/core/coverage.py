@@ -36,6 +36,7 @@ from .provider_policy import MAX_ENRICHMENT_ATTEMPTS, _families, provider_report
 from .rules import (
     COL,
     _candidate_version_compatible,
+    bpm_measurement_value,
     build_track_proposal,
     candidate_field_values,
     classify_candidate_genre_provenance,
@@ -160,10 +161,16 @@ def _resolve_col_provenance(candidates, field, proposal, parent_g, q_meta):
     if matched_fams:
         return matched_fams
     if field == "bpm" and proposal.get("bpm_raw_measurements"):
-        return sorted({
-            m["family"] for m in proposal["bpm_raw_measurements"]
-            if isinstance(m, dict) and m.get("family") and m["family"] != "embedded"
-        })
+        # ``bpm_raw_measurements`` holds structured measurements; a family only counts as
+        # provenance when the entry really carries a numeric raw_bpm.
+        families = set()
+        for measurement in proposal["bpm_raw_measurements"]:
+            if not isinstance(measurement, dict):
+                continue
+            family = measurement.get("family")
+            if family and family != "embedded" and bpm_measurement_value(measurement) is not None:
+                families.add(str(family))
+        return sorted(families)
     return []
 
 

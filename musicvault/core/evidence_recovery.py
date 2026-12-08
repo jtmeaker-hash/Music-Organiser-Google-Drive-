@@ -46,6 +46,7 @@ from .library_scope import membership_sql_literal, normalize_scope
 from .matcher import format_display_bpm, normalize_key_to_camelot
 from .routing import candidate_exclusions
 from .rules import (
+    bpm_measurement_value,
     build_track_proposal,
     candidate_field_values,
     cluster_bpm_candidates,
@@ -75,6 +76,9 @@ CATEGORY_NO_USABLE_EVIDENCE = "no_usable_evidence"
 # Additional attribution (not one of the eight recovery reasons): a field whose authoritative
 # manual/verified value disagrees with cached evidence. Reported, never promoted.
 CATEGORY_PROTECTED_MANUAL = "protected_manual_value"
+# A track whose stored evidence could not be evaluated at all. The track is excluded from the plan
+# and named in ``errors``; the rest of the library is still classified.
+CATEGORY_CLASSIFICATION_ERROR = "classification_error_excluded"
 
 CATEGORIES = (
     CATEGORY_ACCEPTED_NOT_IN_SHEET,
@@ -86,6 +90,7 @@ CATEGORIES = (
     CATEGORY_REPEATED_BACKLOG,
     CATEGORY_NO_USABLE_EVIDENCE,
     CATEGORY_PROTECTED_MANUAL,
+    CATEGORY_CLASSIFICATION_ERROR,
 )
 
 # States that represent an existing human/engine-verified decision. Recovery may read them but
@@ -289,12 +294,31 @@ def _stale_acoustic_fields(db: Database, track: Any, candidates: Sequence[Any]) 
     return stale
 
 
+def _malformed_measurement(measurement: Any, index: int) -> Dict[str, Any]:
+    """Describe one stored measurement that carries no usable numeric BPM (never invents one)."""
+    if isinstance(measurement, Mapping):
+        representation = "{" + ", ".join(sorted(str(k) for k in measurement)) + "}"
+    else:
+        representation = repr(measurement)
+    return {
+        "index": index,
+        "value_type": type(measurement).__name__,
+        "representation": representation[:120],
+    }
+
+
 def _disagreement_values(
     field: str,
     usable: Sequence[Any],
     proposal: Mapping[str, Any],
-) -> Tuple[List[str], str]:
-    """Distinct recording-specific values for a field and an independently corroborated one."""
+) -> Tuple[List[str], str, List[Dict[str, Any]]]:
+    """Distinct recording-specific values, one corroborated value, and excluded measurements.
+
+    ``cluster_bpm_candidates`` returns structured measurements (``family``/``raw_bpm``/
+    ``verification``), so BPM numbers are read through :func:`bpm_measurement_value`. A measurement
+    with no usable numeric ``raw_bpm`` is reported in the third element and never counted as
+    evidence, so one malformed entry cannot crash the classification of a whole library.
+    """
     query_meta = proposal.get("_query_meta")
     parent = _field_value("genre", proposal.get("genre"))
     if field == "bpm":
@@ -305,11 +329,18 @@ def _disagreement_values(
             subgenre=_field_value("subgenre", proposal.get("subgenre")),
             query_meta=query_meta,
         )
-        values = sorted({str(int(round(float(v)))) for v in info.get("raw_measurements") or [] if v is not None})
+        values: Set[str] = set()
+        excluded: List[Dict[str, Any]] = []
+        for index, measurement in enumerate(info.get("raw_measurements") or []):
+            value = bpm_measurement_value(measurement)
+            if value is None:
+                excluded.append(_malformed_measurement(measurement, index))
+                continue
+            values.add(str(int(round(value))))
         corroborated = ""
         if info.get("status") != "conflict" and info.get("display_int") and len(info.get("families") or set()) >= 2:
             corroborated = str(int(info["display_int"]))
-        return values, corroborated
+        return sorted(values), corroborated, excluded
     matched = candidate_field_values(list(usable), field, parent_genre=parent, query_meta=query_meta)
     grouped: Dict[str, Set[str]] = {}
     for value, family, _status in matched:
@@ -323,7 +354,7 @@ def _disagreement_values(
         if independent > best_families:
             best_value, best_families = value, independent
     corroborated = best_value if best_families >= 2 else ""
-    return values, corroborated
+    return values, corroborated, []
 
 
 def _entry(
@@ -412,6 +443,8 @@ def _classify_track(
         "research_state": state,
         "research_reason": state_reason,
         "stale_acoustic_fields": sorted(stale_acoustic),
+        "invalid_bpm_measurements": 0,
+        "bpm_measurement_exclusions": [],
     }
 
     for field in fields:
@@ -535,25 +568,42 @@ def _classify_track(
                 )
             )
             continue
-        values, corroborated = _disagreement_values(field, usable, proposal)
-        if len(values) > 1 or corroborated:
-            entries.append(
-                _entry(
-                    track,
-                    field,
-                    CATEGORY_PROVIDER_DISAGREEMENT,
-                    value=corroborated or "",
-                    level="MEDIUM" if corroborated else "LOW",
-                    reason=why or "stored evidence disagrees",
-                    reusable=bool(corroborated),
-                    blocks=[] if corroborated else ["unresolved_provider_disagreement"],
-                    detail=(
-                        "independently corroborated value recovered from stored evidence"
-                        if corroborated
-                        else "distinct recording-specific values remain unresolved; review required"
-                    ),
-                )
+        values, corroborated, excluded = _disagreement_values(field, usable, proposal)
+        if excluded:
+            stats["invalid_bpm_measurements"] += len(excluded)
+            stats["bpm_measurement_exclusions"].extend(
+                {
+                    "file_id": str(track.file_id),
+                    "name": str(getattr(track, "name", "") or ""),
+                    "field": field,
+                    "reason": "malformed_bpm_measurement",
+                    **item,
+                }
+                for item in excluded
             )
+        if len(values) > 1 or corroborated or excluded:
+            entry = _entry(
+                track,
+                field,
+                CATEGORY_PROVIDER_DISAGREEMENT,
+                value=corroborated or "",
+                level="MEDIUM" if corroborated else "LOW",
+                reason=why or "stored evidence disagrees",
+                reusable=bool(corroborated),
+                blocks=[] if corroborated else ["unresolved_provider_disagreement"],
+                detail=(
+                    "independently corroborated value recovered from stored evidence"
+                    if corroborated
+                    else "distinct recording-specific values remain unresolved; review required"
+                ),
+            )
+            entry["excluded_measurements"] = len(excluded)
+            if excluded:
+                entry["blocks"] = sorted(set(entry["blocks"]) | {"malformed_bpm_measurement"})
+                entry["detail"] += (
+                    f"; {len(excluded)} stored measurement(s) had no usable numeric BPM and were excluded"
+                )
+            entries.append(entry)
             continue
 
     if not usable and not entries:
@@ -604,22 +654,67 @@ def classify_evidence_reuse(
 
     entries: List[Dict[str, Any]] = []
     track_stats: Dict[str, Dict[str, Any]] = {}
+    errors: List[Dict[str, Any]] = []
     for track in tracks:
-        track_entries, stats = _classify_track(
-            db,
-            config,
-            track,
-            fields=field_list,
-            manual=manual.get(track.file_id, {}),
-            sheet=sheet.get(track.file_id) if sheet_available else None,
-            sheet_available=sheet_available and track.file_id in sheet,
-            artist_rules=artist_rules,
-            hdrr_policy=hdrr_policy,
-            disabled=disabled,
-            now_iso=now_iso,
-        )
+        try:
+            track_entries, stats = _classify_track(
+                db,
+                config,
+                track,
+                fields=field_list,
+                manual=manual.get(track.file_id, {}),
+                sheet=sheet.get(track.file_id) if sheet_available else None,
+                sheet_available=sheet_available and track.file_id in sheet,
+                artist_rules=artist_rules,
+                hdrr_policy=hdrr_policy,
+                disabled=disabled,
+                now_iso=now_iso,
+            )
+        except Exception as exc:
+            # One corrupt/malformed stored record must not abort a whole-library preview. The
+            # excluded track is named in the report and in the plan's ``errors``; nothing is written.
+            errors.append(
+                {
+                    "file_id": str(track.file_id),
+                    "name": str(getattr(track, "name", "") or ""),
+                    "reason": "classification_error",
+                    "error": f"{type(exc).__name__}: {exc}"[:300],
+                }
+            )
+            track_entries = [
+                _entry(
+                    track,
+                    "*",
+                    CATEGORY_CLASSIFICATION_ERROR,
+                    reason="classification_error",
+                    reusable=False,
+                    blocks=["classification_error_excluded"],
+                    detail=(
+                        "stored evidence for this track could not be evaluated; it is excluded from "
+                        "the plan and no value is proposed for it"
+                    ),
+                )
+            ]
+            stats = {
+                "usable_candidates": 0,
+                "excluded_candidates": 0,
+                "protected_fields": 0,
+                "already_in_sheet": 0,
+                "accepted_fields": 0,
+                "research_state": "unknown",
+                "research_reason": "classification_error",
+                "stale_acoustic_fields": [],
+                "invalid_bpm_measurements": 0,
+                "bpm_measurement_exclusions": [],
+            }
         entries.extend(track_entries)
         track_stats[track.file_id] = stats
+
+    measurement_exclusions = [
+        item
+        for stats in track_stats.values()
+        for item in stats.get("bpm_measurement_exclusions") or []
+    ]
 
     entries.sort(key=lambda e: (e["file_id"], FIELD_ORDER.index(e["field"]) if e["field"] in FIELD_ORDER else 99))
     by_category: Dict[str, Dict[str, Any]] = {}
@@ -674,6 +769,8 @@ def classify_evidence_reuse(
             "accepted_fields_seen": sum(s["accepted_fields"] for s in track_stats.values()),
             "usable_candidates": sum(s["usable_candidates"] for s in track_stats.values()),
             "excluded_candidates": sum(s["excluded_candidates"] for s in track_stats.values()),
+            "excluded_bpm_measurements": len(measurement_exclusions),
+            "excluded_tracks": len(errors),
         },
         "research": dict(
             sorted(
@@ -681,10 +778,14 @@ def classify_evidence_reuse(
             )
         ),
         "evidence_digest": _digest({"version": EVIDENCE_RECOVERY_VERSION, "entries": digest_payload}),
+        "excluded_measurements": measurement_exclusions,
+        "errors": errors,
         "limitations": [
             "Reads stored candidates, local-acoustic analyses, field decisions and optional Sheet rows only.",
             "A Sheet value without local evidence is reported, never adopted as machine evidence.",
             "A stale analyzer version is not reusable; it needs a targeted reanalysis.",
+            "A stored BPM measurement without a usable numeric raw_bpm is reported as excluded, never coerced into a value.",
+            "A track whose stored evidence cannot be evaluated is excluded from the plan and listed in errors; the rest of the library is still classified.",
         ],
     }
 
@@ -800,12 +901,16 @@ def build_recovery_plan(
         "items": items,
         "holds": holds,
         "sheet_proposals": proposals,
+        "excluded_measurements": classification["excluded_measurements"],
+        "errors": classification["errors"],
         "counts": {
             "tracks_evaluated": classification["tracks_evaluated"],
             "tracks_with_recovery": len(items),
             "recoverable_fields": sum(projected.values()),
             "holds": len(holds),
             "sheet_proposals": len(proposals),
+            "excluded_bpm_measurements": classification["counts"]["excluded_bpm_measurements"],
+            "excluded_tracks": classification["counts"]["excluded_tracks"],
         },
         "projected_recovered_fields": {f: int(projected.get(f, 0)) for f in field_list},
         "projected_newly_usable_fields": {f: int(projected_new.get(f, 0)) for f in field_list},

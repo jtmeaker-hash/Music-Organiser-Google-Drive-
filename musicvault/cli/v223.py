@@ -554,6 +554,16 @@ def run_evidence_recovery_plan(
     print(f"  By field:                   {plan.get('projected_recovered_fields')}")
     print(f"  Newly usable fields:        {plan.get('projected_newly_usable_fields')}")
     print(f"  Holds / Sheet proposals:    {counts.get('holds', 0)} / {counts.get('sheet_proposals', 0)}")
+    if counts.get("excluded_bpm_measurements"):
+        print(
+            f"  Excluded measurements:      {counts['excluded_bpm_measurements']} "
+            "(malformed stored BPM evidence; never used or invented)"
+        )
+    if counts.get("excluded_tracks"):
+        print(
+            f"  Excluded tracks:            {counts['excluded_tracks']} "
+            "(stored evidence could not be evaluated; see the plan JSON errors)"
+        )
     print(f"  Plan digest:                {plan.get('plan_sha256')}")
     print("  [!] Read-only: 0 provider calls, 0 Sheet/Drive writes, no cache deletion.")
     _write_json(export_json, plan, config)
