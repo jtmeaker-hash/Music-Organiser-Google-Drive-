@@ -155,6 +155,10 @@ SUBGENRE_PARENT: Dict[str, str] = {
     'Uptempo': 'Hardcore',
     'Gabber': 'Hardcore',
     'Mainstream Hardcore': 'Hardcore',
+    # Frenchcore/hybrid productions are retained as a distinct Hardcore subgenre. The Sheet's
+    # historical value may carry a trailing " (review)" marker; that marker is review state, not
+    # part of the taxonomy, and canonical_subgenre() strips it before lookup.
+    'Frenchtempo / Hybrid': 'Hardcore',
     'Doomcore': 'Hardcore',
     'Speedcore': 'Hardcore',
     'J-Core': 'Hardcore',
@@ -201,6 +205,10 @@ SUBGENRE_PARENT: Dict[str, str] = {
     'East Coast Hip-Hop': 'Hip-Hop',
     'Pop Rap': 'Hip-Hop',
 }
+
+# Configured values whose historical ``(review)`` Sheet label is deliberately retained as review
+# state until the operator confirms the canonical value. They are not legacy pending placeholders.
+RETAINED_REVIEW_SUBGENRES = frozenset({"Frenchtempo / Hybrid"})
 
 # --- HDRR preferred-subgenre domain (v2.1.4 P1) -------------------------------------------
 # Hard-dance parents where the library owner reports HDRR agreement around 9/10 in their own
@@ -253,16 +261,43 @@ _SUBGENRE_ALIASES: Dict[str, str] = {
     'earlyhardcore': 'Gabber',
     'hardcoretechno': 'Mainstream Hardcore',
     'gabbermainstreamhardcore': 'Mainstream Hardcore',
+    'frenchtempo': 'Frenchtempo / Hybrid',
+    'frenchtempohybrid': 'Frenchtempo / Hybrid',
+    'frenchcorehybrid': 'Frenchtempo / Hybrid',
     'jumpupdnb': 'Jump Up',
     'dancefloordnb': 'Dancefloor',
 }
 
 
+_REVIEW_SUFFIX = "(review)"
+
+
+def subgenre_review_marker(style_name: Optional[str]) -> bool:
+    """Whether raw subgenre text carries the historical trailing ``(review)`` marker.
+
+    The marker expresses review state (it was written by the old review workflow), not a different
+    classification. Keeping it out of the taxonomy lets a confirmed value be locked durably while
+    the original Sheet label still reads ``Frenchtempo / Hybrid (review)`` until the operator
+    replaces it.
+    """
+    return str(style_name or "").strip().casefold().endswith(_REVIEW_SUFFIX)
+
+
 def canonical_subgenre(style_name: Optional[str]) -> str:
-    """Resolve raw style/tag text case-insensitively to canonical SUBGENRE_PARENT name."""
+    """Resolve raw style/tag text case-insensitively to canonical SUBGENRE_PARENT name.
+
+    A trailing `` (review)`` is stripped first, so the historical Sheet value
+    ``Frenchtempo / Hybrid (review)`` resolves to the configured ``Frenchtempo / Hybrid`` rather
+    than becoming an unknown taxonomy value or a placeholder.
+    """
     if not style_name:
         return ""
-    return _SUBGENRE_ALIASES.get(norm(style_name), "")
+    text = str(style_name).strip()
+    if text.casefold().endswith(_REVIEW_SUFFIX):
+        text = text[: -len(_REVIEW_SUFFIX)].rstrip()
+    if not text:
+        return ""
+    return _SUBGENRE_ALIASES.get(norm(text), "")
 
 
 def is_genre_placeholder(raw_genre: Any) -> bool:
@@ -280,6 +315,13 @@ def is_subgenre_placeholder(raw_subgenre: Any) -> bool:
     """Return True when a spreadsheet Subgenre cell holds a review/pending placeholder."""
     s = str(raw_subgenre or "").strip()
     if not s:
+        return False
+    # A trailing review marker is review state, not a confirmed classification. Legacy labels stay
+    # placeholders until confirmed. The explicitly retained hybrid value is the one supported
+    # review value: it is preserved as written until the operator confirms the canonical value.
+    if subgenre_review_marker(s):
+        return canonical_subgenre(s) not in RETAINED_REVIEW_SUBGENRES
+    if canonical_subgenre(s):
         return False
     n = norm(s)
     if n in SHEET_SUBGENRE_PLACEHOLDERS:

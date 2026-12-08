@@ -23,9 +23,14 @@ import os
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from .genre import SUBGENRE_PARENT, canonical_genre, canonical_subgenre
+from .genre import (
+    SUBGENRE_PARENT,
+    canonical_genre,
+    canonical_subgenre,
+    subgenre_review_marker,
+)
 from .sheet_setup import (
     MANUAL_HEADERS,
     USER_GENRE_HEADER,
@@ -38,9 +43,22 @@ from .subgenre_sync import (
 )
 from .validation import plan_validation
 
-MANUAL_CLASSIFY_VERSION = "v2.1.5"
+MANUAL_CLASSIFY_VERSION = "v2.2.2"
+MANUAL_SUBGENRE_MODE = "manual_subgenre_confirmation"
 MANUAL_CLASSIFY_APPLY_ENABLED = "MANUAL_CLASSIFY_APPLY_ENABLED"
 GENRE_CONFIRMED_REASON = "user_confirmed_sheet_genre"
+SUBGENRE_CONFIRMED_REASON = "user_confirmed_manual_subgenre"
+
+# A parent genre may come from an explicit user lock, a verified/high decision or a provisional
+# medium decision. A provisional parent is usable as *context* for an explicit subgenre
+# confirmation, but this workflow never promotes/relabels the parent itself.
+_ACCEPTED_PARENT_STATES = (
+    "USER_LOCKED",
+    "HIGH_LOCKED",
+    "ACCEPTED",
+    "VERIFIED",
+    "MEDIUM_PROVISIONAL",
+)
 
 _ACCEPTED_CONFIDENCE = ("HIGH", "MEDIUM")
 
@@ -427,6 +445,395 @@ def plan_manual_classification(
             "writes": "field_decisions USER_LOCKED genre/subgenre rows in one transaction",
             "never": "deletes rows, writes Sheet cells, creates folders or moves files",
         },
+    }
+
+
+def _classification_state(db: Any, file_id: str) -> Dict[str, Dict[str, str]]:
+    """Read the current genre/subgenre decision rows for one exact file ID (read-only)."""
+    with closing(db._get_connection()) as conn:
+        rows = conn.execute(
+            "SELECT field_name, value, level, state, reason FROM field_decisions "
+            "WHERE file_id=? AND field_name IN ('genre','subgenre')",
+            (str(file_id),),
+        ).fetchall()
+    return {
+        str(row["field_name"]): {
+            "value": str(row["value"] or ""),
+            "level": str(row["level"] or ""),
+            "state": str(row["state"] or ""),
+            "reason": str(row["reason"] or ""),
+        }
+        for row in rows
+    }
+
+
+def _accepted_parent(state: Mapping[str, Any]) -> str:
+    row = state.get("genre") or {}
+    if str(row.get("state") or "").upper() not in _ACCEPTED_PARENT_STATES:
+        return ""
+    return canonical_genre(str(row.get("value") or ""))
+
+
+def _locked_subgenre(state: Mapping[str, Any]) -> str:
+    row = state.get("subgenre") or {}
+    if str(row.get("state") or "").upper() != "USER_LOCKED":
+        return ""
+    return canonical_subgenre(str(row.get("value") or ""))
+
+
+def _confirmation_items(confirmations: Any) -> List[Dict[str, str]]:
+    """Normalise ``[(file_id, subgenre)]`` or record mappings without inventing an ID/value."""
+    items: List[Dict[str, str]] = []
+    for raw in confirmations or []:
+        if isinstance(raw, Mapping):
+            file_id = str(raw.get("file_id") or raw.get("drive_id") or "").strip()
+            subgenre = str(raw.get("subgenre") or raw.get("new_subgenre") or "").strip()
+            accepted_parent = str(raw.get("accepted_parent") or "").strip()
+        else:
+            try:
+                file_id, subgenre = raw[0], raw[1]
+            except Exception:
+                continue
+            file_id, subgenre, accepted_parent = str(file_id).strip(), str(subgenre).strip(), ""
+        items.append(
+            {
+                "file_id": file_id,
+                "subgenre": subgenre,
+                "accepted_parent": accepted_parent,
+            }
+        )
+    return items
+
+
+def plan_manual_subgenre_confirmation(
+    db: Any,
+    confirmations: Any,
+    *,
+    config: Any = None,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Preview a general subgenre-only manual confirmation (no hardcoded production IDs).
+
+    Each confirmation is an exact ``(file_id, subgenre)`` pair. The taxonomy must recognise the
+    value and the implied parent must agree with the track's current accepted/locked parent. A
+    missing or incompatible parent is a hold, never an invented parent. A previously locked
+    subgenre may be explicitly replaced; unrelated fields are never read as intent or written.
+
+    The preview is pure and deterministic: it never writes a database row, Sheet cell or Drive
+    object. Apply binds to :func:`apply_manual_subgenre_confirmation` through the returned hash.
+    """
+    items = _confirmation_items(confirmations)
+    seen: Dict[str, int] = {}
+    changes: List[Dict[str, Any]] = []
+    holds: List[Dict[str, Any]] = []
+
+    for item in items:
+        file_id = item["file_id"]
+        raw_sub = item["subgenre"]
+        if not file_id:
+            holds.append({"file_id": "", "reason": "missing_file_id", "detail": "an exact Drive ID is required"})
+            continue
+        if file_id in seen:
+            holds.append(
+                {
+                    "file_id": file_id,
+                    "reason": "duplicate_file_id",
+                    "detail": f"the exact Drive ID appears more than once (positions {seen[file_id]}, {len(changes) + len(holds) + 1})",
+                }
+            )
+            continue
+        seen[file_id] = len(changes) + len(holds) + 1
+
+        canonical = canonical_subgenre(raw_sub)
+        if not canonical:
+            holds.append(
+                {
+                    "file_id": file_id,
+                    "reason": "unknown_subgenre",
+                    "detail": (
+                        f"{raw_sub!r} is not a configured subgenre; add it to the reviewed taxonomy "
+                        "rather than inventing a folder"
+                    ),
+                }
+            )
+            continue
+        implied_parent = SUBGENRE_PARENT.get(canonical, "")
+        if not implied_parent:
+            holds.append(
+                {
+                    "file_id": file_id,
+                    "reason": "subgenre_parent_unconfigured",
+                    "detail": f"{canonical} has no configured parent genre",
+                }
+            )
+            continue
+
+        state = _classification_state(db, file_id)
+        parent = canonical_genre(item["accepted_parent"]) or _accepted_parent(state)
+        if not parent:
+            holds.append(
+                {
+                    "file_id": file_id,
+                    "reason": "parent_missing",
+                    "detail": (
+                        "no accepted or user-locked parent genre exists; confirm the parent first. "
+                        f"{canonical} implies {implied_parent}, which is not invented here"
+                    ),
+                    "implied_parent": implied_parent,
+                }
+            )
+            continue
+        if parent != implied_parent:
+            holds.append(
+                {
+                    "file_id": file_id,
+                    "reason": "parent_mismatch",
+                    "detail": (
+                        f"{canonical} belongs to {implied_parent}, not the current accepted parent "
+                        f"{parent}; correct the parent explicitly before locking this subgenre"
+                    ),
+                    "accepted_parent": parent,
+                    "implied_parent": implied_parent,
+                }
+            )
+            continue
+
+        existing = state.get("subgenre") or {}
+        existing_value = str(existing.get("value") or "")
+        existing_locked = _locked_subgenre(state)
+        if existing_locked and existing_locked == canonical:
+            holds.append(
+                {
+                    "file_id": file_id,
+                    "reason": "already_confirmed",
+                    "detail": f"the user-locked subgenre is already {canonical}",
+                    "subgenre": canonical,
+                }
+            )
+            continue
+        changes.append(
+            {
+                "file_id": file_id,
+                "action": "set_subgenre",
+                "subgenre": canonical,
+                "raw_subgenre": raw_sub,
+                "review_marker": subgenre_review_marker(raw_sub),
+                "implied_parent": implied_parent,
+                "accepted_parent": parent,
+                "previous_subgenre": existing_value,
+                "previous_subgenre_state": str(existing.get("state") or ""),
+                "previous_subgenre_locked": existing_locked,
+                "reason": (
+                    "explicit operator subgenre confirmation; only the subgenre decision is locked"
+                ),
+            }
+        )
+
+    counts = {
+        "requested": len(items),
+        "changes": len(changes),
+        "held": len(holds),
+        "already_confirmed": sum(1 for h in holds if h["reason"] == "already_confirmed"),
+        "review_markers": sum(1 for c in changes if c.get("review_marker")),
+    }
+    payload = {
+        "version": MANUAL_CLASSIFY_VERSION,
+        "mode": MANUAL_SUBGENRE_MODE,
+        "changes": [
+            {
+                key: change.get(key)
+                for key in (
+                    "file_id",
+                    "action",
+                    "subgenre",
+                    "raw_subgenre",
+                    "review_marker",
+                    "implied_parent",
+                    "accepted_parent",
+                    "previous_subgenre",
+                    "previous_subgenre_state",
+                )
+            }
+            for change in changes
+        ],
+        "holds": holds,
+        "counts": counts,
+    }
+    return {
+        "version": MANUAL_CLASSIFY_VERSION,
+        "mode": MANUAL_SUBGENRE_MODE,
+        "generated_utc": _utc_iso(now),
+        "preview_only": True,
+        "changes": changes,
+        "holds": holds,
+        "counts": counts,
+        "taxonomy": sorted(SUBGENRE_PARENT.items()),
+        "preview_hash": _digest(payload),
+        "apply_contract": {
+            "requires": "matching preview_hash, an apply switch with DRY_RUN=false and a journal",
+            "writes": "only field_decisions subgenre USER_LOCKED rows",
+            "never": "writes genre, unrelated fields, Sheet cells, folders or Drive files",
+            "idempotent": True,
+        },
+    }
+
+
+def apply_manual_subgenre_confirmation(
+    db: Any,
+    config: Any,
+    plan: Dict[str, Any],
+    *,
+    approval_hash: str,
+    journal_path: Optional[str] = None,
+    allow_writes: bool = False,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Lock only the previewed subgenre rows, after an exact approval.
+
+    Re-validates the parent and taxonomy inside the write transaction. Re-applying the same plan is
+    idempotent: an already-identical USER_LOCKED subgenre is skipped, not rewritten, and no other
+    field is touched.
+    """
+    expected = str(plan.get("preview_hash") or "")
+    supplied = str(approval_hash or "").strip()
+    if not expected or supplied != expected:
+        return {
+            "applied": False,
+            "refused": "approval_hash_mismatch",
+            "expected_preview_hash": expected,
+            "supplied": supplied,
+            "writes": 0,
+        }
+    if str(plan.get("mode") or "") != MANUAL_SUBGENRE_MODE:
+        return {"applied": False, "refused": "wrong_plan_mode", "writes": 0}
+    if not _gate(config, allow_writes):
+        return {
+            "applied": False,
+            "refused": "apply_disabled",
+            "detail": (
+                f"Set {SUBGENRE_SYNC_APPLY_ENABLED}=true (or {MANUAL_CLASSIFY_APPLY_ENABLED}=true) "
+                "and DRY_RUN=false, and pass the explicit apply switch"
+            ),
+            "writes": 0,
+        }
+    changes = list(plan.get("changes") or [])
+    if changes and not journal_path:
+        return {
+            "applied": False,
+            "refused": "journal_required",
+            "detail": "refusing an unauditable write; supply a journal path",
+            "writes": 0,
+        }
+
+    stamp = _utc_iso(now)
+    journal = Path(journal_path) if journal_path else None
+    if journal is not None:
+        journal.parent.mkdir(parents=True, exist_ok=True)
+    applied: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+
+    with closing(db._get_connection()) as conn:
+        # Validate every change before the first write. A stale or incompatible item aborts the
+        # whole apply, never a partially updated set.
+        for change in changes:
+            file_id = str(change.get("file_id") or "")
+            target = canonical_subgenre(str(change.get("subgenre") or ""))
+            implied = SUBGENRE_PARENT.get(target, "")
+            if not file_id or not target or not implied:
+                return {
+                    "applied": False,
+                    "refused": "invalid_plan_change",
+                    "file_id": file_id,
+                    "writes": 0,
+                }
+            state = _classification_state(db, file_id)
+            parent = _accepted_parent(state)
+            if not parent:
+                return {
+                    "applied": False,
+                    "refused": "parent_missing",
+                    "file_id": file_id,
+                    "writes": 0,
+                }
+            if parent != implied:
+                return {
+                    "applied": False,
+                    "refused": "parent_mismatch",
+                    "file_id": file_id,
+                    "implied_parent": implied,
+                    "accepted_parent": parent,
+                    "writes": 0,
+                }
+
+        for change in changes:
+            file_id = str(change["file_id"])
+            target = canonical_subgenre(str(change.get("subgenre") or ""))
+            state = _classification_state(db, file_id)
+            if _locked_subgenre(state) == target:
+                skipped.append(
+                    {
+                        "file_id": file_id,
+                        "field": "subgenre",
+                        "value": target,
+                        "reason": "already_confirmed",
+                    }
+                )
+                continue
+            before_row = state.get("subgenre") or {}
+            before = (
+                {
+                    "value": str(before_row.get("value") or ""),
+                    "level": str(before_row.get("level") or ""),
+                    "state": str(before_row.get("state") or ""),
+                    "reason": str(before_row.get("reason") or ""),
+                }
+                if before_row
+                else None
+            )
+            conn.execute(
+                "INSERT INTO field_decisions (file_id, field_name, value, level, state, reason, updated_utc) "
+                "VALUES (?, 'subgenre', ?, 'USER', 'USER_LOCKED', ?, ?) "
+                "ON CONFLICT(file_id, field_name) DO UPDATE SET "
+                "value=excluded.value, level=excluded.level, state=excluded.state, "
+                "reason=excluded.reason, updated_utc=excluded.updated_utc",
+                (file_id, target, SUBGENRE_CONFIRMED_REASON, stamp),
+            )
+            entry = {
+                "utc": stamp,
+                "file_id": file_id,
+                "field": "subgenre",
+                "before": before,
+                "after": {
+                    "value": target,
+                    "level": "USER",
+                    "state": "USER_LOCKED",
+                    "reason": SUBGENRE_CONFIRMED_REASON,
+                },
+                "accepted_parent": str(change.get("accepted_parent") or ""),
+                "approval_hash": expected,
+                "outcome": "applied",
+            }
+            applied.append(entry)
+            if journal is not None:
+                with closing(journal.open("a", encoding="utf-8")) as handle:
+                    handle.write(json.dumps(entry, sort_keys=True) + "\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+        conn.commit()
+
+    return {
+        "applied": True,
+        "preview_hash": expected,
+        "applied_count": len(applied),
+        "skipped_count": len(skipped),
+        "noop": not applied,
+        "entries": applied,
+        "skipped": skipped,
+        "sheet": {
+            "state": "skipped_no_writer",
+            "detail": "the existing Sheet subgenre cell is retained; only the durable subgenre lock changed",
+        },
+        "journal": str(journal_path) if journal_path else "",
     }
 
 

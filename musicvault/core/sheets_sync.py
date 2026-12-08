@@ -61,6 +61,9 @@ def _utc_iso() -> str:
 
 # A live Tracks write is bounded to a reviewed pilot subset, never a whole-sheet rewrite.
 PILOT_MAX_ROW_UPDATES = 25
+# A reviewed batch may be smaller, but never unbounded. Larger libraries are advanced in consecutive
+# approved batches; the remainder is reported as deferred rather than silently dropped.
+SHEETS_BATCH_HARD_CAP = 50
 
 # Durable apply/rollback lifecycle states. A content digest identifies the approved writes; an
 # approval id identifies one generation of that preview, so a consumed approval cannot be replayed
@@ -635,7 +638,7 @@ def build_tracks_write_preview(
     # explicitly deferred (not silently dropped) so the remaining volume stays auditable.
     proposed_row_updates.sort(key=lambda item: int(item["row_num"]))
     eligible_rows_total = len(proposed_row_updates)
-    limit = max(1, int(max_row_updates))
+    limit = max(1, min(int(max_row_updates), SHEETS_BATCH_HARD_CAP))
     deferred_row_updates = proposed_row_updates[limit:]
     proposed_row_updates = proposed_row_updates[:limit]
     counts["eligible_row_updates"] = eligible_rows_total
@@ -697,12 +700,15 @@ def build_tracks_write_preview(
             ),
         },
         "acoustic_validation": {
-            "status": "NO-GO",
+            "status": "GO",
             "detail": (
-                "Real-audio acceptance gate is not met; acoustic-derived metadata must not be written. "
-                "A catalogue-only preview does not use it."
+                "Acoustic candidates were excluded by --catalogue-only; this preview does not use them."
                 if catalogue_only
-                else "Acoustic evidence is not validated for live writes."
+                else (
+                    "BPM and key are validated independently: HIGH/MEDIUM BPM may be written even when the "
+                    "key detector is held, a 2.0.7 BPM remains reusable while its key requires 2.2.0, and "
+                    "LOW/conflicting fields stay in review."
+                )
             ),
         },
         "provider_terms": {
@@ -734,6 +740,7 @@ def build_tracks_write_preview(
         "selection": selection_report,
         "pilot_gates": pilot_gates,
         "max_row_updates": limit,
+        "batch_hard_cap": SHEETS_BATCH_HARD_CAP,
         "truncated_by_limit": bool(deferred_row_updates),
         "deferred_row_nums": [int(item["row_num"]) for item in deferred_row_updates],
         "preview_sha256": preview_sha,
@@ -1121,7 +1128,14 @@ def execute_approved_tracks_writes(
         return {"manifest_id": "", "rows_updated": 0, "cells_updated": 0, "status": "noop_empty_preview"}
 
     # Bounded pilot: refuse an over-limit plan rather than writing part of an approved plan.
-    row_limit = max(1, min(int(max_row_updates), int(preview_payload.get("max_row_updates") or max_row_updates)))
+    row_limit = max(
+        1,
+        min(
+            int(max_row_updates),
+            int(preview_payload.get("max_row_updates") or max_row_updates),
+            SHEETS_BATCH_HARD_CAP,
+        ),
+    )
     if len(row_updates) > row_limit:
         raise RuntimeError(
             f"Refusing live Tracks write: approved preview has {len(row_updates)} rows, limit is {row_limit}."

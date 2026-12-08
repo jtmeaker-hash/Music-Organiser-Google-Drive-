@@ -236,6 +236,56 @@ class AcousticAnalysisResult:
     hydrated_metadata: Optional[Any] = None
     hydrated_recognized: bool = False
 
+    def field_validation(self) -> Dict[str, Dict[str, Any]]:
+        """Independent BPM and key acceptance decisions (v2.2.2).
+
+        Tempo and harmony are measured by separate DSP paths and have separate analyzer-version
+        minima. A key that fails its certainty or version gate must never make an independently
+        validated BPM ineligible (or the reverse). This report is the one place the promotion rule
+        is stated; :meth:`to_candidate` consumes it rather than re-deriving a shared verdict.
+        """
+        # Local import: acoustic_evidence imports this module's analyzer constant.
+        from .acoustic_evidence import analyzer_version_supports_field
+
+        promotable = ("HIGH", "MEDIUM")
+        out: Dict[str, Dict[str, Any]] = {}
+        for field_name, value, confidence, reason in (
+            ("bpm", self.bpm, self.bpm_confidence, self.bpm_reason),
+            ("key", self.key, self.key_confidence, self.key_reason),
+        ):
+            present = value is not None and (field_name != "key" or bool(str(value).strip()))
+            confidence_ok = str(confidence or "").upper() in promotable
+            version_ok = analyzer_version_supports_field(self.analyzer_version, field_name)
+            eligible = bool(self.status == "completed" and present and confidence_ok and version_ok)
+            if eligible:
+                decision_reason = reason or f"{field_name}_validated"
+            elif self.status != "completed":
+                decision_reason = f"analysis_{self.status or 'incomplete'}"
+            elif not present:
+                decision_reason = f"{field_name}_not_measured"
+            elif not version_ok:
+                decision_reason = (
+                    f"analyzer_version_stale_for_{field_name}:"
+                    f"{self.analyzer_version or 'missing'}"
+                )
+            else:
+                decision_reason = reason or f"{field_name}_below_certainty_gate"
+            out[field_name] = {
+                "field": field_name,
+                "value": value,
+                "confidence": str(confidence or ""),
+                "promotable_confidence": confidence_ok,
+                "present": present,
+                "analyzer_version": self.analyzer_version,
+                "analyzer_version_supported": version_ok,
+                "eligible_for_promotion": eligible,
+                "status": "eligible" if eligible else ("held" if present else "unavailable"),
+                "provisional": bool(eligible and str(confidence or "").upper() == "MEDIUM"),
+                "held": bool(present and not eligible),
+                "reason": decision_reason,
+            }
+        return out
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "file_id": self.file_id,
@@ -273,6 +323,7 @@ class AcousticAnalysisResult:
             "agreeing_windows": self.agreeing_windows,
             "breakdown_windows": self.breakdown_windows,
             "alternate_tempos": list(self.alternate_tempos),
+            "field_validation": self.field_validation(),
         }
 
     def to_candidate(self, track: Track) -> Optional[Candidate]:
@@ -283,8 +334,9 @@ class AcousticAnalysisResult:
           Catalogue corroboration is no longer a precondition for promotion, but standalone promotion requires a
           calibrated certainty gate (multi-window agreement plus correlation/margin), never an embedded tag alone.
         """
-        use_bpm = float(int(self.bpm)) if (self.bpm is not None and self.bpm_confidence in ("HIGH", "MEDIUM")) else None
-        use_key = self.key if (self.key and self.key_confidence in ("HIGH", "MEDIUM")) else None
+        validation = self.field_validation()
+        use_bpm = float(int(self.bpm)) if validation["bpm"]["eligible_for_promotion"] else None
+        use_key = self.key if validation["key"]["eligible_for_promotion"] else None
         if use_bpm is None and use_key is None:
             return None
         ver = self.content_version or track.metadata.version or track.md5 or track.modified_time or ""
@@ -334,6 +386,12 @@ class AcousticAnalysisResult:
                 "key_correlation": round(self.key_correlation, 4),
                 "key_margin": round(self.key_margin, 4),
                 "analyzer_version": self.analyzer_version,
+                "acoustic_field_validation": validation,
+                "bpm_write_eligible": bool(validation["bpm"]["eligible_for_promotion"]),
+                "key_write_eligible": bool(validation["key"]["eligible_for_promotion"]),
+                "key_dropped_reason": (
+                    "" if validation["key"]["eligible_for_promotion"] else validation["key"]["reason"]
+                ),
                 "decode_method": self.decode_method,
                 "content_version": ver,
                 "identity_origin": identity_origin,

@@ -1,5 +1,48 @@
 # Changelog
 
+## 2.2.2 — Execution and organisation
+
+Turns existing evidence into controlled Sheet and Drive work. No schema change, no broad research
+expansion, no production writes during development.
+
+- **Independent acoustic field acceptance.** BPM and key now carry separate eligibility reports.
+  A held, stale or failed key cannot discard an independently validated BPM (and vice versa).
+  HIGH/MEDIUM BPM remains writable when the key detector is below its certainty gate; a 2.0.7 BPM
+  stays reusable while its key requires 2.2.0. LOW/conflicting fields stay in review. The Sheet
+  preview gate now reports the field-scoped policy instead of a blanket acoustic NO-GO.
+- **Reference tempo regressions.** The real DSP path is exercised against independently known
+  reference tempos for Hardstyle (150), Hardcore (180), Uptempo (200), Frenchcore (200),
+  Slowtempo (95) and Techno (128), including a held key alongside an eligible BPM.
+- **Automatic Vault folders.** Database planning uses the shared `destination` membership role and
+  the shared classification resolver, so an empty `field_decisions` table no longer hides usable
+  classifications. Routing exports using `parent_genre` are understood, identity-verified records
+  held only by a missing folder become creation work, and canonical parent/subgenre folders are
+  proposed automatically. Existing/duplicate/ambiguous destinations remain explicit, and creation
+  still needs the exact digest, journal and apply switch.
+- **Permanent manual subgenre protection.** New general `manual-subgenre-confirm` workflow (also in
+  the menu) writes only a `USER_LOCKED` subgenre decision, leaves genre and unrelated fields
+  untouched, and overrides automated suggestions. `Frenchtempo / Hybrid` is a configured Hardcore
+  subgenre; the historical `Frenchtempo / Hybrid (review)` label is retained as review state until
+  the operator confirms it. The two rejected Hyperverb cases are acceptance tests, not resolver
+  exceptions.
+- **Full-library routing.** The 400-ID candidate window is gone. Every track in the selected scope
+  is evaluated before the bounded batch is chosen (default 10, hard cap 25). Consecutive plans
+  advance through remaining eligible work; already-correct descendants stay no-ops.
+- **Shared metadata reconciliation.** New read-only `metadata-report` (menu option 23) attributes
+  per-field accepted, provisional, conflicting, retained-lock, write-ready and routing-ready
+  counts, and cross-tabulates audit-resolved keys against dedicated recovery states instead of
+  forcing the counters to agree.
+- **Sheet execution.** `--batch-size` aliases the reviewed row cap (default 25, hard cap 50);
+  remainder is reported as deferred. Existing field selection (`--fields bpm,key,genre,subgenre`),
+  `--catalogue-only`, rollback manifests, read-back verification, duplicate-ID protection, drift
+  checks and manual-lock protection are unchanged.
+- **HDRR provenance.** HDRR decisions now carry non-empty structured provenance, keeping
+  artist-derived and recording-level evidence distinct. Non-manual sources cannot overwrite a
+  user-confirmed subgenre.
+- **Operator menu.** New entries for metadata reconciliation, full-library parent preview and
+  execution, and manual subgenre confirmation. Folder and parent execution read the digest and
+  approved IDs from the reviewed plan, so routine work no longer needs hand-assembled ID lists.
+
 ## 2.2.1 — Live recovery corrections
 
 Focused correction release on schema 4. No schema change, no acoustic rescan, no Sheet/Drive writes.

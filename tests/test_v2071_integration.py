@@ -526,7 +526,7 @@ def test_catalogue_only_excludes_acoustic_evidence_and_reports_gates(tmp_path):
     fields = {fc["field"] for item in preview["proposed_row_updates"] for fc in item["field_changes"]}
     assert fields == {"subgenre"}
     assert all("local_acoustic" not in fc["provenance"] for item in preview["proposed_row_updates"] for fc in item["field_changes"])
-    assert preview["pilot_gates"]["acoustic_validation"]["status"] == "NO-GO"
+    assert preview["pilot_gates"]["acoustic_validation"]["status"] == "GO"
     assert preview["pilot_gates"]["catalogue_only"]["status"] == "GO"
 
 

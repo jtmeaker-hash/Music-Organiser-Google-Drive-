@@ -18,7 +18,7 @@ What it adds:
 
 Everything is read-only until a separately approved, digest-bound execution:
 
-- A plan is built from exact IDs (or a bounded inventory shortlist), the live parent chain, the
+- A plan is built from exact IDs (or the complete in-scope membership), the live parent chain, the
   live Vault folder map and the shared routing contract; ``move_authorized`` and ``executable`` are
   always ``False``.
 - Execution re-reads the file, its ancestry, the Sheet manual authority and the routing decision
@@ -40,6 +40,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 from ..config import Config
 from ..db import Database
 from .coverage import _disabled_families
+from .library_scope import membership_sql_literal
 from .drive_moves import (
     _MOVED_STATES,
     _finalize_local_membership,
@@ -69,8 +70,12 @@ _VALID_SCOPES = ("source", "vault", "all")
 # The parent chain is walked with one read per folder. Real genre folders sit one level below
 # Vault/<Parent>/, so 32 is a generous ceiling that still fails closed on a pathological tree.
 MAX_ANCESTRY_DEPTH = 32
-# The inventory shortlist is bounded so a scope plan never enumerates an unbounded library.
-_MAX_CANDIDATE_POOL = 400
+
+# v2.2.2: a scope plan evaluates the whole in-scope membership before selecting its bounded
+# execution batch. The 400-ID shortlist that used to live here made every eligible track after the
+# first 400 alphabetical IDs permanently unreachable. ``max_items`` (hard cap 25) remains the only
+# bound on how many files one plan may inspect-and-move; the candidate pool itself is complete.
+CANDIDATE_POOL_POLICY = "all_in_scope_membership"
 
 
 def _utc_iso() -> str:
@@ -122,15 +127,20 @@ def compute_parent_batch_sha256(plan: Mapping[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Scope shortlist and ancestry resolution
+# Scope candidate pool and ancestry resolution
 # ---------------------------------------------------------------------------
 
 
-def _scope_candidate_ids(db: Database, scope: str, limit: int) -> List[str]:
-    """Bounded, read-only inventory shortlist for a scope.
+def _scope_candidate_ids(db: Database, scope: str) -> List[str]:
+    """Complete, deterministic, read-only candidate pool for a scope.
 
-    The live parent chain is still verified per file later; this only decides which exact IDs are
-    worth inspecting, so a scope plan never walks the whole library.
+    The shared ``library_scope`` contract is the only membership vocabulary here: the Vault role is
+    ``destination``, and ``all`` is the deduplicated source+destination union. No alphabetical
+    shortlist is applied, so an eligible file that sorts after another 400 files is still visible.
+
+    The live parent chain is verified per file later. Ordering is stable (name, then exact ID) so a
+    re-plan of unchanged state is identical, while a moved file becomes an ``already_correct`` no-op
+    and the next run advances to the remaining eligible work.
     """
     try:
         conn = db._get_connection()
@@ -145,29 +155,17 @@ def _scope_candidate_ids(db: Database, scope: str, limit: int) -> List[str]:
             has_rm = None
         try:
             if has_rm:
-                if scope == "source":
-                    where = (
-                        "EXISTS (SELECT 1 FROM root_membership rm "
-                        "WHERE rm.file_id=t.file_id AND rm.role='source')"
-                    )
-                elif scope == "vault":
-                    where = (
-                        "EXISTS (SELECT 1 FROM root_membership rm "
-                        "WHERE rm.file_id=t.file_id AND rm.role='destination')"
-                    )
-                else:
-                    where = "EXISTS (SELECT 1 FROM root_membership rm WHERE rm.file_id=t.file_id)"
+                where = membership_sql_literal(scope, table_alias="t")
                 sql = (
                     "SELECT t.file_id FROM tracks t "
                     f"WHERE t.quarantined=0 AND {where} "
-                    "ORDER BY t.name ASC, t.file_id ASC LIMIT ?"
+                    "ORDER BY t.name ASC, t.file_id ASC"
                 )
             else:
-                sql = (
-                    "SELECT file_id FROM tracks WHERE quarantined=0 "
-                    "ORDER BY name ASC, file_id ASC LIMIT ?"
-                )
-            return [str(row[0]) for row in conn.execute(sql, (int(limit),)).fetchall()]
+                # A pre-membership database has no root contract to read. It is still evaluated in
+                # full; the ancestry walk rejects anything outside the configured roots.
+                sql = "SELECT file_id FROM tracks WHERE quarantined=0 ORDER BY name ASC, file_id ASC"
+            return [str(row[0]) for row in conn.execute(sql).fetchall()]
         except Exception:
             return []
 
@@ -245,7 +243,7 @@ def build_parent_route_batch_plan(
     """Build a read-only, digest-bound batch parent route plan. Never moves anything.
 
     ``scope`` is ``source``, ``vault`` or ``all`` (the default). ``file_ids`` pins exact IDs and is
-    still bounded by ``max_items``. Without it, a bounded inventory shortlist is inspected.
+    still bounded by ``max_items``. Without it, every in-scope track is evaluated.
 
     ``manual_snapshot`` must come from :func:`musicvault.core.manual_state.build_manual_snapshot`
     with the Tracks sheet supplied. Without it every candidate is held: an unread Sheet is never
@@ -279,7 +277,7 @@ def build_parent_route_batch_plan(
             )
         if not requested:
             raise ValueError("parent-route batch requires at least one exact --file-id or a scope")
-    pool = requested or _scope_candidate_ids(db, scope, _MAX_CANDIDATE_POOL)
+    pool = requested or _scope_candidate_ids(db, scope)
 
     if not manual_snapshot:
         manual_snapshot = unavailable_snapshot(
@@ -301,23 +299,14 @@ def build_parent_route_batch_plan(
     tracks = {t.file_id: t for t in db.get_all_tracks(live_only=False)}
     ancestry_cache: Dict[str, List[str]] = {}
 
-    items: List[Dict[str, Any]] = []
+    # v2.2.2: every in-scope track is evaluated first. ``max_items`` selects the bounded execution
+    # batch afterwards; it must not hide later work behind an early loop break. All Drive reads here
+    # are read-only.
+    eligible_items: List[Dict[str, Any]] = []
     holds: List[Dict[str, Any]] = []
     already_correct: List[Dict[str, Any]] = []
-    deferred: List[Dict[str, Any]] = []
 
     for fid in pool:
-        if len(items) >= max_items:
-            candidate = tracks.get(fid)
-            deferred.append(
-                {
-                    "file_id": fid,
-                    "name": str(getattr(candidate, "name", "") or ""),
-                    "reason": "batch_cap_reached",
-                    "detail": f"the plan is capped at {max_items} items; re-plan for the remainder",
-                }
-            )
-            continue
         track = tracks.get(fid)
         if track is None:
             holds.append(_hold(fid, "", "not_in_inventory", "file is not present in the stored inventory"))
@@ -452,14 +441,19 @@ def build_parent_route_batch_plan(
             continue
 
         metadata = routing["metadata"]
-        items.append(
+        eligible_items.append(
             {
                 "file_id": fid,
                 "name": name,
                 "route_kind": route_kind,
                 "origin_root": origin,
                 "version": routing["version"],
+                # ``parent_genre`` is the native routing name. The two aliases make the exported
+                # route plan directly consumable by the shared folder-planning contract, which
+                # accepts ``parent``/``accepted_parent`` rather than ``parent_genre``.
                 "parent_genre": routing["parent_route"]["parent"],
+                "parent": routing["parent_route"]["parent"],
+                "accepted_parent": routing["parent_route"]["parent"],
                 "subgenre": metadata.get("subgenre") or "needs_review",
                 "subgenre_review_outstanding": bool(
                     routing["parent_route"]["subgenre_review_outstanding"]
@@ -496,6 +490,19 @@ def build_parent_route_batch_plan(
             }
         )
 
+    # Selection happens only after every in-scope track has been classified above. Eligible work
+    # beyond the batch bound is retained explicitly so a later plan can advance to it.
+    items = eligible_items[: int(max_items)]
+    deferred = [
+        {
+            "file_id": str(item.get("file_id") or ""),
+            "name": str(item.get("name") or ""),
+            "reason": "batch_cap_reached",
+            "detail": f"the plan is capped at {max_items} items; re-plan for the remainder",
+        }
+        for item in eligible_items[int(max_items):]
+    ]
+
     plan: Dict[str, Any] = {
         "plan_version": BATCH_PLAN_VERSION,
         "mode": PARENT_ROUTE_BATCH_MODE,
@@ -509,6 +516,7 @@ def build_parent_route_batch_plan(
         "hard_cap_items": BATCH_HARD_CAP_ITEMS,
         "allowlist_folder_ids": sorted(allowlist) if allowlist else [],
         "folder_mapping": mapping,
+        "candidate_pool_policy": CANDIDATE_POOL_POLICY,
         "requested_file_ids": list(pool),
         "manual_snapshot": {
             "mode": str(manual_snapshot.get("mode") or ""),
@@ -523,6 +531,10 @@ def build_parent_route_batch_plan(
         "deferred": deferred,
         "counts": {
             "candidates": len(pool),
+            "candidate_pool_total": len(pool),
+            "candidate_pool_truncated": False,
+            "evaluated": len(pool),
+            "eligible": len(eligible_items),
             "items": len(items),
             "source_to_vault": sum(1 for i in items if i["route_kind"] == ROUTE_SOURCE_TO_VAULT),
             "vault_correction": sum(1 for i in items if i["route_kind"] == ROUTE_VAULT_CORRECTION),
@@ -540,6 +552,8 @@ def build_parent_route_batch_plan(
         "safety": {
             "exact_ids_only": True,
             "scope_expansion": False,
+            "candidate_pool": "complete in-scope membership; no alphabetical shortlist",
+            "execution_bound": f"max_items={int(max_items)} (hard cap {BATCH_HARD_CAP_ITEMS})",
             "folders_created": False,
             "deletes_or_renames": False,
             "flattens_correct_subfolders": False,

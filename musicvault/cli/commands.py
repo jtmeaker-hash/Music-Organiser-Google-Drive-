@@ -3253,6 +3253,105 @@ def run_manual_classify(
     return payload
 
 
+def run_manual_subgenre_confirmation(
+    config: Config,
+    db: Database,
+    *,
+    file_ids: Optional[List[str]] = None,
+    subgenre: str = "",
+    apply: bool = False,
+    approval_hash: str = "",
+    journal_path: Optional[Path] = None,
+    export_json: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Preview (default) or apply an explicit manual subgenre confirmation.
+
+    This is the general operator workflow for retaining or replacing a subgenre. It never
+    hardcodes a production file ID, writes only a USER_LOCKED subgenre decision, leaves the parent
+    genre and every unrelated field untouched, and never writes a Sheet cell or moves a file.
+    """
+    from ..core.manual_classify import (
+        apply_manual_subgenre_confirmation,
+        plan_manual_subgenre_confirmation,
+    )
+
+    confirmations = [(str(fid).strip(), str(subgenre).strip()) for fid in (file_ids or []) if str(fid).strip()]
+    if not confirmations:
+        raise RuntimeError("At least one exact --file-id is required for a subgenre confirmation.")
+    plan = plan_manual_subgenre_confirmation(db, confirmations, config=config)
+    print("\n=== MANUAL SUBGENRE CONFIRMATION (preview only unless --apply) ===")
+    print(f"  Subgenre:                   {subgenre}")
+    print(f"  Changes / holds:            {plan.get('counts', {}).get('changes', 0)} / {plan.get('counts', {}).get('holds', 0)}")
+    print(f"  Preview hash:               {plan.get('preview_hash')}")
+    for change in plan.get("changes") or []:
+        print(
+            f"  [~] {change.get('file_id')}: {change.get('current_subgenre') or '(none)'} -> "
+            f"{change.get('new_subgenre')} (parent {change.get('parent') or '(none)'})"
+        )
+    for hold in plan.get("holds") or []:
+        print(f"  [!] {hold.get('file_id')}: {hold.get('reason')} - {hold.get('detail', '')}")
+    payload: Dict[str, Any] = plan
+    if apply:
+        result = apply_manual_subgenre_confirmation(
+            db,
+            config,
+            plan,
+            approval_hash=approval_hash,
+            journal_path=str(journal_path) if journal_path else "",
+        )
+        payload = {"plan": plan, "apply": result}
+        if not result.get("applied"):
+            print(f"  [\u2717] Apply refused: {result.get('refused')} - {result.get('detail', '')}")
+        else:
+            print(f"  [\u2713] Locked {result.get('applied_count', 0)} subgenre decision(s)")
+            print("      Only subgenre was written; genre and unrelated fields are unchanged.")
+            print(f"      Journal: {result.get('journal')}")
+    if export_json is not None:
+        export_safe_json(export_json, payload, config.known_secrets())
+        print(f"[\u2713] Exported subgenre confirmation report to {export_json}")
+    return payload
+
+
+def run_metadata_report(
+    config: Config,
+    db: Database,
+    *,
+    scope: str = "all",
+    file_ids: Optional[List[str]] = None,
+    export_json: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Read-only field-level reconciliation across audit, recovery and routing stages."""
+    from ..core.metadata_reconciliation import build_metadata_reconciliation
+
+    report = build_metadata_reconciliation(db, config, scope=scope, file_ids=file_ids or None)
+    print("\n=== METADATA RECONCILIATION (READ-ONLY) ===")
+    print(f"  Scope / records:            {report['scope']} / {report['records_evaluated']}")
+    for name in ("genre", "subgenre", "bpm", "key"):
+        item = report["fields"][name]
+        print(
+            f"  {name:<9} accepted={item['accepted_resolved']} locked={item['retained_user_lock']} "
+            f"provisional={item['provisional']} conflict={item['conflicting']} "
+            f"missing={item['missing']} write_ready={item['write_ready']}"
+        )
+    print(
+        f"  Routing ready / blocked:    {report['classification']['routing_ready']} / "
+        f"{report['classification']['routing_blocked']}"
+    )
+    key_rec = report["key_reconciliation"]
+    print(
+        f"  Audit-resolved keys / recovery verified: "
+        f"{key_rec['audit_resolved']} / {key_rec['recovery_verified_or_locked']}"
+    )
+    print("  Key cross-tab:")
+    for bucket, count in key_rec["cross_tab"].items():
+        print(f"    {bucket}: {count}")
+    print("  [i] Different stages may count differently; see key_reconciliation.explanations in the export.")
+    if export_json is not None:
+        export_safe_json(export_json, report, config.known_secrets())
+        print(f"[\u2713] Exported metadata reconciliation to {export_json}")
+    return report
+
+
 def run_sheet_setup(
     config: Config,
     *,

@@ -26,7 +26,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from .genre import SUBGENRE_PARENT, canonical_genre, canonical_subgenre
 from .organizer import safe_segment
 
-VAULT_FOLDER_VERSION = "v2.2.0"
+VAULT_FOLDER_VERSION = "v2.2.2"
 VAULT_FOLDER_APPLY_ENABLED = "VAULT_FOLDER_APPLY_ENABLED"
 FOLDER_MIME = "application/vnd.google-apps.folder"
 
@@ -180,8 +180,14 @@ def _mapped_destination(
 ) -> Optional[Dict[str, str]]:
     if not mapping:
         return None
-    raw_parent = str(record.get("parent") or record.get("accepted_parent") or record.get("genre") or "")
-    raw_sub = str(record.get("subgenre") or "")
+    raw_parent = str(
+        record.get("parent")
+        or record.get("accepted_parent")
+        or record.get("parent_genre")
+        or record.get("genre")
+        or ""
+    )
+    raw_sub = str(record.get("subgenre") or record.get("accepted_subgenre") or "")
     raw_segments = record.get("destination_segments") or record.get("segments") or []
     keys = [raw_parent, f"{raw_parent}/{raw_sub}", " ".join(x for x in (raw_parent, raw_sub) if x)]
     if isinstance(raw_segments, (list, tuple)) and raw_segments:
@@ -216,20 +222,22 @@ def _record_destination(
         # A route plan commonly includes the Vault root as the first segment; it is not a child.
         cleaned = [s for s in cleaned if _norm(s) != _norm("Vault")]
         if cleaned:
-            parent = cleaned[0]
-            sub = cleaned[1] if len(cleaned) > 1 else ""
-            return {
-                "segments": cleaned,
-                "parent": parent,
-                "subgenre": sub,
-                "valid": True,
-                "reason": "",
-                "notes": [],
-                "mapped_from": "",
-            }
+            # A route export can carry a placeholder or a foreign subgenre. Canonicalise the pair;
+            # an unusable/optional subgenre collapses safely to the verified parent destination.
+            destination = canonical_destination(
+                cleaned[0], cleaned[1] if len(cleaned) > 1 else ""
+            )
+            destination["mapped_from"] = ""
+            return destination
     destination = canonical_destination(
-        str(record.get("parent") or record.get("accepted_parent") or record.get("genre") or ""),
-        str(record.get("subgenre") or ""),
+        str(
+            record.get("parent")
+            or record.get("accepted_parent")
+            or record.get("parent_genre")
+            or record.get("genre")
+            or ""
+        ),
+        str(record.get("subgenre") or record.get("accepted_subgenre") or ""),
     )
     destination["mapped_from"] = ""
     return destination
@@ -310,6 +318,9 @@ def plan_folder_creation(
         )
         parent["file_ids"].append(str(record.get("file_id") or ""))
         parent["requested_paths"].add(full_path + "/")
+        source = str(record.get("classification_source") or record.get("_classification_source") or "")
+        if source:
+            parent.setdefault("classification_sources", set()).add(source)
         if len(destination["segments"]) > 1:
             sub_name = destination["segments"][1]
             sub_key = folder_key(parent_key, sub_name)
@@ -328,6 +339,9 @@ def plan_folder_creation(
             )
             sub["file_ids"].append(str(record.get("file_id") or ""))
             sub["requested_paths"].add(full_path + "/")
+            source = str(record.get("classification_source") or record.get("_classification_source") or "")
+            if source:
+                sub.setdefault("classification_sources", set()).add(source)
 
     items: List[Dict[str, Any]] = []
     for key, entry in sorted(
@@ -376,6 +390,7 @@ def plan_folder_creation(
                 "reason": reason,
                 "file_count": len(set(entry["file_ids"])),
                 "file_ids": sorted(set(entry["file_ids"]))[:25],
+                "classification_sources": sorted(entry.get("classification_sources") or []),
                 "requested_paths": sorted(entry["requested_paths"]),
             }
         )
@@ -415,6 +430,37 @@ def plan_folder_creation(
     return payload
 
 
+def _route_parent(record: Mapping[str, Any]) -> str:
+    return str(
+        record.get("parent")
+        or record.get("accepted_parent")
+        or record.get("parent_genre")
+        or record.get("genre")
+        or ""
+    ).strip()
+
+
+def _held_route_is_destination_only(record: Mapping[str, Any]) -> bool:
+    """A routing hold is actionable only when the *only* missing thing is the folder.
+
+    Parent-route exports carry the verified parent on actionable holds. Anything that is not a
+    missing-destination hold, or whose identity is explicitly unverified/conflicting, is left out:
+    a folder plan must never turn a weak or disputed route into a destination.
+    """
+    reason = str(record.get("reason") or record.get("destination_status") or "").strip().casefold()
+    detail = str(record.get("detail") or "").strip().casefold()
+    if reason not in ("held_missing_destination", "destination_unresolved", "missing_destination") and not (
+        "folder" in detail and "missing" in detail
+    ):
+        return False
+    identity = str(record.get("identity_verification") or record.get("identity_status") or "").casefold()
+    if identity in ("failed", "mismatch", "conflict", "unverified", "text_only", "text only"):
+        return False
+    if record.get("identity_verified") is False:
+        return False
+    return bool(_route_parent(record))
+
+
 def plan_from_route_plan(
     plan: Mapping[str, Any],
     *,
@@ -424,13 +470,43 @@ def plan_from_route_plan(
     folder_mapping: Optional[Mapping[str, Any]] = None,
     now_utc: Optional[datetime] = None,
 ) -> Dict[str, Any]:
-    """Build a folder plan from a route/move plan JSON payload."""
+    """Build a folder plan from a route/move plan JSON payload.
+
+    Routing exports use ``parent_genre``. A plan can also hold a verified route solely because its
+    destination folder does not exist yet; those holds are consumed here so the missing folder
+    becomes actionable work instead of a permanent routing blocker.
+    """
     records: List[Mapping[str, Any]] = []
+    seen: set = set()
     for key in ("items", "plan", "records", "destinations", "work"):
         value = plan.get(key)
-        if isinstance(value, list):
-            records.extend(item for item in value if isinstance(item, Mapping))
-    return plan_folder_creation(
+        if not isinstance(value, list):
+            continue
+        for item in value:
+            if not isinstance(item, Mapping):
+                continue
+            fid = str(item.get("file_id") or "")
+            if fid in seen:
+                continue
+            seen.add(fid)
+            record = dict(item)
+            record["classification_source"] = str(
+                item.get("classification_source") or "route_plan_item"
+            )
+            records.append(record)
+
+    for hold in plan.get("holds") or []:
+        if not isinstance(hold, Mapping):
+            continue
+        fid = str(hold.get("file_id") or "")
+        if not fid or fid in seen or not _held_route_is_destination_only(hold):
+            continue
+        seen.add(fid)
+        record = dict(hold)
+        record["classification_source"] = "route_plan_held_missing_destination"
+        records.append(record)
+
+    result = plan_folder_creation(
         vault_folder_id=vault_folder_id,
         records=records,
         existing_folders=existing_folders,
@@ -438,6 +514,211 @@ def plan_from_route_plan(
         folder_mapping=folder_mapping,
         now_utc=now_utc,
     )
+    result["counts"]["route_records"] = len(records)
+    result["counts"]["held_route_records"] = sum(
+        1 for r in records if r.get("classification_source") == "route_plan_held_missing_destination"
+    )
+    return result
+
+
+def _scope_membership_counts(db: Any, scope: str) -> Dict[str, int]:
+    """Exact, deduplicated membership counts using the shared scope role contract."""
+    from .library_scope import (
+        SCOPE_SOURCE,
+        SCOPE_VAULT,
+        membership_sql_literal,
+        scope_roles,
+    )
+
+    source_role = scope_roles(SCOPE_SOURCE)[0]
+    vault_role = scope_roles(SCOPE_VAULT)[0]
+    with db._get_connection() as conn:
+        source = int(
+            conn.execute(
+                "SELECT COUNT(DISTINCT file_id) FROM root_membership WHERE role = ?",
+                (source_role,),
+            ).fetchone()[0]
+        )
+        vault = int(
+            conn.execute(
+                "SELECT COUNT(DISTINCT file_id) FROM root_membership WHERE role = ?",
+                (vault_role,),
+            ).fetchone()[0]
+        )
+        clause = membership_sql_literal(scope, table_alias="t")
+        union = int(
+            conn.execute(
+                f"SELECT COUNT(DISTINCT t.file_id) FROM tracks t WHERE {clause}"
+            ).fetchone()[0]
+        )
+    return {
+        "source": source,
+        "vault": vault,
+        "union": union,
+        "overlap": max(0, source + vault - union),
+        "roles": list(scope_roles(scope)),
+    }
+
+
+def _decision_classifications(
+    db: Any, file_ids: Sequence[str]
+) -> Dict[str, Dict[str, Dict[str, str]]]:
+    """Read accepted durable decisions without requiring a Sheet or a network read."""
+    if not file_ids:
+        return {}
+    params = tuple(str(f) for f in file_ids)
+    sql = (
+        "SELECT file_id, field_name, value, level, state FROM field_decisions "
+        "WHERE field_name IN ('genre','subgenre') AND UPPER(state) IN "
+        "('USER_LOCKED','HIGH_LOCKED','VERIFIED','ACCEPTED','HIGH','MEDIUM')"
+    )
+    sql += f" AND file_id IN ({','.join('?' for _ in params)})"
+    out: Dict[str, Dict[str, Dict[str, str]]] = {}
+    with db._get_connection() as conn:
+        for row in conn.execute(sql, params).fetchall():
+            value = str(row["value"] or "").strip()
+            if not value:
+                continue
+            out.setdefault(str(row["file_id"]), {})[str(row["field_name"])] = {
+                "value": value,
+                "state": str(row["state"] or ""),
+                "level": str(row["level"] or ""),
+            }
+    return out
+
+
+def _accepted_resolver_field(field: Any) -> Tuple[str, str]:
+    """Return a usable value plus its field-specific provenance.
+
+    Only the resolver's own accepted-confidence values are used. Conflicts, retained embedded tags
+    and provisional low-confidence guesses are never promoted just to make a folder plan larger.
+    """
+    if field is None:
+        return "", ""
+    confidence = str(getattr(field, "confidence", "") or "").upper()
+    state = str(getattr(field, "state", "") or "").casefold()
+    value = str(getattr(field, "value", "") or "").strip()
+    if not value or confidence not in ("HIGH", "MEDIUM"):
+        return "", ""
+    if state in ("conflict", "provisional", "retained") or value.upper() == "CONFLICT":
+        return "", ""
+    return value, f"resolver:{confidence.lower()}:{state or 'accepted'}"
+
+
+def _database_classifications(
+    db: Any, scope: str
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Resolve stored classifications for every quarantined-clean track in scope.
+
+    This intentionally uses the same ``resolve_display_fields_detailed`` decision object as
+    validation/progress instead of a second genre resolver. ``field_decisions`` is a fast-path
+    override, not a precondition: a track with usable candidate evidence and no decision row is
+    still planned.
+    """
+    from .library_scope import membership_sql_literal
+    from .progress import resolve_display_fields_detailed
+
+    clause = membership_sql_literal(scope, table_alias="t")
+    with db._get_connection() as conn:
+        ids = [
+            str(r["file_id"])
+            for r in conn.execute(
+                f"SELECT t.file_id FROM tracks t WHERE COALESCE(t.quarantined,0)=0 AND {clause} "
+                "ORDER BY t.file_id"
+            ).fetchall()
+        ]
+    tracks = {t.file_id: t for t in db.get_all_tracks(live_only=False)} if ids else {}
+    candidates = db.get_candidates_map(ids) if ids else {}
+    decisions = _decision_classifications(db, ids)
+    user_locks = {
+        fid: {name: item["value"] for name, item in fields.items() if item.get("state") == "USER_LOCKED"}
+        for fid, fields in decisions.items()
+    }
+
+    records: List[Dict[str, Any]] = []
+    unresolved: List[Dict[str, Any]] = []
+    source_counts: Dict[str, int] = {}
+    for fid in ids:
+        track = tracks.get(fid)
+        if track is None:
+            unresolved.append({"file_id": fid, "reason": "track_row_unreadable"})
+            continue
+        fields, proposal = resolve_display_fields_detailed(
+            track.metadata,
+            candidates.get(fid, []),
+            file_id=fid,
+            user_overrides=user_locks.get(fid) or None,
+        )
+        parent = ""
+        sub = ""
+        parent_source = ""
+        sub_source = ""
+        decision = decisions.get(fid) or {}
+        if decision.get("genre"):
+            parent = canonical_genre(decision["genre"]["value"])
+            if parent:
+                parent_source = f"field_decisions:{decision['genre']['state'] or 'accepted'}"
+        if decision.get("subgenre"):
+            candidate_sub = canonical_subgenre(decision["subgenre"]["value"])
+            if candidate_sub:
+                sub = candidate_sub
+                sub_source = f"field_decisions:{decision['subgenre']['state'] or 'accepted'}"
+        if not parent:
+            value, source = _accepted_resolver_field(fields.get("genre"))
+            parent = canonical_genre(value)
+            if parent:
+                parent_source = source
+            elif proposal.get("accepted_parent_trusted"):
+                parent = canonical_genre(str(proposal.get("accepted_parent") or ""))
+                if parent:
+                    parent_source = "resolver:trusted_parent"
+        if not sub:
+            value, source = _accepted_resolver_field(fields.get("subgenre"))
+            sub = canonical_subgenre(value)
+            if sub:
+                sub_source = source
+        if not parent:
+            unresolved.append(
+                {
+                    "file_id": fid,
+                    "reason": "no_accepted_parent_classification",
+                    "genre_confidence": str(getattr(fields.get("genre"), "confidence", "") or ""),
+                    "genre_state": str(getattr(fields.get("genre"), "state", "") or ""),
+                }
+            )
+            continue
+        if sub and SUBGENRE_PARENT.get(sub) != parent:
+            unresolved.append(
+                {
+                    "file_id": fid,
+                    "reason": "subgenre_does_not_belong_to_parent",
+                    "parent": parent,
+                    "subgenre": sub,
+                }
+            )
+            sub = ""
+            sub_source = ""
+        source = parent_source or "unknown"
+        source_counts[source] = source_counts.get(source, 0) + 1
+        records.append(
+            {
+                "file_id": fid,
+                "parent": parent,
+                "subgenre": sub,
+                "classification_source": source,
+                "field_sources": {"parent": parent_source, "subgenre": sub_source},
+            }
+        )
+    diagnostics = {
+        "evaluated_tracks": len(ids),
+        "classified_tracks": len(records),
+        "unresolved_tracks": len(unresolved),
+        "unresolved_sample": unresolved[:25],
+        "classification_sources": dict(sorted(source_counts.items())),
+        "resolver": "resolve_display_fields_detailed",
+        "field_decisions_required": False,
+    }
+    return records, diagnostics
 
 
 def plan_from_database(
@@ -449,38 +730,30 @@ def plan_from_database(
     scope: str = "all",
     now_utc: Optional[datetime] = None,
 ) -> Dict[str, Any]:
-    """Derive destinations from stored USER/LOCKED/HIGH classifications across both roots."""
+    """Derive destinations from stored classifications across both roots.
+
+    The plan evaluates every quarantined-clean member of the requested scope. It uses the shared
+    membership contract (Vault role is ``destination``) and the same resolver as validation, so an
+    empty ``field_decisions`` table is not an empty plan.
+    """
     from .library_scope import SCOPE_ALL, normalize_scope
 
     canonical_scope = normalize_scope(scope, default=SCOPE_ALL)
-    if canonical_scope == "source":
-        scope_sql = "(t.is_live_source = 1 OR EXISTS (SELECT 1 FROM root_membership rm WHERE rm.file_id = t.file_id AND rm.role = 'source'))"
-    elif canonical_scope == "vault":
-        scope_sql = "EXISTS (SELECT 1 FROM root_membership rm WHERE rm.file_id = t.file_id AND rm.role = 'vault')"
-    else:
-        scope_sql = "EXISTS (SELECT 1 FROM root_membership rm WHERE rm.file_id = t.file_id AND rm.role IN ('source','vault'))"
-    sql = f"""
-        SELECT t.file_id,
-               MAX(CASE WHEN fd.field_name = 'genre' AND UPPER(fd.state) IN ('USER_LOCKED','HIGH_LOCKED','VERIFIED') THEN fd.value END) AS genre,
-               MAX(CASE WHEN fd.field_name = 'subgenre' AND UPPER(fd.state) IN ('USER_LOCKED','HIGH_LOCKED','VERIFIED') THEN fd.value END) AS subgenre
-        FROM tracks t
-        JOIN field_decisions fd ON fd.file_id = t.file_id
-        WHERE COALESCE(t.quarantined, 0) = 0 AND {scope_sql}
-        GROUP BY t.file_id
-        HAVING genre IS NOT NULL AND TRIM(genre) != ''
-        ORDER BY t.file_id
-    """
-    with db._get_connection() as conn:
-        rows = [dict(r) for r in conn.execute(sql).fetchall()]
-    return plan_folder_creation(
+    records, diagnostics = _database_classifications(db, canonical_scope)
+    result = plan_folder_creation(
         vault_folder_id=vault_folder_id,
-        records=rows,
+        records=records,
         existing_folders=existing_folders,
         recorded=db.get_vault_folder_creations(vault_folder_id),
         folder_mapping=folder_mapping,
         now_utc=now_utc,
         scope=canonical_scope,
     )
+    result["counts"].update(diagnostics)
+    result["counts"]["scope_membership"] = _scope_membership_counts(db, canonical_scope)
+    result["policy"]["field_decisions_required"] = False
+    result["policy"]["membership_contract"] = "library_scope.membership_sql_literal"
+    return result
 
 
 def _gate(config: Any) -> bool:

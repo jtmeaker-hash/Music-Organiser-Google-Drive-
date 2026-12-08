@@ -108,6 +108,60 @@ def _suggested(record: Dict[str, Any]) -> Tuple[str, str]:
     return sub, str(policy.get("suggested_parent") or "").strip()
 
 
+def _structured_provenance(record: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Return the non-empty structured provenance behind an HDRR suggestion.
+
+    The validation record carries the full list from ``evaluate_artist_rules`` when available. A
+    legacy/stored policy only carries scalar labels, so it is converted into the same shape here
+    rather than leaving an empty array beside an HDRR value. Artist-derived and recording-level
+    evidence stay explicitly distinct.
+    """
+    rule_eval = record.get("artist_rule_eval") or {}
+    for container in (rule_eval, record):
+        for key in ("hdrr_provenance", "structured_provenance"):
+            value = container.get(key) if isinstance(container, dict) else None
+            if isinstance(value, list) and value:
+                return [dict(item) for item in value if isinstance(item, dict)]
+    policy = record.get("hdrr_subgenre_policy") or {}
+    provenance = str(policy.get("provenance") or "").strip()
+    raw_labels = [
+        str(label).strip()
+        for label in (policy.get("raw_labels") or policy.get("suggested_raw_labels") or [])
+        if str(label).strip()
+    ]
+    suggested = str(policy.get("suggested_subgenre") or "").strip()
+    if not provenance or not (raw_labels or suggested):
+        return []
+    evidence_kind = "recording" if provenance == "recording_specific" else "artist_derived"
+    reason = str(policy.get("reason") or "").strip() or (
+        "HDRR recording-level classification from an exact track page"
+        if evidence_kind == "recording"
+        else "HDRR artist-derived classification; suggestion only, not recording evidence"
+    )
+    identity = record.get("identity") or {}
+    return [
+        {
+            "source": "HDRR",
+            "provider": "HDRR",
+            "evidence_kind": evidence_kind,
+            "artist_match": str(identity.get("artist") or ""),
+            "rule_id": "",
+            "rule_name": "",
+            "raw_label": " / ".join(raw_labels) or suggested,
+            "normalized_parent": str(policy.get("parent") or ""),
+            "normalized_subgenre": suggested,
+            "match_confidence": str(policy.get("identity_provenance") or ""),
+            "identity_verification": str(policy.get("identity_provenance") or ""),
+            "genre_provenance_status": str(policy.get("genre_provenance_status") or ""),
+            "source_url": str(policy.get("source_url") or ""),
+            "lookup_provenance": str(policy.get("lookup_provenance") or "not_recorded"),
+            "content_version": "",
+            "reason": reason,
+            "version": "v2.2.2",
+        }
+    ]
+
+
 def plan_subgenre_sync(
     db: Any,
     config: Any,
@@ -176,6 +230,7 @@ def plan_subgenre_sync(
         accepted_parent = canonical_genre(str(_rec(record, "genre").get("value") or ""))
         accepted_sub = str(_rec(record, "subgenre").get("value") or "")
         suggested_sub, suggested_parent = _suggested(record)
+        existing = _existing_override(record)
         entry = {
             "file_id": file_id,
             "row": row_num,
@@ -186,6 +241,9 @@ def plan_subgenre_sync(
             "suggested_subgenre": suggested_sub,
             "suggested_parent": suggested_parent,
             "user_subgenre": user_value,
+            "source": "manual_sheet",
+            "manual_authority": "user_confirmed" if existing else "user_selection",
+            "provenance": _structured_provenance(record),
         }
         sub = canonical_subgenre(user_value)
         if not sub:
@@ -229,7 +287,6 @@ def plan_subgenre_sync(
             )
             rows_considered += 1
             continue
-        existing = _existing_override(record)
         if sub == accepted_sub and existing == sub:
             unchanged += 1
             rows_considered += 1
@@ -435,8 +492,21 @@ def apply_subgenre_sync(
             "writes": 0,
         }
     changes = [
-        c for c in plan.get("changes") or [] if c.get("action") in ("set_override", "confirm_current")
+        c
+        for c in plan.get("changes") or []
+        if c.get("action") in ("set_override", "confirm_current")
     ]
+    # Only an explicit row selection may become a manual lock. An automatic HDRR/provider
+    # suggestion is never an input to this apply, so it cannot overwrite a user-confirmed value.
+    non_manual = [c for c in changes if str(c.get("source") or "") != "manual_sheet"]
+    if non_manual:
+        return {
+            "applied": False,
+            "refused": "non_manual_source",
+            "detail": "only explicit User Subgenre sheet intent can be confirmed",
+            "file_ids": [str(c.get("file_id") or "") for c in non_manual],
+            "writes": 0,
+        }
     stamp = _utc_iso(now)
     applied: List[Dict[str, Any]] = []
     if changes:

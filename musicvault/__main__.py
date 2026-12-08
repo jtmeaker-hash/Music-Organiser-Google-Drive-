@@ -33,6 +33,8 @@ from .cli.commands import (
     run_parent_route_plan,
     run_sheet_row_repair,
     run_manual_classify,
+    run_manual_subgenre_confirmation,
+    run_metadata_report,
     run_pilot_reconcile,
     run_reconcile_id_sets,
     run_preflight,
@@ -375,6 +377,39 @@ def build_parser() -> argparse.ArgumentParser:
     mc_p.add_argument("--approval-hash", type=str, default="", help="Exact preview hash printed by the preview")
     mc_p.add_argument("--journal", type=str, default="", help="UTF-8 JSONL journal path (required to apply)")
     mc_p.add_argument("--export-json", type=str, default="", help="Export the preview/apply report to UTF-8 JSON")
+
+    # manual-subgenre-confirm (general operator confirmation of one subgenre without touching genre)
+    msc_p = subparsers.add_parser(
+        "manual-subgenre-confirm",
+        help="Preview or lock an explicit manual subgenre for exact file IDs (genre untouched)",
+        description=(
+            "The supported operator workflow for retaining or replacing a subgenre. It validates the "
+            "configured taxonomy and the current parent, writes only a USER_LOCKED subgenre decision, "
+            "overrides automated provider suggestions, and never writes a Sheet cell, changes the parent "
+            "genre or moves a file. --apply requires the exact preview hash, a journal, DRY_RUN=false "
+            "and SUBGENRE_SYNC_APPLY_ENABLED=true (or MANUAL_CLASSIFY_APPLY_ENABLED=true)."
+        ),
+    )
+    msc_p.add_argument("--file-id", action="append", default=[], help="Exact full Drive file ID (repeatable)")
+    msc_p.add_argument("--subgenre", type=str, required=True, help="Configured subgenre value to confirm")
+    msc_p.add_argument("--apply", action="store_true", help="Persist the previewed subgenre as USER_LOCKED")
+    msc_p.add_argument("--approval-hash", type=str, default="", help="Exact preview hash being approved")
+    msc_p.add_argument("--journal", type=str, default="", help="UTF-8 JSONL journal path (required to apply)")
+    msc_p.add_argument("--export-json", type=str, default="", help="Export the preview/apply report")
+
+    # metadata-report (read-only field-level reconciliation across acceptance surfaces)
+    mr_p = subparsers.add_parser(
+        "metadata-report",
+        help="Read-only field-level reconciliation of audit, recovery, write and routing counts",
+        description=(
+            "Attribute every difference between stored-evidence resolution, dedicated key recovery, "
+            "Sheet write readiness and routing readiness per field. It never promotes weak evidence, "
+            "contacts a provider, downloads audio or writes to the database."
+        ),
+    )
+    mr_p.add_argument("--scope", choices=("source", "vault", "all"), default="all", help="Library scope (default: all)")
+    mr_p.add_argument("--file-id", action="append", default=[], help="Exact full Drive file ID (repeatable)")
+    mr_p.add_argument("--export-json", type=str, default="", help="Export the reconciliation report")
 
     # sheet-setup (idempotent additive column installation; grid-aware single batchUpdate; preview default)
     ss_p = subparsers.add_parser(
@@ -801,7 +836,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow a rollback to discard cell edits made after the apply (explicit review required)",
     )
-    ss_p.add_argument("--max-row-updates", type=int, default=25, help="Maximum Tracks rows in one approved write (pilot bound, default: 25)")
+    ss_p.add_argument("--max-row-updates", type=int, default=25, help="Maximum Tracks rows in one approved write (default: 25; hard cap: 50)")
+    ss_p.add_argument("--batch-size", dest="max_row_updates", type=int, default=argparse.SUPPRESS, help="Alias for --max-row-updates (default: 25; hard cap: 50)")
     ss_p.add_argument(
         "--file-id",
         action="append",
@@ -1335,6 +1371,29 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
             )
             if args.apply and not (mc_res.get("apply") or {}).get("applied"):
                 return 1
+            return 0
+        elif args.command == "manual-subgenre-confirm":
+            msc_res = run_manual_subgenre_confirmation(
+                config,
+                db,
+                file_ids=args.file_id or None,
+                subgenre=args.subgenre,
+                apply=args.apply,
+                approval_hash=args.approval_hash,
+                journal_path=Path(args.journal) if args.journal else None,
+                export_json=Path(args.export_json) if args.export_json else None,
+            )
+            if args.apply and not (msc_res.get("apply") or {}).get("applied"):
+                return 1
+            return 0
+        elif args.command == "metadata-report":
+            run_metadata_report(
+                config,
+                db,
+                scope=args.scope,
+                file_ids=args.file_id or None,
+                export_json=Path(args.export_json) if args.export_json else None,
+            )
             return 0
         elif args.command == "sheet-setup":
             ss_res = run_sheet_setup(

@@ -25,6 +25,10 @@ from .commands import (
     run_key_sync,
     run_library_audit,
     run_manual_classify,
+    run_manual_subgenre_confirmation,
+    run_metadata_report,
+    run_parent_route_batch_execute,
+    run_parent_route_batch_plan,
     run_preview,
     run_providers,
     run_reliability,
@@ -135,15 +139,25 @@ def _folder_plan(config: Config, db: Database) -> None:
 
 
 def _folder_execute(config: Config, db: Database) -> None:
+    import json
+
     plan_path = _ask("Folder plan JSON path")
     if not plan_path:
         print("[!] A plan file is required.")
         return
-    digest = _ask("Exact plan digest (confirm-sha256)")
-    keys = _ask("Folder keys to approve, comma-separated (must equal the plan)")
+    try:
+        plan = json.loads(Path(plan_path).read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"[!] Could not read the plan: {config.redact(exc)}")
+        return
+    digest = str(plan.get("preview_hash") or "")
+    keys = [str(i.get("folder_key") or "") for i in plan.get("items") or [] if i.get("status") == "create_on_apply"]
+    print(f"  Planned folders to create: {len(keys)}")
+    for item in [i for i in plan.get("items") or [] if i.get("status") == "create_on_apply"][:20]:
+        print(f"    {item.get('path')}")
     journal = _ask("Journal path", "musicvault_folder_creation.jsonl")
-    if not digest or not journal:
-        print("[!] A digest and a journal are required.")
+    if not digest or not keys or not journal:
+        print("[!] The plan has no missing folders, no digest, or no journal; nothing to do.")
         return
     if not _confirm("Create exactly these folders now"):
         print("[i] Cancelled; nothing was created.")
@@ -153,8 +167,88 @@ def _folder_execute(config: Config, db: Database) -> None:
         db,
         plan_path=Path(plan_path),
         confirm_sha256=digest,
-        approve_folder_keys=[k.strip() for k in keys.split(",") if k.strip()],
+        approve_folder_keys=keys,
         journal=Path(journal),
+    )
+
+
+def _parent_route_preview(config: Config, db: Database) -> None:
+    scope = _ask("Scope (all/source/vault)", "all")
+    limit = int(_ask("Maximum moves in this batch (1-25)", "10") or "10")
+    export = _ask("Save this plan to a JSON file", "parent_route_plan_222.json")
+    plan = run_parent_route_batch_plan(
+        config,
+        db,
+        scope=scope,
+        max_items=limit,
+        export_json=Path(export) if export else None,
+    )
+    if plan.get("mode") == "error":
+        return
+    print("  [i] Review the plan file; execution is a separate, explicit approval.")
+
+
+def _parent_route_execute(config: Config, db: Database) -> None:
+    import json
+
+    plan_path = _ask("Parent route plan JSON path")
+    if not plan_path:
+        print("[!] A plan file is required.")
+        return
+    try:
+        plan = json.loads(Path(plan_path).read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"[!] Could not read the plan: {config.redact(exc)}")
+        return
+    digest = str(plan.get("plan_sha256") or "")
+    ids = [str(i.get("file_id") or "") for i in plan.get("items") or []]
+    print(f"  Approved items: {len(ids)}")
+    for item in (plan.get("items") or [])[:20]:
+        print(f"    {item.get('name')} -> {item.get('destination_name') or item.get('destination_parent_id')}")
+    journal = _ask("Journal path", "musicvault_parent_route_222.jsonl")
+    if not digest or not ids or not journal:
+        print("[!] The plan has no items, no digest, or no journal; nothing to do.")
+        return
+    if not _confirm("Move exactly these files to their approved parents now"):
+        print("[i] Cancelled; nothing was moved.")
+        return
+    run_parent_route_batch_execute(
+        config,
+        db,
+        plan_path=Path(plan_path),
+        confirm_sha256=digest,
+        approve_file_ids=ids,
+        journal=Path(journal),
+    )
+
+
+def _manual_subgenre_confirm(config: Config, db: Database) -> None:
+    raw = _ask("Exact Drive file IDs, comma-separated")
+    subgenre = _ask("Confirmed subgenre (e.g. Frenchtempo / Hybrid)")
+    if not raw or not subgenre:
+        print("[!] Both the file IDs and the subgenre are required.")
+        return
+    preview = run_manual_subgenre_confirmation(
+        config,
+        db,
+        file_ids=[f.strip() for f in raw.split(",") if f.strip()],
+        subgenre=subgenre,
+    )
+    if not preview.get("changes"):
+        print("[i] Nothing to confirm; see the holds above.")
+        return
+    if not _confirm("Lock exactly the subgenre changes shown above"):
+        print("[i] Cancelled; nothing was written.")
+        return
+    journal = _ask("Journal path", "musicvault_manual_subgenre_222.jsonl")
+    run_manual_subgenre_confirmation(
+        config,
+        db,
+        file_ids=[f.strip() for f in raw.split(",") if f.strip()],
+        subgenre=subgenre,
+        apply=True,
+        approval_hash=str(preview.get("preview_hash") or ""),
+        journal_path=Path(journal) if journal else None,
     )
 
 
@@ -218,6 +312,11 @@ def main_menu(config: Config, db: Database) -> None:
             print("  14. Create approved folders")
             print("  15. Whole-library audit")
             print("  16. Source membership reconciliation")
+            print("  23. Metadata reconciliation (why counts differ)")
+            print("  ORGANISATION")
+            print("  24. Parent organisation preview (full library)")
+            print("  25. Execute an approved parent plan")
+            print("  26. Confirm a manual subgenre (genre untouched)")
             print("  SYSTEM")
             print("  17. Reliability diagnostics (stalls, phantom runs)")
             print("  18. Provider registry & licensing")
@@ -228,7 +327,7 @@ def main_menu(config: Config, db: Database) -> None:
             print("   0. Exit")
             print("=" * width)
 
-            choice = input("Select an option [0-22]: ").strip().lower()
+            choice = input("Select an option [0-26]: ").strip().lower()
             if choice in ("0", "q", "exit"):
                 print("\nExiting MusicVault. Checkpoints are preserved.\n")
                 break
@@ -318,8 +417,20 @@ def main_menu(config: Config, db: Database) -> None:
             elif choice == "22":
                 _safe("Benchmark", lambda: run_benchmark(config, db, sample_size=10), config)
                 _pause()
+            elif choice == "23":
+                _safe("Metadata reconciliation", lambda: run_metadata_report(config, db, scope="all"), config)
+                _pause()
+            elif choice == "24":
+                _safe("Parent organisation preview", lambda: _parent_route_preview(config, db), config)
+                _pause()
+            elif choice == "25":
+                _safe("Parent organisation execute", lambda: _parent_route_execute(config, db), config)
+                _pause()
+            elif choice == "26":
+                _safe("Manual subgenre confirmation", lambda: _manual_subgenre_confirm(config, db), config)
+                _pause()
             else:
-                print("[!] Enter a number from 0 to 22.")
+                print("[!] Enter a number from 0 to 26.")
         except (KeyboardInterrupt, EOFError):
             print("\n[i] Interrupted cleanly. Checkpoints preserved.\n")
             break

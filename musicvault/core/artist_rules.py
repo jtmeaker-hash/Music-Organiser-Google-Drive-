@@ -791,6 +791,129 @@ def _find_matching_exception(
     return None
 
 
+HDRR_PROVENANCE_VERSION = "v2.2.2"
+HDRR_EVIDENCE_ARTIST = "artist_derived"
+HDRR_EVIDENCE_RECORDING = "recording"
+
+
+def hdrr_evidence_kind(candidate: Candidate) -> str:
+    """Separate HDRR artist-radar evidence from a recording-level track page.
+
+    HDRR publishes two materially different things: an automated artist radar (the artist's
+    catalogue genre, not this recording) and an exact track page carrying track-level catalogue
+    evidence. They must never be collapsed into one provenance label.
+    """
+    kind = str(getattr(candidate, "genre_evidence_kind", "") or "").strip().lower()
+    status = str((candidate.source_metadata or {}).get("genre_provenance_status") or "").strip()
+    if kind == "recording_specific" or status == "track_level_catalogue_genre":
+        return HDRR_EVIDENCE_RECORDING
+    return HDRR_EVIDENCE_ARTIST
+
+
+def _hdrr_raw_label(candidate: Candidate) -> str:
+    labels = [
+        str(g).strip()
+        for g in list(candidate.raw_source_genre or []) + list(candidate.genre or [])
+        if str(g).strip()
+    ]
+    return " / ".join(dict.fromkeys(labels))
+
+
+def build_hdrr_provenance(
+    candidates: Iterable[Candidate],
+    *,
+    meta: Optional[TrackMetadata] = None,
+    matched_rules: Iterable[ArtistRule] = (),
+) -> List[Dict[str, Any]]:
+    """Build non-empty, structured provenance for every HDRR classification on a track.
+
+    Each record names the source, whether the evidence is artist-derived or recording-level, the
+    exact artist match, the applicable Artist_Rule (if any), the raw provider label, the normalised
+    taxonomy and a human-readable reason. A decision that carries an HDRR value must never expose
+    an empty provenance array, because an empty list is indistinguishable from "no evidence".
+    """
+    hdrr_candidates = [
+        c
+        for c in candidates
+        if (c.source_family or "").strip().lower() == "hdrr"
+        or (c.provider or "").strip().lower() == "hdrr"
+    ]
+    if not hdrr_candidates:
+        return []
+    track_artists = set(parse_artists(meta.artist or "")) if meta is not None else set()
+    rules = [r for r in matched_rules if getattr(r, "is_active", True)]
+    records: List[Dict[str, Any]] = []
+    for candidate in hdrr_candidates:
+        raw_label = _hdrr_raw_label(candidate)
+        if not raw_label:
+            continue
+        candidate_artists = {
+            norm(a) for a in (candidate.artists or []) if str(a).strip()
+        }
+        direct_matches = sorted(
+            a for a in (candidate.artists or []) if norm(a) in track_artists
+        )
+        applicable = [
+            r
+            for r in rules
+            if candidate_artists & r.norm_artists
+            or (r.norm_artists & track_artists)
+        ]
+        rule = applicable[0] if applicable else None
+        evidence_kind = hdrr_evidence_kind(candidate)
+        metadata = candidate.source_metadata or {}
+        status = str(metadata.get("genre_provenance_status") or "").strip()
+        if evidence_kind == HDRR_EVIDENCE_RECORDING:
+            reason = (
+                "HDRR recording-level classification from an exact track page; "
+                "it may be treated as recording evidence"
+            )
+        else:
+            reason = (
+                "HDRR artist-derived classification from the automated artist radar; "
+                "it is a preferred-subgenre suggestion, not recording evidence"
+            )
+        if status == "track_level_fuzzy_match_hold":
+            reason += "; the track identity is a fuzzy match and is held for review"
+        elif status == "artist_level_genre_only":
+            reason += "; only the artist-level genre is available"
+        records.append(
+            {
+                "source": "HDRR",
+                "provider": candidate.provider or "HDRR",
+                "evidence_kind": evidence_kind,
+                "artist_match": ", ".join(direct_matches or list(candidate.artists or [])),
+                "rule_id": rule.rule_id if rule is not None else "",
+                "rule_name": rule.artist_name if rule is not None else "",
+                "raw_label": raw_label,
+                "normalized_parent": next(
+                    (canonical_genre(g) for g in (candidate.genre or []) if canonical_genre(g)),
+                    "",
+                ),
+                "normalized_subgenre": next(
+                    (canonical_subgenre(g) for g in (candidate.genre or []) if canonical_subgenre(g)),
+                    "",
+                ),
+                "match_confidence": str(candidate.match_confidence or ""),
+                "identity_verification": str(candidate.verification or ""),
+                "genre_provenance_status": status or "not_recorded",
+                "source_url": str(candidate.url or ""),
+                "lookup_provenance": str(metadata.get("lookup_provenance") or "not_recorded"),
+                "content_version": str(candidate.content_version or ""),
+                "reason": reason,
+                "version": HDRR_PROVENANCE_VERSION,
+            }
+        )
+    records.sort(
+        key=lambda r: (
+            str(r.get("raw_label") or "").casefold(),
+            str(r.get("evidence_kind") or ""),
+            str(r.get("source_url") or ""),
+        )
+    )
+    return records
+
+
 def evaluate_artist_rules(
     meta: TrackMetadata,
     candidates: List[Candidate],
@@ -809,8 +932,13 @@ def evaluate_artist_rules(
        reporting `'Euphoric Hardstyle'` on `'Famous — Peygan & Firelite'`)!
     """
     active_rules = [r for r in rules if r.is_active]
+    hdrr_provenance = build_hdrr_provenance(
+        candidates, meta=meta, matched_rules=active_rules
+    )
     if not active_rules:
         return {
+            "hdrr_provenance": hdrr_provenance,
+            "structured_provenance": hdrr_provenance,
             "matched_rules": [],
             "applicable_artists": [],
             "is_collaboration": False,
@@ -1016,6 +1144,8 @@ def evaluate_artist_rules(
                 conflict_reasons.append(msg)
 
     return {
+        "hdrr_provenance": hdrr_provenance,
+        "structured_provenance": hdrr_provenance,
         "matched_rules": [r.rule_id for r, _ in filtered_applicable],
         "applicable_artists": [r.artist_name for r, _ in filtered_applicable],
         "is_collaboration": is_collab,
