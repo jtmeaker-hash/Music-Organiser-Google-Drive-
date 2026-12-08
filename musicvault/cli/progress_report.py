@@ -138,11 +138,15 @@ def _process_snapshot(conn, now: datetime) -> Dict[str, Any]:
 
 
 def _acoustic_snapshot(conn, process: Dict[str, Any], epoch: Optional[int]) -> Dict[str, Any]:
+    from ..core.acoustic import ACOUSTIC_ANALYZER_VERSION
+
     row = conn.execute(
         """
         SELECT COUNT(*) AS total,
                SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed,
-               SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+               SUM(CASE WHEN status = 'completed' AND analyzer_version = ? THEN 1 ELSE 0 END) AS current_analyzer,
+               SUM(CASE WHEN status = 'completed' AND COALESCE(analyzer_version, '') != ? THEN 1 ELSE 0 END) AS older_analyzer,
+               SUM(CASE WHEN status != 'completed' THEN 1 ELSE 0 END) AS failed,
                SUM(CASE WHEN bpm_confidence IN ('HIGH', 'MEDIUM') THEN 1 ELSE 0 END) AS bpm_accepted,
                SUM(CASE WHEN key_confidence IN ('HIGH', 'MEDIUM') THEN 1 ELSE 0 END) AS key_accepted,
                SUM(CASE WHEN TRIM(COALESCE(bpm_reason, '')) != '' THEN 1 ELSE 0 END) AS bpm_reasoned,
@@ -153,9 +157,12 @@ def _acoustic_snapshot(conn, process: Dict[str, Any], epoch: Optional[int]) -> D
                COALESCE(SUM(analysis_ms), 0) AS analysis_ms,
                MAX(NULLIF(analyzed_utc, '')) AS last_utc
         FROM acoustic_analyses
-        """
+        """,
+        (ACOUSTIC_ANALYZER_VERSION, ACOUSTIC_ANALYZER_VERSION),
     ).fetchone()
     total = int(row["total"] or 0)
+    library_total = int(conn.execute("SELECT COUNT(*) FROM tracks").fetchone()[0] or 0)
+    missing = max(0, library_total - total)
     completed = int(row["completed"] or 0)
     bpm_accepted = int(row["bpm_accepted"] or 0)
     key_accepted = int(row["key_accepted"] or 0)
@@ -171,7 +178,13 @@ def _acoustic_snapshot(conn, process: Dict[str, Any], epoch: Optional[int]) -> D
     return {
         "analyses_total": total,
         "completed": completed,
+        "current_analyzer": int(row["current_analyzer"] or 0),
+        "older_analyzer": int(row["older_analyzer"] or 0),
         "failed": int(row["failed"] or 0),
+        "library_total": library_total,
+        "missing_evidence": missing,
+        "analyzer_version": ACOUSTIC_ANALYZER_VERSION,
+        "categories_reconcile": (int(row["current_analyzer"] or 0) + int(row["older_analyzer"] or 0) + int(row["failed"] or 0)) == total,
         "bpm_yield_percent": _percent(bpm_accepted, completed),
         "key_yield_percent": _percent(key_accepted, completed),
         "bpm_review_percent": _percent(int(row["bpm_reasoned"] or 0), completed),
@@ -409,8 +422,11 @@ def render_progress(snapshot: Dict[str, Any], width: int = 0) -> str:
             "  Acoustic:   "
             + _join(
                 [
-                    f"done {acoustic.get('completed', 0)}/{acoustic.get('analyses_total', 0)}",
+                    f"current {acoustic.get('current_analyzer', 0)}",
+                    f"older {acoustic.get('older_analyzer', 0)}",
                     f"failed {acoustic.get('failed', 0)}",
+                    f"missing {acoustic.get('missing_evidence', 0)}",
+                    f"library {acoustic.get('library_total', 0)}",
                     f"pending {acoustic.get('pending_in_run') if acoustic.get('pending_in_run') is not None else 'unknown'}",
                     f"bpm {bpm_yield if bpm_yield is not None else 'unknown'}%",
                     f"key {key_yield if key_yield is not None else 'unknown'}%",
