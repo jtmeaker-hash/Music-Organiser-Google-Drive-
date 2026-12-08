@@ -242,6 +242,7 @@ def build_tracks_write_preview(
     file_ids: Optional[Iterable[str]] = None,
     writable_fields: Optional[Iterable[str]] = None,
     catalogue_only: bool = False,
+    master_preview: bool = False,
 ) -> Dict[str, Any]:
     """
     Generate a complete, non-destructive before-and-after write preview for `Tracks` and `Artist_Rules`.
@@ -638,7 +639,13 @@ def build_tracks_write_preview(
     # explicitly deferred (not silently dropped) so the remaining volume stays auditable.
     proposed_row_updates.sort(key=lambda item: int(item["row_num"]))
     eligible_rows_total = len(proposed_row_updates)
-    limit = max(1, min(int(max_row_updates), SHEETS_BATCH_HARD_CAP))
+    # v2.2.3: a master preview lists the whole eligible library (one approval), while execution
+    # still writes at most SHEETS_BATCH_HARD_CAP rows per internal batch. The legacy pilot bound is
+    # unchanged whenever master_preview is off.
+    if master_preview:
+        limit = max(1, int(max_row_updates))
+    else:
+        limit = max(1, min(int(max_row_updates), SHEETS_BATCH_HARD_CAP))
     deferred_row_updates = proposed_row_updates[limit:]
     proposed_row_updates = proposed_row_updates[:limit]
     counts["eligible_row_updates"] = eligible_rows_total
@@ -741,6 +748,7 @@ def build_tracks_write_preview(
         "pilot_gates": pilot_gates,
         "max_row_updates": limit,
         "batch_hard_cap": SHEETS_BATCH_HARD_CAP,
+        "master_preview": bool(master_preview),
         "truncated_by_limit": bool(deferred_row_updates),
         "deferred_row_nums": [int(item["row_num"]) for item in deferred_row_updates],
         "preview_sha256": preview_sha,
@@ -1150,6 +1158,11 @@ def execute_approved_tracks_writes(
     history = list(record.get("history") or [])
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     manifest_id = f"sheets_tracks_{ts}"
+    # v2.2.3: a master execution writes several batches within the same second. A timestamp-only
+    # manifest id would make batch N overwrite batch N-1, losing its pre-write values and therefore
+    # its rollback. Disambiguate with the approved content digest when the id is already taken.
+    if (db.get_rollback_manifest(manifest_id) or {}).get("preview_sha256") not in (None, "", expected_sha):
+        manifest_id = f"sheets_tracks_{ts}_{expected_sha[:8]}"
     workspace = {"config_dir": str(config.config_dir), "db_path": str(config.db_path)}
 
     def _save_marker(new_state: str, **extra: Any) -> None:

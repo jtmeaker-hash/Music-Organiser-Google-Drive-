@@ -64,6 +64,28 @@ from .cli.commands import (
 )
 from .cli.menu import main_menu
 from .cli.wizard import run_setup_wizard
+from .cli.v223 import (
+    run_completion_dashboard,
+    run_eligibility_comparison,
+    run_evidence_recovery_apply,
+    run_evidence_recovery_plan,
+    run_hdrr_policy_audit,
+    run_key_hold_audit,
+    run_key_only_recovery,
+    run_master_parent_execute,
+    run_master_parent_plan,
+    run_master_parent_reconcile,
+    run_master_parent_rollback,
+    run_master_progress,
+    run_master_sheet_execute,
+    run_master_sheet_plan,
+    run_master_sheet_rollback,
+    run_subgenre_dropdown,
+    run_subgenre_execute,
+    run_subgenre_plan,
+    run_subgenre_rollback,
+    run_tempo_audit,
+)
 from .auth import GoogleAuthManager
 from .config import Config
 from .core.process import run_process, snapshot_database
@@ -766,6 +788,184 @@ def build_parser() -> argparse.ArgumentParser:
     prbr_p.add_argument("--confirm-sha256", type=str, default="", help="Rollback digest to execute")
     prbr_p.add_argument("--journal", type=str, default="", help="UTF-8 JSON journal path for the rollback")
     prbr_p.add_argument("--export-json", type=str, default="", help="Export the rollback preview/report")
+
+    # ----------------------------------------------------------------------------------------
+    # v2.2.3 — whole-library master workflows, cached-evidence recovery and audits
+    # ----------------------------------------------------------------------------------------
+    mpp_p = subparsers.add_parser(
+        "master-parent-plan",
+        help="Read-only whole-library parent organisation preview (one approval, 25-file batches)",
+        description=(
+            "Evaluate the complete in-scope library (Source and existing Vault), list every proposed "
+            "destination, and bind the master digest to the exact file IDs. Pilot, custom and "
+            "all-eligible modes. Missing canonical folders are listed, never created here."
+        ),
+    )
+    mpp_p.add_argument("--mode", choices=("pilot", "custom", "all"), default="pilot")
+    mpp_p.add_argument("--limit", type=int, default=0, help="Item cap for pilot/custom mode (0 = all)")
+    mpp_p.add_argument("--scope", choices=("source", "vault", "all"), default="all")
+    mpp_p.add_argument("--file-id", action="append", default=[], help="Restrict to exact Drive IDs (repeatable)")
+    mpp_p.add_argument(
+        "--legacy-eligibility",
+        dest="field_level",
+        action="store_false",
+        help="Require terminal research (v2.2.2 behaviour) instead of field-level eligibility",
+    )
+    mpp_p.add_argument("--export-json", type=str, default="", help="Save the exact master plan for review")
+    mpp_p.add_argument("--verbose", action="store_true")
+
+    mpe_p = subparsers.add_parser(
+        "master-parent-execute",
+        help="Execute an approved master parent plan in automatic internal ≤25-file batches",
+        description=(
+            "One approval for the whole master digest. Each file is revalidated immediately before "
+            "its single mutation, journaled first, verified by read-back, and committed locally "
+            "only after success. Unknown outcomes are reconciled, never retried."
+        ),
+    )
+    mpe_p.add_argument("--plan", type=str, required=True)
+    mpe_p.add_argument("--confirm-sha256", type=str, required=True)
+    mpe_p.add_argument("--approve-file-id", action="append", default=[], help="Optional explicit ID list (default: all planned)")
+    mpe_p.add_argument("--approve-folder-key", action="append", default=[], help="Explicit approval of a proposed missing folder")
+    mpe_p.add_argument("--journal", type=str, required=True)
+    mpe_p.add_argument("--batch-size", type=int, default=25)
+
+    mpr_p = subparsers.add_parser(
+        "master-parent-reconcile",
+        help="Read-back reconciliation of unresolved master items (no mutation, no retry)",
+    )
+    mpr_p.add_argument("--journal-manifest", type=str, required=True)
+    mpr_p.add_argument("--journal", type=str, default="")
+
+    mpb_p = subparsers.add_parser(
+        "master-parent-rollback",
+        help="Preview or execute the journal-bound rollback of every confirmed master batch",
+    )
+    mpb_p.add_argument("--journal-manifest", type=str, required=True)
+    mpb_p.add_argument("--confirm-sha256", type=str, default="")
+    mpb_p.add_argument("--journal", type=str, default="")
+    mpb_p.add_argument("--export-json", type=str, default="")
+
+    msp_p = subparsers.add_parser(
+        "master-sheets-plan",
+        help="One read-only whole-library Sheet write preview (all fields or a chosen subset)",
+        description=(
+            "List every eligible row and every before/after cell in one immutable preview. "
+            "Field selection: all, bpm, key, parent_genre, subgenre, or a comma-separated subset."
+        ),
+    )
+    msp_p.add_argument("--fields", type=str, default="all")
+    msp_p.add_argument("--catalogue-only", action="store_true")
+    msp_p.add_argument("--export-json", type=str, default="")
+
+    mse_p = subparsers.add_parser(
+        "master-sheets-execute",
+        help="Execute an approved master Sheet plan in automatic internal ≤50-row batches",
+    )
+    mse_p.add_argument("--plan", type=str, required=True)
+    mse_p.add_argument("--confirm-sha256", type=str, required=True)
+    mse_p.add_argument("--journal", type=str, required=True)
+    mse_p.add_argument("--batch-size", type=int, default=50)
+
+    msb_p = subparsers.add_parser(
+        "master-sheets-rollback",
+        help="Preview or execute the rollback of every batch in a master Sheet journal",
+    )
+    msb_p.add_argument("--journal-manifest", type=str, required=True)
+    msb_p.add_argument("--confirm-sha256", type=str, default="")
+    msb_p.add_argument("--accept-manual-edit-overwrite", action="store_true")
+    msb_p.add_argument("--export-json", type=str, default="")
+
+    mprog_p = subparsers.add_parser(
+        "master-progress",
+        help="Machine-readable progress/status for master executions (stale runs are not active)",
+    )
+    mprog_p.add_argument("--journal-manifest", type=str, default="")
+    mprog_p.add_argument("--export-json", type=str, default="")
+
+    mrp_p = subparsers.add_parser(
+        "metadata-recovery-plan",
+        help="Deterministic cached-evidence recovery plan (0 provider calls, no cache deletion)",
+    )
+    mrp_p.add_argument("--scope", choices=("source", "vault", "all"), default="all")
+    mrp_p.add_argument("--fields", action="append", default=[])
+    mrp_p.add_argument("--export-json", type=str, default="")
+
+    mra_p = subparsers.add_parser(
+        "metadata-recovery-apply",
+        help="Apply an approved recovery plan to the local metadata authority only",
+    )
+    mra_p.add_argument("--plan", type=str, required=True)
+    mra_p.add_argument("--confirm-sha256", type=str, required=True)
+    mra_p.add_argument("--journal", type=str, default="")
+    mra_p.add_argument("--export-json", type=str, default="")
+
+    kha_p = subparsers.add_parser("key-hold-audit", help="Attribute every key hold to one primary reason")
+    kha_p.add_argument("--scope", choices=("source", "vault", "all"), default="all")
+    kha_p.add_argument("--export-json", type=str, default="")
+
+    kor_p = subparsers.add_parser(
+        "key-only-recovery",
+        help="Targeted key-only recovery from reusable cached evidence (BPM preserved)",
+    )
+    kor_p.add_argument("--scope", choices=("source", "vault", "all"), default="all")
+    kor_p.add_argument("--apply", action="store_true")
+    kor_p.add_argument("--approval-hash", type=str, default="")
+    kor_p.add_argument("--journal", type=str, default="")
+    kor_p.add_argument("--allow-local-apply", action="store_true")
+    kor_p.add_argument("--export-json", type=str, default="")
+
+    ta_p = subparsers.add_parser("tempo-audit", help="Audit BPM evidence: half/double tempo, clustering, genre bias")
+    ta_p.add_argument("--scope", choices=("source", "vault", "all"), default="all")
+    ta_p.add_argument("--sample-limit", type=int, default=500)
+    ta_p.add_argument("--export-json", type=str, default="")
+
+    hpa_p = subparsers.add_parser(
+        "hdrr-policy-audit",
+        help="Explain HDRR per-field licensing vs metadata confidence (read-only)",
+    )
+    hpa_p.add_argument("--export-json", type=str, default="")
+
+    cr_p = subparsers.add_parser(
+        "completion-report",
+        help="Unified whole-library completion dashboard with JSON and CSV export",
+    )
+    cr_p.add_argument("--scope", choices=("source", "vault", "all"), default="all")
+    cr_p.add_argument("--export-json", type=str, default="")
+    cr_p.add_argument("--export-csv", type=str, default="")
+
+    ec_p = subparsers.add_parser(
+        "eligibility-compare",
+        help="Before/after parent-routing eligibility and exclusion attribution (read-only)",
+    )
+    ec_p.add_argument("--scope", choices=("source", "vault", "all"), default="all")
+    ec_p.add_argument("--export-json", type=str, default="")
+
+    sd_p = subparsers.add_parser("subgenre-dropdown", help="Install the editable User Subgenre dropdown")
+
+    sp_p = subparsers.add_parser(
+        "subgenre-plan",
+        help="Read-only plan of folder movements from the operator's User Subgenre selections",
+    )
+    sp_p.add_argument("--scope", choices=("source", "vault", "all"), default="all")
+    sp_p.add_argument("--max-items", type=int, default=None)
+    sp_p.add_argument("--export-json", type=str, default="")
+
+    se_p = subparsers.add_parser(
+        "subgenre-execute",
+        help="Execute an approved subgenre plan (folder creation verified first, resumable batches)",
+    )
+    se_p.add_argument("--plan", type=str, required=True)
+    se_p.add_argument("--confirm-sha256", type=str, required=True)
+    se_p.add_argument("--approve-file-id", action="append", default=[])
+    se_p.add_argument("--approve-folder-key", action="append", default=[])
+    se_p.add_argument("--journal", type=str, required=True)
+    se_p.add_argument("--batch-size", type=int, default=25)
+
+    sr_p = subparsers.add_parser("subgenre-rollback", help="Preview or execute a subgenre move rollback")
+    sr_p.add_argument("--journal-manifest", type=str, required=True)
+    sr_p.add_argument("--confirm-sha256", type=str, default="")
+    sr_p.add_argument("--journal", type=str, default="")
 
     irc_p = subparsers.add_parser(
         "inventory-reconcile",
@@ -1709,6 +1909,199 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 apply_res = (prbr_res or {}).get("apply") or {}
                 return 1 if apply_res.get("status") in ("failed", "partial", "unknown_needs_reconcile") else 0
             return 0
+        elif args.command == "master-parent-plan":
+            mpp_res = run_master_parent_plan(
+                config,
+                db,
+                mode=args.mode,
+                limit=args.limit or None,
+                scope=args.scope,
+                field_level=args.field_level,
+                file_ids=args.file_id or None,
+                export_json=Path(args.export_json) if args.export_json else None,
+                verbose=args.verbose,
+            )
+            if mpp_res.get("mode") == "error":
+                return 1
+            return 0 if (mpp_res.get("counts") or {}).get("items") else 1
+        elif args.command == "master-parent-execute":
+            mpe_res = run_master_parent_execute(
+                config,
+                db,
+                plan_path=Path(args.plan),
+                confirm_sha256=args.confirm_sha256,
+                approve_file_ids=args.approve_file_id or None,
+                approve_folder_keys=args.approve_folder_key or None,
+                journal_path=Path(args.journal),
+                batch_size=args.batch_size,
+            )
+            if mpe_res.get("mode") == "error":
+                return 1
+            return 1 if mpe_res.get("status") in ("failed", "partial") else 0
+        elif args.command == "master-parent-reconcile":
+            mpr_res = run_master_parent_reconcile(
+                config,
+                db,
+                manifest_id=args.journal_manifest,
+                journal_path=Path(args.journal) if args.journal else None,
+            )
+            return 1 if mpr_res.get("mode") == "error" else 0
+        elif args.command == "master-parent-rollback":
+            mpb_res = run_master_parent_rollback(
+                config,
+                db,
+                manifest_id=args.journal_manifest,
+                confirm_sha256=args.confirm_sha256,
+                journal_path=Path(args.journal) if args.journal else None,
+                export_json=Path(args.export_json) if args.export_json else None,
+            )
+            apply_res = (mpb_res or {}).get("apply") or {}
+            return 1 if apply_res.get("status") in ("failed", "partial") else 0
+        elif args.command == "master-sheets-plan":
+            msp_res = run_master_sheet_plan(
+                config,
+                db,
+                fields=args.fields,
+                catalogue_only=args.catalogue_only,
+                export_json=Path(args.export_json) if args.export_json else None,
+            )
+            return 0 if msp_res.get("row_count") is not None else 1
+        elif args.command == "master-sheets-execute":
+            mse_res = run_master_sheet_execute(
+                config,
+                db,
+                plan_path=Path(args.plan),
+                confirm_sha256=args.confirm_sha256,
+                journal_path=Path(args.journal),
+                batch_size=args.batch_size,
+            )
+            return 1 if mse_res.get("status") in ("failed", "partial") else 0
+        elif args.command == "master-sheets-rollback":
+            msb_res = run_master_sheet_rollback(
+                config,
+                db,
+                manifest_id=args.journal_manifest,
+                confirm_sha256=args.confirm_sha256,
+                accept_manual_edit_overwrite=args.accept_manual_edit_overwrite,
+                export_json=Path(args.export_json) if args.export_json else None,
+            )
+            apply_res = (msb_res or {}).get("apply") or {}
+            return 1 if apply_res.get("status") in ("failed", "partial") else 0
+        elif args.command == "master-progress":
+            run_master_progress(
+                config,
+                db,
+                manifest_id=args.journal_manifest,
+                export_json=Path(args.export_json) if args.export_json else None,
+            )
+            return 0
+        elif args.command == "metadata-recovery-plan":
+            run_evidence_recovery_plan(
+                config,
+                db,
+                scope=args.scope,
+                fields=args.fields or None,
+                export_json=Path(args.export_json) if args.export_json else None,
+            )
+            return 0
+        elif args.command == "metadata-recovery-apply":
+            mra_res = run_evidence_recovery_apply(
+                config,
+                db,
+                plan_path=Path(args.plan),
+                confirm_sha256=args.confirm_sha256,
+                journal_path=Path(args.journal) if args.journal else None,
+                export_json=Path(args.export_json) if args.export_json else None,
+            )
+            return 1 if mra_res.get("mode") == "error" else 0
+        elif args.command == "key-hold-audit":
+            run_key_hold_audit(
+                config,
+                db,
+                scope=args.scope,
+                export_json=Path(args.export_json) if args.export_json else None,
+            )
+            return 0
+        elif args.command == "key-only-recovery":
+            kor_res = run_key_only_recovery(
+                config,
+                db,
+                scope=args.scope,
+                apply=args.apply,
+                approval_hash=args.approval_hash,
+                journal_path=Path(args.journal) if args.journal else None,
+                allow_local_apply=args.allow_local_apply,
+                export_json=Path(args.export_json) if args.export_json else None,
+            )
+            apply_res = (kor_res or {}).get("apply") or {}
+            return 1 if apply_res.get("status") in ("refused", "failed") else 0
+        elif args.command == "tempo-audit":
+            run_tempo_audit(
+                config,
+                db,
+                scope=args.scope,
+                sample_limit=args.sample_limit,
+                export_json=Path(args.export_json) if args.export_json else None,
+            )
+            return 0
+        elif args.command == "hdrr-policy-audit":
+            run_hdrr_policy_audit(
+                config,
+                db,
+                export_json=Path(args.export_json) if args.export_json else None,
+            )
+            return 0
+        elif args.command == "completion-report":
+            run_completion_dashboard(
+                config,
+                db,
+                scope=args.scope,
+                export_json=Path(args.export_json) if args.export_json else None,
+                export_csv=Path(args.export_csv) if args.export_csv else None,
+            )
+            return 0
+        elif args.command == "eligibility-compare":
+            run_eligibility_comparison(
+                config,
+                db,
+                scope=args.scope,
+                export_json=Path(args.export_json) if args.export_json else None,
+            )
+            return 0
+        elif args.command == "subgenre-dropdown":
+            run_subgenre_dropdown(config, db)
+            return 0
+        elif args.command == "subgenre-plan":
+            sp_res = run_subgenre_plan(
+                config,
+                db,
+                scope=args.scope,
+                max_items=args.max_items,
+                export_json=Path(args.export_json) if args.export_json else None,
+            )
+            return 1 if sp_res.get("mode") == "error" else 0
+        elif args.command == "subgenre-execute":
+            se_res = run_subgenre_execute(
+                config,
+                db,
+                plan_path=Path(args.plan),
+                confirm_sha256=args.confirm_sha256,
+                approve_file_ids=args.approve_file_id or None,
+                approve_folder_keys=args.approve_folder_key or None,
+                journal_path=Path(args.journal),
+                batch_size=args.batch_size,
+            )
+            return 1 if se_res.get("status") in ("failed", "partial") else 0
+        elif args.command == "subgenre-rollback":
+            sr_res = run_subgenre_rollback(
+                config,
+                db,
+                manifest_id=args.journal_manifest,
+                confirm_sha256=args.confirm_sha256,
+                journal_path=Path(args.journal) if args.journal else None,
+            )
+            apply_res = (sr_res or {}).get("apply") or {}
+            return 1 if apply_res.get("status") in ("failed", "partial") else 0
         elif args.command == "inventory-reconcile":
             irc_res = run_inventory_reconcile(
                 config,

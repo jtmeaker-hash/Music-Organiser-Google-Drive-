@@ -51,7 +51,7 @@ from .drive_moves import (
 from .manual_state import build_manual_snapshot, snapshot_record, unavailable_snapshot
 from .routing import CONTRACT_VERSION, assess_route
 from .rules import hdrr_policy_from_config
-from .vault_folders import build_nested_folder_map, normalize_folder_mapping
+from .vault_folders import build_nested_folder_map, folder_key as canonical_folder_key, normalize_folder_mapping
 
 PARENT_ROUTE_BATCH_MODE = "drive_parent_route_batch_plan"
 PARENT_ROUTE_BATCH_ROLLBACK_MODE = "drive_parent_route_batch_rollback"
@@ -60,6 +60,13 @@ BATCH_DEFAULT_ITEMS = 10
 BATCH_HARD_CAP_ITEMS = 25
 BATCH_JOURNAL_KIND = "drive_parent_route_batch_execution"
 BATCH_ROLLBACK_JOURNAL_KIND = "drive_parent_route_batch_rollback"
+
+# v2.2.3: a *master* plan evaluates and lists the complete eligible library while the executor still
+# moves files in internal batches of at most BATCH_HARD_CAP_ITEMS. The 25-file safety batch is kept;
+# only the repetitive operator approval per batch is removed.
+MASTER_EXECUTION_MODE = "master"
+BATCH_EXECUTION_MODE = "batch"
+MASTER_HARD_CAP_ITEMS = 20000
 
 ORIGIN_SOURCE = "source"
 ORIGIN_VAULT = "vault"
@@ -87,10 +94,14 @@ def _hold(file_id: str, name: str, reason: str, detail: str = "") -> Dict[str, A
 
 
 def _research_state(track: Any) -> str:
+    return _research_state_and_reason(track)[0]
+
+
+def _research_state_and_reason(track: Any) -> tuple:
     from .validation import DEFAULT_MAX_ATTEMPTS, research_state
 
-    state, _reason = research_state(track, now_iso=_utc_iso(), max_attempts=DEFAULT_MAX_ATTEMPTS)
-    return str(state or "")
+    state, reason = research_state(track, now_iso=_utc_iso(), max_attempts=DEFAULT_MAX_ATTEMPTS)
+    return str(state or ""), str(reason or "")
 
 
 def _batch_item_canonical(item: Mapping[str, Any]) -> Dict[str, Any]:
@@ -109,7 +120,11 @@ def _batch_item_canonical(item: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 def compute_parent_batch_sha256(plan: Mapping[str, Any]) -> str:
-    """Digest of the approved batch: scope, cap, allowlist and every exact item."""
+    """Digest of the approved batch: scope, cap, allowlist and every exact item.
+
+    ``field_level_eligibility`` and ``proposed_folders`` are only added when they are actually in
+    use, so a plan produced under the legacy contract keeps exactly the digest it had in 2.2.2.1.
+    """
     payload = {
         "plan_version": int(plan.get("plan_version") or 0),
         "mode": str(plan.get("mode") or ""),
@@ -122,6 +137,18 @@ def compute_parent_batch_sha256(plan: Mapping[str, Any]) -> str:
         "folder_mapping": plan.get("folder_mapping") or {},
         "items": [_batch_item_canonical(item) for item in (plan.get("items") or [])],
     }
+    if plan.get("field_level_eligibility"):
+        payload["field_level_eligibility"] = True
+    proposed = plan.get("proposed_folders") or []
+    if proposed:
+        payload["proposed_folders"] = [
+            {
+                "folder_key": str(item.get("folder_key") or ""),
+                "parent_folder_key": str(item.get("parent_folder_key") or ""),
+                "file_ids": sorted(str(f) for f in (item.get("file_ids") or [])),
+            }
+            for item in sorted(proposed, key=lambda p: str(p.get("folder_key") or ""))
+        ]
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
@@ -239,6 +266,8 @@ def build_parent_route_batch_plan(
     manual_snapshot: Optional[Mapping[str, Any]] = None,
     allowlist_folder_ids: Optional[Sequence[str]] = None,
     folder_mapping: Optional[Mapping[str, Any]] = None,
+    master: bool = False,
+    field_level_eligibility: bool = False,
 ) -> Dict[str, Any]:
     """Build a read-only, digest-bound batch parent route plan. Never moves anything.
 
@@ -253,11 +282,21 @@ def build_parent_route_batch_plan(
         raise ValueError(f"scope must be one of {', '.join(_VALID_SCOPES)}")
     if not isinstance(max_items, int) or isinstance(max_items, bool):
         raise ValueError("max_items must be an integer")
-    if not (1 <= max_items <= BATCH_HARD_CAP_ITEMS):
-        raise ValueError(
-            f"parent-route batch max_items must be between 1 and {BATCH_HARD_CAP_ITEMS} "
-            f"(default {BATCH_DEFAULT_ITEMS})"
-        )
+    if master:
+        # 0 means "every eligible track"; a positive value is a pilot/custom bound. The hard cap
+        # here only protects the plan file itself; execution still uses 25-file internal batches.
+        if not (0 <= max_items <= MASTER_HARD_CAP_ITEMS):
+            raise ValueError(
+                f"master parent plan max_items must be 0 (all) or 1..{MASTER_HARD_CAP_ITEMS}"
+            )
+        selection_cap: Optional[int] = int(max_items) or None
+    else:
+        if not (1 <= max_items <= BATCH_HARD_CAP_ITEMS):
+            raise ValueError(
+                f"parent-route batch max_items must be between 1 and {BATCH_HARD_CAP_ITEMS} "
+                f"(default {BATCH_DEFAULT_ITEMS})"
+            )
+        selection_cap = int(max_items)
     source_folder_id = str(config.source_folder_id or "").strip()
     vault_folder_id = str(config.vault_folder_id or "").strip()
     if not source_folder_id or not vault_folder_id:
@@ -270,10 +309,10 @@ def build_parent_route_batch_plan(
         requested = [str(f).strip() for f in file_ids if str(f).strip()]
         if len(set(requested)) != len(requested):
             raise ValueError("parent-route batch received duplicate file IDs")
-        if len(requested) > max_items:
+        if selection_cap is not None and len(requested) > selection_cap:
             raise ValueError(
                 f"parent-route batch received {len(requested)} IDs; the approved batch cap is "
-                f"{max_items} (hard cap {BATCH_HARD_CAP_ITEMS})"
+                f"{selection_cap} (hard cap {BATCH_HARD_CAP_ITEMS})"
             )
         if not requested:
             raise ValueError("parent-route batch requires at least one exact --file-id or a scope")
@@ -305,6 +344,7 @@ def build_parent_route_batch_plan(
     eligible_items: List[Dict[str, Any]] = []
     holds: List[Dict[str, Any]] = []
     already_correct: List[Dict[str, Any]] = []
+    folder_proposals: List[Dict[str, Any]] = []
 
     for fid in pool:
         track = tracks.get(fid)
@@ -378,7 +418,9 @@ def build_parent_route_batch_plan(
             hdrr_policy=hdrr_policy,
             manual_state=manual_record,
             manual_require_sheet=True,
-            research_state=_research_state(track),
+            research_state=_research_state_and_reason(track)[0],
+            research_reason=_research_state_and_reason(track)[1],
+            field_level_eligibility=bool(field_level_eligibility),
             # The immediate parent is the folder this move would leave, so the shared destination
             # layer resolves against the real current location; configured-root membership was
             # already proven by the bounded ancestry walk above.
@@ -424,6 +466,40 @@ def build_parent_route_batch_plan(
             )
             continue
         if destination.get("status") != "resolved_existing_vault_folder":
+            if (
+                master
+                and destination.get("status") == "held_missing_destination"
+                and routing["approval"]["eligible"]
+                and routing["execution"]["reason"] == "held_missing_destination"
+                and destination.get("parent_folder_key")
+            ):
+                # v2.2.3: a canonical destination folder that does not exist yet is an explicit,
+                # separately approvable folder creation in the master preview, never a silent
+                # creation during execution.
+                folder_proposals.append(
+                    {
+                        "file_id": fid,
+                        "name": name,
+                        "parent": routing["parent_route"]["parent"],
+                        "parent_genre": routing["parent_route"]["parent"],
+                        "parent_folder_key": str(destination.get("parent_folder_key") or ""),
+                        "folder_key": canonical_folder_key(
+                            vault_folder_id, str(destination.get("parent_folder_key") or "")
+                        ),
+                        "folder_path": str(destination.get("parent_folder_key") or ""),
+                        "subgenre": str((routing.get("metadata") or {}).get("subgenre") or ""),
+                        "route_kind": route_kind,
+                        "origin_root": origin,
+                        "version": routing["version"],
+                        "source_parent_id": origin_parent_id,
+                        "decision_digest": routing["decision_digest"],
+                        "manual_snapshot": str((routing.get("manual") or {}).get("snapshot") or ""),
+                        "genre_confidence": routing["metadata"]["genre_confidence"],
+                        "identity_verification": routing["identity"]["status"],
+                        "reason": "destination_folder_missing_requires_approved_creation",
+                    }
+                )
+                continue
             holds.append(
                 _hold(
                     fid,
@@ -491,17 +567,35 @@ def build_parent_route_batch_plan(
         )
 
     # Selection happens only after every in-scope track has been classified above. Eligible work
-    # beyond the batch bound is retained explicitly so a later plan can advance to it.
-    items = eligible_items[: int(max_items)]
+    # beyond a pilot/custom bound is retained explicitly so a later plan can advance to it.
+    if selection_cap is None:
+        items = list(eligible_items)
+    else:
+        items = eligible_items[:selection_cap]
     deferred = [
         {
             "file_id": str(item.get("file_id") or ""),
             "name": str(item.get("name") or ""),
             "reason": "batch_cap_reached",
-            "detail": f"the plan is capped at {max_items} items; re-plan for the remainder",
+            "detail": f"the plan is capped at {selection_cap} items; re-plan for the remainder",
         }
-        for item in eligible_items[int(max_items):]
+        for item in (eligible_items[selection_cap:] if selection_cap is not None else [])
     ]
+    proposed_folders: List[Dict[str, Any]] = []
+    for key in sorted({str(p.get("folder_key") or "") for p in folder_proposals}):
+        members = [p for p in folder_proposals if str(p.get("folder_key") or "") == key]
+        path = str(members[0].get("folder_path") or members[0].get("parent_folder_key") or "")
+        proposed_folders.append(
+            {
+                "folder_key": key,
+                "parent_folder_key": str(members[0].get("parent_folder_key") or ""),
+                "path": path,
+                "file_ids": sorted(str(p["file_id"]) for p in members),
+                "parents": sorted({str(p.get("parent_genre") or "") for p in members}),
+                "action": "create_then_move",
+            }
+        )
+    declared_max = int(selection_cap) if selection_cap is not None else max(len(items), 1)
 
     plan: Dict[str, Any] = {
         "plan_version": BATCH_PLAN_VERSION,
@@ -511,9 +605,14 @@ def build_parent_route_batch_plan(
         "scope": scope,
         "source_folder_id": source_folder_id,
         "vault_folder_id": vault_folder_id,
-        "max_items": int(max_items),
+        "max_items": declared_max,
         "default_items": BATCH_DEFAULT_ITEMS,
         "hard_cap_items": BATCH_HARD_CAP_ITEMS,
+        "execution_mode": MASTER_EXECUTION_MODE if master else BATCH_EXECUTION_MODE,
+        "master": bool(master),
+        "field_level_eligibility": bool(field_level_eligibility),
+        "proposed_folders": proposed_folders,
+        "folder_proposals": folder_proposals,
         "allowlist_folder_ids": sorted(allowlist) if allowlist else [],
         "folder_mapping": mapping,
         "candidate_pool_policy": CANDIDATE_POOL_POLICY,
@@ -547,14 +646,17 @@ def build_parent_route_batch_plan(
                 r: sum(1 for h in holds if h["reason"] == r) for r in sorted({h["reason"] for h in holds})
             },
             "deferred": len(deferred),
+            "folder_proposals": len(folder_proposals),
+            "proposed_folders": len(proposed_folders),
             "explicit_review_required": sum(1 for i in items if i["explicit_review_required"]),
         },
         "safety": {
             "exact_ids_only": True,
             "scope_expansion": False,
             "candidate_pool": "complete in-scope membership; no alphabetical shortlist",
-            "execution_bound": f"max_items={int(max_items)} (hard cap {BATCH_HARD_CAP_ITEMS})",
+            "execution_bound": f"max_items={declared_max} (hard cap {BATCH_HARD_CAP_ITEMS})",
             "folders_created": False,
+            "folders_created_only_after_explicit_approval": True,
             "deletes_or_renames": False,
             "flattens_correct_subfolders": False,
             "one_attempt_per_file": True,
@@ -562,6 +664,12 @@ def build_parent_route_batch_plan(
             "default_items": BATCH_DEFAULT_ITEMS,
             "hard_cap_items": BATCH_HARD_CAP_ITEMS,
             "legacy_pilot_cap_unchanged": True,
+            "operator_approval_scope": (
+                "one master approval for every listed item; execution proceeds in automatic internal "
+                f"batches of up to {BATCH_HARD_CAP_ITEMS}"
+                if master
+                else "this exact bounded batch"
+            ),
             "requires": (
                 "a fresh read-only plan, the exact plan digest, an explicit --approve-file-id for "
                 "every item, and a journal path"
@@ -609,6 +717,7 @@ def execute_parent_route_batch_plan(
     journal_path: Optional[Path] = None,
     sheets: Any = None,
     manual_snapshot: Optional[Mapping[str, Any]] = None,
+    field_level_eligibility: bool = False,
 ) -> Dict[str, Any]:
     """Execute exactly the approved batch items, revalidating each one immediately before use.
 
@@ -841,7 +950,9 @@ def execute_parent_route_batch_plan(
             hdrr_policy=hdrr_policy,
             manual_state=manual_record,
             manual_require_sheet=True,
-            research_state=_research_state(track),
+            research_state=_research_state_and_reason(track)[0],
+            research_reason=_research_state_and_reason(track)[1],
+            field_level_eligibility=bool(field_level_eligibility),
             source_folder_id=str(item["source_parent_id"]),
             parents=parents,
             vault_folders=vault_folders,

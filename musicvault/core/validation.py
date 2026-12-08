@@ -346,13 +346,36 @@ def parent_route_eligibility(
     candidates: Sequence[Any],
     version: str,
     research_stage_state: str,
+    *,
+    track: Optional[Track] = None,
+    research_reason: str = "",
+    field_level: bool = False,
+    provider_states: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, str]:
     """Read-only parent-folder route rule (separate from full verification).
 
     An exact recording with a reliable, undisputed parent genre may be proposed for a
     parent-folder-only preview even while the subgenre needs review. Missing BPM/key never blocks
     that preview by itself. A disputed parent genre still holds. This NEVER authorizes a move.
+
+    ``field_level=True`` opts into the v2.2.3 contract (:mod:`musicvault.core.eligibility`): a
+    non-terminal research stage no longer blocks by itself when the identity and parent-genre
+    evidence are complete, while identity, conflict, provider-authority and staleness safeguards
+    are retained. The default path is unchanged for every existing caller.
     """
+    if field_level:
+        from .eligibility import field_level_parent_eligibility
+
+        result = field_level_parent_eligibility(
+            track,
+            fields,
+            candidates,
+            version,
+            research_stage_state,
+            research_reason,
+            provider_states=provider_states,
+        )
+        return bool(result["eligible"]), str(result["reason"])
     if research_stage_state != RESEARCH_COMPLETE:
         return False, "research_not_terminal"
     if not _recording_identity_verified(candidates, version):

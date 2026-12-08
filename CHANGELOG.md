@@ -1,5 +1,94 @@
 # Changelog
 
+## 2.2.3 — Full-library execution and metadata recovery
+
+Turns the verified v2.2.2.1 engines into a whole-library workbench. No schema change, no
+production Drive/Sheet mutation during development, no cache deletion and no reset of completed
+research. Every existing database, journal, backup, artist rule and manual override is preserved.
+
+### Whole-library parent organisation (menu 24 → 25)
+
+- **Master plan over the entire library.** `master-parent-plan` evaluates Source and existing Vault
+tracks together and lists every proposed destination with one digest bound to the exact file IDs.
+Pilot (10), custom (`--limit`) and all-eligible modes; the 25-file safety batch stays, the repeated
+per-batch approval does not.
+- **Automatic internal batches.** `execute_master_parent_plan` slices the approved plan into ≤25-file
+batches, revalidates each file immediately before its single mutation, journals before the attempt,
+verifies the destination by read-back and commits local membership only after success.
+- **Resume, reconcile, rollback.** A journaled run resumes at the first untouched file; an unknown
+transport outcome is reconciled from read-back and never retried; every confirmed batch is
+rollback-able from its journal (`master-parent-rollback`).
+- **Missing destinations (22 in the last preview).** Canonical folder proposals ride in the same
+master preview, are created only on explicit `--approve-folder-key`, verified by read-back, and only
+then do the associated movements run. Previews never create folders.
+
+### Whole-library Sheet writes (menu 27 → 28)
+
+- `master-sheets-plan` builds one immutable preview for the whole library (2,295 indexed rows in the
+last production preview) with before/after values for every approved cell and no 50-row approval cap.
+- `master-sheets-execute` writes automatic internal batches of ≤50 rows with drift/lock checks,
+journal-before-write, read-back verification, a per-batch rollback manifest and resumable progress.
+- Field selection: `all`, `bpm`, `key`, `parent_genre`, `subgenre` or any combination. Supporting
+review cells are reported separately and are never counted as recovered metadata fields.
+
+### Field-level eligibility (requirement 5)
+
+- `musicvault/core/eligibility.py` separates parent-genre eligibility from unrelated incomplete
+fields. A track with reliable identity and sufficient parent-genre evidence can route to its parent
+folder while BPM, key or subgenre are still incomplete.
+- Legacy behaviour is the default for the old digest; the new contract is opt-in and its digest key
+only appears when used. Identity, conflict, provider-authority and owner-approval safeguards remain.
+- `eligibility-compare` prints before/after totals and explicit exclusion attribution.
+
+### Metadata and key recovery (requirements 6–7)
+
+- `metadata-recovery-plan` / `metadata-recovery-apply`: deterministic reuse of evidence already
+collected (research results, deferred/accepted fields, Sheet-vs-local gaps) with 0 provider calls
+and no cache deletion; reports exactly how many previously unusable fields become usable.
+- `key-hold-audit` attributes every key hold (missing evidence, stale acoustic exclusion, low
+confidence, catalogue disagreement, identity mismatch, provider retention, protected key).
+- `key-only-recovery` recovers keys from reusable evidence and never touches a validated BPM.
+
+### Acoustic BPM audit (requirement 8)
+
+- `tempo-audit` measures half/double-tempo confusion, 160-BPM clustering, genre-conditioned mix and
+candidate separation, with an integer-BPM recommendation and explicit "insufficient evidence"
+holds instead of forcing hard-dance tracks into an expected range.
+
+### HDRR policy (requirement 9)
+
+- `hdrr-policy-audit` explains per-field licensing versus metadata confidence, separates
+recording-specific evidence from artist-derived hints, flags self-corroboration and preserves
+conflict/manual holds. Includes the Killshot, Galactixx & Stef Classens, RVAGE & Diandra Faye, Riot
+Shift and Sefa investigations.
+
+### Manual subgenre workflow (requirement 12)
+
+- `subgenre-dropdown` installs the editable User Subgenre validation, `subgenre-plan` previews the
+folder movements from the operator's own selections, `subgenre-execute` creates approved missing
+folders first and moves in resumable batches, and `subgenre-rollback` restores them.
+User authority is never overwritten by a machine suggestion and the parent genre is never changed.
+
+### Operations (requirements 13–15)
+
+- **Menu rebuilt around the work.** Library processing / Metadata and Sheets / Organisation / System
+groups, options 1-26 keep their old meaning, every new workflow lives at 27-45, and the layout stays
+readable on a narrow Termux screen. The earlier menu → command wiring audit still runs over the
+whole file.
+- **Live progress.** `master-progress` reports operation, track, provider, completed/total, moved,
+held, failed, skipped, current/total batch, elapsed, throughput, ETA, last success and resume
+availability; a stale record is reported as *stale*, never as an active process.
+- **Unified completion dashboard.** `completion-report` reports inventory/root membership, movement,
+correct organisation, parent and subgenre eligibility, research and acoustic completion, evidence
+collected vs accepted, Sheet presence, proposed and written metadata, protected cells and review
+holds, with independent BPM/key/parent/subgenre counts and JSON + CSV exports.
+
+### Reliability fixes found during the release
+
+- `sheets_tracks_<timestamp>` rollback manifests collided for two batches finished in the same second,
+losing rollback data; a colliding ID is now suffixed with the preview digest.
+- The Sheet preview cap is gone for master previews without changing the executor's 50-row cap.
+
 ## 2.2.2.1 — Interactive parent-route execution hotfix
 
 Fixes the confirmed production failure on Termux where menu option **25** (execute an approved

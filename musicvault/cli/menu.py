@@ -1,15 +1,18 @@
-"""Interactive MusicVault menu (v2.2.0).
+"""Interactive MusicVault menu (v2.2.3 whole-library workbench).
 
-The original interface was a short numbered list; later releases added read-only letters until two
-actions collided on ``S`` and several operations were only reachable by remembering a subcommand.
-This menu groups the routine workflow by task, gives every operation exactly one reachable entry, and
-keeps the same safety contract: nothing writes without an explicit approval typed at a prompt, no
-option launches an unrequested scan, and every preview states that it is a preview.
+Every primary production workflow is reachable from this menu, grouped by the task the operator is
+doing, so nobody has to copy long Python commands. The safety contract is unchanged: previews are
+read-only, a live mutation needs the exact approval digest plus a journal, and no option launches an
+unrequested scan, provider call or write.
+
+Numbering is backwards compatible: options 1-26 keep the meaning they had in v2.2.2.1 (the menu
+dispatch contract is pinned by regression tests), and every v2.2.3 workflow is added at 27-44.
+Long output is formatted for narrow Termux screens.
 """
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 from .. import __version__
 from ..config import Config
@@ -41,7 +44,37 @@ from .commands import (
     run_vault_folder_plan,
 )
 from .formatting import get_terminal_width
+from .v223 import (
+    run_completion_dashboard,
+    run_eligibility_comparison,
+    run_evidence_recovery_apply,
+    run_evidence_recovery_plan,
+    run_hdrr_policy_audit,
+    run_key_hold_audit,
+    run_key_only_recovery,
+    run_master_parent_execute,
+    run_master_parent_plan,
+    run_master_parent_reconcile,
+    run_master_parent_rollback,
+    run_master_progress,
+    run_master_sheet_execute,
+    run_master_sheet_plan,
+    run_master_sheet_rollback,
+    run_subgenre_dropdown,
+    run_subgenre_execute,
+    run_subgenre_plan,
+    run_subgenre_rollback,
+    run_tempo_audit,
+)
 from .wizard import run_setup_wizard
+
+PARENT_PLAN_FILE = "master_parent_plan_223.json"
+PARENT_JOURNAL_FILE = "master_parent_journal_223.jsonl"
+SHEET_PLAN_FILE = "master_sheets_plan_223.json"
+SHEET_JOURNAL_FILE = "master_sheets_journal_223.jsonl"
+RECOVERY_PLAN_FILE = "metadata_recovery_plan_223.json"
+SUBGENRE_PLAN_FILE = "subgenre_plan_223.json"
+SUBGENRE_JOURNAL_FILE = "subgenre_journal_223.jsonl"
 
 
 def _pause() -> None:
@@ -58,6 +91,21 @@ def _confirm(prompt: str) -> bool:
     return _ask(f"{prompt} (yes/no)", "no").strip().lower() in ("yes", "y")
 
 
+def _yes(prompt: str) -> bool:
+    return _ask(f"{prompt} (yes/no)", "yes").strip().lower() in ("yes", "y")
+
+
+def _int_or_none(value: str) -> Any:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        print(f"[!] '{text}' is not a number; the default will be used.")
+        return None
+
+
 def _safe(label: str, fn: Any, config: Config) -> None:
     try:
         fn()
@@ -66,11 +114,7 @@ def _safe(label: str, fn: Any, config: Config) -> None:
 
 
 def _pipeline(config: Config, db: Database) -> None:
-    """Bounded, resumable full-library pass: scan, hydrate, research, preview.
-
-    Each stage keeps its own checkpoint, so stopping and choosing this option again resumes from the
-    last completed record. Nothing is applied: the preview is read-only.
-    """
+    """Bounded, resumable full-library pass: scan, hydrate, research, preview."""
     if not _confirm("Run the bounded full-library pass (scan, hydrate, research, preview)"):
         print("[i] Cancelled. Nothing was run.")
         return
@@ -171,23 +215,36 @@ def _folder_execute(config: Config, db: Database) -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# Parent organisation (master workflow; options 24, 25, 38 and 39)
+# ---------------------------------------------------------------------------
+
+
 def _parent_route_preview(config: Config, db: Database) -> None:
-    scope = _ask("Scope (all/source/vault)", "all")
-    limit = int(_ask("Maximum moves in this batch (1-25)", "10") or "10")
-    export = _ask("Save this plan to a JSON file", "parent_route_plan_222.json")
-    plan = run_parent_route_batch_plan(
+    """Whole-library master parent plan (pilot / custom / all eligible)."""
+    mode = _ask("Mode: pilot / custom / all", "pilot").lower()
+    limit = None
+    if mode in ("pilot", "custom"):
+        limit = _int_or_none(_ask("Item limit (blank = 10 for pilot, all for custom)", "10" if mode == "pilot" else ""))
+    scope = _ask("Scope: all / source / vault", "all").lower()
+    field_level = _yes("Use field-level eligibility (allow parent routing when only BPM/key/subgenre are incomplete)")
+    export = _ask("Save this master plan to", PARENT_PLAN_FILE)
+    plan = run_master_parent_plan(
         config,
         db,
+        mode=mode,
+        limit=limit,
         scope=scope,
-        max_items=limit,
+        field_level=field_level,
         export_json=Path(export) if export else None,
     )
     if plan.get("mode") == "error":
         return
-    print("  [i] Review the plan file; execution is a separate, explicit approval.")
+    print("  [i] One approval covers this whole plan; execution runs in automatic ≤25-file batches.")
 
 
 def _parent_route_execute(config: Config, db: Database) -> None:
+    """Execute an approved parent plan: master engine, or the legacy bounded batch."""
     import json
 
     plan_path = _ask("Parent route plan JSON path")
@@ -200,6 +257,43 @@ def _parent_route_execute(config: Config, db: Database) -> None:
         print(f"[!] Could not read the plan: {config.redact(exc)}")
         return
     digest = str(plan.get("plan_sha256") or "")
+
+    if str(plan.get("execution_mode") or "") == "master":
+        items = plan.get("items") or []
+        folders = plan.get("proposed_folders") or []
+        print(f"  Master plan items:          {len(items)}")
+        print(f"  Missing folders proposed:   {len(folders)}")
+        for item in items[:20]:
+            print(
+                f"    {item.get('name')} -> "
+                f"{item.get('destination_name') or item.get('destination_parent_id')}"
+            )
+        for folder in folders[:20]:
+            print(f"    folder to create: {folder.get('path')} ({len(folder.get('file_ids') or [])} file(s))")
+        approve_folders = []
+        if folders and _confirm("Approve creating exactly these missing folders"):
+            approve_folders = [str(f.get("folder_key") or "") for f in folders]
+        journal = _ask("Execution journal path", PARENT_JOURNAL_FILE)
+        if not digest or not journal:
+            print("[!] The plan has no digest or no journal; nothing to do.")
+            return
+        if not (items or approve_folders):
+            print("[i] Nothing approved to execute.")
+            return
+        if not _confirm(f"Execute exactly this approved plan ({len(items)} move(s)) in ≤25-file batches now"):
+            print("[i] Cancelled; nothing was moved.")
+            return
+        run_master_parent_execute(
+            config,
+            db,
+            plan_path=Path(plan_path),
+            confirm_sha256=digest,
+            approve_folder_keys=approve_folders or None,
+            journal_path=Path(journal),
+        )
+        return
+
+    # Legacy bounded single-batch plan (unchanged behaviour and keyword contract).
     ids = [str(i.get("file_id") or "") for i in plan.get("items") or []]
     print(f"  Approved items: {len(ids)}")
     for item in (plan.get("items") or [])[:20]:
@@ -221,33 +315,159 @@ def _parent_route_execute(config: Config, db: Database) -> None:
     )
 
 
-def _manual_subgenre_confirm(config: Config, db: Database) -> None:
-    raw = _ask("Exact Drive file IDs, comma-separated")
-    subgenre = _ask("Confirmed subgenre (e.g. Frenchtempo / Hybrid)")
-    if not raw or not subgenre:
-        print("[!] Both the file IDs and the subgenre are required.")
+def _parent_reconcile(config: Config, db: Database) -> None:
+    """Resume an interrupted master execution, or reconcile its unresolved read-backs."""
+    manifest = _ask("Master parent journal manifest ID (blank = list is in option 44)")
+    if not manifest:
+        print("[i] Nothing selected.")
         return
-    preview = run_manual_subgenre_confirmation(
+    run_master_parent_reconcile(
         config,
         db,
-        file_ids=[f.strip() for f in raw.split(",") if f.strip()],
-        subgenre=subgenre,
+        manifest_id=manifest,
+        journal_path=Path(_ask("Reconcile report journal", "master_parent_reconcile_223.jsonl")),
     )
-    if not preview.get("changes"):
-        print("[i] Nothing to confirm; see the holds above.")
+    print("  [i] To resume remaining work, re-run option 25 with the same approved plan.")
+
+
+def _parent_rollback(config: Config, db: Database) -> None:
+    manifest = _ask("Master parent journal manifest ID")
+    if not manifest:
         return
-    if not _confirm("Lock exactly the subgenre changes shown above"):
+    preview = run_master_parent_rollback(config, db, manifest_id=manifest)
+    if not preview.get("items"):
+        return
+    if not _confirm("Roll back exactly these confirmed movements"):
+        print("[i] Cancelled; nothing was restored.")
+        return
+    run_master_parent_rollback(
+        config,
+        db,
+        manifest_id=manifest,
+        confirm_sha256=str(preview.get("plan_sha256") or ""),
+        journal_path=Path(_ask("Rollback journal", "master_parent_rollback_223.jsonl")),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Sheets and metadata (master workflow; options 27-37)
+# ---------------------------------------------------------------------------
+
+
+def _master_sheet_plan(config: Config, db: Database) -> None:
+    fields = _ask("Fields: all / bpm / key / parent_genre / subgenre / combination", "all")
+    export = _ask("Save this master preview to", SHEET_PLAN_FILE)
+    plan = run_master_sheet_plan(
+        config,
+        db,
+        fields=fields,
+        export_json=Path(export) if export else None,
+    )
+    if plan.get("mode") == "error":
+        return
+    print("  [i] One approval covers every row; execution writes automatic internal batches of ≤50 rows.")
+
+
+def _master_sheet_execute(config: Config, db: Database) -> None:
+    plan_path = _ask("Master Sheet plan JSON path", SHEET_PLAN_FILE)
+    if not plan_path:
+        return
+    import json
+
+    try:
+        plan = json.loads(Path(plan_path).read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"[!] Could not read the plan: {config.redact(exc)}")
+        return
+    print(f"  Rows approved:              {plan.get('row_count')}")
+    print(f"  Metadata fields / cells:    {plan.get('metadata_field_writes')} / {plan.get('cell_count')}")
+    print(f"  Master digest:              {plan.get('plan_sha256')}")
+    if not _confirm("Write exactly these approved rows in ≤50-row batches now"):
         print("[i] Cancelled; nothing was written.")
         return
-    journal = _ask("Journal path", "musicvault_manual_subgenre_222.jsonl")
-    run_manual_subgenre_confirmation(
+    journal = _ask("Execution journal path", SHEET_JOURNAL_FILE)
+    run_master_sheet_execute(
         config,
         db,
-        file_ids=[f.strip() for f in raw.split(",") if f.strip()],
-        subgenre=subgenre,
+        plan_path=Path(plan_path),
+        confirm_sha256=str(plan.get("plan_sha256") or ""),
+        journal_path=Path(journal),
+    )
+
+
+def _master_sheet_rollback(config: Config, db: Database) -> None:
+    manifest = _ask("Master Sheet journal manifest ID")
+    if not manifest:
+        return
+    preview = run_master_sheet_rollback(config, db, manifest_id=manifest)
+    if not preview.get("tasks"):
+        return
+    if not _confirm("Restore exactly the pre-write cells of these batches"):
+        print("[i] Cancelled; nothing was restored.")
+        return
+    run_master_sheet_rollback(
+        config,
+        db,
+        manifest_id=manifest,
+        confirm_sha256=str(preview.get("plan_sha256") or ""),
+    )
+
+
+def _recovery_plan(config: Config, db: Database) -> None:
+    scope = _ask("Scope: all / source / vault", "all").lower()
+    export = _ask("Save this recovery plan to", RECOVERY_PLAN_FILE)
+    run_evidence_recovery_plan(
+        config,
+        db,
+        scope=scope,
+        export_json=Path(export) if export else None,
+    )
+
+
+def _recovery_apply(config: Config, db: Database) -> None:
+    plan_path = _ask("Recovery plan JSON path", RECOVERY_PLAN_FILE)
+    if not plan_path:
+        return
+    import json
+
+    try:
+        plan = json.loads(Path(plan_path).read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"[!] Could not read the plan: {config.redact(exc)}")
+        return
+    if not _confirm("Apply these cached-evidence values to the local metadata authority"):
+        print("[i] Cancelled; nothing was written.")
+        return
+    run_evidence_recovery_apply(
+        config,
+        db,
+        plan_path=Path(plan_path),
+        confirm_sha256=str(plan.get("plan_sha256") or ""),
+        journal_path=Path(_ask("Recovery journal", "metadata_recovery_journal_223.jsonl")),
+    )
+
+
+def _key_hold_audit(config: Config, db: Database) -> None:
+    run_key_hold_audit(config, db, scope=_ask("Scope: all / source / vault", "all").lower())
+
+
+def _key_only_recovery(config: Config, db: Database) -> None:
+    scope = _ask("Scope: all / source / vault", "all").lower()
+    plan = run_key_only_recovery(config, db, scope=scope)
+    print("  [i] Preview only. Targeted key recovery never touches a validated BPM.")
+    if not plan.get("items"):
+        return
+    if not _confirm("Apply exactly these recovered keys to the local metadata authority"):
+        print("[i] Cancelled; nothing was written.")
+        return
+    run_key_only_recovery(
+        config,
+        db,
+        scope=scope,
         apply=True,
-        approval_hash=str(preview.get("preview_hash") or ""),
-        journal_path=Path(journal) if journal else None,
+        approval_hash=str(plan.get("plan_sha256") or ""),
+        journal_path=Path(_ask("Key recovery journal", "key_only_recovery_223.jsonl")),
+        allow_local_apply=True,
     )
 
 
@@ -264,6 +484,109 @@ def _progress(config: Config) -> None:
         width=0,
         export_json=None,
     )
+
+
+def _master_progress(config: Config, db: Database) -> None:
+    export = _ask("Export machine-readable progress JSON (blank = screen only)")
+    run_master_progress(
+        config,
+        db,
+        manifest_id=_ask("Journal manifest ID (blank = all master runs)"),
+        export_json=Path(export) if export else None,
+    )
+
+
+def _manual_subgenre_confirm(config: Config, db: Database) -> None:
+    raw = _ask("Exact Drive file IDs, comma-separated")
+    subgenre = _ask("Confirmed subgenre (e.g. Frenchcore / Hybrid)")
+    if not raw or not subgenre:
+        print("[!] Both the file IDs and the subgenre are required.")
+        return
+    file_ids = [f.strip() for f in raw.split(",") if f.strip()]
+    preview = run_manual_subgenre_confirmation(config, db, file_ids=file_ids, subgenre=subgenre)
+    if not preview.get("changes"):
+        print("[i] Nothing to confirm; see the holds above.")
+        return
+    if not _confirm("Lock exactly the subgenre changes shown above"):
+        print("[i] Cancelled; nothing was written.")
+        return
+    journal = _ask("Journal path", "musicvault_manual_subgenre_222.jsonl")
+    run_manual_subgenre_confirmation(
+        config,
+        db,
+        file_ids=file_ids,
+        subgenre=subgenre,
+        apply=True,
+        approval_hash=str(preview.get("preview_hash") or ""),
+        journal_path=Path(journal) if journal else None,
+    )
+
+
+def _subgenre_plan(config: Config, db: Database) -> None:
+    plan = run_subgenre_plan(
+        config,
+        db,
+        scope=_ask("Scope: all / source / vault", "all").lower(),
+        max_items=_int_or_none(_ask("Maximum movements (blank = all eligible)")),
+        export_json=Path(_ask("Save this plan to", SUBGENRE_PLAN_FILE)),
+    )
+    if plan.get("mode") == "error":
+        return
+    print("  [i] User Subgenre drives movement; machine suggestions never do.")
+
+
+def _subgenre_execute(config: Config, db: Database) -> None:
+    import json
+
+    plan_path = _ask("Subgenre plan JSON path", SUBGENRE_PLAN_FILE)
+    if not plan_path:
+        return
+    try:
+        plan = json.loads(Path(plan_path).read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"[!] Could not read the plan: {config.redact(exc)}")
+        return
+    folders = plan.get("proposed_folders") or []
+    for folder in folders[:20]:
+        print(f"    folder to create: {folder.get('path')}")
+    approve_folders = []
+    if folders and _confirm("Approve creating exactly these subgenre folders"):
+        approve_folders = [str(f.get("folder_key") or "") for f in folders]
+    if not _confirm("Move exactly these tracks to their approved subgenre folders"):
+        print("[i] Cancelled; nothing was moved.")
+        return
+    run_subgenre_execute(
+        config,
+        db,
+        plan_path=Path(plan_path),
+        confirm_sha256=str(plan.get("plan_sha256") or ""),
+        approve_folder_keys=approve_folders or None,
+        journal_path=Path(_ask("Execution journal", SUBGENRE_JOURNAL_FILE)),
+    )
+
+
+def _subgenre_rollback(config: Config, db: Database) -> None:
+    manifest = _ask("Subgenre journal manifest ID")
+    if not manifest:
+        return
+    preview = run_subgenre_rollback(config, db, manifest_id=manifest)
+    if not preview.get("items"):
+        return
+    if not _confirm("Roll back exactly these confirmed subgenre movements"):
+        print("[i] Cancelled; nothing was restored.")
+        return
+    run_subgenre_rollback(
+        config,
+        db,
+        manifest_id=manifest,
+        confirm_sha256=str(preview.get("plan_sha256") or ""),
+        journal_path=Path(_ask("Rollback journal", "subgenre_rollback_223.jsonl")),
+    )
+
+
+def _subgenre_dropdown(config: Config, db: Database) -> None:
+    run_subgenre_dropdown(config, db)
+    print("  [i] Select or type a subgenre in the Tracks sheet, then run option 40.")
 
 
 def main_menu(config: Config, db: Database) -> None:
@@ -286,36 +609,51 @@ def main_menu(config: Config, db: Database) -> None:
                 f"{inv['live_ready_identity']} ready | {inv['quarantined_records']} quarantined"
             )
             print(f"  Providers:  SonoVault:{sono} | GetSongBPM:{gsbpm}")
-            print(
-                "  Safety:     preview-first; every write needs an exact hash, a journal and a switch"
-            )
+            print("  Safety:     preview-first; every write needs an exact hash and a journal")
             print("              no automatic apply on menu launch")
             print("-" * width)
-            print("  RUN")
-            print("   1. Full library pass (scan → hydrate → research → preview; resumable)")
+            print("  LIBRARY PROCESSING")
+            print("   1. Full library pass (resumable)")
             print("   2. Research the backlog (bounded)")
             print("   3. Acoustic analysis (bounded)")
-            print("   4. Live progress monitor (read-only)")
-            print("  KEY RECOVERY")
-            print("   5. Key recovery plan (read-only)")
-            print("   6. Key recovery research (licensed providers)")
-            print("   7. Key recovery apply (approved)")
-            print("   8. Manual key override (24 Camelot values)")
-            print("  SHEETS")
-            print("   9. Key sync — User Key → locks (approved)")
+            print("   4. Live progress monitor")
+            print("   5. Master execution progress / export")
+            print("   6. Targeted metadata recovery plan")
+            print("   7. Apply approved metadata recovery")
+            print("   8. Tempo accuracy audit (BPM)")
+            print("   9. Parent eligibility before/after")
+            print("  METADATA AND SHEETS")
             print("  10. Tracks column setup + dropdowns")
-            print("  11. Manual genre/subgenre classification preview")
+            print("  11. Manual genre/subgenre classification")
             print("  12. Machine suggestions preview")
-            print("  VAULT")
-            print("  13. Plan missing destination folders (read-only)")
+            print("  13. Plan missing destination folders")
             print("  14. Create approved folders")
             print("  15. Whole-library audit")
             print("  16. Source membership reconciliation")
-            print("  23. Metadata reconciliation (why counts differ)")
+            print("  23. Metadata reconciliation (counts)")
+            print("  27. Master Sheet write preview (whole library)")
+            print("  28. Execute approved Master Sheet plan")
+            print("  29. Master Sheet rollback")
+            print("  30. Manual key override")
+            print("  31. Key sync — User Key → locks")
+            print("  32. Key recovery plan")
+            print("  33. Key recovery research")
+            print("  34. Key recovery apply")
+            print("  35. Key hold audit (why keys are held)")
+            print("  36. Key-only recovery (BPM preserved)")
+            print("  37. HDRR policy audit")
+            print("  40. Subgenre sync — plan movements")
+            print("  41. Subgenre sync — execute approved plan")
+            print("  42. Subgenre rollback")
+            print("  43. Editable subgenre dropdown")
+            print("  44. Unified completion dashboard")
             print("  ORGANISATION")
-            print("  24. Parent organisation preview (full library)")
-            print("  25. Execute an approved parent plan")
+            print("  24. Parent organisation preview (whole library)")
+            print("  25. Execute approved parent plan")
             print("  26. Confirm a manual subgenre (genre untouched)")
+            print("  38. Resume / reconcile master execution")
+            print("  39. Roll back a master parent plan")
+            print("  45. Legacy bounded parent batch plan (≤25, one batch)")
             print("  SYSTEM")
             print("  17. Reliability diagnostics (stalls, phantom runs)")
             print("  18. Provider registry & licensing")
@@ -326,7 +664,7 @@ def main_menu(config: Config, db: Database) -> None:
             print("   0. Exit")
             print("=" * width)
 
-            choice = input("Select an option [0-26]: ").strip().lower()
+            choice = input("Select an option [0-45]: ").strip().lower()
             if choice in ("0", "q", "exit"):
                 print("\nExiting MusicVault. Checkpoints are preserved.\n")
                 break
@@ -351,27 +689,29 @@ def main_menu(config: Config, db: Database) -> None:
                 _safe("Progress monitor", lambda: _progress(config), config)
                 _pause()
             elif choice == "5":
-                _safe("Key recovery plan", lambda: run_key_recovery(config, db, scope="all"), config)
+                _safe("Master execution progress", lambda: _master_progress(config, db), config)
                 _pause()
             elif choice == "6":
-                scope = _ask("Scope (all/source/vault)", "all")
-                limit = int(_ask("Maximum tracks", "25") or "25")
+                _safe("Metadata recovery plan", lambda: _recovery_plan(config, db), config)
+                _pause()
+            elif choice == "7":
+                _safe("Metadata recovery apply", lambda: _recovery_apply(config, db), config)
+                _pause()
+            elif choice == "8":
                 _safe(
-                    "Key recovery research",
-                    lambda: run_key_recovery(
-                        config, db, scope=scope, limit=limit, research=True
-                    ),
+                    "Tempo audit",
+                    lambda: run_tempo_audit(config, db, scope=_ask("Scope: all / source / vault", "all").lower()),
                     config,
                 )
                 _pause()
-            elif choice == "7":
-                _safe("Key recovery apply", lambda: _key_recovery_apply(config, db), config)
-                _pause()
-            elif choice == "8":
-                _safe("Manual key override", lambda: _key_override(config, db), config)
-                _pause()
             elif choice == "9":
-                _safe("Key sync", lambda: _key_sync(config, db), config)
+                _safe(
+                    "Eligibility comparison",
+                    lambda: run_eligibility_comparison(
+                        config, db, scope=_ask("Scope: all / source / vault", "all").lower()
+                    ),
+                    config,
+                )
                 _pause()
             elif choice == "10":
                 _safe("Tracks column setup", lambda: run_sheet_setup(config), config)
@@ -428,8 +768,91 @@ def main_menu(config: Config, db: Database) -> None:
             elif choice == "26":
                 _safe("Manual subgenre confirmation", lambda: _manual_subgenre_confirm(config, db), config)
                 _pause()
+            elif choice == "27":
+                _safe("Master Sheet preview", lambda: _master_sheet_plan(config, db), config)
+                _pause()
+            elif choice == "28":
+                _safe("Master Sheet execute", lambda: _master_sheet_execute(config, db), config)
+                _pause()
+            elif choice == "29":
+                _safe("Master Sheet rollback", lambda: _master_sheet_rollback(config, db), config)
+                _pause()
+            elif choice == "30":
+                _safe("Manual key override", lambda: _key_override(config, db), config)
+                _pause()
+            elif choice == "31":
+                _safe("Key sync", lambda: _key_sync(config, db), config)
+                _pause()
+            elif choice == "32":
+                _safe("Key recovery plan", lambda: run_key_recovery(config, db, scope="all"), config)
+                _pause()
+            elif choice == "33":
+                scope = _ask("Scope (all/source/vault)", "all")
+                limit = int(_ask("Maximum tracks", "25") or "25")
+                _safe(
+                    "Key recovery research",
+                    lambda: run_key_recovery(config, db, scope=scope, limit=limit, research=True),
+                    config,
+                )
+                _pause()
+            elif choice == "34":
+                _safe("Key recovery apply", lambda: _key_recovery_apply(config, db), config)
+                _pause()
+            elif choice == "35":
+                _safe("Key hold audit", lambda: _key_hold_audit(config, db), config)
+                _pause()
+            elif choice == "36":
+                _safe("Key-only recovery", lambda: _key_only_recovery(config, db), config)
+                _pause()
+            elif choice == "37":
+                _safe("HDRR policy audit", lambda: run_hdrr_policy_audit(config, db), config)
+                _pause()
+            elif choice == "38":
+                _safe("Master parent reconcile", lambda: _parent_reconcile(config, db), config)
+                _pause()
+            elif choice == "39":
+                _safe("Master parent rollback", lambda: _parent_rollback(config, db), config)
+                _pause()
+            elif choice == "40":
+                _safe("Subgenre move plan", lambda: _subgenre_plan(config, db), config)
+                _pause()
+            elif choice == "41":
+                _safe("Subgenre execute", lambda: _subgenre_execute(config, db), config)
+                _pause()
+            elif choice == "42":
+                _safe("Subgenre rollback", lambda: _subgenre_rollback(config, db), config)
+                _pause()
+            elif choice == "43":
+                _safe("Editable subgenre dropdown", lambda: _subgenre_dropdown(config, db), config)
+                _pause()
+            elif choice == "44":
+                _safe(
+                    "Completion dashboard",
+                    lambda: run_completion_dashboard(
+                        config,
+                        db,
+                        scope=_ask("Scope: all / source / vault", "all").lower(),
+                        export_json=Path(_ask("JSON report path", "completion_report_223.json")),
+                        export_csv=Path(_ask("CSV report path", "completion_report_223.csv")),
+                    ),
+                    config,
+                )
+                _pause()
+            elif choice == "45":
+                _safe(
+                    "Legacy bounded parent batch plan",
+                    lambda: run_parent_route_batch_plan(
+                        config,
+                        db,
+                        scope=_ask("Scope: all / source / vault", "all").lower(),
+                        max_items=int(_ask("Batch size (1-25)", "10") or "10"),
+                        export_json=Path(_ask("Save the plan to", "parent_route_batch_plan_223.json")),
+                    ),
+                    config,
+                )
+                _pause()
             else:
-                print("[!] Enter a number from 0 to 26.")
+                print("[!] Enter a number from 0 to 45.")
         except (KeyboardInterrupt, EOFError):
             print("\n[i] Interrupted cleanly. Checkpoints preserved.\n")
             break

@@ -274,6 +274,19 @@ def _digest_payload(routing: Mapping[str, Any]) -> Dict[str, Any]:
         "destination_nested": bool(destination.get("nested")),
         "excluded": (routing.get("evidence") or {}).get("excluded") or {},
     }
+    # The field-level contract is an approval-relevant mode: a plan approved under it must not be
+    # replayable under the legacy gate. Only the opted-in mode adds a payload key, so every existing
+    # decision digest stays byte-identical.
+    research = routing.get("research") or {}
+    if research.get("field_level"):
+        payload["research_field_level"] = {
+            "state": str(research.get("state") or ""),
+            "terminal": bool(research.get("terminal")),
+            "reason": str(research.get("reason") or ""),
+            "parent_evidence_complete": bool(
+                (research.get("field_level_detail") or {}).get("parent_evidence_complete")
+            ),
+        }
 
 
 def decision_digest(routing: Mapping[str, Any]) -> str:
@@ -293,6 +306,9 @@ def assess_route(
     manual_state: Optional[Mapping[str, Any]] = None,
     manual_require_sheet: bool = False,
     research_state: str = "complete",
+    research_reason: str = "",
+    field_level_eligibility: bool = False,
+    provider_states: Optional[Mapping[str, Any]] = None,
     source_folder_id: str = "",
     parents: Optional[Sequence[str]] = None,
     vault_folders: Optional[Mapping[str, Sequence[str]]] = None,
@@ -340,12 +356,34 @@ def assess_route(
         "bpm": _as_display_field("bpm", field_data.get("bpm") or {}),
         "key": _as_display_field("key", field_data.get("key") or {}),
     }
+    field_level_detail: Dict[str, Any] = {}
     if not usable and excluded:
         # Every stored candidate was removed by policy/version/staleness. Reporting "identity not
         # verified" here would hide the real cause, so the route names the exclusion explicitly.
         parent_ok, parent_reason = False, "parent_evidence_excluded"
     else:
-        parent_ok, parent_reason = parent_route_eligibility(fields, usable, version, research_state)
+        parent_ok, parent_reason = parent_route_eligibility(
+            fields,
+            usable,
+            version,
+            research_state,
+            track=track,
+            research_reason=research_reason,
+            field_level=bool(field_level_eligibility),
+            provider_states=provider_states,
+        )
+        if field_level_eligibility:
+            from .eligibility import field_level_parent_eligibility
+
+            field_level_detail = field_level_parent_eligibility(
+                track,
+                fields,
+                usable,
+                version,
+                research_state,
+                research_reason,
+                provider_states=provider_states,
+            )
     parent = canonical_genre(str(genre_entry.get("value") or "")) if parent_ok else ""
     families = _genre_families(genre_entry)
     confidence = str(genre_entry.get("confidence") or "").upper()
@@ -422,6 +460,13 @@ def assess_route(
         "identity": identity,
         "manual": manual_layer,
         "parent_route": parent_route,
+        "research": {
+            "state": str(research_state or ""),
+            "reason": str(research_reason or ""),
+            "terminal": str(research_state or "") == "complete",
+            "field_level": bool(field_level_eligibility),
+            "field_level_detail": field_level_detail,
+        },
     }
 
     # An operator-approved mapping resolves an ambiguous raw label to a canonical destination. It
