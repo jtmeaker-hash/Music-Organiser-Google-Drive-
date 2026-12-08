@@ -19,6 +19,9 @@ from .cli.commands import (
     run_hydrate,
     run_inventory_reconcile,
     run_library_audit,
+    run_key_override,
+    run_key_recovery,
+    run_key_sync,
     run_move_execute,
     run_move_plan,
     run_move_repair_membership,
@@ -34,6 +37,8 @@ from .cli.commands import (
     run_reconcile_id_sets,
     run_preflight,
     run_preview,
+    run_providers,
+    run_reliability,
     run_recover_research,
     run_replay_research,
     run_resolve_preview,
@@ -48,6 +53,8 @@ from .cli.commands import (
     run_sheet_setup,
     run_sheets_sync,
     run_sonovault_cleanup,
+    run_vault_folder_execute,
+    run_vault_folder_plan,
     run_status,
     run_subgenre_sync,
     run_suggestion_sync,
@@ -391,6 +398,11 @@ def build_parser() -> argparse.ArgumentParser:
     ss_p.add_argument("--approval-hash", type=str, default="", help="Exact preview fingerprint")
     ss_p.add_argument("--journal", type=str, default="", help="UTF-8 JSONL journal path (required to apply)")
     ss_p.add_argument("--export-json", type=str, default="", help="Export the setup preview/apply report to UTF-8 JSON")
+    ss_p.add_argument(
+        "--key-columns",
+        action="store_true",
+        help="Also install the four v2.2.0 key columns and the 24-value Camelot User Key dropdown",
+    )
 
     # review-export / review-score (blank-label human validation workflow; offline, no writes)
     rve_p = subparsers.add_parser(
@@ -847,6 +859,120 @@ def build_parser() -> argparse.ArgumentParser:
     sv_p.add_argument("--sheet-snapshot", type=str, default="", help="Optional read-only Tracks JSON snapshot for derived-lock audit")
     sv_p.add_argument("--export-json", type=str, default="", help="Export SonoVault compliance report to UTF-8 JSON")
 
+    # providers (capability, licensing and availability registry; 0 network)
+    pr_p = subparsers.add_parser(
+        "providers",
+        help="Show provider capabilities, licensing, persistence rights and availability (0 network)",
+        description=(
+            "Print the declarative provider registry: which fields each provider can supply, its "
+            "hard-dance coverage, whether persistence is permitted, whether it needs a credential or "
+            "a partner agreement, and the ordered key-capable list. No request is made."
+        ),
+    )
+    pr_p.add_argument("--export-json", type=str, default="", help="Export the registry to UTF-8 JSON")
+
+    # reliability (hydration stalls, phantom runs, honest progress; read-only by default)
+    rel_p = subparsers.add_parser(
+        "reliability",
+        help="Diagnose hydration stalls, phantom runs and progress honesty (read-only by default)",
+        description=(
+            "Classify every non-terminal hydration record (never-attempted, past retry, deferral loop, "
+            "version mismatch), compare persisted process_runs claims with the live process table, and "
+            "report which runs are phantom. Abandoning a proven-dead run requires --reconcile-run-id, "
+            "a journal and a readable process table; no process is signalled."
+        ),
+    )
+    rel_p.add_argument("--scope", choices=("source", "vault", "destination", "all", "library"), default="all")
+    rel_p.add_argument("--export-json", type=str, default="", help="Export the reliability report to UTF-8 JSON")
+    rel_p.add_argument("--reconcile-run-id", action="append", type=int, default=[], help="Abandon this proven-dead run (repeatable)")
+    rel_p.add_argument("--journal", type=str, default="", help="UTF-8 JSONL journal path (required to reconcile)")
+
+    # key-recovery (dedicated key engine; preview by default)
+    kr_p = subparsers.add_parser(
+        "key-recovery",
+        help="Plan, research or apply field-specific key recovery (preview by default)",
+        description=(
+            "Resolve each in-scope track's key state from stored evidence (manual lock, acoustic, "
+            "licensed catalogue), report usable/provisional/conflict/missing with provenance, and "
+            "select providers by missing field, licence and hard-dance capability. --research performs "
+            "bounded opt-in provider lookups; --apply requires the exact preview hash, a journal and "
+            "KEY_RECOVERY_APPLY_ENABLED=true with DRY_RUN=false. A missing key never blocks parent "
+            "routing."
+        ),
+    )
+    kr_p.add_argument("--scope", choices=("source", "vault", "destination", "all", "library"), default="all")
+    kr_p.add_argument("--file-id", action="append", default=[], help="Exact full Drive file ID (repeatable)")
+    kr_p.add_argument("--limit", type=int, default=0, help="Maximum tracks to research (0 for all)")
+    kr_p.add_argument("--research", action="store_true", help="Query the selected licensed key providers")
+    kr_p.add_argument("--apply", action="store_true", help="Persist decisions the stored evidence already supports")
+    kr_p.add_argument("--approval-hash", type=str, default="", help="Exact preview hash")
+    kr_p.add_argument("--journal", type=str, default="", help="UTF-8 JSONL journal path (required to apply)")
+    kr_p.add_argument("--export-json", type=str, default="", help="Export the key recovery report to UTF-8 JSON")
+
+    # key-override (manual 24-value Camelot lock)
+    ko_p = subparsers.add_parser(
+        "key-override",
+        help="List, set or clear an explicit manual key override (24 Camelot values)",
+        description=(
+            "Persist an explicit manual key as a USER_LOCKED decision. The override is authoritative, "
+            "is never overwritten by a research run and never blocks parent-genre routing. A non-Camelot "
+            "value is refused rather than normalised to a guess."
+        ),
+    )
+    ko_p.add_argument("--file-id", type=str, default="", help="Exact full Drive file ID")
+    ko_p.add_argument("--key", type=str, default="", help="Camelot value (1A..12B), or musical notation accepted by the matcher")
+    ko_p.add_argument("--note", type=str, default="", help="Optional note stored with the lock")
+    ko_p.add_argument("--clear", action="store_true", help="Remove the manual lock (research is preserved)")
+    ko_p.add_argument("--list", action="store_true", help="List every manual key lock")
+    ko_p.add_argument("--export-json", type=str, default="", help="Export the report to UTF-8 JSON")
+
+    # key-sync (User Key -> locks, machine key columns)
+    ks_p = subparsers.add_parser(
+        "key-sync",
+        help="Preview/apply explicit User Key selections and machine key columns",
+        description=(
+            "Join Tracks rows by exact Drive ID, validate every User Key cell against the 24 Camelot "
+            "values, and preview the locks it implies plus the Suggested Key/Key Source/Key State "
+            "values. --apply persists only USER_LOCKED key locks; --write-sheet additionally writes the "
+            "three machine columns through the controlled writer, one attempt each. User Key is never "
+            "written by the engine."
+        ),
+    )
+    ks_p.add_argument("--apply", action="store_true", help="Persist previewed User Key selections as locks")
+    ks_p.add_argument("--approval-hash", type=str, default="", help="Exact preview hash")
+    ks_p.add_argument("--journal", type=str, default="", help="UTF-8 JSONL journal path (required to apply)")
+    ks_p.add_argument("--write-sheet", action="store_true", help="Also write Suggested Key/Key Source/Key Sync State")
+    ks_p.add_argument("--export-json", type=str, default="", help="Export the key sync report to UTF-8 JSON")
+
+    # vault-folder-plan / execute (canonical destination creation; deduplicated)
+    vfp_p = subparsers.add_parser(
+        "vault-folder-plan",
+        help="Plan missing canonical Vault destination folders (read-only)",
+        description=(
+            "Derive canonical destinations from stored classifications or an existing route plan, "
+            "collapse taxonomy aliases and case variants to one folder, and report exists/create/"
+            "duplicate/unknown. Creates nothing and moves nothing."
+        ),
+    )
+    vfp_p.add_argument("--scope", choices=("source", "vault", "destination", "all", "library"), default="all")
+    vfp_p.add_argument("--plan", type=str, default="", help="Route/move plan JSON to derive destinations from")
+    vfp_p.add_argument("--export-json", type=str, default="", help="Export the folder plan to UTF-8 JSON")
+
+    vfe_p = subparsers.add_parser(
+        "vault-folder-execute",
+        help="Create exactly the approved canonical Vault folders, once each",
+        description=(
+            "Requires the exact plan digest, every planned folder key, a journal, DRY_RUN=false and "
+            "VAULT_FOLDER_APPLY_ENABLED=true. Each folder is one attempt, verified by parent read-back; "
+            "an unknown outcome is reconciled, never retried. No file is moved."
+        ),
+    )
+    vfe_p.add_argument("--plan", type=str, required=True, help="Folder plan JSON from vault-folder-plan")
+    vfe_p.add_argument("--confirm-sha256", type=str, required=True, help="Exact plan preview hash")
+    vfe_p.add_argument("--approve-folder-key", action="append", default=[], help="Folder key to approve (repeatable; must equal the plan)")
+    vfe_p.add_argument("--journal", type=str, required=True, help="UTF-8 JSONL journal path")
+    vfe_p.add_argument("--max-folders", type=int, default=25, help="Per-run creation cap (default: 25)")
+
     # setup
     subparsers.add_parser("setup", help="Run credential & Google OAuth setup wizard")
 
@@ -1185,6 +1311,7 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 approval_hash=args.approval_hash,
                 journal_path=Path(args.journal) if args.journal else None,
                 export_json=Path(args.export_json) if args.export_json else None,
+                include_key_columns=args.key_columns,
             )
             if args.apply and not (ss_res.get("apply") or {}).get("applied"):
                 return 1
@@ -1546,6 +1673,87 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 export_json=Path(args.export_json) if args.export_json else None,
             )
             return 1 if sv_res.get("mode") == "error" else 0
+        elif args.command == "providers":
+            run_providers(
+                config, export_json=Path(args.export_json) if args.export_json else None
+            )
+            return 0
+        elif args.command == "reliability":
+            rel_res = run_reliability(
+                config,
+                db,
+                scope=args.scope,
+                export_json=Path(args.export_json) if args.export_json else None,
+                reconcile_run_ids=args.reconcile_run_id or None,
+                journal=Path(args.journal) if args.journal else None,
+            )
+            rec = rel_res.get("reconcile") or {}
+            return 1 if rec.get("status") in ("refused", "failed") else 0
+        elif args.command == "key-recovery":
+            krc_res = run_key_recovery(
+                config,
+                db,
+                scope=args.scope,
+                file_ids=args.file_id or None,
+                limit=args.limit,
+                research=args.research,
+                apply=args.apply,
+                approval_hash=args.approval_hash,
+                journal=Path(args.journal) if args.journal else None,
+                export_json=Path(args.export_json) if args.export_json else None,
+            )
+            if args.apply:
+                apply_res = krc_res.get("apply") or {}
+                return 1 if apply_res.get("status") in ("refused", "failed") else 0
+            return 0
+        elif args.command == "key-override":
+            run_key_override(
+                config,
+                db,
+                file_id=args.file_id,
+                key=args.key,
+                note=args.note,
+                clear=args.clear,
+                list_all=args.list,
+                export_json=Path(args.export_json) if args.export_json else None,
+            )
+            return 0
+        elif args.command == "key-sync":
+            ks_res = run_key_sync(
+                config,
+                db,
+                apply=args.apply,
+                approval_hash=args.approval_hash,
+                journal=Path(args.journal) if args.journal else None,
+                write_sheet=args.write_sheet,
+                export_json=Path(args.export_json) if args.export_json else None,
+            )
+            if args.apply:
+                locks = ks_res.get("locks") or {}
+                sheet = ks_res.get("sheet") or {}
+                if locks.get("status") == "refused" or sheet.get("status") == "refused":
+                    return 1
+            return 0
+        elif args.command == "vault-folder-plan":
+            run_vault_folder_plan(
+                config,
+                db,
+                scope=args.scope,
+                plan_path=Path(args.plan) if args.plan else None,
+                export_json=Path(args.export_json) if args.export_json else None,
+            )
+            return 0
+        elif args.command == "vault-folder-execute":
+            vfe_res = run_vault_folder_execute(
+                config,
+                db,
+                plan_path=Path(args.plan),
+                confirm_sha256=args.confirm_sha256,
+                approve_folder_keys=args.approve_folder_key or None,
+                journal=Path(args.journal),
+                max_folders=args.max_folders,
+            )
+            return 1 if vfe_res.get("status") in ("refused", "failed", "partial") else 0
     except KeyboardInterrupt:
         print("\n[i] Interrupted cleanly (Ctrl+C). Saved checkpoints preserved.")
         return 130

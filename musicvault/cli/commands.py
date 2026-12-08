@@ -3256,6 +3256,7 @@ def run_sheet_setup(
     journal_path: Optional[Path] = None,
     export_json: Optional[Path] = None,
     sheets_override: Optional[Any] = None,
+    include_key_columns: bool = False,
 ) -> Dict[str, Any]:
     """Preview (default) or apply the additive manual-classification columns."""
     from ..core.sheet_setup import (
@@ -3290,7 +3291,9 @@ def run_sheet_setup(
         if data_columns > 0
         else []
     )
-    validation_read = read_validation_states(read_svc, config.sheet_id, metadata, header_row)
+    validation_read = read_validation_states(
+        read_svc, config.sheet_id, metadata, header_row, include_key_columns=include_key_columns
+    )
     plan = plan_sheet_setup(
         spreadsheet_id=config.sheet_id,
         metadata=metadata,
@@ -3298,10 +3301,14 @@ def run_sheet_setup(
         data_rows=raw_rows,
         validation_states=validation_read.get("states") or {},
         validation_error=validation_read.get("error") or "",
+        include_key_columns=include_key_columns,
     )
     print("\n=== TRACKS COLUMN SETUP (preview only unless --apply) ===")
     print(f"  Numeric Tracks sheetId:     {plan['sheet_id']} ({'resolved' if plan['sheet_id_ok'] else 'HOLD'})")
-    print(f"  Headers already present:    {len(plan['headers_present'])} / 8")
+    print(
+        f"  Headers already present:    {len(plan['headers_present'])} / "
+        f"{12 if include_key_columns else 8}"
+    )
     print("  Missing headers:            " + (", ".join(plan['missing_headers']) or "(none)"))
     print(f"  Holds:                      {plan['hold_count']}")
     print(f"  Preview fingerprint:        {plan['fingerprint']}")
@@ -3355,6 +3362,7 @@ def run_sheet_setup(
             plan,
             approval_hash=approval_hash,
             journal_path=str(journal_path) if journal_path else "",
+            include_key_columns=include_key_columns,
         )
         payload = {"plan": plan, "apply": result}
         if not result.get("applied"):
@@ -4904,3 +4912,335 @@ def run_parent_route_batch_rollback(
         export_safe_json(export_json, payload, config.known_secrets())
         print(f"[✓] Exported rollback report to {export_json}")
     return payload
+
+
+# --------------------------------------------------------------------------------------------
+# v2.2.0 — provider registry, reliability, key recovery, key sync and Vault folder creation
+# --------------------------------------------------------------------------------------------
+
+
+def run_providers(config: Config, export_json: Optional[Path] = None) -> Dict[str, Any]:
+    """Print the provider capability/licensing registry and what is configured now (0 network)."""
+    from ..core.provider_registry import registry_report
+
+    report = registry_report(config)
+    print("\n=== PROVIDER REGISTRY (v2.2.0) ===")
+    print(f"  {'Provider':22} {'Fields':34} {'Hard dance':11} {'Persistence':20} Verdict")
+    for row in report["providers"]:
+        print(
+            f"  {row['label'][:22]:22} {','.join(row['fields'])[:34]:34} "
+            f"{row['coverage_hard_dance']:11} {row['persistence'][:20]:20} {row['verdict']}"
+        )
+    print("  Key-capable order: " + ", ".join(report["key_providers"]))
+    for attribution in report["attributions"]:
+        print(f"  [i] Attribution required: {attribution}")
+    print("  [i] Beatport requires a written partner agreement; TuneBat has no public API.")
+    if export_json:
+        export_safe_json(export_json, report, config.known_secrets())
+        print(f"[✓] Exported provider registry to {export_json}")
+    return report
+
+
+def run_reliability(
+    config: Config,
+    db: Database,
+    *,
+    scope: str = "all",
+    export_json: Optional[Path] = None,
+    reconcile_run_ids: Optional[List[int]] = None,
+    journal: Optional[Path] = None,
+    job_reader: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Diagnose hydration stalls, phantom runs and honest progress; optionally abandon dead runs."""
+    from ..core.reliability import diagnose_engine_reliability, reconcile_phantom_runs
+
+    diagnostic = diagnose_engine_reliability(db, job_reader=job_reader)
+    hydration = diagnostic["hydration"]
+    print("\n=== ENGINE RELIABILITY (READ-ONLY) ===")
+    table = diagnostic["process_table"]
+    print(f"  Process table:              {'readable' if table['available'] else 'UNKNOWN'}")
+    print(f"  Live engine jobs:           {len(table['engine_jobs'])}")
+    print(f"  Persisted runs:             {len(diagnostic['runs'])}")
+    print(f"  Phantom (dead but running):  {len(diagnostic['phantom_runs'])}")
+    print(f"  Hydration pending:          {hydration['pending_total']}")
+    print(f"  Hydration stalled:          {hydration['stalled_total']}")
+    for code, count in sorted(hydration["by_code"].items()):
+        print(f"    {code:32} {count}")
+    if diagnostic["phantom_runs"]:
+        print("  [i] Phantom runs are never killed or rewritten without --reconcile-run-id + --journal.")
+    result: Dict[str, Any] = {"diagnostic": diagnostic, "reconcile": None}
+    if reconcile_run_ids:
+        result["reconcile"] = reconcile_phantom_runs(
+            db, run_ids=reconcile_run_ids, journal_path=journal, job_reader=job_reader
+        )
+        print(f"  Reconcile:                  {result['reconcile'].get('status')}")
+    if export_json:
+        export_safe_json(export_json, result, config.known_secrets())
+        print(f"[✓] Exported reliability report to {export_json}")
+    return result
+
+
+def run_key_recovery(
+    config: Config,
+    db: Database,
+    *,
+    scope: str = "all",
+    file_ids: Optional[List[str]] = None,
+    limit: int = 0,
+    research: bool = False,
+    apply: bool = False,
+    approval_hash: str = "",
+    journal: Optional[Path] = None,
+    export_json: Optional[Path] = None,
+    providers_override: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Plan, optionally research, and (separately approved) persist key recovery decisions."""
+    from ..core.key_recovery import (
+        apply_key_recovery,
+        plan_key_recovery,
+        research_key_candidates,
+    )
+
+    research_report: Optional[Dict[str, Any]] = None
+    if research:
+        research_report = research_key_candidates(
+            config,
+            db,
+            file_ids=file_ids,
+            scope=scope,
+            limit=limit,
+            providers_override=providers_override,
+            dry_run=bool(getattr(config, "dry_run", True)),
+        )
+    plan = (
+        research_report.get("plan")
+        if research_report and research_report.get("plan")
+        else plan_key_recovery(config, db, scope=scope, file_ids=file_ids, limit=limit)
+    )
+    coverage = plan["coverage"]
+    print("\n=== KEY RECOVERY PLAN (READ-ONLY) ===")
+    print(f"  Scope:                      {plan['scope']}")
+    print(f"  Tracks:                     {coverage['total']}")
+    print(
+        f"  Usable / provisional / conflict / missing: "
+        f"{coverage['usable_total']} / {coverage['provisional']} / "
+        f"{coverage['conflict']} / {coverage['missing']}"
+    )
+    usable_pct = coverage["usable_percent"]
+    print(f"  Usable key coverage:        {f'{usable_pct:.1f}%' if usable_pct is not None else 'unknown'}")
+    print(f"  Locked / verified:          {coverage['locked']} / {coverage['verified']}")
+    print("  [i] Coverage is not accuracy. Accuracy needs labelled references (benchmark-key).")
+    print(f"  Preview hash:               {plan['preview_hash']}")
+    key_order = plan.get("capability_order") or []
+    print(f"  Provider order:             {', '.join(key_order) if key_order else 'none configured'}")
+    for item in plan["work"][:10]:
+        print(
+            f"  [~] {item['file_id'][:12]} {item['status']:11} "
+            f"{item['current_key'] or '(none)':4} providers={','.join(item['providers']) or '-'}"
+        )
+    if len(plan["work"]) > 10:
+        print(f"  ... {len(plan['work']) - 10} more work items")
+    print("  [i] A missing key never blocks parent-genre routing.")
+    if research_report is not None:
+        print(
+            f"  Research: providers={','.join(research_report.get('providers') or []) or '-'} "
+            f"network_requests={research_report.get('network_requests', 0)} "
+            f"writes={research_report.get('writes', 0)}"
+        )
+    payload: Dict[str, Any] = {"plan": plan, "research": research_report, "apply": None}
+    if apply:
+        payload["apply"] = apply_key_recovery(
+            config, db, plan, approval_hash=approval_hash, journal_path=journal
+        )
+        result = payload["apply"]
+        print("\n=== KEY RECOVERY APPLY ===")
+        print(f"  Status:                     {result.get('status')}")
+        print(f"  Applied / held / skipped:   {result.get('applied', 0)} / {result.get('held', 0)} / {result.get('skipped', 0)}")
+        if result.get("reason"):
+            print(f"  [!] {result['reason']}")
+    elif not bool(getattr(config, "dry_run", True)):
+        print("  [!] Preview only. Apply needs --apply --approval-hash <hash> --journal <path>.")
+    if export_json:
+        export_safe_json(export_json, payload, config.known_secrets())
+        print(f"[✓] Exported key recovery report to {export_json}")
+    return payload
+
+
+def run_key_override(
+    config: Config,
+    db: Database,
+    *,
+    file_id: str = "",
+    key: str = "",
+    note: str = "",
+    clear: bool = False,
+    list_all: bool = False,
+    export_json: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """List, set or clear explicit manual key overrides (24 Camelot values)."""
+    from ..core.camelot import CAMELOT_DROPDOWN_VALUES, camelot_to_musical
+    from ..core.key_recovery import clear_key_override, key_override_report, set_key_override
+
+    if list_all or (not file_id and not clear):
+        report = key_override_report(db)
+        print("\n=== MANUAL KEY LOCKS ===")
+        print(f"  Locks:                      {report['count']}")
+        for item in report["items"][:25]:
+            print(f"  {item['file_id'][:12]} {item['key']:3} {item['musical_key']:9} {item['source']}")
+        if report["count"] > 25:
+            print(f"  ... {report['count'] - 25} more")
+        print("  Valid values: " + " ".join(CAMELOT_DROPDOWN_VALUES))
+        if export_json:
+            export_safe_json(export_json, report, config.known_secrets())
+        return report
+    if clear:
+        if not file_id:
+            raise ValueError("--clear requires --file-id")
+        result = clear_key_override(db, file_id)
+        print(f"\n=== KEY OVERRIDE CLEARED ===\n  File: {file_id}\n  Cleared: {result['cleared']}")
+        return result
+    if not file_id or not key:
+        raise ValueError("provide --file-id and --key, or --list, or --clear with --file-id")
+    result = set_key_override(db, file_id, key, note=note)
+    print("\n=== KEY OVERRIDE LOCKED ===")
+    print(f"  File:                       {file_id}")
+    print(f"  Key:                        {result['key']} ({result['musical_key']})")
+    print("  [i] The override is USER_LOCKED and is never overwritten by a run.")
+    if export_json:
+        export_safe_json(export_json, result, config.known_secrets())
+    return result
+
+
+def run_key_sync(
+    config: Config,
+    db: Database,
+    *,
+    apply: bool = False,
+    approval_hash: str = "",
+    journal: Optional[Path] = None,
+    write_sheet: bool = False,
+    export_json: Optional[Path] = None,
+    sheets_override: Optional[Any] = None,
+    writer_override: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Preview/apply explicit User Key selections and machine key columns."""
+    from ..core.key_sync import apply_key_locks, apply_key_sheet_updates, build_key_sync_plan
+    from ..services.sheets import _col_letter
+
+    ro_sh = _resolve_sheets_service(config, sheets_override)
+    if ro_sh is None:
+        raise RuntimeError("Google authentication is required for key-sync.")
+    header_row = ro_sh.fetch_header_row(config.sheet_id, "Tracks!1:1")
+    last_col = _col_letter(max(27, len(header_row)))
+    data_rows = ro_sh.fetch_master_rows(config.sheet_id, f"Tracks!A2:{last_col}")
+    plan = build_key_sync_plan(
+        db, config=config, headers=header_row, data_rows=data_rows, sheet_title="Tracks"
+    )
+    print("\n=== KEY SYNC (preview unless --apply) ===")
+    print(f"  Rows / changes / holds:     {plan['counts']['machine_rows']} / {plan['counts']['changes']} / {plan['counts']['holds']}")
+    print(f"  Unresolved rows:            {plan['counts']['unresolved']}")
+    print(f"  Preview hash:               {plan['preview_hash']}")
+    if plan["columns"]["missing_headers"]:
+        print("  [i] Additive columns to install: " + ", ".join(plan["columns"]["missing_headers"]))
+    for hold in plan["holds"][:10]:
+        print(f"  [!] row {hold.get('row')}: {hold.get('action')} - {hold.get('reason')}")
+    payload: Dict[str, Any] = {"plan": plan, "locks": None, "sheet": None}
+    if apply:
+        payload["locks"] = apply_key_locks(
+            config, db, plan, approval_hash=approval_hash, journal_path=journal
+        )
+        print(f"  Locks applied:              {payload['locks'].get('applied', 0)} ({payload['locks'].get('status')})")
+        if write_sheet:
+            writer = writer_override or _resolve_controlled_sheets_service(config)
+            payload["sheet"] = apply_key_sheet_updates(
+                config, plan, writer, approval_hash=approval_hash, journal_path=journal
+            )
+            print(f"  Sheet cells written:        {payload['sheet'].get('written', 0)} ({payload['sheet'].get('status')})")
+    else:
+        print("  [i] Preview only. Apply needs --apply --approval-hash <hash> --journal <path>.")
+        print(f"  [i] Machine column updates ready: {len(plan.get('suggestions') or [])} rows")
+    if export_json:
+        export_safe_json(export_json, payload, config.known_secrets())
+        print(f"[✓] Exported key sync report to {export_json}")
+    return payload
+
+
+def run_vault_folder_plan(
+    config: Config,
+    db: Database,
+    *,
+    scope: str = "all",
+    plan_path: Optional[Path] = None,
+    export_json: Optional[Path] = None,
+    drive_override: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Plan canonical Vault destination folders (read-only; creates nothing)."""
+    from ..core.vault_folders import plan_from_database, plan_from_route_plan
+
+    drive = _resolve_drive_service(config, drive_override)
+    existing: Dict[str, List[str]] = {}
+    if drive is not None:
+        existing = drive.get_children_folders(config.vault_folder_id)
+    if plan_path is not None:
+        payload = json.loads(Path(plan_path).read_text(encoding="utf-8"))
+        plan = plan_from_route_plan(
+            payload,
+            vault_folder_id=config.vault_folder_id,
+            existing_folders=existing,
+            recorded=db.get_vault_folder_creations(config.vault_folder_id),
+        )
+    else:
+        plan = plan_from_database(
+            db,
+            vault_folder_id=config.vault_folder_id,
+            existing_folders=existing,
+            scope=scope,
+        )
+    counts = plan["counts"]
+    print("\n=== VAULT FOLDER PLAN (READ-ONLY) ===")
+    print(f"  Records / destinations:     {counts['records']} / {counts['destinations']}")
+    print(f"  Exists / create / conflict: {counts['exists']} / {counts['create']} / {counts['duplicate_conflicts']}")
+    print(f"  Preview hash:               {plan['preview_hash']}")
+    for item in plan["items"][:15]:
+        print(f"  {item['status']:24} {item['folder_name']:24} files={item['file_count']}")
+    if counts["create"]:
+        print("  [i] Creation requires --approve-folder-key for every planned folder and a journal.")
+    if export_json:
+        export_safe_json(export_json, plan, config.known_secrets())
+        print(f"[✓] Exported folder plan to {export_json}")
+    return plan
+
+
+def run_vault_folder_execute(
+    config: Config,
+    db: Database,
+    *,
+    plan_path: Path,
+    confirm_sha256: str,
+    approve_folder_keys: Optional[List[str]] = None,
+    journal: Optional[Path] = None,
+    max_folders: int = 25,
+    drive_override: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Create exactly the approved canonical folders, once each."""
+    from ..core.vault_folders import execute_folder_creation
+
+    payload = json.loads(Path(plan_path).read_text(encoding="utf-8"))
+    drive = _resolve_drive_service(config, drive_override)
+    result = execute_folder_creation(
+        config,
+        db,
+        payload,
+        drive,
+        approval_hash=confirm_sha256,
+        journal_path=journal,
+        approve_folder_keys=approve_folder_keys,
+        max_folders=max_folders,
+    )
+    print("\n=== VAULT FOLDER EXECUTE ===")
+    print(f"  Status:                     {result.get('status')}")
+    print(f"  Created / unknown:          {len(result.get('created') or [])} / {len(result.get('unknown') or [])}")
+    if result.get("reason"):
+        print(f"  [!] {result['reason']}")
+    print("  [i] No file is moved here; moves remain a separately approved route execution.")
+    return result

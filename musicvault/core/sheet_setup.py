@@ -43,17 +43,29 @@ from .subgenre_sync import (
     USER_SUBGENRE_HEADER,
 )
 
-SHEET_SETUP_VERSION = "v2.1.6.1"
+SHEET_SETUP_VERSION = "v2.2.0"
 SHEET_SETUP_APPLY_ENABLED = "SHEET_SETUP_APPLY_ENABLED"
 TRACKS_TAB = "Tracks"
+
+from .camelot import CAMELOT_DROPDOWN_VALUES
 
 USER_GENRE_HEADER = "User Genre"
 SUGGESTED_GENRE_HEADER = "Suggested Genre"
 GENRE_SOURCE_HEADER = "Genre Source"
 GENRE_STATE_HEADER = "Genre Sync State"
 
+# v2.2.0 key columns. ``User Key`` is the editable 24-value Camelot dropdown; the other three are
+# machine-owned and distinguish unresolved / suggested / verified / conflict for the reviewer.
+USER_KEY_HEADER = "User Key"
+SUGGESTED_KEY_HEADER = "Suggested Key"
+KEY_SOURCE_HEADER = "Key Source"
+KEY_STATE_HEADER = "Key Sync State"
+
 # User-owned columns are the only ones a user edits; engine columns are populated by a separately
 # approved suggestion sync. Nothing here treats the legacy machine ``Genre``/``Subgenre`` as intent.
+# Genre/subgenre manual columns keep their original contract and order. The v2.2.0 key columns are
+# additive and installed after them, so an existing 8-column review layout is extended, never
+# reordered.
 MANUAL_HEADERS: tuple = (
     USER_GENRE_HEADER,
     SUGGESTED_GENRE_HEADER,
@@ -65,7 +77,20 @@ MANUAL_HEADERS: tuple = (
     SUBGENRE_STATE_HEADER,
 )
 
+KEY_MANUAL_HEADERS: tuple = (
+    USER_KEY_HEADER,
+    SUGGESTED_KEY_HEADER,
+    KEY_SOURCE_HEADER,
+    KEY_STATE_HEADER,
+)
+
+# Key columns are opt-in: adding four columns to a live 3,100-row sheet is a deliberate, reviewed
+# step (`sheet-setup --key-columns`), never a side effect of an ordinary setup repair.
+SETUP_HEADERS: tuple = MANUAL_HEADERS
+SETUP_HEADERS_WITH_KEY: tuple = MANUAL_HEADERS + KEY_MANUAL_HEADERS
+
 USER_OWNED_HEADERS = (USER_GENRE_HEADER, USER_SUBGENRE_HEADER)
+USER_OWNED_HEADERS_WITH_KEY = (USER_GENRE_HEADER, USER_SUBGENRE_HEADER, USER_KEY_HEADER)
 
 SETUP_LIMITATION = (
     "Google Sheets cannot enforce a dependent parent/subgenre dropdown natively. The flat "
@@ -74,10 +99,10 @@ SETUP_LIMITATION = (
 )
 
 DROPDOWN_SCOPE = (
-    "sheet-setup apply installs the two flat ONE_OF_LIST dropdowns (User Genre, User Subgenre) in "
-    "the same ordered atomic batchUpdate as the header cells. A column that already carries a "
-    "different rule is held and never overwritten. The dropdowns assist entry only; the engine "
-    "still enforces parent/subgenre compatibility and there is no dependent dropdown."
+    "sheet-setup apply installs three flat ONE_OF_LIST dropdowns (User Genre, User Subgenre and the "
+    "24-value Camelot User Key) in the same ordered atomic batchUpdate as the header cells. A column "
+    "that already carries a different rule is held and never overwritten. The dropdowns assist entry "
+    "only; the engine still enforces parent/subgenre compatibility and independent key validation."
 )
 
 # Kept as an alias so existing callers/reports that import the older name keep working. The value
@@ -210,11 +235,15 @@ def resolve_tracks_sheet_id(metadata: Dict[str, Any], tab_title: str = TRACKS_TA
     return {"ok": False, "reason": "tracks_tab_not_found", "tab": tab_title, "raw": None}
 
 
-def inspect_headers(headers: Sequence[Any], data_rows: Sequence[Sequence[Any]]) -> Dict[str, Any]:
+def inspect_headers(
+    headers: Sequence[Any],
+    data_rows: Sequence[Sequence[Any]],
+    setup_headers: Sequence[str] = SETUP_HEADERS,
+) -> Dict[str, Any]:
     """Locate owned headers without assuming positions, and detect unsafe conditions."""
     normalized = [_norm(h) for h in headers]
     found: Dict[str, List[int]] = {}
-    for name in MANUAL_HEADERS:
+    for name in setup_headers:
         key = _norm(name)
         found[name] = [i for i, label in enumerate(normalized) if label == key]
 
@@ -239,7 +268,7 @@ def inspect_headers(headers: Sequence[Any], data_rows: Sequence[Sequence[Any]]) 
         if str(label or "").strip():
             last_occupied = index
     append_start = last_occupied + 1
-    missing = [name for name in MANUAL_HEADERS if name not in columns]
+    missing = [name for name in setup_headers if name not in columns]
 
     writes: List[Dict[str, Any]] = []
     cursor = append_start
@@ -291,14 +320,17 @@ def inspect_headers(headers: Sequence[Any], data_rows: Sequence[Sequence[Any]]) 
     }
 
 
-def build_validation_requests(sheet_id: int) -> Dict[str, Any]:
+def build_validation_requests(sheet_id: int, include_key_columns: bool = False) -> Dict[str, Any]:
     """Flat native validations for the user-owned intent columns (numeric sheet id, not 0)."""
     if isinstance(sheet_id, bool) or not isinstance(sheet_id, int) or sheet_id < 0:
         raise ValueError("a real numeric Tracks sheet id is required")
     parents = sorted({p for p in SUBGENRE_PARENT.values() if p})
     subgenres = sorted(SUBGENRE_PARENT)
     requests = []
-    for header, values in ((USER_GENRE_HEADER, parents), (USER_SUBGENRE_HEADER, subgenres)):
+    pairs = [(USER_GENRE_HEADER, parents), (USER_SUBGENRE_HEADER, subgenres)]
+    if include_key_columns:
+        pairs.append((USER_KEY_HEADER, list(CAMELOT_DROPDOWN_VALUES)))
+    for header, values in pairs:
         # The caller replaces the column index with the resolved one; this template is emitted with
         # an explicit range only when the header exists.
         requests.append(
@@ -322,6 +354,8 @@ def build_data_validation_request(sheet_id: int, column_index: int, header: str)
         allowed = sorted({p for p in SUBGENRE_PARENT.values() if p})
     elif header == USER_SUBGENRE_HEADER:
         allowed = sorted(SUBGENRE_PARENT)
+    elif header == USER_KEY_HEADER:
+        allowed = list(CAMELOT_DROPDOWN_VALUES)
     else:
         raise ValueError(f"{header!r} is not a user-owned classification column")
     return {
@@ -349,6 +383,8 @@ def _expected_validation_values(header: str) -> List[str]:
         return sorted({p for p in SUBGENRE_PARENT.values() if p})
     if header == USER_SUBGENRE_HEADER:
         return sorted(SUBGENRE_PARENT)
+    if header == USER_KEY_HEADER:
+        return list(CAMELOT_DROPDOWN_VALUES)
     raise ValueError(f"{header!r} is not a user-owned classification column")
 
 
@@ -617,6 +653,7 @@ def _verify_user_columns(
     column_count: int,
     row_count: int,
     *,
+    user_headers: Sequence[str] = USER_OWNED_HEADERS,
     chunk_rows: int = VALIDATION_READ_CHUNK_ROWS,
     min_chunk_rows: int = VALIDATION_READ_MIN_CHUNK_ROWS,
     max_requests: int = VALIDATION_READ_MAX_REQUESTS,
@@ -631,7 +668,7 @@ def _verify_user_columns(
         "error_categories": [],
     }
     budget = _ValidationReadBudget(max_requests)
-    for header in USER_OWNED_HEADERS:
+    for header in user_headers:
         index = user_columns.get(header)
         if index is None:
             continue
@@ -682,6 +719,8 @@ def read_validation_states(
     spreadsheet_id: str,
     metadata: Dict[str, Any],
     headers: Sequence[Any],
+    *,
+    include_key_columns: bool = False,
 ) -> Dict[str, Any]:
     """Read the live rule of each owned user column (bounded, in-grid, read-only).
 
@@ -698,12 +737,14 @@ def read_validation_states(
     grid = resolved.get("grid") or {}
     column_count = int(grid.get("columnCount") or 0)
     row_count = int(grid.get("rowCount") or 0)
-    columns = inspect_headers(headers, [])["columns"]
+    setup_headers = SETUP_HEADERS_WITH_KEY if include_key_columns else SETUP_HEADERS
+    user_headers = USER_OWNED_HEADERS_WITH_KEY if include_key_columns else USER_OWNED_HEADERS
+    columns = inspect_headers(headers, [], setup_headers=setup_headers)["columns"]
     user_columns = {
-        header: int(columns[header]) for header in USER_OWNED_HEADERS if header in columns
+        header: int(columns[header]) for header in user_headers if header in columns
     }
     verified = _verify_user_columns(
-        service, spreadsheet_id, user_columns, column_count, row_count
+        service, spreadsheet_id, user_columns, column_count, row_count, user_headers=user_headers
     )
     result["states"] = verified["states"]
     result["error"] = verified["error"]
@@ -716,6 +757,7 @@ def read_validation_states(
 def _validation_preview(
     columns_would_be: Dict[str, int],
     validation_states: Optional[Dict[str, Any]] = None,
+    user_headers: Sequence[str] = USER_OWNED_HEADERS,
 ) -> Dict[str, Any]:
     """Exact ONE_OF_LIST targets derived from the resolved header positions.
 
@@ -726,7 +768,7 @@ def _validation_preview(
     """
     requests: List[Dict[str, Any]] = []
     states = validation_states or {}
-    for header in USER_OWNED_HEADERS:
+    for header in user_headers:
         if header not in columns_would_be:
             continue
         values = _expected_validation_values(header)
@@ -817,6 +859,7 @@ def plan_sheet_setup(
     now: Optional[datetime] = None,
     validation_states: Optional[Dict[str, Any]] = None,
     validation_error: str = "",
+    include_key_columns: bool = False,
 ) -> Dict[str, Any]:
     """Build a read-only setup preview for the additive manual-classification columns.
 
@@ -825,7 +868,9 @@ def plan_sheet_setup(
     apply re-reads them before writing, so an unread preview can never overwrite a foreign rule.
     """
     resolved = resolve_tracks_sheet_id(metadata)
-    inspection = inspect_headers(headers, data_rows)
+    setup_headers = SETUP_HEADERS_WITH_KEY if include_key_columns else SETUP_HEADERS
+    user_headers = USER_OWNED_HEADERS_WITH_KEY if include_key_columns else USER_OWNED_HEADERS
+    inspection = inspect_headers(headers, data_rows, setup_headers=setup_headers)
     grid = resolved.get("grid") or {}
     current_columns = int(grid.get("columnCount") or 0)
 
@@ -894,7 +939,7 @@ def plan_sheet_setup(
         for w in writes
     ]
     states = validation_states if isinstance(validation_states, dict) else None
-    validation_preview = _validation_preview(columns_would_be, states)
+    validation_preview = _validation_preview(columns_would_be, states, user_headers=user_headers)
     # A header being added cannot already carry a rule: the column does not exist yet. This is a
     # known-missing state, not an unverified one, even when the preview did not read rules.
     for request in validation_preview["requests"]:
@@ -969,7 +1014,7 @@ def plan_sheet_setup(
         "columns": inspection["columns"],
         "columns_would_be": columns_would_be,
         "missing_headers": inspection["missing_headers"],
-        "headers_present": [name for name in MANUAL_HEADERS if name in inspection["columns"]],
+        "headers_present": [name for name in setup_headers if name in inspection["columns"]],
         "writes": writes,
         "prior_state": prior_state,
         "new_state": new_state,
@@ -993,7 +1038,9 @@ def plan_sheet_setup(
             ],
             "note": "headers are the only cells written; data rows are never touched",
         },
-        "validation": build_validation_requests(int(resolved["sheet_id"])) if resolved.get("ok") else None,
+        "validation": build_validation_requests(
+            int(resolved["sheet_id"]), include_key_columns=include_key_columns
+        ) if resolved.get("ok") else None,
         "validation_preview": validation_preview,
         "validation_setup_complete": validation_complete,
         "apply_preview": _apply_preview(
@@ -1057,10 +1104,11 @@ def _live_validation_states(
     user_columns: Dict[str, int],
     current_columns: int,
     row_count: int,
+    user_headers: Sequence[str] = USER_OWNED_HEADERS,
 ) -> Dict[str, Any]:
     """Apply-time precondition: the same full-coverage verification as the preview."""
     return _verify_user_columns(
-        service, spreadsheet_id, user_columns, current_columns, row_count
+        service, spreadsheet_id, user_columns, current_columns, row_count, user_headers=user_headers
     )["states"]
 
 
@@ -1073,6 +1121,7 @@ def apply_sheet_setup(
     journal_path: Optional[str] = None,
     allow_writes: bool = False,
     now: Optional[datetime] = None,
+    include_key_columns: bool = False,
 ) -> Dict[str, Any]:
     """Apply a previewed setup after the exact digest is approved.
 
@@ -1173,7 +1222,9 @@ def apply_sheet_setup(
             journal=str(journal_path or ""),
         )
 
-    inspection = inspect_headers(live_headers, [])
+    setup_headers = SETUP_HEADERS_WITH_KEY if include_key_columns else SETUP_HEADERS
+    user_headers = USER_OWNED_HEADERS_WITH_KEY if include_key_columns else USER_OWNED_HEADERS
+    inspection = inspect_headers(live_headers, [], setup_headers=setup_headers)
     live_writes = inspection["writes"]
     planned_writes = list(plan.get("writes") or [])
     if [int(w["column_index"]) for w in live_writes] != [
@@ -1269,10 +1320,16 @@ def apply_sheet_setup(
     user_columns = {
         header: int(index)
         for header, index in columns_after_headers.items()
-        if header in USER_OWNED_HEADERS
+        if header in user_headers
     }
     validation_states = _live_validation_states(
-        service, spreadsheet_id, int(sheet_id), user_columns, current_columns, row_count
+        service,
+        spreadsheet_id,
+        int(sheet_id),
+        user_columns,
+        current_columns,
+        row_count,
+        user_headers=user_headers,
     )
     for header, entry in validation_states.items():
         if entry.get("state") == "different_rule":
@@ -1320,7 +1377,7 @@ def apply_sheet_setup(
             )
     needed_validations = [
         header
-        for header in USER_OWNED_HEADERS
+        for header in user_headers
         if header in user_columns
         and validation_states.get(header, {}).get("state") == "missing"
     ]
@@ -1493,9 +1550,10 @@ def apply_sheet_setup(
         verified_rules = _verify_user_columns(
             service,
             spreadsheet_id,
-            {header: int(user_columns[header]) for header in USER_OWNED_HEADERS if header in user_columns},
+            {header: int(user_columns[header]) for header in user_headers if header in user_columns},
             columns_after,
             rows_after,
+            user_headers=user_headers,
         )
         if verified_rules["error"] == "validation_read_failed":
             raise RuntimeError(
