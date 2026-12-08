@@ -72,6 +72,33 @@ def folder_key(parent_id: str, folder_name: str) -> str:
     return f"{str(parent_id or '').strip()}:{_norm(canonical_folder_name(folder_name) or folder_name)}"
 
 
+def build_nested_folder_map(
+    drive: Any, parent_folders: Mapping[str, Sequence[str]], *, limit: int = 40
+) -> Dict[str, Dict[str, List[str]]]:
+    """Read the direct children of the Vault's top-level folders (bounded, read-only).
+
+    The router uses this to resolve an existing ``Vault/<Parent>/<Subgenre>`` folder. Failed reads
+    are omitted rather than guessed; the parent folder remains a valid destination when a subgenre
+    folder cannot be proven. At most ``limit`` top-level folders are read.
+    """
+    nested: Dict[str, Dict[str, List[str]]] = {}
+    checked = 0
+    for _name, ids in (parent_folders or {}).items():
+        for folder_id in list(ids)[:limit]:
+            if checked >= limit:
+                return nested
+            checked += 1
+            try:
+                children = drive.get_children_folders(str(folder_id)) or {}
+            except Exception:
+                continue
+            nested[str(folder_id)] = {
+                str(child_name): [str(i) for i in child_ids if str(i)]
+                for child_name, child_ids in (children or {}).items()
+            }
+    return nested
+
+
 def canonical_destination(parent: str, subgenre: str = "") -> Dict[str, Any]:
     """Canonicalise a parent/subgenre pair into Vault folder segments.
 

@@ -41,6 +41,7 @@ from .manual_state import (
 from .organizer import _vault_parent_folder_key, safe_segment
 from .routing import CONTRACT_VERSION, assess_route
 from .rules import independent_genre_family_count
+from .vault_folders import build_nested_folder_map
 
 PLAN_VERSION = 1
 MAX_PLAN_ITEMS = 10
@@ -175,6 +176,7 @@ def build_move_plan(
     allowlist = {str(f).strip() for f in (allowlist_folder_ids or []) if str(f).strip()} or None
     children = list(drive.list_audio_children(source_folder_id) or [])
     vault_folders = drive.get_children_folders(vault_folder_id) or {}
+    nested_folders = build_nested_folder_map(drive, vault_folders)
     tracks = {t.file_id: t for t in db.get_all_tracks(live_only=False)}
     disabled = _disabled_families(config)
     from .rules import hdrr_policy_from_config
@@ -626,7 +628,11 @@ def execute_move_plan(
     # A destination that vanished, was duplicated or moved outside the Vault invalidates the plan
     # before any mutation happens.
     vault_folders = drive.get_children_folders(plan["vault_folder_id"]) or {}
+    nested_folders = build_nested_folder_map(drive, vault_folders)
     live_folder_ids = {str(fid) for ids in vault_folders.values() for fid in ids}
+    for children in nested_folders.values():
+        for ids in children.values():
+            live_folder_ids.update(str(fid) for fid in ids)
     for item in items:
         if str(item.get("destination_parent_id")) not in live_folder_ids:
             raise RuntimeError(
@@ -1255,6 +1261,7 @@ def build_parent_route_plan(
         str(c.get("id") or ""): c for c in (drive.list_audio_children(source_folder_id) or [])
     }
     vault_folders = drive.get_children_folders(vault_folder_id) or {}
+    nested_folders = build_nested_folder_map(drive, vault_folders)
     tracks = {t.file_id: t for t in db.get_all_tracks(live_only=False)}
 
     items: List[Dict[str, Any]] = []
@@ -1305,6 +1312,7 @@ def build_parent_route_plan(
             parents=parents,
             vault_folders=vault_folders,
             allowlist_folder_ids=sorted(allowlist) if allowlist else None,
+            nested_folders=nested_folders,
         )
         excluded = (routing.get("evidence") or {}).get("excluded") or {}
         detail = (
@@ -1504,7 +1512,11 @@ def execute_parent_route_plan(
     disabled = _disabled_families(config)
     tracks = {t.file_id: t for t in db.get_all_tracks(live_only=False)}
     vault_folders = drive.get_children_folders(plan["vault_folder_id"]) or {}
+    nested_folders = build_nested_folder_map(drive, vault_folders)
     live_folder_ids = {str(fid) for ids in vault_folders.values() for fid in ids}
+    for children in nested_folders.values():
+        for ids in children.values():
+            live_folder_ids.update(str(fid) for fid in ids)
     plan_allowlist = [str(a) for a in (plan.get("allowlist_folder_ids") or []) if str(a)] or None
     if manual_snapshot is None:
         manual_snapshot = build_manual_snapshot(
@@ -1617,6 +1629,7 @@ def execute_parent_route_plan(
             parents=parents,
             vault_folders=vault_folders,
             allowlist_folder_ids=plan_allowlist,
+            nested_folders=nested_folders,
         )
         if routing["decision_digest"] != str(item.get("decision_digest") or ""):
             record.update(

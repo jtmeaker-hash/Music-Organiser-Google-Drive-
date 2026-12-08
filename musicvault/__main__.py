@@ -117,8 +117,10 @@ def build_parser() -> argparse.ArgumentParser:
     bk_p.add_argument("--label", type=str, default="manual", help="Short label included in backup filename")
 
     migration = subparsers.add_parser("migrate", help="Back up and migrate the local database")
-    migration.add_argument("--confirm-stopped", required=True, action="store_true",
+    migration.add_argument("--confirm-stopped", action="store_true",
                            help="Confirm older MusicVault processes are stopped")
+    migration.add_argument("--preview", action="store_true",
+                           help="Read-only migration impact preview; takes no lock and writes nothing")
 
     reset = subparsers.add_parser("clear-quota", help="Clear an unknown quota block after verifying the reset")
     reset.add_argument("provider", choices=sorted(CAPABILITIES))
@@ -693,6 +695,12 @@ def build_parser() -> argparse.ArgumentParser:
     prb_p.add_argument("--ids-file", type=str, default="", help="UTF-8 file with one exact file ID per line")
     prb_p.add_argument("--max-items", type=int, default=10, help="Batch size (1-25, default: 10)")
     prb_p.add_argument("--allow-folder-id", action="append", default=[], help="Restrict destinations to these Vault folder IDs")
+    prb_p.add_argument(
+        "--mapping",
+        type=str,
+        default="",
+        help="Operator-approved alias mapping JSON for ambiguous destinations (bound into the plan digest)",
+    )
     prb_p.add_argument("--export-json", type=str, default="", help="Save the exact plan to review and approve")
     prb_p.add_argument("--verbose", action="store_true", help="Show full Drive file IDs")
 
@@ -1006,7 +1014,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             parser.error("progress requires a positive --interval")
         if args.width < 0:
             parser.error("progress requires a non-negative --width")
+    if args.command == "migrate" and not args.preview and not args.confirm_stopped:
+        parser.error("migrate requires --confirm-stopped (or use --preview for a read-only check)")
     config = Config()
+
+    if args.command == "migrate" and args.preview:
+        from .core.migration_impact import build_migration_impact, migration_impact_lines
+
+        impact = build_migration_impact(Path(config.db_path))
+        for line in migration_impact_lines(impact):
+            print(config.redact(line))
+        return 0
 
     if args.command == "setup":
         run_setup_wizard(config)
@@ -1592,6 +1610,7 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 ids_file=args.ids_file,
                 max_items=args.max_items,
                 allowlist_folder_ids=args.allow_folder_id or None,
+                mapping_path=args.mapping or None,
                 export_json=Path(args.export_json) if args.export_json else None,
                 verbose=args.verbose,
             )

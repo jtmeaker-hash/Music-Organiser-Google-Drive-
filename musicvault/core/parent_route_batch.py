@@ -50,6 +50,7 @@ from .drive_moves import (
 from .manual_state import build_manual_snapshot, snapshot_record, unavailable_snapshot
 from .routing import CONTRACT_VERSION, assess_route
 from .rules import hdrr_policy_from_config
+from .vault_folders import build_nested_folder_map, normalize_folder_mapping
 
 PARENT_ROUTE_BATCH_MODE = "drive_parent_route_batch_plan"
 PARENT_ROUTE_BATCH_ROLLBACK_MODE = "drive_parent_route_batch_rollback"
@@ -113,6 +114,7 @@ def compute_parent_batch_sha256(plan: Mapping[str, Any]) -> str:
         "vault_folder_id": str(plan.get("vault_folder_id") or ""),
         "max_items": int(plan.get("max_items") or 0),
         "allowlist_folder_ids": sorted(str(a) for a in (plan.get("allowlist_folder_ids") or [])),
+        "folder_mapping": plan.get("folder_mapping") or {},
         "items": [_batch_item_canonical(item) for item in (plan.get("items") or [])],
     }
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -238,6 +240,7 @@ def build_parent_route_batch_plan(
     max_items: int = BATCH_DEFAULT_ITEMS,
     manual_snapshot: Optional[Mapping[str, Any]] = None,
     allowlist_folder_ids: Optional[Sequence[str]] = None,
+    folder_mapping: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build a read-only, digest-bound batch parent route plan. Never moves anything.
 
@@ -287,10 +290,14 @@ def build_parent_route_batch_plan(
     from .artist_rules import load_artist_rules
 
     allowlist = {str(a).strip() for a in (allowlist_folder_ids or []) if str(a).strip()} or None
+    mapping = normalize_folder_mapping(folder_mapping)
     artist_rules = load_artist_rules(db=db, config=config, active_only=True)
     hdrr_policy = hdrr_policy_from_config(config)
     disabled = _disabled_families(config)
     vault_folders = drive.get_children_folders(vault_folder_id) or {}
+    # Bounded read of second-level folders so an existing Vault/<Parent>/<Subgenre> can be the
+    # destination. A missing/failed read falls back to the verified parent folder.
+    nested_folders = build_nested_folder_map(drive, vault_folders)
     tracks = {t.file_id: t for t in db.get_all_tracks(live_only=False)}
     ancestry_cache: Dict[str, List[str]] = {}
 
@@ -390,6 +397,8 @@ def build_parent_route_batch_plan(
             parents=live_parents,
             vault_folders=vault_folders,
             allowlist_folder_ids=sorted(allowlist) if allowlist else None,
+            nested_folders=nested_folders,
+            folder_mapping=mapping,
         )
         excluded = (routing.get("evidence") or {}).get("excluded") or {}
         detail = (
@@ -460,6 +469,7 @@ def build_parent_route_batch_plan(
                 "destination_parent_id": destination_id,
                 "destination_name": destination.get("parent_folder_key"),
                 "destination_status": destination.get("status"),
+                "destination_nested": bool(destination.get("nested")),
                 "genre_confidence": metadata.get("genre_confidence"),
                 "genre_source_families": metadata.get("genre_families") or [],
                 "identity_verification": routing["identity"]["status"],
@@ -498,6 +508,7 @@ def build_parent_route_batch_plan(
         "default_items": BATCH_DEFAULT_ITEMS,
         "hard_cap_items": BATCH_HARD_CAP_ITEMS,
         "allowlist_folder_ids": sorted(allowlist) if allowlist else [],
+        "folder_mapping": mapping,
         "requested_file_ids": list(pool),
         "manual_snapshot": {
             "mode": str(manual_snapshot.get("mode") or ""),
@@ -659,7 +670,11 @@ def execute_parent_route_batch_plan(
     disabled = _disabled_families(config)
     tracks = {t.file_id: t for t in db.get_all_tracks(live_only=False)}
     vault_folders = drive.get_children_folders(str(plan["vault_folder_id"])) or {}
+    nested_folders = build_nested_folder_map(drive, vault_folders)
     live_folder_ids = {str(fid) for ids in vault_folders.values() for fid in ids}
+    for children in nested_folders.values():
+        for ids in children.values():
+            live_folder_ids.update(str(fid) for fid in ids)
     plan_allowlist = [str(a) for a in (plan.get("allowlist_folder_ids") or []) if str(a)] or None
     for item in items:
         if str(item.get("destination_parent_id")) not in live_folder_ids:
@@ -817,6 +832,8 @@ def execute_parent_route_batch_plan(
             parents=parents,
             vault_folders=vault_folders,
             allowlist_folder_ids=plan_allowlist,
+            nested_folders=nested_folders,
+            folder_mapping=plan.get("folder_mapping") or None,
         )
         if str(routing["decision_digest"]) != str(item.get("decision_digest") or ""):
             record.update(

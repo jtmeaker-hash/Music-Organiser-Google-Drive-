@@ -4514,6 +4514,7 @@ def _collect_vault_folder_map(
     folders = drive.get_children_folders(vault_root) or {}
     parents: Dict[str, str] = {}
     subfolders: Dict[str, List[str]] = {}
+    nested: Dict[str, Dict[str, List[str]]] = {}
     checked = 0
     for _name, ids in folders.items():
         for folder_id in list(ids)[:limit]:
@@ -4526,7 +4527,10 @@ def _collect_vault_folder_map(
                 continue
             for child_name, child_ids in children.items():
                 bucket = subfolders.setdefault(str(child_name), [])
-                for child_id in list(child_ids)[:limit]:
+                child_list = [str(i) for i in list(child_ids)[:limit] if str(i)]
+                if child_list:
+                    nested.setdefault(str(folder_id), {})[str(child_name)] = child_list
+                for child_id in child_list:
                     parents[str(child_id)] = str(folder_id)
                     if str(child_id) not in bucket:
                         bucket.append(str(child_id))
@@ -4536,6 +4540,7 @@ def _collect_vault_folder_map(
         "folders": {str(k): [str(i) for i in v] for k, v in folders.items()},
         "subfolders": subfolders,
         "parents": parents,
+        "nested": nested,
     }
 
 
@@ -4560,6 +4565,7 @@ def run_library_audit(
     wanted = _load_exact_ids(file_ids, ids_file)
     vault_folders: Optional[Dict[str, Any]] = None
     vault_parents: Dict[str, str] = {}
+    vault_nested: Dict[str, Dict[str, List[str]]] = {}
     vault_map_note = "no Drive service; Vault placement reported as unknown"
     if include_vault_map:
         drive = _resolve_drive_service(config, drive_override)
@@ -4577,6 +4583,7 @@ def run_library_audit(
                                 bucket.append(str(folder_id))
                 vault_folders = merged or None
                 vault_parents = folder_map["parents"]
+                vault_nested = folder_map.get("nested") or {}
                 vault_map_note = (
                     f"Vault folders read: {sum(len(v) for v in (folder_map['folders'] or {}).values())}, "
                     f"subfolders mapped: {len(vault_parents)}"
@@ -4591,6 +4598,7 @@ def run_library_audit(
         file_ids=wanted or None,
         vault_folders=vault_folders,
         vault_folder_parents=vault_parents,
+        nested_folders=vault_nested,
         sample_limit=sample_limit,
     )
     print("\n=== FULL-LIBRARY AUDIT (READ-ONLY) ===")
@@ -4744,6 +4752,7 @@ def run_parent_route_batch_plan(
     ids_file: str = "",
     max_items: int = 10,
     allowlist_folder_ids: Optional[List[str]] = None,
+    mapping_path: Optional[str] = None,
     export_json: Optional[Path] = None,
     verbose: bool = False,
     drive_override: Optional[Any] = None,
@@ -4777,6 +4786,9 @@ def run_parent_route_batch_plan(
     else:
         # Scope discovery still needs manual authority for every candidate the planner considers.
         manual_snapshot = build_manual_snapshot(db, sheets=sheets, spreadsheet_id=config.sheet_id)
+    folder_mapping = {}
+    if mapping_path:
+        folder_mapping = json.loads(Path(mapping_path).read_text(encoding="utf-8"))
     plan = build_parent_route_batch_plan(
         config,
         db,
@@ -4786,6 +4798,7 @@ def run_parent_route_batch_plan(
         max_items=int(max_items),
         manual_snapshot=manual_snapshot,
         allowlist_folder_ids=allowlist_folder_ids or None,
+        folder_mapping=folder_mapping,
     )
     counts = plan.get("counts") or {}
     print("\n=== BULK PARENT ROUTE PLAN (READ-ONLY) ===")

@@ -236,6 +236,8 @@ def _destination_status(
     vault_folders: Optional[Mapping[str, Sequence[str]]],
     current_parents: Sequence[str],
     source_root: str,
+    subgenre: str = "",
+    nested_folders: Optional[Mapping[str, Mapping[str, Sequence[str]]]] = None,
 ) -> Dict[str, Any]:
     """Resolve the exact existing Vault folder through the one shared routing contract.
 
@@ -275,6 +277,8 @@ def _destination_status(
         parents=[str(p) for p in current_parents if str(p)],
         vault_folders=vault_folders,
         source_folder_id=str(source_root or ""),
+        subgenre=subgenre,
+        nested_folders=nested_folders,
     )
     routing_status = str(resolved.get("status") or "unknown")
     folder_ids = [str(i) for i in (resolved.get("folder_ids") or []) if str(i)]
@@ -302,6 +306,8 @@ def _destination_status(
         "folder_ids": folder_ids,
         "folder_count": len(folder_ids),
         "exists": exists,
+        "nested": bool(resolved.get("nested")),
+        "parent_folder_id": str(resolved.get("parent_folder_id") or ""),
         "reason": str(resolved.get("reason") or ""),
         "parent_folder_key": str(resolved.get("parent_folder_key") or ""),
     }
@@ -490,6 +496,7 @@ def classify_placement(
     vault_folders: Optional[Mapping[str, Sequence[str]]] = None,
     vault_folder_parents: Optional[Mapping[str, str]] = None,
     source_root: str = "",
+    nested_folders: Optional[Mapping[str, Mapping[str, Sequence[str]]]] = None,
 ) -> Dict[str, Any]:
     """Decide placement for one record, keeping "correct", "needs correction" and "unknown" apart.
 
@@ -518,11 +525,14 @@ def classify_placement(
     contract_parent = _canonical_parent((record.get("parent_route_contract") or {}).get("parent"))
     accepted_parent = _canonical_parent(record.get("accepted_parent"))
     route_parent = contract_parent or accepted_parent or _canonical_parent(parent_genre) or parent_genre
+    route_subgenre = str((((record.get("fields") or {}).get("subgenre") or {}).get("value")) or "")
     destination = _destination_status(
         route_parent,
         vault_folders=vault_folders,
         current_parents=ancestors,
         source_root=source_root,
+        subgenre=route_subgenre,
+        nested_folders=nested_folders,
     )
     destination_ids = list(destination.get("folder_ids") or []) if destination.get("exists") else []
     destination = dict(destination)
@@ -530,8 +540,12 @@ def classify_placement(
     # ``vault_folder_parents`` maps second-level folder ids to their parent, so it is exactly the set
     # of folders the executors will not target. Read-only resolution may still point there; executable
     # readiness may not.
+    # A destination resolved through the subgenre layer is executable nested routing. The nested-only
+    # blocker remains for a *parent* genre whose only matching folder sits under another parent: that
+    # is not the canonical Vault/<Parent> location and must not be created or flattened here.
     nested_only = bool(
         destination.get("exists")
+        and not destination.get("nested")
         and parents
         and resolved_destination_id
         and resolved_destination_id in parents
@@ -689,6 +703,7 @@ def build_library_audit(
     file_ids: Optional[Sequence[str]] = None,
     vault_folders: Optional[Mapping[str, Sequence[str]]] = None,
     vault_folder_parents: Optional[Mapping[str, str]] = None,
+    nested_folders: Optional[Mapping[str, Mapping[str, Sequence[str]]]] = None,
     manual_snapshot: Optional[Mapping[str, Any]] = None,
     include_records: bool = True,
     sample_limit: int = 10,
@@ -777,6 +792,7 @@ def build_library_audit(
             vault_folders=vault_folders,
             vault_folder_parents=vault_folder_parents,
             source_root=source_root,
+            nested_folders=nested_folders,
         )
         checks = _outstanding_checks(record)
         manual = snapshot_record(manual_snapshot, str(record.get("file_id"))) or {}

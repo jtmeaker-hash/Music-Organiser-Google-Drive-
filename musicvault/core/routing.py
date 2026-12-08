@@ -154,6 +154,10 @@ def _genre_families(entry: Mapping[str, Any]) -> List[str]:
     )
 
 
+def _folder_norm(value: Any) -> str:
+    return "".join(ch for ch in str(value or "").casefold() if ch.isalnum())
+
+
 def destination_layer(
     parent: str,
     *,
@@ -161,8 +165,17 @@ def destination_layer(
     vault_folders: Optional[Mapping[str, Sequence[str]]],
     source_folder_id: str,
     allowlist_folder_ids: Optional[Sequence[str]] = None,
+    subgenre: str = "",
+    nested_folders: Optional[Mapping[str, Mapping[str, Sequence[str]]]] = None,
 ) -> Dict[str, Any]:
-    """Resolve the exact existing ``Vault/<Parent>/`` folder without creating or guessing one."""
+    """Resolve an existing ``Vault/<Parent>`` or ``Vault/<Parent>/<Subgenre>`` folder.
+
+    ``vault_folders`` is the Vault root's direct children. ``nested_folders`` optionally maps a
+    resolved parent folder id to that folder's direct children, so a matching subgenre folder can be
+    used when it exists. The subgenre is optional: when it is absent, ambiguous or not present, the
+    verified parent folder remains the destination and the file is never flattened out of a correct
+    nested placement. No folder is created, renamed or guessed here.
+    """
     if vault_folders is None:
         return {
             "checked": False,
@@ -188,26 +201,49 @@ def destination_layer(
             folder_ids.extend(str(i) for i in ids)
     current = [str(p) for p in (parents or [])]
     allowlist = {str(a) for a in (allowlist_folder_ids or []) if str(a)}
-    if len(folder_ids) > 1:
+    parent_folder_id = folder_ids[0] if len(folder_ids) == 1 else ""
+    nested_id = ""
+    nested_status = ""
+    nested_reason = ""
+    if parent_folder_id and subgenre and nested_folders:
+        wanted = _folder_norm(subgenre)
+        matches: List[str] = []
+        for child_name, ids in (nested_folders.get(parent_folder_id) or {}).items():
+            if _folder_norm(child_name) == wanted:
+                matches.extend(str(i) for i in ids if str(i))
+        if len(matches) > 1:
+            nested_status = "held_ambiguous_destination"
+            nested_reason = f"{len(matches)} nested Vault folders match {parent}/{subgenre}"
+        elif matches:
+            nested_id = matches[0]
+
+    if nested_status:
+        status, reason, destination = nested_status, nested_reason, ""
+    elif len(folder_ids) > 1:
         status, reason, destination = "held_ambiguous_destination", f"{len(folder_ids)} Vault folders match {parent!r}", ""
     elif not folder_ids:
         status, reason, destination = "held_missing_destination", f"no existing Vault folder for {parent!r}", ""
-    elif folder_ids[0] in current:
-        status, reason, destination = "already_in_destination", "file is already in the resolved destination", folder_ids[0]
-    elif source_folder_id and source_folder_id not in current:
-        status, reason, destination = "held_unexpected_parent", "current parents do not include the configured source", folder_ids[0]
-    elif folder_ids[0] == source_folder_id:
-        status, reason, destination = "held_destination_equals_source", "resolved destination is the source folder", folder_ids[0]
-    elif allowlist and folder_ids[0] not in allowlist:
-        status, reason, destination = "held_not_allowlisted", "destination is outside the supplied folder allowlist", folder_ids[0]
     else:
-        status, reason, destination = _DESTINATION_RESOLVED, "", folder_ids[0]
+        target = nested_id or parent_folder_id
+        if target in current:
+            status, reason, destination = "already_in_destination", "file is already in the resolved destination", target
+        elif source_folder_id and source_folder_id not in current:
+            status, reason, destination = "held_unexpected_parent", "current parents do not include the configured source", target
+        elif target == source_folder_id:
+            status, reason, destination = "held_destination_equals_source", "resolved destination is the source folder", target
+        elif allowlist and target not in allowlist:
+            status, reason, destination = "held_not_allowlisted", "destination is outside the supplied folder allowlist", target
+        else:
+            status, reason, destination = _DESTINATION_RESOLVED, "", target
     return {
         "checked": True,
         "status": status,
         "parent_folder_key": key,
         "folder_ids": folder_ids,
+        "parent_folder_id": parent_folder_id,
         "destination_id": destination,
+        "nested": bool(nested_id) and destination == nested_id,
+        "subgenre": str(subgenre or ""),
         "reason": reason,
     }
 
@@ -235,6 +271,7 @@ def _digest_payload(routing: Mapping[str, Any]) -> Dict[str, Any]:
         "identity": str(identity.get("status") or ""),
         "destination_id": str(destination.get("destination_id") or ""),
         "destination_status": str(destination.get("status") or ""),
+        "destination_nested": bool(destination.get("nested")),
         "excluded": (routing.get("evidence") or {}).get("excluded") or {},
     }
 
@@ -260,6 +297,8 @@ def assess_route(
     parents: Optional[Sequence[str]] = None,
     vault_folders: Optional[Mapping[str, Sequence[str]]] = None,
     allowlist_folder_ids: Optional[Sequence[str]] = None,
+    nested_folders: Optional[Mapping[str, Mapping[str, Sequence[str]]]] = None,
+    folder_mapping: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Return the layered, read-only routing decision for one track.
 
@@ -385,12 +424,31 @@ def assess_route(
         "parent_route": parent_route,
     }
 
+    # An operator-approved mapping resolves an ambiguous raw label to a canonical destination. It
+    # affects only where the file would go; parent-route eligibility still uses the stored evidence.
+    destination_parent, destination_subgenre = parent, str(subgenre_entry.get("value") or "")
+    if folder_mapping:
+        from .vault_folders import normalize_folder_mapping
+
+        normalized_mapping = normalize_folder_mapping(folder_mapping)
+        for candidate_key in (
+            f"{parent}/{destination_subgenre}",
+            parent,
+            str(genre_entry.get("value") or ""),
+        ):
+            match = normalized_mapping.get(_folder_norm(candidate_key))
+            if match:
+                destination_parent = str(match.get("parent") or destination_parent)
+                destination_subgenre = str(match.get("subgenre") or "")
+                break
     destination = destination_layer(
-        parent,
+        destination_parent,
         parents=parents,
         vault_folders=vault_folders,
         source_folder_id=source_folder_id,
         allowlist_folder_ids=allowlist_folder_ids,
+        subgenre=destination_subgenre,
+        nested_folders=nested_folders,
     )
     routing["destination"] = destination
 
