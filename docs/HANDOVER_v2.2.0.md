@@ -121,9 +121,9 @@ candidate (see known issues).
 ## Verification performed
 
 - Baseline v2.1.7.3 suite in this worktree: 811 passed, 3 failed.
-- Final v2.2.0 suite: **866 passed, 0 failed** (`pytest -q`, 280 s).
-- New v2.2.0 regressions: 52 passed (`tests/test_v220_roadtrip.py` 36 +
-  `tests/test_v220_acceptance.py` 16).
+- Final v2.2.0 suite: **870 passed, 0 failed** (`pytest -q`, 228 s).
+- New v2.2.0 regressions: 56 passed (`tests/test_v220_roadtrip.py` 36 +
+  `tests/test_v220_acceptance.py` 20).
 - Functional smoke run earlier in development: v3->v4 migration, conflict held (acoustic 8A vs
   provider 8B), manual lock applied, folder alias dedupe, stall classification.
 
@@ -150,9 +150,12 @@ environment override is needed.
   not a primary key source.
 - The 2.2.0 analyzer marks the **key** field of 2.0.7 evidence for reanalysis; BPM is preserved.
   Reanalysis still decodes audio, so run it as a bounded, resumable job after the current scan.
-- `vault-folder-execute` now creates nested parent/subgenre folders, but the move executors still
-  target a direct `Vault/<Parent>` folder. Moving files into a nested subgenre folder is not yet
-  enabled; do not describe nested folder creation as nested file routing.
+- `vault-folder-execute` creates nested parent/subgenre folders. The batch mover resolves an
+  existing `Vault/<Parent>/<Subgenre>` and moves into it; when the subgenre folder is absent or the
+  subgenre is unresolved, the verified parent folder remains the destination (subgenre is optional).
+- `parent-route-batch-plan --mapping file.json` applies an operator-approved alias mapping to
+  ambiguous destinations. The mapping is normalized, stored in the plan and bound into the plan
+  digest, so execution cannot silently use a different destination.
 - Operator mapping is per-plan: a saved plan keeps the mapping it was built with, and editing the
   mapping requires a new plan and a new approval hash.
 - `key-sync` machine-column writes are implemented but the live Sheet does not have the key columns

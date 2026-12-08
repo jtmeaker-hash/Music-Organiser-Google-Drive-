@@ -51,8 +51,10 @@ must be reviewed before any install or publish.
   read-back verification and one attempt per folder. Nested destinations are created parent-first
   inside the resolved parent id (a same-named root folder does not satisfy them), and an
   operator-approved `--mapping` resolves ambiguous aliases into the plan and its preview hash.
-  Moves remain a separate approved route execution, so folder creation can never move a file;
-  moving into a nested subgenre folder is not yet enabled.
+  Moves remain a separate approved route execution, so folder creation can never move a file. The
+  batch mover resolves an existing nested `Vault/<Parent>/<Subgenre>` and moves into it, falling
+  back to the verified parent folder when the optional subgenre folder is absent; mapping is bound
+  into the plan digest and re-applied at execution.
 - **P4 — Google Sheets.** Key columns (User Key, Suggested Key, Key Source, Key Sync State) and the
   24-value Camelot `User Key` dropdown are **opt-in** via `musicvault sheet-setup --key-columns`, so
   the running v2.1.7.3 scan's sheet is not widened by default. `key_sync.py` validates explicit User
@@ -73,10 +75,18 @@ must be reviewed before any install or publish.
 - **P4 — environment-bound tests resolved.** `imageio-ffmpeg` supplies the decoder used by the
   acoustic tests, and `install.sh --dry-run` now verifies only the interpreter instead of importing
   packages it has deliberately not installed. The complete offline suite passes.
-- **P6 — tests and docs.** 52 new offline regressions cover Camelot, provider licensing/selection,
+- **P3 — progress and migration safety.** `progress` now reports current-analyzer, older-analyzer,
+  failed and missing acoustic evidence separately and checks that the categories sum to the library,
+  matching `library-audit` for the same rows instead of printing `failed 0`. `migrate --preview`
+  prints the read-only 3 -> 4 impact (tables, row counts, analyzer mix, projected BPM/key work)
+  without a lock, backup or schema change. GetSongBPM is now a first-class research capability, so a
+  terminal track whose audit recorded it as `not_configured` gets one recovery attempt while
+  completed provider work is still never repeated.
+- **P6 — tests and docs.** 56 new offline regressions cover Camelot, provider licensing/selection,
   provider parsing, key states/conflicts/locks, Sheet key sync holds, folder dedupe/creation gating,
-  nested parent-first creation and mapping, field-specific evidence compatibility, schema 3 -> 4
-  migration with backup verification and idempotency, and detuned kick-heavy key detection.
+  nested destination routing and mapping, field-specific evidence compatibility, progress
+  reconciliation, migration preview/backup/idempotency, new-provider recovery and detuned
+  kick-heavy key detection.
   `docs/BENCHMARK_v2.2.0.md` defines the exact-ID 2.0.7 vs 2.2.0 comparison. See
   `docs/REPORT_v2.2.0.md` for the full report, provider links, benchmark caveats and known issues, and
   `docs/WORKFLOW_v2.2.0.md` for the device acceptance runbook.

@@ -145,7 +145,7 @@ in the existing approved route execution, so creating a folder cannot move a fil
 ## 8. Tests and verification
 
 - Baseline (v2.1.7.3, untouched): 811 passed, 3 failed.
-- Candidate: **866 passed, 0 failed** (`pytest -q`, 280 s). The three baseline failures were
+- Candidate: **870 passed, 0 failed** (`pytest -q`, 228 s). The three baseline failures were
   environment-bound, not product defects, and are resolved:
   - the two `test_v206_acoustic_*` FLAC cases now decode with `imageio-ffmpeg`;
   - `test_stage1_installer.py::test_installer_dry_run_system_editable_and_preserves_config` passes
@@ -156,7 +156,7 @@ in the existing approved route execution, so creating a folder cannot move a fil
 - New: `tests/test_v220_roadtrip.py` (36 tests) covering Camelot, registry licensing/selection,
   GetSongBPM/AcousticBrainz parsing, key states/conflicts/locks, Sheet key sync holds, folder
   dedupe/creation, reliability, schema 3→4 migration, tuning correction and detuned key detection.
-- New: `tests/test_v220_acceptance.py` (16 tests) covering field-specific 2.0.7/2.2.0 evidence,
+- New: `tests/test_v220_acceptance.py` (20 tests) covering field-specific 2.0.7/2.2.0 evidence,
   BPM-only Sheet candidates, preserved BPM after a keyless reanalysis, provider-family unification
   and pacing, no-repeat provider work, independent HIGH/MEDIUM field writes, parent-first nested
   folder creation, mapping-hash binding, backup verification and migration idempotency, and every
@@ -172,12 +172,28 @@ in the existing approved route execution, so creating a folder cannot move a fil
 3. AcousticBrainz coverage is weak for hard dance and frozen since 2022.
 4. Analyzer 2.2.0 marks the **key** of stored 2.0.7 evidence for targeted reanalysis; BPM is
    preserved. Reanalysis still decodes audio, so run it bounded and resumable.
-5. Nested folder **creation** is implemented parent-first; the route/move executors still target a
-   direct `Vault/<Parent>` folder, so files are not yet moved into a nested subgenre folder.
+5. Nested destination **routing is supported** when the `Vault/<Parent>/<Subgenre>` folder already
+   exists; the optional subgenre falls back to the verified parent folder when it is absent. Missing
+   nested folders are still created by the separate approved folder-creation step.
 6. Real accuracy remains unmeasured until `docs/BENCHMARK_v2.2.0.md` runs with independent labels.
 7. Machine key columns require an explicit `sheet-setup --key-columns` before `key-sync` can write
    them.
 8. The staged commits are local to the candidate branch; nothing has been pushed or published.
+
+## 11. Production baseline reconciliation
+
+The device reported 2,295 tracks, 1,066 current-version analyses, 45 older analyses, 43 failed
+analyses and 1,141 tracks with no acoustic evidence (`1,066 + 45 + 43 + 1,141 = 2,295`). Progress
+previously printed only `done 1,111 / failed 0`, because it counted every completed row together and
+only the literal status `failed`. `musicvault progress` now reports `current`, `older`, `failed`,
+`missing`, `library` and `categories_reconcile` from one query, so its categories sum to the library
+and match `library-audit` for the same database. `library-audit` remains the per-field/per-ID source
+of truth; both read the same `acoustic_analyses` rows without writing.
+
+Routing readiness is reported separately from classification readiness. With nested destinations
+executable, a classification-ready track whose subgenre folder exists is routable; an ambiguous
+folder still needs an approved `--mapping`, and a missing folder still needs the approved creation
+step. No folder is merged, deleted or flattened by any of these paths.
 
 ## 10. Device handover — upgrade and rollback
 
@@ -190,8 +206,10 @@ live database, no Drive access); the offline equivalents in this worktree were t
    cleanly and let it resume later. Do not install over the active checkout.
 2. Capture the benchmark baseline for the labelled IDs (see `docs/BENCHMARK_v2.2.0.md`):
    `musicvault validate --scope all --export-json measurements_207.json`.
-3. Take a verified backup outside the candidate checkout:
-   `musicvault backup --label pre_v220`.
+3. Read the impact without touching anything: `musicvault migrate --preview` (no lock, no backup,
+   no schema change).
+4. Take a verified backup outside the candidate checkout:
+   `musicvault backup --label v2173_final_pre_v220` (the device already holds this backup).
 
 ### Upgrade in an isolated environment
 
@@ -202,7 +220,8 @@ python -m venv .venv && . .venv/bin/activate
 pip install -e .
 musicvault --version           # must print 2.2.0
 musicvault status              # reads the existing DB; no network, no writes
-musicvault migrate             # verifies pre_v220_schema4 backup, then schema 3 -> 4
+musicvault migrate --preview   # optional: read-only 3 -> 4 impact, no lock
+musicvault migrate --confirm-stopped   # verifies pre_v220_schema4 backup, then schema 3 -> 4
 musicvault status              # confirm schema 4 and intact counts
 ```
 
@@ -220,6 +239,33 @@ then export the 2.2.0 measurements and score both runs.
 Only after the audit and the benchmark review: switch the live install to the candidate, then use
 `musicvault sheet-setup --key-columns` (opt-in), `vault-folder-plan --mapping ...`, and the approved
 apply steps. Nothing is written to the Sheet or Drive without its own preview hash and journal.
+
+### Post-installation read-only acceptance
+
+```bash
+musicvault status
+musicvault progress --once
+musicvault reliability
+musicvault acoustic-audit --export-json acoustic_audit_220.json
+musicvault library-audit --scope all --export-json library_audit_220.json --export-summary audit_summary_220.json
+musicvault providers
+```
+
+Acceptance: `progress` categories sum to the library and agree with `library-audit`; BPM is current
+for 2.0.7 rows while only key reanalysis is outstanding; no failed count disappears; provider
+licensing shows the CC BY 4.0 attribution requirement. Compare exact file IDs, never just totals.
+
+### Recommended execution order
+
+1. Online metadata recovery first (`musicvault research` / key recovery research) — it is cheap and
+   may resolve fields without any audio decode.
+2. Targeted acoustic key reanalysis, bounded and resumable; BPM is reused, not re-measured.
+3. `key-recovery plan` -> approved `apply` for accepted HIGH/MEDIUM keys.
+4. `sheet-setup --key-columns` once, then `key-sync` preview -> approved apply.
+5. `vault-folder-plan --mapping ...` -> approved `vault-folder-execute` for missing folders.
+6. `parent-route-batch-plan` -> review the exact digest/IDs -> `parent-route-batch-execute`.
+7. Re-run `library-audit` and `progress` to confirm the new state; never re-run a step whose
+   journal already records success.
 
 ### Rollback preserving evidence
 

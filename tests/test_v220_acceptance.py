@@ -523,3 +523,172 @@ def test_new_commands_and_mapping_flag_parse():
         ).command
         == "vault-folder-execute"
     )
+
+
+def test_acoustic_evidence_categories_reconcile_with_the_library(tmp_path):
+    from musicvault.cli.progress_report import collect_progress
+
+    db = Database(tmp_path / "lib.db")
+    for index in range(5):
+        db.save_track(
+            Track(
+                file_id=f"f{index}",
+                name=f"Artist - Title {index}.flac",
+                is_live_source=True,
+                metadata=TrackMetadata(version="v1", artist="Artist", title=f"Title {index}"),
+            )
+        )
+    rows = [
+        ("f0", "2.2.0", "completed"),
+        ("f1", "2.2.0", "completed"),
+        ("f2", "2.0.7", "completed"),
+        ("f3", "2.2.0", "failed"),
+    ]
+    for fid, version, status in rows:
+        db.save_acoustic_analysis(
+            {
+                "file_id": fid,
+                "content_version": "v1",
+                "status": status,
+                "analyzer_version": version,
+                "bpm": 150 if status == "completed" else None,
+                "bpm_confidence": "HIGH" if status == "completed" else "LOW",
+                "raw_key": "8A",
+                "key": "8A" if version == "2.2.0" and status == "completed" else "",
+                "key_confidence": "HIGH" if version == "2.2.0" and status == "completed" else "LOW",
+                "error_text": "" if status == "completed" else "decode failed",
+            }
+        )
+    snapshot = collect_progress(
+        db, Config(tmp_path), engine={"available": False, "engine_jobs": []}
+    )
+    acoustic = snapshot["acoustic"]
+    assert acoustic["analyses_total"] == 4
+    assert acoustic["current_analyzer"] == 2
+    assert acoustic["older_analyzer"] == 1
+    assert acoustic["failed"] == 1
+    assert acoustic["library_total"] == 5
+    assert acoustic["missing_evidence"] == 1
+    assert acoustic["categories_reconcile"] is True
+
+
+def test_migration_impact_preview_is_read_only_and_reports_pending_work(tmp_path):
+    from musicvault.core.migration_impact import build_migration_impact
+
+    path = tmp_path / "lib.db"
+    db = Database(path)
+    before = db.get_schema_version()
+    _downgrade_to_v3(db)
+    impact = build_migration_impact(path)
+    assert impact["schema_version"] == 3
+    assert impact["target_schema_version"] == 4
+    assert impact["migration_required"] is True
+    assert impact["backup_required"] is True
+    assert set(impact["tables_to_add"]) >= {"key_research_work", "vault_folder_creations"}
+    assert impact["mutations_performed"] is False
+    # Reading the preview must not migrate or create a backup.
+    assert Database(path, initialize=False).get_schema_version() == 3
+    assert not list(tmp_path.glob("*.pre_v220_schema4_*"))
+
+
+def test_nested_subgenre_destination_is_executable_and_parent_remains_the_fallback():
+    from musicvault.core.routing import destination_layer
+
+    vault = {"Hardstyle": ["hs"], "Hardcore": ["hc"]}
+    nested = {"hs": {"Rawstyle": ["hs-raw"], "Xtra Raw": ["hs-xtra"]}}
+    resolved = destination_layer(
+        "Hardstyle",
+        parents=["source"],
+        vault_folders=vault,
+        source_folder_id="source",
+        subgenre="Rawstyle",
+        nested_folders=nested,
+    )
+    assert resolved["status"] == "resolved_existing_vault_folder"
+    assert resolved["destination_id"] == "hs-raw"
+    assert resolved["nested"] is True
+
+    fallback = destination_layer(
+        "Hardstyle",
+        parents=["source"],
+        vault_folders=vault,
+        source_folder_id="source",
+        subgenre="Rawstyle",
+        nested_folders={},
+    )
+    assert fallback["destination_id"] == "hs"
+    assert fallback["nested"] is False
+
+    inside = destination_layer(
+        "Hardstyle",
+        parents=["hs-raw"],
+        vault_folders=vault,
+        source_folder_id="source",
+        subgenre="Rawstyle",
+        nested_folders=nested,
+    )
+    assert inside["status"] == "already_in_destination"
+    assert inside["destination_id"] == "hs-raw"
+
+    ambiguous = destination_layer(
+        "Hardstyle",
+        parents=["source"],
+        vault_folders=vault,
+        source_folder_id="source",
+        subgenre="Rawstyle",
+        nested_folders={"hs": {"Rawstyle": ["a", "b"]}},
+    )
+    assert ambiguous["status"] == "held_ambiguous_destination"
+    assert ambiguous["destination_id"] == ""
+
+
+def test_new_provider_recovers_a_terminal_track_without_repeating_completed_work(tmp_path):
+    from musicvault.core.provider_policy import ProviderPolicy
+
+    db = Database(tmp_path / "lib.db")
+
+    def _track(fid: str) -> None:
+        db.save_track(
+            Track(
+                file_id=fid,
+                name="Artist - Title.flac",
+                is_live_source=True,
+                metadata=TrackMetadata(version="v1", artist="Artist", title="Title"),
+            )
+        )
+        db.update_research_result(
+            fid,
+            status="success",
+            version="v1",
+            candidates=[],
+            provider_calls={"GetSongBPM": {"status": "not_configured"}},
+            research_incomplete=False,
+        )
+
+    _track("new")
+    _track("done")
+    with db._get_connection() as conn:
+        conn.execute(
+            "UPDATE tracks SET research_attempts=1, "
+            "provider_calls_json=? WHERE file_id='done'",
+            (            '{"GetSongBPM": {"status": "success"}}',),
+        )
+
+    class _Provider:
+        def can_request(self):
+            return True
+
+    policy = object.__new__(ProviderPolicy)
+    policy.providers = {"getsongbpm": _Provider()}
+    policy.provider = ""
+    policy.required = {"getsongbpm"}
+    policy.disabled = set()
+    policy.fallback = set()
+    policy.permits = lambda family: True
+    condition = policy.enrichment_condition()
+    selected = db.get_live_tracks_for_research(
+        limit=10, enrichment_condition=condition, scope="source"
+    )
+    ids = {t.file_id for t in selected}
+    assert "new" in ids, "a provider that was not configured at research time must get one recovery attempt"
+    assert "done" not in ids, "completed provider work must not be repeated"
