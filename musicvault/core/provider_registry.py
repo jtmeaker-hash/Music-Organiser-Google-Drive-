@@ -96,6 +96,8 @@ class ProviderCapability:
     credential_attribute: str = ""
     rate_limit: str = ""
     docs_url: str = ""
+    aliases: Tuple[str, ...] = ()
+    evidence_urls: Tuple[str, ...] = ()
     requires_attribution: bool = False
     attribution: str = ""
     key_confidence_ceiling: str = "MEDIUM"
@@ -165,8 +167,9 @@ PROVIDERS: Tuple[ProviderCapability, ...] = (
     ),
     ProviderCapability(
         key="getsongbpm",
-        label="GetSongBPM",
+        label="GetSongBPM / GetSongKEY",
         source_family="getsongbpm",
+        aliases=("getsongkey",),
         fields=(FIELD_BPM, FIELD_KEY),
         availability=AVAILABILITY_AVAILABLE,
         persistence=PERSISTENCE_ATTRIBUTION,
@@ -178,13 +181,22 @@ PROVIDERS: Tuple[ProviderCapability, ...] = (
         credential_attribute="getsongbpm_api_key",
         rate_limit="3,000 requests/hour; key blocked for one hour above the limit",
         docs_url="https://getsongbpm.com/api",
+        evidence_urls=(
+            "https://getsongbpm.com/about",
+            "https://getsongbpm.com/api",
+            "https://getsongkey.com/about",
+        ),
         requires_attribution=True,
         attribution="BPM/key data from GetSongBPM (CC BY 4.0) — https://getsongbpm.com",
         key_confidence_ceiling="MEDIUM",
         notes=(
-            "Song-level tempo, original published key and OpenKey. Catalogue is derived largely from "
-            "Spotify/MusicBrainz, so a club rip may be absent or keyed to a different entity; identity "
-            "must still be verified and the value never outranks a verified acoustic result."
+            "Song-level tempo, original published key and OpenKey. GetSongBPM and GetSongKEY are "
+            "sister sites over one shared database and one api.getsong.co credential, so they are "
+            "one source family, not independent corroboration. Catalogue data is partly "
+            "Spotify/MusicBrainz-derived, so a club rip may be absent or keyed to a different "
+            "entity; identity must still be verified and the value never outranks a verified "
+            "acoustic result. Official sources: about pages state CC BY 4.0; API page requires a "
+            "mandatory backlink and applies 3,000 requests/hour."
         ),
         caution="Attribution and backlink are mandatory; results are stored with their attribution.",
     ),

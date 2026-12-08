@@ -328,7 +328,9 @@ def canonical_provider_family(provider_name: str) -> str:
         return "musicbrainz"
     if "hdrr" in p or "harddancereleaseradar" in p or "hard dance release radar" in p:
         return "hdrr"
-    if "getsongbpm" in p or "getsongbpm" in p.replace(" ", ""):
+    # GetSongBPM and GetSongKEY are sister sites publishing one shared database behind the same
+    # api.getsong.co key; they are one source family, never two independent corroborating sources.
+    if "getsongbpm" in p or "getsongbpm" in p.replace(" ", "") or "getsongkey" in p:
         return "getsongbpm"
     if "acousticbrainz" in p:
         return "acousticbrainz"

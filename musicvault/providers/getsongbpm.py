@@ -53,6 +53,13 @@ class GetSongBPMProvider(BaseProvider):
     LICENSE_ID = "cc_by_4_0"
     PERSISTENCE_PERMISSION = "allowed_with_attribution"
     REQUIRES_ATTRIBUTION = True
+    # Official API page: 3,000 requests/hour, key blocked for one hour on excess. 1.2 s pacing is the
+    # hard floor; the default adds margin for clock jitter.
+    MIN_REQUIRED_DELAY_SECONDS = 1.2
+    RATE_LIMIT_PER_HOUR = 3000
+    SITE_URL = "https://getsongbpm.com"
+    KEY_SITE_URL = "https://getsongkey.com"
+    API_DOCS_URL = "https://getsongbpm.com/api"
 
     def __init__(
         self,
@@ -61,7 +68,7 @@ class GetSongBPMProvider(BaseProvider):
         max_requests: int = 25,
         db: Optional[Any] = None,
         provider_terms_cleared: bool = False,
-        default_delay: float = 1.3,
+        default_delay: float = 1.25,
         base_url: str = "https://api.getsong.co",
         **kwargs: Any,
     ):
