@@ -22,6 +22,29 @@ No schema change, no research reset, no Sheet write, no Drive movement.
 - **Consumer audit.** `coverage._resolve_col_provenance` credits a BPM family only when its
   measurement carries a numeric `raw_bpm`. No other module coerces a measurement entry.
 
+### Fixed (key audit → key-only plan reconciliation)
+
+- **Menu 35 and menu 36 disagreed (75 recoverable vs 1 proposed).** The key-only plan dropped every
+  candidate whose *transient resolver status* was `verified` with the same key
+  (`key_recovery_audit.plan_key_only_recovery`). That status is recomputed from candidates and
+  acoustic rows on every run; it is not proof that a key is stored. The plan now uses the durable
+  metadata authority instead.
+- **Durable-authority verification.** "Already verified / no change required" now requires the key
+  to exist in `field_decisions(key)` (or `manual_field_locks(key)`) at an equal or stronger authority
+  level. A key the resolver reports but the authority does not hold is proposed as
+  `persist_verified_key`, not silently skipped. A stored equal-level but different key is a
+  correction (`correct_key`); a stored weaker row is an authority upgrade (`upgrade_authority`).
+- **Five explicit, reconciled buckets.** `cached_evidence_available` = `already_verified_no_change_required`
+  + `authority_upgrade_available` + `actual_key_correction_available` + `excluded_candidates`, by
+  exact file ID (`recovery_buckets`, `recovery_bucket_file_ids`, `recovery_reconciliation`,
+  `durable_authority`, `excluded_candidate_reasons`; the plan adds `reconciliation` with the same
+  file-ID lists and a `reconciled` flag). Options 35 and 36 print the same numbers.
+- **Safeguards preserved, not relaxed.** Manual locks and `USER_LOCKED` decisions remain protected
+  and are excluded with an explicit reason (`manual_lock_preserved`,
+  `existing_user_locked_decision`); an existing *stronger* durable authority is never overwritten or
+  downgraded (`existing_stronger_durable_authority`); disagreements, identity and terms holds stay
+  out of the plan; validated BPM decisions and acoustic BPM measurements are never touched.
+
 ### Unchanged
 
 - Integer BPM display, half/double-tempo corroboration, confidence levels and provenance.

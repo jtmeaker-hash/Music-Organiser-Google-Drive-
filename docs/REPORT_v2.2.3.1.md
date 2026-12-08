@@ -109,8 +109,102 @@ No other module performed arithmetic on measurement entries, so there was a sing
 Option 36 calls `run_key_only_recovery` → `key_recovery_audit.plan_key_only_recovery`, which builds
 its own key-hold audit. Inspection and a regression test confirm that module does not import
 `evidence_recovery`, does not call `_disagreement_values` and contains no `raw_measurements`
-reference; its summary reports `bpm_values_touched: 0`. Option 36 was not affected and remains
-BPM-preserving.
+reference; its summary reports `bpm_values_touched: 0`. Option 36 never shared the BPM crash and
+remains BPM-preserving. It did, however, have a separate reconciliation defect, fixed below.
+
+## Key audit → key-only plan reconciliation (option 35 vs option 36)
+
+### Reported symptom
+
+On the production library:
+
+- option 35 (key-hold audit) reported **75** tracks recoverable from cached evidence;
+- option 36 (key-only recovery) proposed **1** recovery;
+- both reported **1,542** tracks requiring targeted key re-analysis.
+
+### Root cause
+
+`plan_key_only_recovery` (the filters at `key_recovery_audit.py` lines 615–618) selected an item only
+when `hold["reusable"]` existed, the key was a Camelot value, and
+
+```python
+if item["key"] == item["previous_key"] and item["previous_status"] == "verified":
+    continue
+```
+
+`previous_status` is `KeyState.status`, a **transient resolver result**: `collect_key_states()`
+recomputes it on every run from `candidates` and `acoustic_analyses`. It is not persistence. The
+production majority case is a stale-analyzer acoustic key (2.0.7) together with a recording-verified
+catalogue value that **agrees** with it: `evaluate_key_state` accepts the acoustic key, so the
+track reports `verified` with that key, while the audit correctly counts the (redundant) catalogue
+value as reusable evidence. The plan then dropped those tracks as "already verified" although no
+`field_decisions(key)` row existed — the key was never in the durable metadata authority. That is
+exactly 74 of the 75: one genuine correction was proposed, 74 resolvable tracks were silently
+dropped, and the two options could never reconcile.
+
+### Fix
+
+1. **Durable-authority lookup.** `_durable_key_rows()` reads `field_decisions(key)` and
+   `manual_field_locks(key)` for the in-scope file IDs. `_durable_rank()` ranks the stored row by the
+   stronger of its `state` and `level` (`USER_LOCKED` > `HIGH_LOCKED`/`VERIFIED`/`ACCEPTED` >
+   `MEDIUM_PROVISIONAL`/`PROVISIONAL` > `REVIEW`/`SUGGESTED`).
+2. **Five disjoint buckets**, computed per track by `_recovery_bucket()` and reported by both
+   options:
+
+   | Bucket | Meaning | Plan action |
+   | --- | --- | --- |
+   | `cached_evidence_available` | reusable evidence exists now (the old "recoverable" count) | — |
+   | `already_verified_no_change_required` | the durable authority already holds this key at an equal or stronger rank | none |
+   | `authority_upgrade_available` | same key, stored but weaker (e.g. `MEDIUM_PROVISIONAL` row, HIGH evidence) | `upgrade_authority` |
+   | `actual_key_correction_available` | no stored key (`persist_verified_key`) or a different stored key (`correct_key`) | written |
+   | `excluded_candidates` | protected or contradictory durable authority — always with a reason | none |
+
+   Exclusion reasons are explicit: `manual_lock_preserved`, `existing_user_locked_decision`,
+   `existing_stronger_durable_authority` (a higher-ranked stored key is never overwritten or
+   downgraded).
+3. **Reconciliation by exact file ID.** The audit emits `recovery_buckets`,
+   `recovery_bucket_file_ids`, `excluded_candidates` (+ `excluded_candidate_reasons`),
+   `durable_authority` (`keys_stored`, `resolver_verified_not_stored[_file_ids]`) and a
+   `recovery_reconciliation` block whose `reconciled` flag asserts
+   `cached = already_verified + upgrade + correction + excluded`. The plan emits the same five counts
+   plus `reconciliation` with `plan_item_file_ids`, `already_verified_file_ids`,
+   `excluded_candidate_file_ids`, `invalid_camelot_excluded`, `partitioned`, `reconciled` and the
+   file-ID/count check for targeted re-analysis.
+4. **Apply stays conservative.** It re-classifies first; an `already_verified` item is skipped as
+   `already_applied`, an excluded item is skipped with its reason, a vanished bucket is held as
+   `no_recovery_available_since_approval`, and the write itself skips when the stored row already
+   equals the key at an equal or higher rank, so an authority level is never lowered.
+
+### Verification of this fix
+
+- **Full suite: 1,192 passed, exit 0** (1,159 baseline + 22 BPM-contract tests + 11 new
+  reconciliation tests, run with a capability-validated `FFMPEG_BINARY`).
+- **New tests** (`tests/test_v2231_key_audit_reconciliation.py`): a resolver-verified key with no
+  durable row is proposed and only becomes "already verified" after it is applied; only the durable
+  authority can mark a key as already verified; manual locks count as durable; the five buckets are
+  disjoint and reconcile on a mixed library (correction ×2, upgrade, already stored, user-locked,
+  re-analysis only); excluded reasons are named and protected tracks stay out of the plan; an
+  upgrade raises the level and is idempotent; apply never downgrades a stored level; a key
+  correction leaves the BPM decision and acoustic BPM untouched; disagreement and missing evidence
+  land in no bucket; options 35 and 36 print the same reconciled counts; the report lines name every
+  bucket.
+- **Manual end-to-end check**, real interactive menu on a seeded library with the production shape
+  (20 stale-acoustic tracks whose catalogue value agrees, 2 corrections, 1 `USER_LOCKED` decision,
+  1 stale-only track):
+  - option 35: cached evidence **23** = already verified 0 + upgrade 0 + correction **22** +
+    excluded **1** (`existing_user_locked_decision`); re-analysis **1**;
+  - option 36: recoverable keys **22**, cached evidence **23**, excluded **1**, re-analysis **1**,
+    `Reconciled by file ID: True`;
+  - both exit `0`, no `failed` line, and the 20 agreeing tracks are now proposed instead of being
+    dropped — the discrepancy is resolved by reporting and by durable verification, not by removing
+    a safeguard.
+
+### Compatibility note
+
+The audit's `audit_sha256` basis gains `durable_authority` / `recovery_bucket` fields, and the plan
+item list gains bucket/durable fields, so `plan_sha256` changes for a given library. The plan is
+read-only and digest-approved per run: regenerate and re-approve the preview. The apply gate, the
+journal, the local-only scope, the manual-lock protection and the BPM guarantees are unchanged.
 
 ## Verification
 
@@ -120,8 +214,8 @@ has none, so the baseline was run with `FFMPEG_BINARY` pointing at a capability-
 binary (otherwise those two fail with "This test needs a working ffmpeg" — an environment gap, not a
 code failure).
 
-- **Full suite**: `1,181 passed` — the complete existing `1,159`-test baseline plus `22` new
-  regression tests. Exit status `0`.
+- **Full suite**: `1,192 passed` — the complete existing `1,159`-test baseline plus `22` BPM-contract
+  and `11` key-audit-reconciliation regression tests. Exit status `0`.
 - **New regression tests** (`tests/test_v2231_bpm_measurement_contract.py`):
   - structured measurements and the `raw_bpm` accessor;
   - conflicting BPM candidates produce a plan instead of a crash;
@@ -177,3 +271,5 @@ code failure).
 
 Hotfix commit: `a8e958ddf4c5305495133c154964f0eb83e2d78e` on `release/v2.2.3.1`
 (parent `25890671173807ef45398b2871e9da9fea984c6b`).
+Key-audit reconciliation commit: `6344fb5a8cb34f999e3544bbe3c5294873461cd1`
+(same branch, no schema or data change; `main` and `release/v2.2.3` remain untouched).
