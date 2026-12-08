@@ -1041,7 +1041,8 @@ def research_key_candidates(
                 "repeated": not bool(added),
             }
         )
-    plan = plan_key_recovery(config, db, scope=scope, file_ids=file_ids, limit=limit, now_utc=now_utc)
+    # The post-run plan is the full-library coverage report, not just the bounded research batch.
+    plan = plan_key_recovery(config, db, scope=scope, file_ids=file_ids, now_utc=now_utc)
     summary = {
         "targets": len(targets),
         "providers": selected,

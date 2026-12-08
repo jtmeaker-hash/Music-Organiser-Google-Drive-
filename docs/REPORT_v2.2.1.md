@@ -54,7 +54,7 @@ evidence, manual locks and accepted metadata are preserved.
 
 ## Verification
 
-- Full regression suite: **884 passed, 0 failed** (`pytest -q`, 159 s) after the final code changes.
+- Full regression suite: **884 passed, 0 failed** (`pytest -q`, 155 s) after the final code changes.
 - New production-equivalent regressions: `tests/test_v221_live_recovery.py` covers 900/1,395/2,295
   scopes, general-history reuse, MBID discovery and cache reuse, MEDIUM acceptance versus text-only
   and terms-gated rejection, conflict diagnostics, bounded advancement with budget exhaustion,
