@@ -107,7 +107,82 @@ def canonical_destination(parent: str, subgenre: str = "") -> Dict[str, Any]:
     }
 
 
-def _record_destination(record: Mapping[str, Any]) -> Dict[str, Any]:
+def normalize_folder_mapping(raw: Optional[Mapping[str, Any]]) -> Dict[str, Dict[str, str]]:
+    """Validate an operator-supplied alias -> destination mapping.
+
+    Accepted shapes::
+
+        {"aliases": {"Hardstyle X": {"parent": "Hardstyle", "subgenre": "Rawstyle"}}}
+        {"Hardstyle X": "Hardstyle/Rawstyle"}
+        {"Hardstyle X": "Hardstyle"}
+
+    Keys are matched case/punctuation-insensitively against the raw parent, the raw
+    ``parent/subgenre`` pair or the raw genre label. A mapped destination must canonicalise to a
+    real parent genre and either no subgenre or a subgenre that belongs to that parent; anything
+    else is rejected with a reason instead of silently producing a wrong folder.
+    """
+    entries = (raw or {}).get("aliases") if isinstance(raw, Mapping) and "aliases" in raw else raw
+    out: Dict[str, Dict[str, str]] = {}
+    for alias, target in (entries or {}).items():
+        parent = ""
+        subgenre = ""
+        if isinstance(target, Mapping):
+            parent = str(target.get("parent") or "")
+            subgenre = str(target.get("subgenre") or "")
+        elif isinstance(target, str):
+            parts = [p.strip() for p in target.split("/") if p.strip()]
+            if len(parts) > 2:
+                continue
+            parent = parts[0] if parts else ""
+            subgenre = parts[1] if len(parts) > 1 else ""
+        destination = canonical_destination(parent, subgenre)
+        if not destination["valid"]:
+            continue
+        out[_norm(alias)] = {
+            "alias": str(alias),
+            "parent": destination["parent"],
+            "subgenre": destination["subgenre"],
+            "segments": list(destination["segments"]),
+            "notes": list(destination.get("notes") or []),
+        }
+    return out
+
+
+def _mapped_destination(
+    record: Mapping[str, Any], mapping: Mapping[str, Dict[str, str]]
+) -> Optional[Dict[str, str]]:
+    if not mapping:
+        return None
+    raw_parent = str(record.get("parent") or record.get("accepted_parent") or record.get("genre") or "")
+    raw_sub = str(record.get("subgenre") or "")
+    raw_segments = record.get("destination_segments") or record.get("segments") or []
+    keys = [raw_parent, f"{raw_parent}/{raw_sub}", " ".join(x for x in (raw_parent, raw_sub) if x)]
+    if isinstance(raw_segments, (list, tuple)) and raw_segments:
+        cleaned = [str(s) for s in raw_segments if str(s).strip() and _norm(str(s)) != _norm("Vault")]
+        if cleaned:
+            keys.append("/".join(cleaned))
+            keys.append(cleaned[0])
+    for key in keys:
+        match = mapping.get(_norm(key))
+        if match:
+            return match
+    return None
+
+
+def _record_destination(
+    record: Mapping[str, Any], mapping: Optional[Mapping[str, Dict[str, str]]] = None
+) -> Dict[str, Any]:
+    mapped = _mapped_destination(record, mapping or {})
+    if mapped:
+        return {
+            "segments": list(mapped["segments"]),
+            "parent": mapped["parent"],
+            "subgenre": mapped["subgenre"],
+            "valid": True,
+            "reason": "",
+            "notes": list(mapped.get("notes") or []),
+            "mapped_from": mapped["alias"],
+        }
     segments = record.get("destination_segments") or record.get("segments")
     if isinstance(segments, (list, tuple)) and segments:
         cleaned = [canonical_folder_name(s) for s in segments if canonical_folder_name(s)]
@@ -123,11 +198,14 @@ def _record_destination(record: Mapping[str, Any]) -> Dict[str, Any]:
                 "valid": True,
                 "reason": "",
                 "notes": [],
+                "mapped_from": "",
             }
-    return canonical_destination(
+    destination = canonical_destination(
         str(record.get("parent") or record.get("accepted_parent") or record.get("genre") or ""),
         str(record.get("subgenre") or ""),
     )
+    destination["mapped_from"] = ""
+    return destination
 
 
 def plan_folder_creation(
@@ -136,20 +214,41 @@ def plan_folder_creation(
     records: Sequence[Mapping[str, Any]],
     existing_folders: Optional[Mapping[str, Sequence[str]]] = None,
     recorded: Optional[Sequence[Mapping[str, Any]]] = None,
+    folder_mapping: Optional[Mapping[str, Any]] = None,
     now_utc: Optional[datetime] = None,
     scope: str = "all",
 ) -> Dict[str, Any]:
-    """Build the deduplicated folder plan. Read-only: no Drive call is made here."""
+    """Build the deduplicated folder plan, including nested parent/subgenre destinations.
+
+    ``existing_folders`` maps a folder name to its existing id(s). A key containing ``/`` is a path
+    relative to the Vault root (``Hardstyle/Rawstyle``); a bare key is a direct child of the root.
+    Parent items are created first; a subgenre item records its parent folder key so execution can
+    resolve the real parent id instead of nesting everything under the root.
+
+    ``folder_mapping`` is the operator-approved alias map for destinations the taxonomy cannot
+    resolve unambiguously. It is echoed into the plan (and its preview hash) for review.
+    """
     existing = existing_folders or {}
-    existing_by_norm: Dict[str, List[str]] = {}
+    mapping = normalize_folder_mapping(folder_mapping)
+    root = str(vault_folder_id)
+    existing_by_parent: Dict[str, Dict[str, List[str]]] = {}
     for name, ids in existing.items():
-        existing_by_norm.setdefault(_norm(name), []).extend(str(i) for i in (ids or []))
+        text = str(name)
+        if "/" in text:
+            parent_part, child_part = text.split("/", 1)
+        else:
+            parent_part, child_part = "", text
+        parent_norm = _norm(parent_part) if parent_part.strip() else ""
+        existing_by_parent.setdefault(parent_norm, {}).setdefault(_norm(child_part), []).extend(
+            str(i) for i in (ids or [])
+        )
     recorded_by_key = {str(row.get("folder_key") or ""): row for row in (recorded or [])}
 
     candidates: Dict[str, Dict[str, Any]] = {}
     invalid: List[Dict[str, Any]] = []
+    mapped_records: List[Dict[str, Any]] = []
     for record in records:
-        destination = _record_destination(record)
+        destination = _record_destination(record, mapping)
         if not destination["valid"]:
             invalid.append(
                 {
@@ -158,25 +257,63 @@ def plan_folder_creation(
                 }
             )
             continue
-        for segment in destination["segments"]:
-            key = folder_key(vault_folder_id, segment)
-            entry = candidates.setdefault(
-                key,
+        if destination.get("mapped_from"):
+            mapped_records.append(
                 {
-                    "folder_key": key,
-                    "parent_id": str(vault_folder_id),
-                    "folder_name": segment,
+                    "file_id": str(record.get("file_id") or ""),
+                    "alias": destination["mapped_from"],
+                    "destination": "/".join(destination["segments"]),
+                }
+            )
+        parent_name = destination["segments"][0]
+        parent_key = folder_key(root, parent_name)
+        full_path = "/".join(["Vault"] + destination["segments"])
+        parent = candidates.setdefault(
+            parent_key,
+            {
+                "folder_key": parent_key,
+                "parent_id": root,
+                "parent_folder_key": "",
+                "folder_name": parent_name,
+                "depth": 1,
+                "path": parent_name,
+                "file_ids": [],
+                "requested_paths": set(),
+            },
+        )
+        parent["file_ids"].append(str(record.get("file_id") or ""))
+        parent["requested_paths"].add(full_path + "/")
+        if len(destination["segments"]) > 1:
+            sub_name = destination["segments"][1]
+            sub_key = folder_key(parent_key, sub_name)
+            sub = candidates.setdefault(
+                sub_key,
+                {
+                    "folder_key": sub_key,
+                    "parent_id": "",
+                    "parent_folder_key": parent_key,
+                    "folder_name": sub_name,
+                    "depth": 2,
+                    "path": f"{parent_name}/{sub_name}",
                     "file_ids": [],
                     "requested_paths": set(),
                 },
             )
-            entry["file_ids"].append(str(record.get("file_id") or ""))
-            entry["requested_paths"].add("/".join(["Vault"] + destination["segments"]) + "/")
+            sub["file_ids"].append(str(record.get("file_id") or ""))
+            sub["requested_paths"].add(full_path + "/")
 
     items: List[Dict[str, Any]] = []
-    for key, entry in sorted(candidates.items(), key=lambda kv: kv[1]["folder_name"].casefold()):
+    for key, entry in sorted(
+        candidates.items(), key=lambda kv: (kv[1]["depth"], kv[1]["path"].casefold())
+    ):
         name = entry["folder_name"]
-        existing_ids = sorted(set(existing_by_norm.get(_norm(name), [])))
+        parent_folder_key = entry["parent_folder_key"]
+        parent_name_norm = (
+            _norm(candidates[parent_folder_key]["folder_name"]) if parent_folder_key else ""
+        )
+        existing_ids = sorted(
+            set(existing_by_parent.get(parent_name_norm, {}).get(_norm(name), []))
+        )
         journal_row = recorded_by_key.get(key) or {}
         journal_id = str(journal_row.get("folder_id") or "")
         if len(existing_ids) > 1:
@@ -203,8 +340,11 @@ def plan_folder_creation(
             {
                 "folder_key": key,
                 "parent_id": entry["parent_id"],
+                "parent_folder_key": parent_folder_key,
                 "folder_name": name,
                 "folder_id": folder_id,
+                "depth": entry["depth"],
+                "path": entry["path"],
                 "status": status,
                 "reason": reason,
                 "file_count": len(set(entry["file_ids"])),
@@ -217,21 +357,28 @@ def plan_folder_creation(
         "destinations": len(candidates),
         "exists": sum(1 for i in items if i["status"] == STATUS_EXISTS),
         "create": sum(1 for i in items if i["status"] == STATUS_CREATE),
+        "nested": sum(1 for i in items if i["depth"] > 1),
         "duplicate_conflicts": sum(1 for i in items if i["status"] == STATUS_DUPLICATE_CONFLICT),
         "unknown": sum(1 for i in items if i["status"] == STATUS_UNKNOWN),
         "invalid_records": len(invalid),
         "records": len(records),
+        "mapped_records": len(mapped_records),
     }
     payload = {
         "version": VAULT_FOLDER_VERSION,
         "scope": scope,
-        "vault_folder_id": str(vault_folder_id),
+        "vault_folder_id": root,
         "generated_utc": _utc_iso(now_utc),
         "items": items,
         "invalid_records": invalid,
         "counts": counts,
+        "mapping": {
+            "applied": mapped_records,
+            "entries": sorted(mapping.values(), key=lambda m: m["alias"].casefold()),
+        },
         "policy": {
             "subgenre_optional": True,
+            "nested_destinations": True,
             "creates_duplicates": False,
             "creates_inside_vault_root_only": True,
             "moves_files": False,
@@ -247,6 +394,7 @@ def plan_from_route_plan(
     vault_folder_id: str,
     existing_folders: Optional[Mapping[str, Sequence[str]]] = None,
     recorded: Optional[Sequence[Mapping[str, Any]]] = None,
+    folder_mapping: Optional[Mapping[str, Any]] = None,
     now_utc: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """Build a folder plan from a route/move plan JSON payload."""
@@ -260,6 +408,7 @@ def plan_from_route_plan(
         records=records,
         existing_folders=existing_folders,
         recorded=recorded,
+        folder_mapping=folder_mapping,
         now_utc=now_utc,
     )
 
@@ -269,6 +418,7 @@ def plan_from_database(
     *,
     vault_folder_id: str,
     existing_folders: Optional[Mapping[str, Sequence[str]]] = None,
+    folder_mapping: Optional[Mapping[str, Any]] = None,
     scope: str = "all",
     now_utc: Optional[datetime] = None,
 ) -> Dict[str, Any]:
@@ -300,6 +450,7 @@ def plan_from_database(
         records=rows,
         existing_folders=existing_folders,
         recorded=db.get_vault_folder_creations(vault_folder_id),
+        folder_mapping=folder_mapping,
         now_utc=now_utc,
         scope=canonical_scope,
     )
@@ -385,10 +536,31 @@ def execute_folder_creation(
     journal.parent.mkdir(parents=True, exist_ok=True)
     created: List[Dict[str, Any]] = []
     unknown: List[Dict[str, Any]] = []
+    # Existing plan items already carry a verified id; they can satisfy a nested child's parent.
+    resolved_ids: Dict[str, str] = {
+        str(item.get("folder_key")): str(item.get("folder_id"))
+        for item in plan.get("items", [])
+        if item.get("folder_key") and item.get("folder_id")
+    }
+    create_items = sorted(create_items, key=lambda i: (int(i.get("depth") or 1), str(i.get("path") or "")))
     for item in create_items:
         key = str(item["folder_key"])
         name = str(item["folder_name"])
-        parent_id = str(item["parent_id"])
+        parent_key = str(item.get("parent_folder_key") or "")
+        parent_id = str(item.get("parent_id") or "") or resolved_ids.get(parent_key, "")
+        if not parent_id:
+            reason = "parent folder was not created or resolved in this run"
+            unknown.append({"folder_key": key, "path": item.get("path", ""), "reason": reason})
+            db.record_vault_folder_creation(
+                key,
+                parent_id,
+                name,
+                status=STATUS_UNKNOWN,
+                plan_digest=str(plan.get("preview_hash")),
+                journal={"stage": "parent_unresolved", "parent_folder_key": parent_key, "utc": now},
+                now_utc=now_utc,
+            )
+            continue
         existing_id = ""
         try:
             listing = drive.get_children_folders(parent_id)
@@ -407,7 +579,16 @@ def execute_folder_creation(
                 key, parent_id, name, folder_id=existing_id, status=STATUS_EXISTS,
                 plan_digest=str(plan.get("preview_hash")), journal={"stage": "already_exists", "utc": now}, now_utc=now_utc,
             )
-            created.append({"folder_key": key, "folder_name": name, "folder_id": existing_id, "outcome": "already_existed"})
+            resolved_ids[key] = existing_id
+            created.append(
+                {
+                    "folder_key": key,
+                    "folder_name": name,
+                    "folder_id": existing_id,
+                    "path": item.get("path", ""),
+                    "outcome": "already_existed",
+                }
+            )
             continue
         try:
             folder_id = drive.create_folder_once(parent_id, name, allow_live_writes=True)
@@ -441,7 +622,14 @@ def execute_folder_creation(
             plan_digest=str(plan.get("preview_hash")),
             journal={"stage": "verified", "utc": now, "approved_by": "operator"}, now_utc=now_utc,
         )
-        record = {"folder_key": key, "folder_name": name, "folder_id": str(folder_id), "outcome": "created"}
+        resolved_ids[key] = str(folder_id)
+        record = {
+            "folder_key": key,
+            "folder_name": name,
+            "folder_id": str(folder_id),
+            "path": item.get("path", ""),
+            "outcome": "created",
+        }
         created.append(record)
         with journal.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps({"event": "create_folder", "utc": now, **record}, sort_keys=True) + "\n")
@@ -456,6 +644,7 @@ def execute_folder_creation(
         "plan_digest": str(plan.get("preview_hash")),
         "journal": str(journal),
         "moves_files": False,
+        "nested_created": [c for c in created if "/" in str(c.get("path") or "")],
     }
     with journal.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps({"event": "create_folder_summary", "utc": now, **summary}, sort_keys=True) + "\n")

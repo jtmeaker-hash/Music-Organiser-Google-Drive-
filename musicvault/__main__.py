@@ -956,6 +956,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     vfp_p.add_argument("--scope", choices=("source", "vault", "destination", "all", "library"), default="all")
     vfp_p.add_argument("--plan", type=str, default="", help="Route/move plan JSON to derive destinations from")
+    vfp_p.add_argument(
+        "--mapping",
+        type=str,
+        default="",
+        help="Operator-approved alias mapping JSON ({\"aliases\": {alias: \"Parent/Subgenre\"}})",
+    )
     vfp_p.add_argument("--export-json", type=str, default="", help="Export the folder plan to UTF-8 JSON")
 
     vfe_p = subparsers.add_parser(
@@ -1740,6 +1746,7 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 db,
                 scope=args.scope,
                 plan_path=Path(args.plan) if args.plan else None,
+                mapping_path=Path(args.mapping) if args.mapping else None,
                 export_json=Path(args.export_json) if args.export_json else None,
             )
             return 0

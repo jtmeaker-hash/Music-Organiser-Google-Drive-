@@ -2216,6 +2216,11 @@ def run_sheets_sync(
     )
     if sm.get("stale_acoustic_candidates_skipped"):
         print(f"  Stale acoustic evidence:    {sm['stale_acoustic_candidates_skipped']} candidate(s) excluded (run acoustic-audit / targeted reanalysis)")
+    if sm.get("stale_acoustic_key_fields_skipped"):
+        print(
+            f"  Stale acoustic keys:        {sm['stale_acoustic_key_fields_skipped']} candidate(s) written as BPM-only; "
+            "key awaits targeted 2.2.0 reanalysis"
+        )
     print(f"  Protected locked fields:    {sm.get('locked_fields_protected', 0)} | Protected existing values: {sm.get('existing_values_protected', 0)}")
     print(f"  Held by TERMS_HOLD:         {sm.get('terms_held_field_candidates_count', 0)} | Discrepancies held: {sm.get('discrepancy_flags_held', 0)}")
     print("  Physical Drive Operations:  FORCED DRY-RUN (0 moves, 0 renames, 0 folder edits)\n")
@@ -5171,6 +5176,7 @@ def run_vault_folder_plan(
     *,
     scope: str = "all",
     plan_path: Optional[Path] = None,
+    mapping_path: Optional[Path] = None,
     export_json: Optional[Path] = None,
     drive_override: Optional[Any] = None,
 ) -> Dict[str, Any]:
@@ -5178,31 +5184,62 @@ def run_vault_folder_plan(
     from ..core.vault_folders import plan_from_database, plan_from_route_plan
 
     drive = _resolve_drive_service(config, drive_override)
+    mapping: Dict[str, Any] = {}
+    if mapping_path is not None:
+        mapping = json.loads(Path(mapping_path).read_text(encoding="utf-8"))
     existing: Dict[str, List[str]] = {}
     if drive is not None:
         existing = drive.get_children_folders(config.vault_folder_id)
-    if plan_path is not None:
-        payload = json.loads(Path(plan_path).read_text(encoding="utf-8"))
-        plan = plan_from_route_plan(
-            payload,
-            vault_folder_id=config.vault_folder_id,
-            existing_folders=existing,
-            recorded=db.get_vault_folder_creations(config.vault_folder_id),
-        )
-    else:
-        plan = plan_from_database(
+    route_payload = json.loads(Path(plan_path).read_text(encoding="utf-8")) if plan_path is not None else None
+
+    def _build(current_existing: Dict[str, List[str]]) -> Dict[str, Any]:
+        if route_payload is not None:
+            return plan_from_route_plan(
+                route_payload,
+                vault_folder_id=config.vault_folder_id,
+                existing_folders=current_existing,
+                recorded=db.get_vault_folder_creations(config.vault_folder_id),
+                folder_mapping=mapping,
+            )
+        return plan_from_database(
             db,
             vault_folder_id=config.vault_folder_id,
-            existing_folders=existing,
+            existing_folders=current_existing,
+            folder_mapping=mapping,
             scope=scope,
         )
+
+    plan = _build(existing)
+    # Resolve existing subgenre folders only for canonical parents this plan actually mentions; a
+    # full Vault walk would add unbounded Drive reads. The plan is rebuilt once with those children.
+    if drive is not None:
+        enriched = dict(existing)
+        fetched = 0
+        for item in plan["items"]:
+            if int(item.get("depth") or 1) != 1 or not item.get("folder_id"):
+                continue
+            try:
+                children = drive.get_children_folders(str(item["folder_id"]))
+            except Exception:
+                children = {}
+            fetched += 1
+            for child_name, child_ids in (children or {}).items():
+                enriched[f"{item['folder_name']}/{child_name}"] = list(child_ids or [])
+        if fetched:
+            plan = _build(enriched)
     counts = plan["counts"]
     print("\n=== VAULT FOLDER PLAN (READ-ONLY) ===")
     print(f"  Records / destinations:     {counts['records']} / {counts['destinations']}")
     print(f"  Exists / create / conflict: {counts['exists']} / {counts['create']} / {counts['duplicate_conflicts']}")
+    print(f"  Nested destinations:        {counts.get('nested', 0)}")
+    if plan.get("mapping", {}).get("applied"):
+        print(f"  Operator mappings applied:  {len(plan['mapping']['applied'])}")
     print(f"  Preview hash:               {plan['preview_hash']}")
     for item in plan["items"][:15]:
-        print(f"  {item['status']:24} {item['folder_name']:24} files={item['file_count']}")
+        print(
+            f"  {item['status']:24} {item.get('path') or item['folder_name']:32} "
+            f"depth={item.get('depth', 1)} files={item['file_count']}"
+        )
     if counts["create"]:
         print("  [i] Creation requires --approve-folder-key for every planned folder and a journal.")
     if export_json:
