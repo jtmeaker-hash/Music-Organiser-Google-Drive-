@@ -206,6 +206,86 @@ item list gains bucket/durable fields, so `plan_sha256` changes for a given libr
 read-only and digest-approved per run: regenerate and re-approve the preview. The apply gate, the
 journal, the local-only scope, the manual-lock protection and the BPM guarantees are unchanged.
 
+## Universal live progress reporting
+
+### Reported symptom
+
+Long previews and audits printed nothing until they finished, so normal processing could not be
+distinguished from a frozen engine. Options 4 and 5 only showed a persisted snapshot / a specific
+execution journal, never what was happening right now.
+
+### Implementation
+
+One shared module, `musicvault/core/live_progress.py`, used by every long-running action:
+
+- `LiveProgress` reports start confirmation, stage, processed/total + percentage, current track /
+  provider / API operation, elapsed, measured rate, ETA and live counters; `retry()`, `rate_limited()`,
+  `timeout()`, `note()` and `error()` make retries and stalls explicit.
+- A daemon heartbeat thread prints a heartbeat and refreshes the record every `heartbeat_seconds`
+  even while the main thread is blocked inside a slow provider call. `STALLED` is derived from the
+  last real progress event, not from the heartbeat, so a frozen stage is visible.
+- `operation()` / `progress_operation()` wrap an action and record accurate terminal states:
+  `completed`, `failed`, `interrupted` (Ctrl+C, re-raised) and `cancelled` (operator declined).
+- Records are plain JSON files (`<config_dir>/live_progress/op-<pid>-<id>.json`), written atomically
+  with temp file + `os.replace`. `read_live_operations()` reconciles each record with the real process:
+  a dead pid becomes `interrupted` (never a phantom `running`), and a live pid with no progress for
+  the stall window becomes `stalled`. Finished records of dead processes are pruned after a day.
+- **No database involvement:** monitoring opens no connection and performs no write. A read-only
+  preview can be watched from a second terminal without touching the library.
+- **No fabricated numbers:** the total is optional; without it, `percent` and `eta_seconds` are
+  `None` and render as `unknown`. The rate only appears once items have been measured over time.
+
+Instrumented actions: scan, hydration, research, acoustic analysis, metadata recovery plan/apply,
+key-hold audit, key-only recovery plan/apply, eligibility comparison, parent plan/execute/
+reconcile/rollback, Sheet plan/execute/rollback, master progress, subgenre plan/execute/rollback,
+tempo/HDRR/library/completion/inventory audits and the full-library pass. Research, hydration,
+acoustic, master-parent and master-sheet callbacks feed processed/total and the current track; the
+provider layer reports request starts, retries, 429 windows and timeouts from the real code paths.
+
+`musicvault progress --live [--watch] [--once] [--export-json FILE]` is the second terminal; menu 4
+shows live operations (and offers to watch until they finish), menu 5 shows the live block beside the
+execution-journal snapshot. `MUSICVAULT_PROGRESS=off` silences the line output when a script needs
+clean stdout; the machine-readable surface remains available.
+
+### Verification
+
+- **Full suite: 1,210 passed, exit 0** (1,159 baseline + 22 BPM-contract + 11 key-audit + 18
+  live-progress tests) with a capability-validated `FFMPEG_BINARY`.
+- **New tests** (`tests/test_v2231_live_progress.py`): start/stage/item lines with percentage, rate,
+  ETA and counters; `unknown` (never fabricated) percentage/ETA without a denominator; heartbeats
+  during a deliberately slow provider call plus the `STALLED` flag; accurate completed/failed/
+  interrupted/cancelled states; a 5,000-item run that stays accurate with bounded output; records
+  readable with **no database file created or modified**; dead pids reported as `interrupted` (no
+  phantom active operations); a live-but-stuck record reported as `stalled`; the real CLI
+  `progress --live --once --export-json` (including the machine-readable payload); the real
+  interactive menu options 4 and 5 showing live operations; a real menu option 2 research run with a
+  deliberately slow provider stub; and a real interrupted action recording `interrupted`.
+- **Manual end-to-end check** on a seeded 12,000-track library with `Key hold audit` running in one
+  process and the monitor in another:
+
+  ```
+  Active operations: 1
+    ▶ RUNNING     | Key hold audit | pid 14030 | stage classifying key holds |
+      2726/12000 23% | elapsed 3s | rate 879.5/s | eta 10s | heartbeat 0s ago
+        current: f11568
+  ```
+
+  After `SIGINT`: the audit exits with the signal status, the record becomes
+  `state=interrupted` (`processed=2876`, `percent=24.0`, `pid_alive=false`) and the monitor reports
+  `Active operations: 0` — no phantom run. A 1,200-track run of the same audit completed normally and
+  was reported as `COMPLETED`.
+
+### Limitations
+
+- Progress is per machine/config directory; a monitor cannot see an operation running on a different
+  host with a different config directory.
+- Percentage and ETA appear only where the core exposes a real total. Planner/audit actions that do
+  not enumerate per track report items processed and elapsed/rate without a percentage rather than a
+  guess.
+- A monitor cannot resume or cancel a run; cancellation is still Ctrl+C in the engine terminal (or
+  declining a preview), and checkpoints remain the resume mechanism.
+- Progress records are observability data, not a journal: deleting them changes nothing about a run.
+
 ## Verification
 
 Environment: Python 3.12.3, `pytest 9.2.0`, isolated temporary HOME/config/DB per test, external
@@ -214,8 +294,8 @@ has none, so the baseline was run with `FFMPEG_BINARY` pointing at a capability-
 binary (otherwise those two fail with "This test needs a working ffmpeg" — an environment gap, not a
 code failure).
 
-- **Full suite**: `1,192 passed` — the complete existing `1,159`-test baseline plus `22` BPM-contract
-  and `11` key-audit-reconciliation regression tests. Exit status `0`.
+- **Full suite**: `1,210 passed` — the complete existing `1,159`-test baseline plus `22` BPM-contract,
+  `11` key-audit-reconciliation and `18` live-progress regression tests. Exit status `0`.
 - **New regression tests** (`tests/test_v2231_bpm_measurement_contract.py`):
   - structured measurements and the `raw_bpm` accessor;
   - conflicting BPM candidates produce a plan instead of a crash;
@@ -272,4 +352,5 @@ code failure).
 Hotfix commit: `a8e958ddf4c5305495133c154964f0eb83e2d78e` on `release/v2.2.3.1`
 (parent `25890671173807ef45398b2871e9da9fea984c6b`).
 Key-audit reconciliation commit: `6344fb5a8cb34f999e3544bbe3c5294873461cd1`
+Live-progress reporting commit: `d0def5df198c59c6aac11faa1990755e636bc302`
 (same branch, no schema or data change; `main` and `release/v2.2.3` remain untouched).

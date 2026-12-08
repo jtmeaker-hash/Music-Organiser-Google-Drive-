@@ -45,6 +45,39 @@ No schema change, no research reset, no Sheet write, no Drive movement.
   downgraded (`existing_stronger_durable_authority`); disagreements, identity and terms holds stay
   out of the plan; validated BPM decisions and acoustic BPM measurements are never touched.
 
+### Added — universal live progress reporting
+
+Production testing showed long previews and audits with no meaningful feedback: normal processing was
+indistinguishable from a frozen engine. Every long-running CLI and interactive-menu operation now
+reports through one shared system (`musicvault/core/live_progress.py`).
+
+- **What is reported:** immediate start confirmation, the current stage, processed/total and
+  percentage, the current track/provider/API operation, elapsed time, measured rate, ETA, a periodic
+  heartbeat (it keeps firing while the main thread is inside a slow network call), and explicit
+  `RETRY` / `RATE LIMITED` / `TIMEOUT` / `STALLED` indicators, plus live eligible/held/recovered/
+  skipped/failed counters where the operation has them.
+- **No fabricated numbers.** When the denominator is unknown, percentage and ETA render as
+  `unknown`; a rate appears only after a measurable interval. Nothing is estimated from assumptions.
+- **Termux-friendly:** one compact line per event, `flush=True` on every write, no ANSI redraws.
+- **Second terminal:** `musicvault progress --live [--watch] [--once] [--export-json FILE]` shows every
+  active operation (stage, current item, counts, rate, ETA, heartbeat age, stall flag) and exports the
+  same machine-readable status. Menu 4 now shows live operations and can watch until they finish;
+  menu 5 shows the live block beside the execution-journal snapshot.
+- **Accurate states, no phantoms:** `running`, `completed`, `failed`, `interrupted` (Ctrl+C) and
+  `cancelled` (operator declined) are recorded exactly. A record whose process is gone is reported as
+  `interrupted`, never `running`; a live process with no progress for the stall window is flagged
+  `STALLED`.
+- **Read-only by construction:** progress records are plain JSON files under
+  `<config_dir>/live_progress/`, written atomically. Monitoring opens no database connection and
+  performs no write, so a preview can be watched from a second terminal without touching the library.
+- **Coverage:** scan, hydration, research, acoustic analysis, metadata recovery plan/apply, key audit,
+  key-only recovery plan/apply, eligibility comparison, parent planning/execution/reconciliation/
+  rollback, Sheet planning/execution/rollback, subgenre plan/execute/rollback, tempo/HDRR/library/
+  completion/inventory audits and the full-library pass. Provider HTTP retries, 429 windows and
+  timeouts are reported from the provider layer itself.
+- **Unchanged safeguards:** approval gates, plan digests, journals, checkpoints, manual locks and
+  read-only previews behave exactly as before; no schema change and no new database writes.
+
 ### Unchanged
 
 - Integer BPM display, half/double-tempo corroboration, confidence levels and provenance.
