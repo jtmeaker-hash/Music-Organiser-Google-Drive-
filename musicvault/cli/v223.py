@@ -628,10 +628,26 @@ def run_key_only_recovery(
 
     plan = plan_key_only_recovery(db, config, scope=scope)
     summary = plan.get("summary") or {}
+    reconciliation = plan.get("reconciliation") or {}
     print("\n=== TARGETED KEY-ONLY RECOVERY (READ-ONLY PLAN) ===")
     print(f"  Recoverable keys:           {summary.get('recoverable_keys', 0)}")
+    print(f"  Cached evidence available:  {summary.get('cached_evidence_available', 0)}")
+    print(
+        "  Already verified / no change: "
+        f"{summary.get('already_verified_no_change_required', 0)}"
+    )
+    print(
+        "  Confidence/authority upgrade: "
+        f"{summary.get('authority_upgrade_available', 0)}"
+    )
+    print(f"  Actual key correction:      {summary.get('actual_key_correction_available', 0)}")
+    print(f"  Excluded candidates:        {summary.get('excluded_candidates', 0)}")
+    for reason, count in (summary.get("excluded_candidate_reasons") or {}).items():
+        print(f"    excluded ({reason}): {count}")
     print(f"  Hold categories:            {summary.get('counts_by_category')}")
+    print(f"  Recovery kinds:             {summary.get('counts_by_recovery_kind')}")
     print(f"  Requires re-analysis:       {summary.get('requires_targeted_reanalysis', 0)}")
+    print(f"  Reconciled by file ID:      {reconciliation.get('reconciled')}")
     print(f"  BPM values touched:         0")
     print(f"  Plan digest:                {plan.get('plan_sha256')}")
     payload: Dict[str, Any] = plan

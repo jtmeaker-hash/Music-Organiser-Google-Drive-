@@ -104,6 +104,38 @@ ACTION_CONFIGURE = "configure_or_clear_provider"
 ACTION_MANUAL = "manual_review"
 ACTION_NONE = "none"
 
+# The five reconciliation buckets. Every track whose cached evidence could be reused lands in
+# exactly one of them, so option 35's "cached evidence available" and option 36's "recoverable
+# keys" can never disagree without naming the exact file IDs that differ.
+BUCKET_CACHED = "cached_evidence_available"
+BUCKET_ALREADY_VERIFIED = "already_verified_no_change_required"
+BUCKET_UPGRADE = "authority_upgrade_available"
+BUCKET_CORRECTION = "actual_key_correction_available"
+BUCKET_EXCLUDED = "excluded_candidates"
+
+RECOVERY_BUCKETS: tuple = (
+    BUCKET_CACHED,
+    BUCKET_ALREADY_VERIFIED,
+    BUCKET_UPGRADE,
+    BUCKET_CORRECTION,
+    BUCKET_EXCLUDED,
+)
+
+# Authority levels of a stored key. ``USER_LOCKED`` is an explicit human decision and outranks
+# everything; a recovery may raise an authority level but never lower one.
+_DURABLE_AUTHORITY_RANK = {
+    "USER_LOCKED": 4,
+    "HIGH_LOCKED": 3,
+    "VERIFIED": 3,
+    "ACCEPTED": 3,
+    "MEDIUM_PROVISIONAL": 2,
+    "PROVISIONAL": 2,
+    "REVIEW": 1,
+    "SUGGESTED": 1,
+}
+_LEVEL_RANK = {"USER": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1}
+_DURABLE_AUTHORITY_DEFAULT_RANK = 1
+
 _HOLD_FIELDS = (
     "file_id",
     "name",
@@ -121,6 +153,9 @@ _HOLD_FIELDS = (
     "acoustic",
     "conflicts",
     "reusable",
+    "durable_authority",
+    "recovery_bucket",
+    "recovery_bucket_reason",
     "next_action",
 )
 
@@ -143,6 +178,135 @@ def _version_matches(stamped: Any, version: Any) -> bool:
     left = str(stamped or "").strip()
     right = str(version or "").strip()
     return not left or not right or left == right
+
+
+def _durable_rank(state: str, level: str) -> int:
+    """Authority rank of a stored key row: the stronger of its state and its level."""
+    return max(
+        _DURABLE_AUTHORITY_RANK.get(str(state or "").strip().upper(), _DURABLE_AUTHORITY_DEFAULT_RANK),
+        _LEVEL_RANK.get(str(level or "").strip().upper(), 0),
+    )
+
+
+def _durable_key_rows(db: Any, file_ids: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+    """Read the *durable* metadata authority for ``key``.
+
+    A :class:`KeyState` status is a transient resolver result: it is recomputed on every run from
+    candidates and acoustic rows and is never proof that a key was persisted. Only
+    ``field_decisions`` and ``manual_field_locks`` hold a stored key, so only those two tables may
+    answer "is this key already in the library".
+    """
+    ids = [str(f) for f in file_ids if str(f).strip()]
+    out: Dict[str, Dict[str, Any]] = {}
+    if not ids:
+        return out
+    try:
+        locks = db.get_manual_field_locks(file_ids=ids, field_name="key")
+    except Exception:
+        locks = {}
+    decisions: Dict[str, Dict[str, Any]] = {}
+    with db._get_connection() as conn:
+        for start in range(0, len(ids), 500):
+            chunk = ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                "SELECT file_id, value, level, state, reason, updated_utc FROM field_decisions "
+                f"WHERE field_name = 'key' AND file_id IN ({placeholders})",
+                tuple(chunk),
+            ).fetchall()
+            for row in rows:
+                decisions[str(row["file_id"])] = dict(row)
+    for fid in ids:
+        lock = (locks.get(fid) or {}).get("key") or {}
+        decision = decisions.get(fid) or {}
+        lock_key = canonical_camelot(lock.get("value"))
+        decision_key = canonical_camelot(decision.get("value"))
+        state = str(decision.get("state") or "").strip().upper()
+        level = str(decision.get("level") or "").strip().upper()
+        out[fid] = {
+            "present": bool(lock_key or decision_key),
+            "key": lock_key or decision_key,
+            "source": "manual_lock" if lock_key else ("field_decision" if decision_key else ""),
+            "state": state,
+            "level": level,
+            "rank": _durable_rank(state, level),
+            "manual_locked": bool(lock_key),
+            "reason": str(decision.get("reason") or "")[:300],
+            "updated_utc": str(decision.get("updated_utc") or lock.get("updated_utc") or ""),
+        }
+    return out
+
+
+def _recovery_bucket(
+    reusable: Mapping[str, Any],
+    durable: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Place one cached-evidence candidate in exactly one plan bucket, with its reason.
+
+    The safeguards are unchanged and explicit: a manual lock, a ``USER_LOCKED`` decision and an
+    existing *stronger* durable authority are excluded and named, never silently overwritten.
+    """
+    key = canonical_camelot(reusable.get("key"))
+    confidence = _confidence(reusable.get("confidence"))
+    proposed_level = "HIGH" if confidence == "HIGH" else "MEDIUM"
+    proposed_state = "HIGH_LOCKED" if confidence == "HIGH" else "MEDIUM_PROVISIONAL"
+    proposed_rank = _LEVEL_RANK.get(proposed_level, 1)
+    durable_key = canonical_camelot(durable.get("key"))
+    durable_state = str(durable.get("state") or "").strip().upper()
+    durable_rank = int(durable.get("rank") or 0)
+    base = {
+        "key": key,
+        "confidence": confidence,
+        "proposed_level": proposed_level,
+        "proposed_state": proposed_state,
+        "proposed_rank": proposed_rank,
+        "durable_key": durable_key,
+        "durable_state": durable_state,
+        "durable_rank": durable_rank,
+    }
+    if bool(durable.get("manual_locked")):
+        return {**base, "bucket": BUCKET_EXCLUDED, "reason": "manual_lock_preserved", "action": ""}
+    if durable_state == "USER_LOCKED":
+        return {
+            **base,
+            "bucket": BUCKET_EXCLUDED,
+            "reason": "existing_user_locked_decision",
+            "action": "",
+        }
+    if not durable_key:
+        return {
+            **base,
+            "bucket": BUCKET_CORRECTION,
+            "reason": "key_not_in_durable_authority",
+            "action": "persist_verified_key",
+        }
+    if durable_key == key:
+        if durable_rank >= proposed_rank:
+            return {
+                **base,
+                "bucket": BUCKET_ALREADY_VERIFIED,
+                "reason": "durable_authority_already_matches",
+                "action": "",
+            }
+        return {
+            **base,
+            "bucket": BUCKET_UPGRADE,
+            "reason": f"durable_authority_{durable_state.lower() or 'review'}_below_{proposed_state.lower()}",
+            "action": "upgrade_authority",
+        }
+    if durable_rank > proposed_rank:
+        return {
+            **base,
+            "bucket": BUCKET_EXCLUDED,
+            "reason": "existing_stronger_durable_authority",
+            "action": "",
+        }
+    return {
+        **base,
+        "bucket": BUCKET_CORRECTION,
+        "reason": f"durable_authority_holds_{durable_key}",
+        "action": "correct_key",
+    }
 
 
 def _acoustic_rows(db: Any, file_ids: Sequence[str]) -> Dict[str, Dict[str, Any]]:
@@ -335,6 +499,7 @@ def _classify_one(
     state: KeyState,
     comparisons: Sequence[Mapping[str, Any]],
     acoustic: Mapping[str, Any],
+    durable: Mapping[str, Any],
 ) -> Dict[str, Any]:
     key_current = bool(analyzer_version_supports_field(str(acoustic.get("analyzer_version") or ""), "key"))
     acoustic_key = canonical_camelot(acoustic.get("key"))
@@ -460,6 +625,19 @@ def _classify_one(
     if reusable:
         secondary.append(f"reusable:{reusable['source']}")
 
+    bucket: Dict[str, Any] = {}
+    if reusable:
+        bucket = _recovery_bucket(reusable, durable)
+        if bucket["bucket"] == BUCKET_ALREADY_VERIFIED:
+            # The durable authority already holds this exact key at an equal or stronger level.
+            action = ACTION_NONE
+            secondary.append("durable_authority_already_matches")
+        elif bucket["bucket"] == BUCKET_EXCLUDED:
+            action = ACTION_NONE
+            secondary.append(f"excluded:{bucket['reason']}")
+        elif bucket["bucket"] == BUCKET_UPGRADE:
+            secondary.append("authority_upgrade_available")
+
     return {
         "file_id": state.file_id,
         "name": state.name,
@@ -493,6 +671,18 @@ def _classify_one(
         "conflicts": [dict(conflict) for conflict in hard_conflicts],
         "soft_conflicts": [dict(conflict) for conflict in soft_conflicts],
         "reusable": reusable,
+        "durable_authority": {
+            "present": bool(durable.get("present")),
+            "key": str(durable.get("key") or ""),
+            "source": str(durable.get("source") or ""),
+            "state": str(durable.get("state") or ""),
+            "level": str(durable.get("level") or ""),
+            "manual_locked": bool(durable.get("manual_locked")),
+            "updated_utc": str(durable.get("updated_utc") or ""),
+        },
+        "recovery_bucket": bucket.get("bucket"),
+        "recovery_bucket_reason": str(bucket.get("reason") or ""),
+        "recovery_durable_action": str(bucket.get("action") or ""),
         "next_action": action,
     }
 
@@ -510,6 +700,7 @@ def classify_key_holds(
     ids = [state.file_id for state in states]
     candidates = db.get_candidates_map(ids, include_stale=True) if ids else {}
     acoustic_rows = _acoustic_rows(db, ids)
+    durable_rows = _durable_key_rows(db, ids)
     cleared = _cleared_families(config)
 
     holds: List[Dict[str, Any]] = []
@@ -523,7 +714,14 @@ def classify_key_holds(
             )
             for candidate in candidates.get(state.file_id, [])
         ]
-        holds.append(_classify_one(state, comparisons, acoustic_rows.get(state.file_id, {})))
+        holds.append(
+            _classify_one(
+                state,
+                comparisons,
+                acoustic_rows.get(state.file_id, {}),
+                durable_rows.get(state.file_id, {}),
+            )
+        )
 
     counts = {category: 0 for category in KEY_HOLD_CATEGORIES}
     secondary_counts: Dict[str, int] = {}
@@ -535,6 +733,31 @@ def classify_key_holds(
             secondary_counts[reason] = secondary_counts.get(reason, 0) + 1
 
     recoverable = [hold for hold in holds if hold.get("reusable")]
+    bucket_ids: Dict[str, List[str]] = {name: [] for name in RECOVERY_BUCKETS}
+    excluded_reasons: Dict[str, int] = {}
+    for hold in holds:
+        name = hold.get("recovery_bucket")
+        if not name:
+            continue
+        bucket_ids[name].append(str(hold["file_id"]))
+        if name == BUCKET_EXCLUDED:
+            reason = str(hold.get("recovery_bucket_reason") or "unspecified")
+            excluded_reasons[reason] = excluded_reasons.get(reason, 0) + 1
+    bucket_ids[BUCKET_CACHED] = sorted(str(hold["file_id"]) for hold in recoverable)
+    bucket_counts = {name: len(bucket_ids[name]) for name in RECOVERY_BUCKETS}
+    bucket_total = sum(
+        bucket_counts[name]
+        for name in (BUCKET_ALREADY_VERIFIED, BUCKET_UPGRADE, BUCKET_CORRECTION, BUCKET_EXCLUDED)
+    )
+    reanalysis_ids = sorted(
+        str(hold["file_id"]) for hold in holds if hold["next_action"] == ACTION_REANALYSE
+    )
+    resolver_verified_unpersisted = sorted(
+        str(hold["file_id"])
+        for hold in holds
+        if hold.get("status") == "verified"
+        and not (hold.get("durable_authority") or {}).get("present")
+    )
     payload = {
         "version": KEY_AUDIT_VERSION,
         "mode": "key_hold_attribution",
@@ -548,9 +771,41 @@ def classify_key_holds(
         "counts_by_secondary_reason": dict(sorted(secondary_counts.items())),
         "counts_by_next_action": dict(sorted(actions.items())),
         "recoverable_without_new_analysis": len(recoverable),
-        "requires_targeted_reanalysis": sum(
-            1 for hold in holds if hold["next_action"] == ACTION_REANALYSE
-        ),
+        # Five explicit buckets, reconciled by exact file ID (see ``recovery_reconciliation``).
+        "recovery_buckets": bucket_counts,
+        "recovery_bucket_file_ids": {name: bucket_ids[name] for name in RECOVERY_BUCKETS},
+        "excluded_candidates": [
+            {
+                "file_id": str(hold["file_id"]),
+                "name": str(hold.get("name") or ""),
+                "category": str(hold.get("category") or ""),
+                "reason": str(hold.get("recovery_bucket_reason") or ""),
+                "durable_key": str((hold.get("durable_authority") or {}).get("key") or ""),
+                "durable_state": str((hold.get("durable_authority") or {}).get("state") or ""),
+                "proposed_key": str((hold.get("reusable") or {}).get("key") or ""),
+                "detail": str(hold.get("detail") or ""),
+            }
+            for hold in holds
+            if hold.get("recovery_bucket") == BUCKET_EXCLUDED
+        ],
+        "excluded_candidate_reasons": dict(sorted(excluded_reasons.items())),
+        "recovery_reconciliation": {
+            "cached_evidence_available": len(recoverable),
+            "bucket_total": bucket_total,
+            "reconciled": len(recoverable) == bucket_total,
+            "identity": (
+                "exact file_id: every track with reusable cached evidence lands in exactly one of "
+                "already_verified / authority_upgrade / key_correction / excluded"
+            ),
+        },
+        "durable_authority": {
+            "source": "field_decisions(key) + manual_field_locks(key); never a resolver status",
+            "keys_stored": sum(1 for hold in holds if (hold.get("durable_authority") or {}).get("present")),
+            "resolver_verified_not_stored": len(resolver_verified_unpersisted),
+            "resolver_verified_not_stored_file_ids": resolver_verified_unpersisted,
+        },
+        "requires_targeted_reanalysis": len(reanalysis_ids),
+        "requires_targeted_reanalysis_file_ids": reanalysis_ids,
         "terms_holds": sum(1 for hold in holds if hold["category"] in TERMS_CATEGORIES),
         "identity_holds": counts.get(CATEGORY_IDENTITY, 0),
         "stale_acoustic_holds": counts.get(CATEGORY_STALE_ACOUSTIC, 0),
@@ -572,11 +827,19 @@ def classify_key_holds(
 def _plan_item(hold: Mapping[str, Any]) -> Dict[str, Any]:
     reusable = hold["reusable"] or {}
     key = canonical_camelot(reusable.get("key"))
+    durable = hold.get("durable_authority") or {}
     return {
         "file_id": str(hold["file_id"]),
         "name": str(hold.get("name") or ""),
         "category": str(hold.get("category") or ""),
         "reason": str(hold.get("reason") or ""),
+        "recovery_bucket": str(hold.get("recovery_bucket") or ""),
+        "bucket_reason": str(hold.get("recovery_bucket_reason") or ""),
+        "recovery_kind": str(hold.get("recovery_durable_action") or ""),
+        "durable_authority_present": bool(durable.get("present")),
+        "durable_previous_value": str(durable.get("key") or ""),
+        "durable_previous_state": str(durable.get("state") or ""),
+        "durable_previous_level": str(durable.get("level") or ""),
         "previous_key": str(hold.get("current_key") or ""),
         "previous_status": str(hold.get("status") or ""),
         "previous_confidence": str(hold.get("confidence") or ""),
@@ -608,24 +871,66 @@ def plan_key_only_recovery(
     """Build the immutable, read-only plan of keys recoverable from cached evidence."""
     audit = classify_key_holds(db, config, scope=scope, now_utc=now_utc)
     items: List[Dict[str, Any]] = []
+    invalid_camelot: List[Dict[str, str]] = []
     for hold in audit["holds"]:
-        if not hold.get("reusable"):
+        # Only a genuine durable-authority change is planned. "Already verified" now means the key
+        # is stored in field_decisions/manual_field_locks, never that a resolver reported it.
+        if hold.get("recovery_bucket") not in (BUCKET_UPGRADE, BUCKET_CORRECTION):
             continue
         item = _plan_item(hold)
         if item["key"] not in CAMELOT_KEYS:
-            continue
-        if item["key"] == item["previous_key"] and item["previous_status"] == "verified":
+            invalid_camelot.append(
+                {"file_id": item["file_id"], "reason": "invalid_camelot_value", "key": item["key"]}
+            )
             continue
         items.append(item)
     items.sort(key=lambda item: item["file_id"])
 
     counts_by_category: Dict[str, int] = {}
     counts_by_confidence: Dict[str, int] = {}
+    counts_by_kind: Dict[str, int] = {}
     for item in items:
         counts_by_category[item["category"]] = counts_by_category.get(item["category"], 0) + 1
         counts_by_confidence[item["confidence"]] = (
             counts_by_confidence.get(item["confidence"], 0) + 1
         )
+        counts_by_kind[item["recovery_kind"]] = counts_by_kind.get(item["recovery_kind"], 0) + 1
+
+    buckets = audit["recovery_buckets"]
+    plan_ids = [item["file_id"] for item in items]
+    already_verified_ids = list(audit["recovery_bucket_file_ids"][BUCKET_ALREADY_VERIFIED])
+    excluded_ids = list(audit["recovery_bucket_file_ids"][BUCKET_EXCLUDED])
+    invalid_ids = [entry["file_id"] for entry in invalid_camelot]
+    partitioned = len(plan_ids) + len(already_verified_ids) + len(excluded_ids) + len(invalid_ids)
+    reconciliation = {
+        "audit_sha256": audit["audit_sha256"],
+        "cached_evidence_available": audit["recoverable_without_new_analysis"],
+        "already_verified_no_change_required": buckets[BUCKET_ALREADY_VERIFIED],
+        "authority_upgrade_available": buckets[BUCKET_UPGRADE],
+        "actual_key_correction_available": buckets[BUCKET_CORRECTION],
+        "excluded_candidates": buckets[BUCKET_EXCLUDED],
+        "excluded_candidate_reasons": dict(audit.get("excluded_candidate_reasons") or {}),
+        "plan_items": len(items),
+        "plan_item_file_ids": plan_ids,
+        "already_verified_file_ids": already_verified_ids,
+        "excluded_candidate_file_ids": excluded_ids,
+        "invalid_camelot_excluded": invalid_camelot,
+        "partitioned": partitioned,
+        "reconciled": (
+            audit["recoverable_without_new_analysis"] == partitioned
+            and len(set(plan_ids)) == len(plan_ids)
+            and not (set(plan_ids) & (set(already_verified_ids) | set(excluded_ids) | set(invalid_ids)))
+        ),
+        "identity": (
+            "exact file_id: cached evidence = plan items + already verified + excluded candidates; "
+            "no file_id appears in two buckets"
+        ),
+        "requires_targeted_reanalysis": audit["requires_targeted_reanalysis"],
+        "requires_targeted_reanalysis_matches_ids": (
+            audit["requires_targeted_reanalysis"]
+            == len(audit.get("requires_targeted_reanalysis_file_ids") or [])
+        ),
+    }
 
     payload: Dict[str, Any] = {
         "version": KEY_AUDIT_VERSION,
@@ -640,8 +945,15 @@ def plan_key_only_recovery(
         "summary": {
             "tracks_scanned": audit["total_tracks"],
             "recoverable_keys": len(items),
+            "cached_evidence_available": audit["recoverable_without_new_analysis"],
+            "already_verified_no_change_required": buckets[BUCKET_ALREADY_VERIFIED],
+            "authority_upgrade_available": buckets[BUCKET_UPGRADE],
+            "actual_key_correction_available": buckets[BUCKET_CORRECTION],
+            "excluded_candidates": buckets[BUCKET_EXCLUDED],
+            "excluded_candidate_reasons": dict(audit.get("excluded_candidate_reasons") or {}),
             "counts_by_category": dict(sorted(counts_by_category.items())),
             "counts_by_confidence": dict(sorted(counts_by_confidence.items())),
+            "counts_by_recovery_kind": dict(sorted(counts_by_kind.items())),
             "requires_targeted_reanalysis": audit["requires_targeted_reanalysis"],
             "held_for_terms": audit["terms_holds"],
             "manual_protected": audit["manual_protected"],
@@ -649,6 +961,7 @@ def plan_key_only_recovery(
             "new_provider_calls": 0,
             "new_audio_analyses": 0,
         },
+        "reconciliation": reconciliation,
         "hold_counts": audit["counts"],
         "hold_counts_by_next_action": audit["counts_by_next_action"],
         "routing_policy": {
@@ -771,8 +1084,22 @@ def apply_key_only_recovery(
                 }
             )
             continue
-        if str(hold.get("status") or "") == "verified" and str(hold.get("current_key") or "") == key:
+        bucket = str(hold.get("recovery_bucket") or "")
+        if bucket == BUCKET_ALREADY_VERIFIED:
             skipped.append({"file_id": file_id, "reason": "already_applied"})
+            continue
+        if bucket == BUCKET_EXCLUDED:
+            skipped.append(
+                {
+                    "file_id": file_id,
+                    "reason": str(hold.get("recovery_bucket_reason") or "excluded_candidate"),
+                }
+            )
+            continue
+        if bucket not in (BUCKET_UPGRADE, BUCKET_CORRECTION):
+            held.append(
+                {"file_id": file_id, "reason": "no_recovery_available_since_approval", "planned_key": key}
+            )
             continue
         if key not in CAMELOT_KEYS:
             held.append({"file_id": file_id, "reason": "invalid_camelot_value", "planned_key": key})
@@ -784,15 +1111,20 @@ def apply_key_only_recovery(
         try:
             with db._get_connection() as conn:
                 existing = conn.execute(
-                    "SELECT state, value FROM field_decisions WHERE file_id = ? AND field_name = 'key'",
+                    "SELECT state, level, value FROM field_decisions "
+                    "WHERE file_id = ? AND field_name = 'key'",
                     (file_id,),
                 ).fetchone()
                 if existing and str(existing["state"] or "").upper() == "USER_LOCKED":
                     skipped.append({"file_id": file_id, "reason": "existing_user_locked_decision"})
                     continue
                 if existing and str(existing["value"] or "") == key:
-                    skipped.append({"file_id": file_id, "reason": "already_applied"})
-                    continue
+                    # Never rewrite an authority level the write would lower; never write twice.
+                    if _durable_rank(
+                        str(existing["state"] or ""), str(existing["level"] or "")
+                    ) >= _LEVEL_RANK.get(level, 1):
+                        skipped.append({"file_id": file_id, "reason": "already_applied"})
+                        continue
                 conn.execute(
                     "INSERT INTO field_decisions (file_id, field_name, value, level, state, reason, updated_utc) "
                     "VALUES (?, 'key', ?, ?, ?, ?, ?) "
@@ -884,15 +1216,32 @@ def apply_key_only_recovery(
 def key_hold_report_lines(report: Mapping[str, Any], limit: int = 10) -> List[str]:
     """Short operator lines for the CLI: one line per non-empty category plus a recovery line."""
     counts = report.get("counts") or {}
+    buckets = report.get("recovery_buckets") or {}
     lines = [
         f"Tracks evaluated: {report.get('total_tracks', 0)}",
-        f"Recoverable from cached evidence: {report.get('recoverable_without_new_analysis', 0)}",
-        f"Targeted key re-analysis needed: {report.get('requires_targeted_reanalysis', 0)}",
+        f"Cached evidence available: {report.get('recoverable_without_new_analysis', 0)}",
+        f"  already verified, no change required: "
+        f"{buckets.get(BUCKET_ALREADY_VERIFIED, 0)}",
+        f"  confidence/authority upgrade available: {buckets.get(BUCKET_UPGRADE, 0)}",
+        f"  actual key correction available: {buckets.get(BUCKET_CORRECTION, 0)}",
+        f"  excluded candidates: {buckets.get(BUCKET_EXCLUDED, 0)}",
     ]
+    for reason, count in sorted((report.get("excluded_candidate_reasons") or {}).items()):
+        lines.append(f"    excluded ({reason}): {count}")
+    lines.append(f"Targeted key re-analysis needed: {report.get('requires_targeted_reanalysis', 0)}")
+    durable = report.get("durable_authority") or {}
+    lines.append(
+        f"  keys stored in the durable authority: {durable.get('keys_stored', 0)}"
+        f" (resolver-verified but not stored: {durable.get('resolver_verified_not_stored', 0)})"
+    )
     for category in KEY_HOLD_CATEGORIES:
         if counts.get(category):
             lines.append(f"  {category}: {counts[category]}")
-    examples = [hold for hold in report.get("holds") or [] if hold.get("reusable")][:limit]
+    examples = [
+        hold
+        for hold in report.get("holds") or []
+        if hold.get("recovery_bucket") in (BUCKET_UPGRADE, BUCKET_CORRECTION)
+    ][:limit]
     for hold in examples:
         reusable = hold["reusable"]
         lines.append(
