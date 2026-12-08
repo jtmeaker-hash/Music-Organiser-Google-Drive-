@@ -123,7 +123,7 @@ candidate (see known issues).
 ## Verification performed
 
 - Baseline v2.1.7.3 suite in this worktree: 811 passed, 3 failed.
-- Final v2.2.0 suite: **873 passed, 0 failed** (`pytest -q`, 201 s).
+- Final v2.2.0 suite: **875 passed, 0 failed** (`pytest -q`, 168 s).
 - New v2.2.0 regressions: 58 passed (`tests/test_v220_roadtrip.py` 36 +
   `tests/test_v220_acceptance.py` 22).
 - Functional smoke run earlier in development: v3->v4 migration, conflict held (acoustic 8A vs

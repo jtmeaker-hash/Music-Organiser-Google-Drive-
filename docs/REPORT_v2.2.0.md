@@ -149,7 +149,7 @@ in the existing approved route execution, so creating a folder cannot move a fil
 ## 8. Tests and verification
 
 - Baseline (v2.1.7.3, untouched): 811 passed, 3 failed.
-- Candidate: **873 passed, 0 failed** (`pytest -q`, 201 s). The three baseline failures were
+- Candidate: **875 passed, 0 failed** (`pytest -q`, 168 s). The three baseline failures were
   environment-bound, not product defects, and are resolved:
   - the two `test_v206_acoustic_*` FLAC cases now decode with `imageio-ffmpeg`;
   - `test_stage1_installer.py::test_installer_dry_run_system_editable_and_preserves_config` passes
@@ -160,11 +160,13 @@ in the existing approved route execution, so creating a folder cannot move a fil
 - New: `tests/test_v220_roadtrip.py` (36 tests) covering Camelot, registry licensing/selection,
   GetSongBPM/AcousticBrainz parsing, key states/conflicts/locks, Sheet key sync holds, folder
   dedupe/creation, reliability, schema 3→4 migration, tuning correction and detuned key detection.
-- New: `tests/test_v220_acceptance.py` (22 tests) covering field-specific 2.0.7/2.2.0 evidence,
-  BPM-only Sheet candidates, preserved BPM after a keyless reanalysis, provider-family unification
-  and pacing, no-repeat provider work, independent HIGH/MEDIUM field writes, parent-first nested
-  folder creation, mapping-hash binding, backup verification and migration idempotency, and every
-  documented CLI command.
+- New: `tests/test_v220_acceptance.py` (24 tests) covering field-specific 2.0.7/2.2.0 evidence,
+  BPM-only Sheet candidates, preserved BPM after a keyless reanalysis, migration-level retention of
+  an accepted HIGH 2.0.7 key with `key_reanalysis_eligible=true`, provider-family unification and
+  pacing, one-time recovery for terminal records with no GetSongBPM audit entry, transient-failure
+  retries, no-repeat provider work, independent HIGH/MEDIUM field writes, parent-first nested
+  folder creation, mapping-hash binding, backup verification and migration idempotency, read-only
+  `migrate --preview` at the CLI, and every documented CLI command.
 - Superseded assertions changed deliberately: schema version 3→4, analyzer version 2.0.7→2.2.0,
   `SHEET_SETUP_VERSION` v2.1.6.1→v2.2.0, menu labels, version 2.2.0. No behavioural assertion was
   weakened.
@@ -226,10 +228,11 @@ live database, no Drive access); the offline equivalents in this worktree were t
 
 ### Upgrade the existing installation
 
-Use the existing checkout and environment; do not create a second clone, venv or config path.
+Use the existing checkout and environment; do not create a second clone, venv or config path. The
+installed `ffmpeg` is already present and is not reinstalled.
 
 ```bash
-cd ~/Music-Organiser-Google-Drive-.
+cd /root/Music-Organiser-Google-Drive-.
 git fetch origin
 git checkout release/v2.2.0
 git pull --ff-only origin release/v2.2.0
@@ -248,8 +251,8 @@ Configuration and the database stay under the existing MusicVault config path; n
 Then, still without touching Drive:
 
 ```bash
-musicvault acoustic-audit --export-json acoustic_audit_220.json
-musicvault library-audit --export-json library_audit_220.json
+python -m musicvault acoustic-audit --export-json acoustic_audit_220.json
+python -m musicvault library-audit --export-json library_audit_220.json
 ```
 
 The audit must show BPM as current for 2.0.7 rows, older keys retained with
@@ -264,12 +267,12 @@ apply steps. Nothing is written to the Sheet or Drive without its own preview ha
 ### Post-installation read-only acceptance
 
 ```bash
-musicvault status
-musicvault progress --once
-musicvault reliability
-musicvault acoustic-audit --export-json acoustic_audit_220.json
-musicvault library-audit --scope all --export-json library_audit_220.json --export-summary audit_summary_220.json
-musicvault providers
+python -m musicvault status
+python -m musicvault progress --once
+python -m musicvault reliability
+python -m musicvault acoustic-audit --export-json acoustic_audit_220.json
+python -m musicvault library-audit --scope all --export-json library_audit_220.json --export-summary audit_summary_220.json
+python -m musicvault providers
 ```
 
 Acceptance: `progress` categories sum to the library and agree with `library-audit`; BPM is current

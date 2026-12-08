@@ -436,14 +436,34 @@ class ProviderPolicy:
                 f"ELSE 0 END)"
             )
             return f"({pending} OR {explicit_deferred})"
+        def _provider_never_audited(family: str) -> str:
+            """Terminal records that predate this provider have no audit entry at all.
+
+            This is deliberately limited to terminal, non-incomplete research so a transient failure
+            (which records an audit status and/or research_incomplete) keeps using the normal retry
+            path instead of being treated as a brand-new provider opportunity forever.
+            """
+            audit = AUDIT_NAMES[family]
+            return (
+                "(tracks.research_status IN ('success', 'partial', 'no_match')"
+                " AND COALESCE(tracks.research_attempts, 0) > 0"
+                " AND COALESCE(tracks.research_incomplete, 0) = 0"
+                f" AND (CASE WHEN json_valid(tracks.provider_calls_json) THEN "
+                f"json_extract(tracks.provider_calls_json, '$.{audit}') IS NULL ELSE 1 END))"
+            )
+
         new_provider = " OR ".join(
-            f"json_extract(provider_calls_json, '$.{AUDIT_NAMES[family]}.status')='not_configured'"
+            "("
+            f"(CASE WHEN json_valid(tracks.provider_calls_json) THEN "
+            f"json_extract(tracks.provider_calls_json, '$.{AUDIT_NAMES[family]}.status')='not_configured' "
+            "ELSE 0 END)"
+            f" OR {_provider_never_audited(family)}"
+            ")"
             for family in active
             if self.is_required(family)
         )
         if new_provider:
-            return f"""({pending} OR (CASE WHEN json_valid(provider_calls_json)
-                         THEN ({new_provider}) ELSE 0 END))"""
+            return f"({pending} OR ({new_provider}))"
         return pending
 
 

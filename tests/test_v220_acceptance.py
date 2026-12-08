@@ -698,11 +698,23 @@ def test_new_provider_recovers_a_terminal_track_without_repeating_completed_work
 
     _track("new")
     _track("done")
+    _track("legacy")
+    _track("retry")
     with db._get_connection() as conn:
         conn.execute(
-            "UPDATE tracks SET research_attempts=1, "
-            "provider_calls_json=? WHERE file_id='done'",
-            (            '{"GetSongBPM": {"status": "success"}}',),
+            "UPDATE tracks SET research_attempts=1, provider_calls_json=? WHERE file_id='done'",
+            ('{"GetSongBPM": {"status": "success"}}',),
+        )
+        # Terminal record created before GetSongBPM existed: no GetSongBPM audit key at all.
+        conn.execute(
+            "UPDATE tracks SET research_attempts=1, provider_calls_json=? WHERE file_id='legacy'",
+            ('{"MusicBrainz": {"status": "success"}}',),
+        )
+        # A transient provider failure must stay on the normal retry path.
+        conn.execute(
+            "UPDATE tracks SET research_status='retryable_failure', research_attempts=1, "
+            "research_incomplete=1, provider_calls_json=? WHERE file_id='retry'",
+            ('{"GetSongBPM": {"status": "retryable_failure"}}',),
         )
 
     class _Provider:
@@ -722,6 +734,8 @@ def test_new_provider_recovers_a_terminal_track_without_repeating_completed_work
     )
     ids = {t.file_id for t in selected}
     assert "new" in ids, "a provider that was not configured at research time must get one recovery attempt"
+    assert "legacy" in ids, "a terminal record with no provider audit entry must get one recovery attempt"
+    assert "retry" in ids, "a transient provider failure must remain retryable"
     assert "done" not in ids, "completed provider work must not be repeated"
 
 
@@ -753,3 +767,79 @@ def test_progress_reconciles_the_exact_production_acoustic_counts(tmp_path):
     assert acoustic["library_total"] == 2295
     assert acoustic["analyses_total"] == 1154
     assert acoustic["categories_reconcile"] is True
+
+
+def test_migration_keeps_an_accepted_old_key_usable_and_flags_reanalysis(tmp_path):
+    from musicvault.core.key_recovery import evaluate_key_state
+
+    path = tmp_path / "lib.db"
+    db = Database(path)
+    db.save_track(
+        Track(
+            file_id="oldkey",
+            name="Artist - Old.flac",
+            metadata=TrackMetadata(version="v1", artist="Artist", title="Old"),
+        )
+    )
+    db.save_acoustic_analysis(
+        {
+            "file_id": "oldkey",
+            "content_version": "v1",
+            "status": "completed",
+            "analyzer_version": "2.0.7",
+            "bpm": 150,
+            "bpm_confidence": "HIGH",
+            "raw_key": "8A",
+            "key": "8A",
+            "key_confidence": "HIGH",
+        }
+    )
+    with db._get_connection() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO field_decisions "
+            "(file_id, field_name, value, level, state, reason, updated_utc) "
+            "VALUES ('oldkey', 'key', '8A', 'HIGH', 'VERIFIED', 'acoustic', '2026-01-01T00:00:00Z')"
+        )
+    _downgrade_to_v3(db)
+    migrated = Database(path)
+    assert migrated.get_schema_version() == 4
+    with migrated._get_connection() as conn:
+        analysis = dict(
+            conn.execute("SELECT * FROM acoustic_analyses WHERE file_id='oldkey'").fetchone()
+        )
+        decision = dict(
+            conn.execute(
+                "SELECT value, state FROM field_decisions WHERE file_id='oldkey' AND field_name='key'"
+            ).fetchone()
+        )
+    state = evaluate_key_state(
+        {
+            "file_id": "oldkey",
+            "acoustic_key": analysis["key"],
+            "acoustic_confidence": analysis["key_confidence"],
+            "acoustic_status": analysis["status"],
+            "analyzer_version": analysis["analyzer_version"],
+        },
+        [],
+    )
+    assert decision == {"value": "8A", "state": "VERIFIED"}
+    assert state.accepted is True and state.current_key == "8A"
+    assert state.acoustic_key_current is False
+    assert state.key_reanalysis_eligible is True
+
+
+def test_migrate_preview_cli_never_initializes_or_migrates(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import musicvault.__main__ as cli
+
+    path = tmp_path / "lib.db"
+    db = Database(path)
+    _downgrade_to_v3(db)
+    assert Database(path, initialize=False).get_schema_version() == 3
+    monkeypatch.setattr(
+        cli, "Config", lambda: SimpleNamespace(db_path=path, redact=lambda value: value)
+    )
+    assert cli.main(["migrate", "--preview"]) == 0
+    assert Database(path, initialize=False).get_schema_version() == 3
+    assert not list(tmp_path.glob("*.pre_v220_schema4_*"))
