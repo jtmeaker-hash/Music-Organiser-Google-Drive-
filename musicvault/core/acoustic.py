@@ -156,7 +156,7 @@ _SUBGENRE_TEMPO_BANDS: Dict[str, Tuple[float, float]] = {
 }
 
 
-ACOUSTIC_ANALYZER_VERSION = "2.0.7"
+ACOUSTIC_ANALYZER_VERSION = "2.2.0"
 
 # Minimum 2x autocorrelation support required before a hardstyle-family fold correction is applied.
 # Measured on synthetic kick patterns at 75-80 BPM: the genuine double-time harmonic peak scores
@@ -390,19 +390,87 @@ def _rfft_mag_2048(frame: Sequence[float]) -> List[float]:
 
 # Map FFT bins (at decimated sr = 5512.5 Hz, bin width = 2.69165 Hz) to pitch classes 0..11
 _CHROMA_SR = TARGET_SR / 2.0
-_BIN_TO_PC_WEIGHTS: List[Tuple[int, int, float]] = []
-for _b in range(22, 760):  # ~59 Hz (B1) .. ~2045 Hz (C7)
-    _freq = _b * _CHROMA_SR / _FFT_N
-    if _freq < 61.7 or _freq > 1980.0:
-        continue
-    _midi_f = 69.0 + 12.0 * math.log2(_freq / 440.0)
-    _nearest_m = round(_midi_f)
-    _dev = abs(_midi_f - _nearest_m)
-    if _dev <= 0.42:
-        # Emphasize bass/low-mid tonic fundamentals (62..330 Hz) + mid harmonic triad (330..880 Hz)
-        _tune_w = math.cos(_dev * math.pi / 0.84) ** 2
-        _reg_w = 1.28 if 62.0 <= _freq <= 260.0 else (1.0 if _freq <= 880.0 else 0.65)
-        _BIN_TO_PC_WEIGHTS.append((_b, int(_nearest_m) % 12, _tune_w * _reg_w))
+
+
+def _build_bin_weights(tuning_cents: float = 0.0) -> List[Tuple[int, int, float]]:
+    """Map FFT bins to pitch classes with an explicit tuning offset (v2.2.0).
+
+    ``tuning_cents`` corrects a globally detuned track before energy is folded onto a semitone, which
+    stops a +20/-20 cent master from splitting one pitch class across two neighbours. The temporal
+    median in ``_window_harmonic_chroma`` already removes most kick transients, so the low band is
+    not blanket-attenuated: doing that measurably narrowed the margin on real chord progressions.
+    """
+    weights: List[Tuple[int, int, float]] = []
+    for bin_index in range(22, 760):  # ~59 Hz (B1) .. ~2045 Hz (C7)
+        freq = bin_index * _CHROMA_SR / _FFT_N
+        if freq < 61.7 or freq > 1980.0:
+            continue
+        midi_f = 69.0 + 12.0 * math.log2(freq / 440.0) - (float(tuning_cents) / 100.0)
+        nearest = round(midi_f)
+        dev = abs(midi_f - nearest)
+        if dev > 0.42:
+            continue
+        tune_w = math.cos(dev * math.pi / 0.84) ** 2
+        reg_w = 1.28 if 62.0 <= freq <= 260.0 else (1.0 if freq <= 880.0 else 0.65)
+        weights.append((bin_index, int(nearest) % 12, tune_w * reg_w))
+    return weights
+
+
+_BIN_TO_PC_WEIGHTS = _build_bin_weights(0.0)
+_TUNING_WEIGHT_CACHE: Dict[int, List[Tuple[int, int, float]]] = {0: _BIN_TO_PC_WEIGHTS}
+
+
+def _weights_for_tuning(tuning_cents: float) -> List[Tuple[int, int, float]]:
+    """Cache weights per 2-cent bucket so per-window tuning correction stays cheap."""
+    bucket = int(round(float(tuning_cents) / 2.0)) * 2
+    cached = _TUNING_WEIGHT_CACHE.get(bucket)
+    if cached is None:
+        cached = _build_bin_weights(float(bucket))
+        _TUNING_WEIGHT_CACHE[bucket] = cached
+    return cached
+
+
+def estimate_tuning_cents(spectra: Sequence[Sequence[float]]) -> float:
+    """Estimate a global tuning offset in cents from spectral peaks (-50..+50).
+
+    Peaks between 62 Hz and 2 kHz vote on how far they sit from equal temperament. The result is a
+    magnitude-weighted circular mean, so one stray partial cannot drag the whole track. Perfectly
+    tuned material returns ~0 and the existing behaviour is preserved.
+    """
+    x_total = 0.0
+    y_total = 0.0
+    for spectrum in spectra:
+        if not spectrum:
+            continue
+        magnitudes = [spectrum[b] if b < len(spectrum) else 0.0 for b in range(22, 760)]
+        positives = sorted(value for value in magnitudes if value > 1e-9)
+        if len(positives) < 8:
+            continue
+        floor = positives[len(positives) // 2]
+        threshold = max(floor * 1.5, 1e-6)
+        for offset, magnitude in enumerate(magnitudes):
+            bin_index = 22 + offset
+            if magnitude < threshold:
+                continue
+            if 0 < offset < len(magnitudes) - 1:
+                if magnitude < magnitudes[offset - 1] or magnitude < magnitudes[offset + 1]:
+                    continue
+            freq = bin_index * _CHROMA_SR / _FFT_N
+            midi_f = 69.0 + 12.0 * math.log2(freq / 440.0)
+            cents = (midi_f - round(midi_f)) * 100.0
+            angle = 2.0 * math.pi * cents / 100.0
+            x_total += magnitude * math.cos(angle)
+            y_total += magnitude * math.sin(angle)
+    if x_total == 0.0 and y_total == 0.0:
+        return 0.0
+    mean_angle = math.atan2(y_total, x_total)
+    cents = max(-50.0, min(50.0, mean_angle * 100.0 / (2.0 * math.pi)))
+    # A few cents is estimator noise on noisy material, not a detuned master. Correcting it splits
+    # triad energy across neighbouring bins and cost the noise-degraded calibration a tier, so the
+    # correction only engages for genuinely offset recordings (>= 5 cents).
+    if abs(cents) < 5.0:
+        return 0.0
+    return cents
 
 
 # ---------------------------------------------------------------------------
@@ -1861,6 +1929,9 @@ def _window_harmonic_chroma(samples: array.array) -> Optional[List[float]]:
     if len(spectra) < 5:
         return None
 
+    tuning_cents = estimate_tuning_cents(spectra)
+    bin_weights = _weights_for_tuning(tuning_cents)
+
     chroma_acc = [0.0] * 12
     tonal_frames = 0
     for t_i in range(len(spectra)):
@@ -1869,7 +1940,7 @@ def _window_harmonic_chroma(samples: array.array) -> Optional[List[float]]:
         s_next = spectra[min(len(spectra) - 1, t_i + 1)]
 
         frame_pc = [0.0] * 12
-        for b_idx, pc, w in _BIN_TO_PC_WEIGHTS:
+        for b_idx, pc, w in bin_weights:
             # 3-point temporal median suppresses 1-frame percussive kicks/snares!
             a, b, c = s_prev[b_idx], s_cur[b_idx], s_next[b_idx]
             med = a + b + c - min(a, b, c) - max(a, b, c)
