@@ -175,4 +175,5 @@ code failure).
 5. Rollback is a plain checkout of `release/v2.2.3` / the previous commit; this hotfix changes no
    schema and no stored data by itself.
 
-Hotfix commit: recorded by the follow-up documentation commit on `release/v2.2.3.1`.
+Hotfix commit: `a8e958ddf4c5305495133c154964f0eb83e2d78e` on `release/v2.2.3.1`
+(parent `25890671173807ef45398b2871e9da9fea984c6b`).
