@@ -37,7 +37,7 @@ Acceptance:
 - All tests pass. The two `test_v206_acoustic_*` FLAC tests need `imageio-ffmpeg` (already a
   dependency used by the acoustic path), and the installer dry-run test needs no pre-installed
   packages.
-- `tests/test_v220_roadtrip.py` must be 36/36 and `tests/test_v220_acceptance.py` 20/20.
+- `tests/test_v220_roadtrip.py` must be 36/36 and `tests/test_v220_acceptance.py` 22/22.
 - Record the exact counts in the acceptance log.
 
 ## 2. Schema migration

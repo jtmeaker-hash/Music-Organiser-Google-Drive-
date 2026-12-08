@@ -83,12 +83,15 @@ Analyzer 2.2.0 changed only the key path, so evidence compatibility is per field
 | Field | Minimum analyzer | 2.0.7 row | 2.2.0 row |
 | --- | --- | --- | --- |
 | BPM | 2.0.7 | current | current |
-| Key | 2.2.0 | stale for key only | current |
+| Key | 2.2.0 | retained + reanalysis flag | current |
 
 Consequences implemented and tested:
 
 - Sheet write previews keep a 2.0.7 BPM and drop only its key (`stale_acoustic_key_fields_skipped`).
-- Key recovery refuses a pre-2.2.0 acoustic key (`acoustic_key_requires_targeted_reanalysis`).
+- Key recovery **retains** a pre-2.2.0 acoustic key with its confidence and provenance, sets
+  `acoustic_key_current=false` and flags `key_reanalysis_eligible=true`
+  (`acoustic_key_older_analyzer_reanalysis_available`). Acceptance is historical; improved
+  reanalysis is a separate option.
 - A completed 2.2.0 analysis with no promotable key preserves a previously accepted BPM instead of
   invalidating it (`bpm_evidence_preserved`).
 - `acoustic-audit` reports `bpm_stale_analyzer_version` and `key_stale_analyzer_version` separately,
@@ -145,7 +148,7 @@ in the existing approved route execution, so creating a folder cannot move a fil
 ## 8. Tests and verification
 
 - Baseline (v2.1.7.3, untouched): 811 passed, 3 failed.
-- Candidate: **870 passed, 0 failed** (`pytest -q`, 228 s). The three baseline failures were
+- Candidate: **873 passed, 0 failed** (`pytest -q`, 201 s). The three baseline failures were
   environment-bound, not product defects, and are resolved:
   - the two `test_v206_acoustic_*` FLAC cases now decode with `imageio-ffmpeg`;
   - `test_stage1_installer.py::test_installer_dry_run_system_editable_and_preserves_config` passes
@@ -156,7 +159,7 @@ in the existing approved route execution, so creating a folder cannot move a fil
 - New: `tests/test_v220_roadtrip.py` (36 tests) covering Camelot, registry licensing/selection,
   GetSongBPM/AcousticBrainz parsing, key states/conflicts/locks, Sheet key sync holds, folder
   dedupe/creation, reliability, schema 3→4 migration, tuning correction and detuned key detection.
-- New: `tests/test_v220_acceptance.py` (20 tests) covering field-specific 2.0.7/2.2.0 evidence,
+- New: `tests/test_v220_acceptance.py` (22 tests) covering field-specific 2.0.7/2.2.0 evidence,
   BPM-only Sheet candidates, preserved BPM after a keyless reanalysis, provider-family unification
   and pacing, no-repeat provider work, independent HIGH/MEDIUM field writes, parent-first nested
   folder creation, mapping-hash binding, backup verification and migration idempotency, and every
@@ -170,15 +173,20 @@ in the existing approved route execution, so creating a folder cannot move a fil
 1. Real hardstyle/hardcore accuracy unmeasured (see §4).
 2. GetSongBPM attribution must be visible wherever its values are displayed.
 3. AcousticBrainz coverage is weak for hard dance and frozen since 2022.
-4. Analyzer 2.2.0 marks the **key** of stored 2.0.7 evidence for targeted reanalysis; BPM is
-   preserved. Reanalysis still decodes audio, so run it bounded and resumable.
+4. Analyzer 2.2.0 flags stored 2.0.7 keys for optional improved reanalysis; the accepted key and
+   BPM are preserved meanwhile. Reanalysis still decodes audio, so run it bounded and resumable.
 5. Nested destination **routing is supported** when the `Vault/<Parent>/<Subgenre>` folder already
    exists; the optional subgenre falls back to the verified parent folder when it is absent. Missing
    nested folders are still created by the separate approved folder-creation step.
 6. Real accuracy remains unmeasured until `docs/BENCHMARK_v2.2.0.md` runs with independent labels.
-7. Machine key columns require an explicit `sheet-setup --key-columns` before `key-sync` can write
+7. Sheet-driven subgenre sync still persists explicit `User Genre`/`User Subgenre` cells as
+   `USER_LOCKED` decisions through `subgenre-sync`/`manual-classify`; that step is **not** a Drive
+   move. Routing then consumes the durable lock and moves into the existing nested subgenre folder.
+   If that folder is missing, run the approved folder-creation step first; a move never creates or
+   flattens a folder automatically.
+8. Machine key columns require an explicit `sheet-setup --key-columns` before `key-sync` can write
    them.
-8. The staged commits are local to the candidate branch; nothing has been pushed or published.
+9. The staged commits are local to the candidate branch; nothing has been pushed or published.
 
 ## 11. Production baseline reconciliation
 
@@ -208,22 +216,32 @@ live database, no Drive access); the offline equivalents in this worktree were t
    `musicvault validate --scope all --export-json measurements_207.json`.
 3. Read the impact without touching anything: `musicvault migrate --preview` (no lock, no backup,
    no schema change).
-4. Take a verified backup outside the candidate checkout:
-   `musicvault backup --label v2173_final_pre_v220` (the device already holds this backup).
+4. The verified production backup `v2173_final_pre_v220` already exists. Confirm it once more
+   immediately before any migrating command with:
+   `musicvault backup --label v2173_final_pre_v220_confirm`. `musicvault migrate` also creates and
+   verifies its own `pre_v220_schema4` copy and aborts before schema change if either the source or
+   backup fails `PRAGMA integrity_check` or a row-count check.
 
-### Upgrade in an isolated environment
+### Upgrade the existing installation
+
+Use the existing checkout and environment; do not create a second clone, venv or config path.
 
 ```bash
-cd ~/musicvault-src            # a clean clone, not the running install
-git fetch origin && git checkout freebuff/v220-roadtrip   # or the reviewed release tag
-python -m venv .venv && . .venv/bin/activate
-pip install -e .
-musicvault --version           # must print 2.2.0
-musicvault status              # reads the existing DB; no network, no writes
-musicvault migrate --preview   # optional: read-only 3 -> 4 impact, no lock
-musicvault migrate --confirm-stopped   # verifies pre_v220_schema4 backup, then schema 3 -> 4
-musicvault status              # confirm schema 4 and intact counts
+cd ~/Music-Organiser-Google-Drive-.
+git fetch origin
+git checkout freebuff/v220-roadtrip
+git pull --ff-only origin freebuff/v220-roadtrip
+source .venv/bin/activate          # the existing environment; no dependency reinstall
+python -m musicvault --version     # must print 2.2.0
+python -m musicvault status        # reads the existing DB; no network, no writes
+python -m musicvault migrate --preview   # read-only 3 -> 4 impact, no lock
+python -m musicvault backup --label v2173_final_pre_v220_confirm
+python -m musicvault migrate --confirm-stopped   # verified backup first, then schema 3 -> 4
+python -m musicvault status        # confirm schema 4 and intact counts
 ```
+
+Use the module form so the existing editable/console entry point cannot mask the checked-out code.
+Configuration and the database stay under the existing MusicVault config path; nothing is moved.
 
 Then, still without touching Drive:
 
@@ -232,9 +250,10 @@ musicvault acoustic-audit --export-json acoustic_audit_220.json
 musicvault library-audit --export-json library_audit_220.json
 ```
 
-The audit must show BPM as current for 2.0.7 rows and only key reanalysis outstanding. Run that
-reanalysis bounded and resumable (`musicvault analyze-acoustic --scope all --limit N --apply`),
-then export the 2.2.0 measurements and score both runs.
+The audit must show BPM as current for 2.0.7 rows, older keys retained with
+`key_reanalysis_eligible=true`, and no accepted key silently removed. Improved key reanalysis is
+optional and bounded (`musicvault analyze-acoustic --scope all --limit N --apply`); then export the
+2.2.0 measurements and score both runs.
 
 Only after the audit and the benchmark review: switch the live install to the candidate, then use
 `musicvault sheet-setup --key-columns` (opt-in), `vault-folder-plan --mapping ...`, and the approved
@@ -252,14 +271,16 @@ musicvault providers
 ```
 
 Acceptance: `progress` categories sum to the library and agree with `library-audit`; BPM is current
-for 2.0.7 rows while only key reanalysis is outstanding; no failed count disappears; provider
-licensing shows the CC BY 4.0 attribution requirement. Compare exact file IDs, never just totals.
+for 2.0.7 rows; older keys are retained and merely flagged for optional improved reanalysis; no
+failed count disappears; provider licensing shows the CC BY 4.0 attribution requirement. Compare
+exact file IDs, never just totals.
 
 ### Recommended execution order
 
 1. Online metadata recovery first (`musicvault research` / key recovery research) — it is cheap and
    may resolve fields without any audio decode.
-2. Targeted acoustic key reanalysis, bounded and resumable; BPM is reused, not re-measured.
+2. Optional targeted acoustic key reanalysis, bounded and resumable; historical keys remain accepted
+   meanwhile, and BPM is reused, not re-measured.
 3. `key-recovery plan` -> approved `apply` for accepted HIGH/MEDIUM keys.
 4. `sheet-setup --key-columns` once, then `key-sync` preview -> approved apply.
 5. `vault-folder-plan --mapping ...` -> approved `vault-folder-execute` for missing folders.

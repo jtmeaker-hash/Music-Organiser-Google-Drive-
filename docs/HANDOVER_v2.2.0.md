@@ -72,9 +72,10 @@ headers and two dropdowns. The key columns are never added to a live sheet impli
 2.2.0 changed only the harmonic key path (tuning correction before chroma folding). BPM analysis is
 unchanged since 2.0.7, so evidence compatibility is now **per field**:
 
-- A 2.0.7 analysis keeps a valid BPM (`bpm_currency=current`); its key is
-  `stale_analyzer` and is excluded from key recovery and live key writes until a targeted key
-  reanalysis at 2.2.0.
+- A 2.0.7 analysis keeps a valid BPM (`bpm_currency=current`). Its accepted key is **retained**
+  with its confidence and provenance (`acoustic_key_current=false`), and separately flagged
+  `key_reanalysis_eligible=true`. A newer analyzer is an opportunity for improved analysis, not a
+  reason to erase or downgrade an accepted historical measurement.
 - `sheets_sync` no longer drops the whole local-acoustic candidate: a 2.0.7 candidate is written as
   BPM-only (key removed) and reported as `stale_acoustic_key_fields_skipped`.
 - If a 2.2.0 reanalysis produces no promotable key, a previously accepted BPM from compatible
@@ -121,9 +122,9 @@ candidate (see known issues).
 ## Verification performed
 
 - Baseline v2.1.7.3 suite in this worktree: 811 passed, 3 failed.
-- Final v2.2.0 suite: **870 passed, 0 failed** (`pytest -q`, 228 s).
-- New v2.2.0 regressions: 56 passed (`tests/test_v220_roadtrip.py` 36 +
-  `tests/test_v220_acceptance.py` 20).
+- Final v2.2.0 suite: **873 passed, 0 failed** (`pytest -q`, 201 s).
+- New v2.2.0 regressions: 58 passed (`tests/test_v220_roadtrip.py` 36 +
+  `tests/test_v220_acceptance.py` 22).
 - Functional smoke run earlier in development: v3->v4 migration, conflict held (acoustic 8A vs
   provider 8B), manual lock applied, folder alias dedupe, stall classification.
 

@@ -37,9 +37,10 @@ must be reviewed before any install or publish.
   on degraded material is never "corrected" (that regressed the noise calibration by a tier in
   testing). Analyzer compatibility is now **per field**: 2.2.0 changed only the key path, so a 2.0.7
   BPM stays current while only its key is marked for targeted reanalysis. Sheet writes keep the BPM
-  and drop the stale key (`stale_acoustic_key_fields_skipped`); key recovery refuses a pre-2.2.0
-  acoustic key; a 2.2.0 run with no promotable key preserves an already accepted BPM instead of
-  invalidating it. Old acoustic results are never deleted.
+  and drop the stale key from a new Sheet write (`stale_acoustic_key_fields_skipped`); key recovery
+  retains the previously accepted key with its confidence and provenance and separately flags
+  `key_reanalysis_eligible`; a 2.2.0 run with no promotable key preserves an already accepted BPM
+  instead of invalidating it. Old acoustic results are never deleted or downgraded.
 - **P2 — metadata intelligence.** Provider plans are built from missing fields and capabilities;
   completed research is not repeated; HDRR remains the preferred harder-styles subgenre suggestion
   source; integer BPM, half-time and recording-identity safeguards are untouched. Coverage is
@@ -82,11 +83,13 @@ must be reviewed before any install or publish.
   without a lock, backup or schema change. GetSongBPM is now a first-class research capability, so a
   terminal track whose audit recorded it as `not_configured` gets one recovery attempt while
   completed provider work is still never repeated.
-- **P6 — tests and docs.** 56 new offline regressions cover Camelot, provider licensing/selection,
+- **P6 — tests and docs.** 59 new offline regressions cover Camelot, provider licensing/selection,
   provider parsing, key states/conflicts/locks, Sheet key sync holds, folder dedupe/creation gating,
   nested destination routing and mapping, field-specific evidence compatibility, progress
-  reconciliation, migration preview/backup/idempotency, new-provider recovery and detuned
-  kick-heavy key detection.
+  reconciliation against the exact 2,295-track production mix, migration
+  preview/backup/idempotency, new-provider recovery, historical-key retention vs optional
+  reanalysis, Sheet-locked subgenre routing into an existing nested folder, and detuned kick-heavy
+  key detection.
   `docs/BENCHMARK_v2.2.0.md` defines the exact-ID 2.0.7 vs 2.2.0 comparison. See
   `docs/REPORT_v2.2.0.md` for the full report, provider links, benchmark caveats and known issues, and
   `docs/WORKFLOW_v2.2.0.md` for the device acceptance runbook.
