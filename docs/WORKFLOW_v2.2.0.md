@@ -9,7 +9,7 @@ live database, never the live file, until step 9 says otherwise.
 cd ~
 git clone <repo> musicvault-v220
 cd musicvault-v220
-git checkout freebuff/v220-roadtrip
+git checkout release/v2.2.0
 python -m venv .venv
 . .venv/bin/activate
 pip install -r requirements.txt

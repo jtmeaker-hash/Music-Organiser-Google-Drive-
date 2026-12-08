@@ -1,6 +1,7 @@
 # MusicVault v2.2.0 — Roadtrip handover
 
-Status: **candidate on `freebuff/v220-roadtrip`**, built from `freebuff/v217-full-library` at
+Status: **published as `release/v2.2.0`** (local branch `freebuff/v220-roadtrip`), built from
+`freebuff/v217-full-library` at
 `22da554` (v2.1.7.3). Not published, not merged, not installed over the live environment.
 
 ## What changed

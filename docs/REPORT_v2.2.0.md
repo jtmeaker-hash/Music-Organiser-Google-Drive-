@@ -1,6 +1,7 @@
 # MusicVault v2.2.0 — implementation report
 
-Branch: `freebuff/v220-roadtrip`, based on `freebuff/v217-full-library` (`22da554`, v2.1.7.3).
+Branch: `freebuff/v220-roadtrip` locally, published as `release/v2.2.0`, based on
+`freebuff/v217-full-library` (`22da554`, v2.1.7.3).
 Candidate only: nothing was published, merged or installed over the live environment.
 
 ## 1. Scope delivered
@@ -186,7 +187,8 @@ in the existing approved route execution, so creating a folder cannot move a fil
    flattens a folder automatically.
 8. Machine key columns require an explicit `sheet-setup --key-columns` before `key-sync` can write
    them.
-9. The staged commits are local to the candidate branch; nothing has been pushed or published.
+9. Published as `release/v2.2.0`; `freebuff/v220-roadtrip` on the remote was not overwritten
+   because it points at `main` and replacing it would require a force update.
 
 ## 11. Production baseline reconciliation
 
@@ -229,8 +231,8 @@ Use the existing checkout and environment; do not create a second clone, venv or
 ```bash
 cd ~/Music-Organiser-Google-Drive-.
 git fetch origin
-git checkout freebuff/v220-roadtrip
-git pull --ff-only origin freebuff/v220-roadtrip
+git checkout release/v2.2.0
+git pull --ff-only origin release/v2.2.0
 source .venv/bin/activate          # the existing environment; no dependency reinstall
 python -m musicvault --version     # must print 2.2.0
 python -m musicvault status        # reads the existing DB; no network, no writes
