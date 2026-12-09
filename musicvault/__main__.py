@@ -63,6 +63,18 @@ from .cli.commands import (
     run_validate,
 )
 from .cli.menu import main_menu
+from .cli.v225 import (
+    run_acoustic_modes,
+    run_authority_report,
+    run_catalogue_authority,
+    run_export_status,
+    run_guided_workflow,
+    run_hdrr_authority,
+    run_parent_plan,
+    run_research_plan,
+    run_sheet_field_plan,
+    run_work_report,
+)
 from .cli.wizard import run_setup_wizard
 from .cli.v223 import (
     run_completion_dashboard,
@@ -1005,6 +1017,79 @@ def build_parser() -> argparse.ArgumentParser:
     sug_p.add_argument("--max-rows", type=int, default=25, help="Row cap per run (1-25, default: 25)")
     sug_p.add_argument("--file-id", action="append", default=[], help="Optional exact Drive ID allowlist (repeatable)")
     sug_p.add_argument("--export-json", type=str, default="", help="Export the preview/apply report to UTF-8 JSON")
+
+    # v2.2.5 workstreams
+    am_p = subparsers.add_parser(
+        "acoustic-modes",
+        help="Show the acoustic operating mode and the read-only acoustic work plan",
+    )
+    am_p.add_argument("--mode", choices=("disabled", "targeted", "missing_evidence", "outdated_evidence", "full"), default=None)
+    am_p.add_argument("--scope", choices=("source", "vault", "all"), default="all")
+    am_p.add_argument("--request", action="append", default=[], help="Exact file ID to analyse on demand (repeatable)")
+    am_p.add_argument("--limit", type=int, default=0)
+    am_p.add_argument("--export", action="store_true")
+
+    ca_p = subparsers.add_parser(
+        "catalogue-authority",
+        help="Catalogue-first BPM/key authority, provider permissions and reference cases",
+    )
+    ca_p.add_argument("--file-id", type=str, default="")
+    ca_p.add_argument("--scope", choices=("source", "vault", "all"), default="all")
+    ca_p.add_argument("--export", action="store_true")
+
+    rp_p = subparsers.add_parser(
+        "research-plan",
+        help="Field-specific research eligibility across the whole library (read-only)",
+    )
+    rp_p.add_argument("--scope", choices=("source", "vault", "all"), default="all")
+    rp_p.add_argument("--limit", type=int, default=0)
+    rp_p.add_argument("--export", action="store_true")
+
+    ha_p = subparsers.add_parser(
+        "hdrr-authority",
+        help="Evaluate HDRR specialist subgenre suggestions and parent reassessment",
+    )
+    ha_p.add_argument("--suggestions", type=str, default="")
+    ha_p.add_argument("--export", action="store_true")
+
+    au_p = subparsers.add_parser(
+        "authority-report",
+        help="Unified metadata authority across every consumer (read-only)",
+    )
+    au_p.add_argument("--scope", choices=("source", "vault", "all"), default="all")
+    au_p.add_argument("--limit", type=int, default=0)
+    au_p.add_argument("--export", action="store_true")
+
+    sf_p = subparsers.add_parser(
+        "sheet-field-plan",
+        help="Field-level Master Sheet correction plan with independent eligibility",
+    )
+    sf_p.add_argument("--scope", choices=("source", "vault", "all"), default="all")
+    sf_p.add_argument("--limit", type=int, default=0)
+    sf_p.add_argument("--export", action="store_true")
+
+    pp_p = subparsers.add_parser(
+        "parent-plan",
+        help="Parent movement plan in the local-first order, with a measured request count",
+    )
+    pp_p.add_argument("--scope", choices=("source", "vault", "all"), default="all")
+    pp_p.add_argument("--limit", type=int, default=0)
+    pp_p.add_argument("--export", action="store_true")
+
+    wr_p = subparsers.add_parser("work-report", help="Reconcile the latest run's counts (read-only)")
+    wr_p.add_argument("--export", action="store_true")
+
+    ex_p = subparsers.add_parser("export-status", help="Show the export directory and manifest")
+    ex_p.add_argument("--dir", type=str, default="")
+
+    ga_p = subparsers.add_parser(
+        "guided-advance",
+        help="Guided advancement: assess, plan, approve, apply, report",
+    )
+    ga_p.add_argument("--scope", choices=("source", "vault", "all"), default="all")
+    ga_p.add_argument("--approve", type=str, default="")
+    ga_p.add_argument("--apply", action="store_true")
+    ga_p.add_argument("--export", action="store_true")
 
     # benchmark
     bm_p = subparsers.add_parser("benchmark", help="Run isolated offline benchmark regression check")
@@ -2140,6 +2225,69 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
             applied = (sug_res.get("apply") or {}) if isinstance(sug_res, dict) else {}
             if applied and not applied.get("applied", applied.get("status") in ("applied_verified",)):
                 return 1
+            return 0
+        elif args.command == "acoustic-modes":
+            run_acoustic_modes(
+                config,
+                db,
+                mode=args.mode,
+                scope=args.scope,
+                requested=args.request or None,
+                export=args.export,
+                limit=args.limit,
+            )
+            return 0
+        elif args.command == "catalogue-authority":
+            run_catalogue_authority(
+                config,
+                db,
+                file_id=args.file_id or None,
+                scope=args.scope,
+                export=args.export,
+            )
+            return 0
+        elif args.command == "research-plan":
+            run_research_plan(
+                config, db, scope=args.scope, export=args.export, limit=args.limit
+            )
+            return 0
+        elif args.command == "hdrr-authority":
+            run_hdrr_authority(
+                config,
+                suggestions_path=Path(args.suggestions) if args.suggestions else None,
+                export=args.export,
+            )
+            return 0
+        elif args.command == "authority-report":
+            run_authority_report(
+                config, db, scope=args.scope, export=args.export, limit=args.limit
+            )
+            return 0
+        elif args.command == "sheet-field-plan":
+            run_sheet_field_plan(
+                config, db, scope=args.scope, export=args.export, limit=args.limit
+            )
+            return 0
+        elif args.command == "parent-plan":
+            run_parent_plan(
+                config, db, scope=args.scope, export=args.export, limit=args.limit
+            )
+            return 0
+        elif args.command == "work-report":
+            run_work_report(config, db, export=args.export)
+            return 0
+        elif args.command == "export-status":
+            run_export_status(config, override=Path(args.dir) if args.dir else None)
+            return 0
+        elif args.command == "guided-advance":
+            run_guided_workflow(
+                config,
+                db,
+                scope=args.scope,
+                approve=args.approve or None,
+                apply=args.apply,
+                export=args.export,
+            )
             return 0
         elif args.command == "analyze-acoustic":
             ac_res = run_analyze_acoustic(

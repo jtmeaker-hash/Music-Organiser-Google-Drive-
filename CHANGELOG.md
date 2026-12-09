@@ -1,5 +1,59 @@
 # Changelog
 
+## 2.2.5 — Metadata independence, authority and production advancement
+
+Makes acoustics optional, rebuilds field authority around recording identity, and gives every
+consumer one contract. No schema change, no database reset, no mass reanalysis and no live Google
+write. See `docs/REPORT_v2.2.5.md` for the workstream status and the measured results.
+
+### Added
+
+- **Acoustic operating modes** (`musicvault/core/acoustic_modes.py`, menu 50, `acoustic-modes`):
+  `disabled`, `targeted` (default), `missing_evidence`, `outdated_evidence`, `full`. Every
+  recommendation carries one reason code. Stored evidence is preserved and reported as current or
+  historical; a missing acoustic row never vetoes a catalogue decision.
+- **Catalogue-first BPM/key authority** (`musicvault/core/catalogue_authority.py`, menu 51,
+  `catalogue-authority`): exact remix/version matching, ISRC/MBID identity, duration corroboration,
+  independence counted by dataset origin, safe half/double tempo resolution, Camelot keys, integer
+  BPM, source URLs and a provider permission register (Beatport and TuneBat disabled).
+- **Field-specific research eligibility** (`musicvault/core/research_eligibility.py`, menu 52,
+  `research-plan`): eleven outcomes, whole-library scope including the Vault, targeted provider
+  fallback, and fresh requests counted separately from cache reuse and from newly resolved fields.
+- **HDRR specialist authority** (`musicvault/core/hdrr_authority.py`, menu 53, `hdrr-authority`):
+  artist-derived stays MEDIUM and advisory, self-corroboration is not independence, LOW is never
+  persisted, a parent mismatch triggers reassessment, and the six operator-confirmed fixtures are
+  regression data.
+- **Unified authority contract** (`musicvault/core/authority_contract.py`, menu 54,
+  `authority-report`): nine separate facts per field, independent field decisions, consumer
+  reconciliation, and an auditable, reversible acoustic-key provenance correction.
+- **Field-level Master Sheet plan** (`musicvault/core/sheet_field_plan.py`, menu 55,
+  `sheet-field-plan`): independent eligibility per field, machine values corrected rather than
+  treated as locks, manual overrides preserved, duplicate writes impossible, digest-bound approval
+  with rollback, advisory Suggested Subgenre columns, and a Sheet readback diagnostic.
+- **Local-first parent planner** (`musicvault/core/parent_planner.py`, menu 56, `parent-plan`):
+  inventory → manual authority → local eligibility → candidates → cached folder structure → live
+  verification only where required → proposals, with a measured Drive request count.
+- **Work telemetry** (`musicvault/core/work_telemetry.py`, menu 57, `work-report`): stage, real
+  counts, remaining work, provider requests, network wait, cooldown, outcomes, elapsed time and a
+  measured ETA. A heartbeat never resets the stall timer.
+- **Automatic exports** (`musicvault/core/exports.py`, menu 58, `export-status`):
+  `/sdcard/Download/MusicVault/Exports/` by default with writable fallbacks, descriptive names,
+  JSON and CSV together, no overwrite, and a manifest.
+- **Guided workflow v2.2.5** (menu 59, `guided-advance`): assess → actionable decisions → read-only
+  plan → approval digest → authorised local apply → Sheet preview → parent preview → report.
+
+### Fixed
+
+- A missing or historical acoustic row no longer blocks a catalogue decision.
+- A low-confidence acoustic key no longer overwrites a stronger catalogue key (Saving Light).
+- A genuine tempo disagreement is held for review instead of being folded (Nightcraft).
+- A parent route no longer waits for BPM, key, subgenre or an unrelated provider.
+- An existing populated machine value is no longer read as a manual lock.
+- Acoustic key decisions are no longer reported as catalogue provenance.
+- Completed runs with zero processed work are no longer reported as completed.
+- Counts that exceed the library size are clamped and flagged.
+- Exports no longer need a typed path and no longer overwrite an earlier export.
+
 ## 2.2.4 — Metadata integration and production readiness
 
 Turns accumulated evidence into durable, usable metadata. One shared field contract decides every

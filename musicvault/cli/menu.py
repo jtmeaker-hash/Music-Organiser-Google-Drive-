@@ -70,6 +70,18 @@ from .v223 import (
     run_subgenre_rollback,
     run_tempo_audit,
 )
+from .v225 import (
+    run_acoustic_modes,
+    run_authority_report,
+    run_catalogue_authority,
+    run_export_status,
+    run_guided_workflow,
+    run_hdrr_authority,
+    run_parent_plan,
+    run_research_plan,
+    run_sheet_field_plan,
+    run_work_report,
+)
 from .wizard import run_setup_wizard
 
 PARENT_PLAN_FILE = "master_parent_plan_223.json"
@@ -753,10 +765,21 @@ def main_menu(config: Config, db: Database) -> None:
             print("  20. Verified database backup")
             print("  21. Credentials & Google authentication wizard")
             print("  22. Run an isolated benchmark")
+            print("  v2.2.5 WORKSTREAMS")
+            print("  50. Acoustic operating mode + work plan")
+            print("  51. Catalogue BPM/key authority + provider permissions")
+            print("  52. Field-specific research plan (whole library)")
+            print("  53. HDRR specialist authority + parent reassessment")
+            print("  54. Unified authority report (all consumers)")
+            print("  55. Master Sheet field plan (independent eligibility)")
+            print("  56. Parent movement plan (local-first, measured)")
+            print("  57. Work report (count reconciliation)")
+            print("  58. Export directory & manifest")
+            print("  59. Guided workflow v2.2.5 (assess → plan → approve)")
             print("   0. Exit")
             print("=" * width)
 
-            choice = input("Select an option [0-45]: ").strip().lower()
+            choice = input("Select an option [0-59]: ").strip().lower()
             if choice in ("0", "q", "exit"):
                 print("\nExiting MusicVault. Checkpoints are preserved.\n")
                 break
@@ -973,8 +996,115 @@ def main_menu(config: Config, db: Database) -> None:
                     config,
                 )
                 _pause()
+            elif choice == "50":
+                _safe(
+                    "Acoustic modes",
+                    lambda: run_acoustic_modes(
+                        config,
+                        db,
+                        mode=_ask("Mode: targeted / disabled / missing_evidence / outdated_evidence / full", "targeted").lower(),
+                        scope=_ask("Scope: all / source / vault", "all").lower(),
+                        export=_yes("Export the plan"),
+                    ),
+                    config,
+                )
+                _pause()
+            elif choice == "51":
+                _safe(
+                    "Catalogue authority",
+                    lambda: run_catalogue_authority(
+                        config,
+                        db,
+                        file_id=_ask("Exact file ID (blank shows permissions and reference cases)") or None,
+                        scope=_ask("Scope: all / source / vault", "all").lower(),
+                        export=_yes("Export the report"),
+                    ),
+                    config,
+                )
+                _pause()
+            elif choice == "52":
+                _safe(
+                    "Research plan",
+                    lambda: run_research_plan(
+                        config,
+                        db,
+                        scope=_ask("Scope: all / source / vault", "all").lower(),
+                        export=_yes("Export the plan"),
+                    ),
+                    config,
+                )
+                _pause()
+            elif choice == "53":
+                _safe(
+                    "HDRR authority",
+                    lambda: run_hdrr_authority(
+                        config,
+                        suggestions_path=(
+                            Path(_ask("Suggestion export path (blank uses the confirmed fixtures)"))
+                            if _ask("Load a suggestion export", "no").lower() in ("yes", "y")
+                            else None
+                        ),
+                        export=_yes("Export the report"),
+                    ),
+                    config,
+                )
+                _pause()
+            elif choice == "54":
+                _safe(
+                    "Authority report",
+                    lambda: run_authority_report(
+                        config,
+                        db,
+                        scope=_ask("Scope: all / source / vault", "all").lower(),
+                        export=_yes("Export the report"),
+                    ),
+                    config,
+                )
+                _pause()
+            elif choice == "55":
+                _safe(
+                    "Sheet field plan",
+                    lambda: run_sheet_field_plan(
+                        config,
+                        db,
+                        scope=_ask("Scope: all / source / vault", "all").lower(),
+                        export=_yes("Export the plan"),
+                    ),
+                    config,
+                )
+                _pause()
+            elif choice == "56":
+                _safe(
+                    "Parent movement plan",
+                    lambda: run_parent_plan(
+                        config,
+                        db,
+                        scope=_ask("Scope: all / source / vault", "all").lower(),
+                        export=_yes("Export the plan"),
+                    ),
+                    config,
+                )
+                _pause()
+            elif choice == "57":
+                _safe("Work report", lambda: run_work_report(config, db), config)
+                _pause()
+            elif choice == "58":
+                _safe("Export directory", lambda: run_export_status(config), config)
+                _pause()
+            elif choice == "59":
+                _safe(
+                    "Guided workflow v2.2.5",
+                    lambda: run_guided_workflow(
+                        config,
+                        db,
+                        scope=_ask("Scope: all / source / vault", "all").lower(),
+                        export=_yes("Export the preview"),
+                    ),
+                    config,
+                )
+                _pause()
             else:
-                print("[!] Enter a number from 0 to 49.")
+                print("[!] Enter a number from 0 to 59.")
         except (KeyboardInterrupt, EOFError):
             print("\n[i] Interrupted cleanly. Checkpoints preserved.\n")
             break
