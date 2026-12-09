@@ -441,13 +441,11 @@ def test_menu_60_61_62_use_the_real_batch_workflow(tmp_path, monkeypatch):
             "pilot",  # 60 scope
             "FID1,FID2",  # 60 exact IDs
             "all",  # 60 library scope
-            "",  # pause
             "1",  # 61 queue number
             "pilot-b001",  # 61 batch id
             "no",  # 61 approval (default NO)
-            "",  # pause
-            "yes",  # 62 recovery evidence
-            "",  # pause
+            "1",  # 62 explicit queue number (v2.2.6.3: never implicit)
+            "no",  # 62 resume confirm
         ]
     )
     monkeypatch.setattr("builtins.input", lambda *_: next(answers))
@@ -461,6 +459,7 @@ def test_menu_60_61_62_use_the_real_batch_workflow(tmp_path, monkeypatch):
         json.dumps(
             {
                 "queue": {
+                    "version": "2.2.6_sheet_batch_queue",
                     "label": "pilot",
                     "queue_sha256": "digest-a",
                     "counts": {"batches": 1, "rows": 2, "cells": 3},
@@ -491,6 +490,7 @@ def test_menu_60_61_62_use_the_real_batch_workflow(tmp_path, monkeypatch):
     assert "preview" in actions
     assert "approve" not in actions  # the operator answered NO
     assert actions[-1] == "reconcile"  # reconcile runs before any resume
+    assert "authorize" not in actions
 
 
 def test_cli_exposes_preview_and_recover():

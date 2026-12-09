@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -37,6 +38,9 @@ STATE_FAILED = "failed"
 STATE_UNCERTAIN = "uncertain"
 STATE_STALE = "stale"
 STATE_SKIPPED = "skipped_already_verified"
+# v2.2.6.3: an uncertain batch whose original attempt is proven not_written by a validated
+# recovery decision or link may be retried once through a fresh approval.
+STATE_RECOVERED = "recovered_not_written"
 
 # v2.2.6.1: one exact cell can be classified against the queued expectation on its own.
 CLASS_BEFORE = "expected_before"
@@ -51,6 +55,31 @@ PRECONDITION_CHANGED = "changed"
 PRECONDITION_UNREADABLE = "unreadable"
 
 KIND_RECOVERY = "recovery_decision"
+KIND_LINK = "recovery_link"
+QUEUE_SCOPE_KINDS = (KIND_RECOVERY, KIND_LINK)
+
+_QUEUE_STAMP = re.compile(r"_(\d{8}T\d{6,}Z)(?:\.|$)")
+
+
+def queue_generation_key(value: Any) -> tuple:
+    """Chronological sort key from the queue timestamp, never from a lexicographic file name.
+
+    The queue file name is ``sheet_batch_queue_<version>_<stamp>.json``. Sorting those names
+    compares "2.2.6" with "2.2.6.1" before the timestamp, so an older queue can look newer. This
+    key parses the actual generation stamp and falls back to ``(0, name)`` when the name does not
+    carry one; a fallback is always displayed with its own timestamp so it is never silently
+    treated as the newest.
+    """
+    text = str(getattr(value, "name", value) or "")
+    match = _QUEUE_STAMP.search(text)
+    if match:
+        return (1, match.group(1), text)
+    return (0, "", text)
+
+
+def order_queue_paths(paths: Iterable[Any]) -> List[Any]:
+    """Stable chronological order: parsed generation stamp first, then name."""
+    return sorted(paths, key=queue_generation_key)
 
 
 def _text(value: Any) -> str:
@@ -351,6 +380,12 @@ def _preview_row_changes(row: Mapping[str, Any]) -> List[Dict[str, Any]]:
                 "category": _text(change.get("category"))
                 or ("correction" if correction else "fill"),
                 "missing_provenance": not provenance,
+                # v2.2.6.3: name why the provenance is empty. A high-confidence value can resolve
+                # with no durable decision and no acoustic row. That is missing evidence, not proof
+                # of a provider; nothing is invented to fill it.
+                "missing_provenance_reason": (
+                    "no_acoustic_or_durable_record_for_this_value" if not provenance else ""
+                ),
                 "missing_confidence": not confidence,
                 "correction": correction,
             }
@@ -365,6 +400,7 @@ def _preview_counts(previews: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
         "by_category": {},
         "missing_provenance": 0,
         "missing_confidence": 0,
+        "missing_provenance_reason": {},
         "by_evidence_source": {},
     }
     for item in previews or []:
@@ -374,6 +410,10 @@ def _preview_counts(previews: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
             counts["by_category"][category] = counts["by_category"].get(category, 0) + 1
             if change.get("missing_provenance"):
                 counts["missing_provenance"] += 1
+                reason = _text(change.get("missing_provenance_reason")) or "unspecified"
+                counts["missing_provenance_reason"][reason] = (
+                    counts["missing_provenance_reason"].get(reason, 0) + 1
+                )
             if change.get("missing_confidence"):
                 counts["missing_confidence"] += 1
             source = _text(change.get("evidence_source")) or "none"
@@ -595,21 +635,51 @@ def classify_batches(
     approval: Optional[Mapping[str, Any]] = None,
     current_snapshot_fingerprint: str = "",
     batch_preconditions: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    recovery_links: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    """Return every batch with its resumable state and why that state applies."""
+    """Return every batch with its resumable state and why that state applies.
+
+    ``recovery_links`` maps a batch ID to an :func:`musicvault.core.sheet_batch_linkage.evaluate_link`
+    result. An uncertain batch is ``recovered_not_written`` only when that evaluation is available;
+    a decision is never turned into an approval here.
+    """
     records = [
         record
         for record in _journal_records(journal)
-        if record_in_scope(queue, record) and _text(record.get("kind")) != KIND_RECOVERY
+        if record_in_scope(queue, record) and _text(record.get("kind")) not in QUEUE_SCOPE_KINDS
     ]
     approved_ids = {
         _text(item.get("batch_id")) for item in (approval or {}).get("batches") or []
     } if approval else None
-    latest: Dict[str, Dict[str, Any]] = {}
+    # v2.2.6.3: a record belongs to a batch only through the exact payload digest. A foreign queue
+    # that reuses the batch name "pilot-b001" with a different payload must not stale this batch; a
+    # record with the same file IDs but a different digest is a changed payload and is stale.
+    by_batch: Dict[str, List[Dict[str, Any]]] = {}
     for record in records:
         batch_id = _text(record.get("batch_id"))
         if batch_id:
-            latest[batch_id] = record
+            by_batch.setdefault(batch_id, []).append(record)
+    latest: Dict[str, Dict[str, Any]] = {}
+    foreign: Dict[str, int] = {}
+    for batch in queue.get("batches") or []:
+        batch_id = _text(batch.get("batch_id"))
+        digest = _text(batch.get("digest"))
+        file_ids = {_text(fid) for fid in batch.get("file_ids") or [] if _text(fid)}
+        candidates = by_batch.get(batch_id) or []
+        matching = [record for record in candidates if _text(record.get("digest")) == digest]
+        if matching:
+            latest[batch_id] = matching[-1]
+            foreign[batch_id] = len(candidates) - len(matching)
+            continue
+        changed = [
+            record
+            for record in candidates
+            if {_text(fid) for fid in record.get("file_ids") or [] if _text(fid)} == file_ids
+        ]
+        if changed:
+            latest[batch_id] = changed[-1]
+        elif candidates:
+            foreign[batch_id] = len(candidates)
     fingerprint = _text(current_snapshot_fingerprint) or _text(queue.get("snapshot_fingerprint"))
     out: List[Dict[str, Any]] = []
     for batch in queue.get("batches") or []:
@@ -623,7 +693,10 @@ def classify_batches(
         )
         if record.get("digest") and _text(record.get("digest")) != _text(batch.get("digest")):
             state = STATE_STALE
-            reason = "the journal digest differs from this batch digest"
+            reason = (
+                "a journal record for this batch name carries a different payload digest; "
+                "the payload changed after an attempt"
+            )
         elif recorded_state == STATE_VERIFIED:
             if precond_status == PRECONDITION_READY:
                 # A verified record and untouched before values cannot both be true.
@@ -636,8 +709,18 @@ def classify_batches(
                 state = STATE_SKIPPED
                 reason = "already verified; never replayed"
         elif recorded_state in (STATE_STARTED, STATE_UNCERTAIN):
-            state = STATE_UNCERTAIN
-            reason = "a previous attempt did not record a verified outcome; recheck before any retry"
+            link = (recovery_links or {}).get(batch_id) or {}
+            if link.get("available"):
+                state = STATE_RECOVERED
+                reason = (
+                    "a validated not_written recovery decision, the original attempt and the live "
+                    "before values match this exact batch; one fresh approval may retry it"
+                )
+            else:
+                state = STATE_UNCERTAIN
+                reason = _text(link.get("reason")) or (
+                    "a previous attempt did not record a verified outcome; recheck before any retry"
+                )
         elif recorded_state == STATE_FAILED:
             state = STATE_FAILED
             reason = _text(record.get("detail")) or "a previous attempt failed; a retry needs approval"
@@ -664,6 +747,12 @@ def classify_batches(
                 "row_count": int(batch.get("row_count") or 0),
                 "state": state,
                 "reason": reason,
+                "recovery_link": (
+                    _text((recovery_links or {}).get(batch_id, {}).get("link_id"))
+                    if state == STATE_RECOVERED
+                    else ""
+                ),
+                "ignored_foreign_records": int(foreign.get(batch_id, 0)),
                 "approved": approved_ids is None or batch_id in approved_ids,
             }
         )
@@ -677,11 +766,13 @@ def next_runnable_batch(
     approval: Optional[Mapping[str, Any]] = None,
     current_snapshot_fingerprint: str = "",
     batch_preconditions: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    recovery_links: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Return the next batch that may execute now, or ``None``.
 
     A verified batch is skipped. A started or uncertain batch blocks the queue until it is
-    reconciled: it is never replayed automatically.
+    reconciled: it is never replayed automatically. A batch with a validated recovery link is
+    runnable through its fresh approval, once.
     """
     states = classify_batches(
         queue,
@@ -689,6 +780,7 @@ def next_runnable_batch(
         approval=approval,
         current_snapshot_fingerprint=current_snapshot_fingerprint,
         batch_preconditions=batch_preconditions,
+        recovery_links=recovery_links,
     )
     blocking = [item for item in states if item["state"] == STATE_UNCERTAIN]
     if blocking:
@@ -699,7 +791,7 @@ def next_runnable_batch(
             "reason": blocking[0]["reason"],
         }
     for item in states:
-        if item["state"] == STATE_PENDING and item["approved"]:
+        if item["state"] in (STATE_PENDING, STATE_RECOVERED) and item["approved"]:
             # The batch's own cells must still hold their before values.
             precondition = (batch_preconditions or {}).get(item["batch_id"])
             if precondition is not None and _text(precondition.get("status")) != PRECONDITION_READY:
@@ -725,6 +817,7 @@ def plan_resume(
     approval: Optional[Mapping[str, Any]] = None,
     current_snapshot_fingerprint: str = "",
     batch_preconditions: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    recovery_links: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Summarise what a restart should do, without doing it."""
     states = classify_batches(
@@ -733,6 +826,7 @@ def plan_resume(
         approval=approval,
         current_snapshot_fingerprint=current_snapshot_fingerprint,
         batch_preconditions=batch_preconditions,
+        recovery_links=recovery_links,
     )
     scope = split_journal(journal, queue)
     totals: Dict[str, int] = {}
@@ -749,9 +843,14 @@ def plan_resume(
             if item["state"] in (STATE_SKIPPED, STATE_VERIFIED)
         ),
         "next_batch_id": next(
-            (item["batch_id"] for item in states if item["state"] == STATE_PENDING and item["approved"]),
+            (
+                item["batch_id"]
+                for item in states
+                if item["state"] in (STATE_PENDING, STATE_RECOVERED) and item["approved"]
+            ),
             "",
         ),
+        "recovered": [item["batch_id"] for item in states if item["state"] == STATE_RECOVERED],
         "needs_reconcile": [item["batch_id"] for item in states if item["state"] == STATE_UNCERTAIN],
         "stale": [item["batch_id"] for item in states if item["state"] == STATE_STALE],
         "held_legacy_records": len(scope["held_records"]),

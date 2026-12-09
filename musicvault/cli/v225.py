@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 from ..config import Config
 from ..db import Database
 
-VERSION = "2.2.6.2"
+VERSION = "2.2.6.3"
 
 SHEET_BATCH_MAX_ROWS = 25
 
@@ -957,6 +957,75 @@ def load_sheet_queue(path: Any) -> Dict[str, Any]:
     return dict(payload.get("queue") or payload)
 
 
+def _sheet_attempt_report(
+    config: Config,
+    *,
+    action: str,
+    status: str,
+    queue: Optional[Mapping[str, Any]] = None,
+    batch: Optional[Mapping[str, Any]] = None,
+    approval: Optional[Mapping[str, Any]] = None,
+    executor_called: bool = False,
+    transport_attempted: bool = False,
+    read_back: Optional[Mapping[str, Any]] = None,
+    next_action: str = "",
+    error: str = "",
+    extra: Optional[Mapping[str, Any]] = None,
+) -> str:
+    """Write one standalone attempt report, including a pre-write refusal (v2.2.6.3).
+
+    Every attempt leaves evidence in the export directory, so a refusal is never silent and an
+    uncertain transport outcome is never confused with a refusal. Token values never enter the
+    report. A failed export is printed and returned as ``""``; it never hides the attempt.
+    """
+    from datetime import datetime, timezone
+
+    report = {
+        "version": VERSION,
+        "utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "action": str(action or ""),
+        "status": str(status or ""),
+        "scope": {
+            "spreadsheet_id": str((queue or {}).get("spreadsheet_id") or ""),
+            "tab": str((queue or {}).get("tab") or "Tracks"),
+            "queue_sha256": str((queue or {}).get("queue_sha256") or ""),
+            "queue_label": str((queue or {}).get("label") or ""),
+            "batch_id": str((batch or {}).get("batch_id") or ""),
+            "batch_digest": str((batch or {}).get("digest") or ""),
+            "row_count": int((batch or {}).get("row_count") or 0),
+            "cell_count": int((batch or {}).get("cell_count") or 0),
+            "file_ids": list((batch or {}).get("file_ids") or []),
+        },
+        "approval": {
+            "approval_id": str((approval or {}).get("approval_id") or ""),
+            "approval_sha256": str((approval or {}).get("approval_sha256") or ""),
+            "queue_sha256": str((approval or {}).get("queue_sha256") or ""),
+            "batch_ids": [str(item.get("batch_id")) for item in (approval or {}).get("batches") or []],
+        },
+        "executor_called": bool(executor_called),
+        "transport_attempted": bool(transport_attempted),
+        "read_back": dict(read_back or {}),
+        "next_action": str(next_action or ""),
+        "error": str(error or ""),
+        "wrote_sheet": bool(read_back) and str((read_back or {}).get("status") or "") in (
+            "verified",
+            "applied_verified",
+        ),
+        "detail": dict(extra or {}),
+    }
+    try:
+        target = _write_json_file(
+            config,
+            "sheet_attempt_report",
+            {"version": VERSION, "report": report},
+        )
+    except Exception as exc:  # noqa: BLE001 - an export failure must be visible, never fatal
+        print(f"  [!] The attempt report could not be exported: {type(exc).__name__}: {exc}")
+        return ""
+    print(f"  Attempt report: {target}")
+    return str(target)
+
+
 def run_sheet_batches(
     config: Config,
     db: Database,
@@ -986,11 +1055,15 @@ def run_sheet_batches(
     ``preview`` shows the exact per-cell provenance. ``recover`` reads the evidence of an uncertain
     batch and never writes.
     """
+    from ..core.sheet_batch_linkage import evaluate_link, link_record
     from ..core.sheet_batch_queue import (
         CLASS_BEFORE,
         JOURNAL_NAME,
+        KIND_LINK,
         PRECONDITION_HELD_REASONS,
         PRECONDITION_READY,
+        STATE_RECOVERED,
+        _journal_records,
         append_journal,
         approve_queue,
         batch_payload,
@@ -1380,19 +1453,112 @@ def run_sheet_batches(
             "recovery_path": str(target),
         }
 
+    if action == "authorize":
+        # Read-only: may this uncertain batch be retried once through a fresh approval?
+        from ..core.sheet_batch_linkage import evaluate_link
+
+        target_id = str(batch_id or "").strip()
+        sheets = _resolve_sheets(config, sheets_override)
+        if sheets is None:
+            raise RuntimeError("Google authentication is required for a live Sheet read.")
+        snapshot = read_sheet_snapshot(sheets, config.sheet_id, tab=tab)
+        observations = observations_from_snapshot(snapshot) if snapshot.status == "ok" else {}
+        records = _journal_records(journal)
+        batches = [
+            batch
+            for batch in queue.get("batches") or []
+            if not target_id or str(batch.get("batch_id")) == target_id
+        ]
+        if not batches:
+            raise RuntimeError(f"batch {target_id!r} is not in this queue")
+        print("\n=== RETRY AUTHORIZATION (READ-ONLY) ===")
+        print(f"  Queue digest:               {queue['queue_sha256']}")
+        print(f"  Live read status:           {snapshot.status}")
+        results: List[Dict[str, Any]] = []
+        for batch in batches:
+            precondition = batch_precondition(batch, observations=observations, tab=tab)
+            evaluation = evaluate_link(
+                queue=queue,
+                batch=batch,
+                records=records,
+                cell_statuses=[
+                    str(cell.get("status") or "") for cell in precondition.get("cells") or []
+                ],
+                tab=tab,
+            )
+            results.append(
+                {"batch_id": str(batch.get("batch_id")), "evaluation": evaluation, "precondition": precondition}
+            )
+            print(f"  Batch:                      {batch.get('batch_id')}")
+            print(f"  Retry authorized:           {evaluation['available']}")
+            for name, outcome in (evaluation.get("checks") or {}).items():
+                mark = "ok  " if outcome["ok"] else "HOLD"
+                print(f"    [{mark}] {name:<28} {outcome['detail']}")
+            print(f"  Detail:                     {evaluation['reason']}")
+            if evaluation.get("link_id"):
+                print(f"  Link:                       {evaluation['link_id']}")
+        report_path = _sheet_attempt_report(
+            config,
+            action=action,
+            status="authorization_read_only",
+            queue=queue,
+            batch=batches[0] if len(batches) == 1 else None,
+            next_action=(
+                "Prepare a fresh queue and approve exactly one batch, then run it once."
+                if any(item["evaluation"]["available"] for item in results)
+                else "Resolve the failing checks above; nothing may be retried."
+            ),
+            extra={"evaluations": results},
+        )
+        print("  This check wrote nothing to the Sheet or the journal.")
+        return {
+            "version": VERSION,
+            "action": action,
+            "status": "authorization_read_only",
+            "evaluations": results,
+            "snapshot_status": snapshot.status,
+            "report_path": report_path,
+        }
+
     if action not in ("run", "resume"):
         raise RuntimeError(f"unknown batch action {action!r}")
 
+    def _refuse_pre_write(reason: str, *, approval_file: Optional[Mapping[str, Any]] = None) -> None:
+        """Record a refusal that is provably before any transport call, then stop."""
+        _sheet_attempt_report(
+            config,
+            action=action,
+            status="pre_write_refused",
+            queue=queue,
+            batch=next(
+                (
+                    item
+                    for item in queue.get("batches") or []
+                    if str(item.get("batch_id")) == str(batch_id)
+                ),
+                None,
+            )
+            if batch_id
+            else None,
+            approval=approval_file,
+            next_action="Read the reason, fix it, then approve the exact batch again if correct.",
+            error=reason,
+        )
+        raise RuntimeError(reason)
+
     approval_path = Path(str(queue_path)).with_name(Path(str(queue_path)).stem + ".approval.json")
     if not approval_path.exists():
-        raise RuntimeError("approve the queue digest first; no approval file was found")
+        _refuse_pre_write("approve the queue digest first; no approval file was found")
     approval = _read_json_file(approval_path)
     if str(approval.get("queue_sha256")) != str(queue.get("queue_sha256")):
-        raise RuntimeError("the approval belongs to a different queue digest")
+        _refuse_pre_write(
+            "the approval belongs to a different queue digest", approval_file=approval
+        )
     integrity = verify_approval(approval)
     if not integrity["valid"]:
-        raise RuntimeError(
-            "the approval file failed its own SHA-256 verification; approve the queue again"
+        _refuse_pre_write(
+            "the approval file failed its own SHA-256 verification; approve the queue again",
+            approval_file=approval,
         )
 
     approved_batches = {
@@ -1400,21 +1566,28 @@ def run_sheet_batches(
         for item in approval.get("batches") or []
     }
     if not approved_batches:
-        raise RuntimeError("the approval names no batch; approve one exact batch first")
+        _refuse_pre_write(
+            "the approval names no batch; approve one exact batch first", approval_file=approval
+        )
 
     # Preflight, before any journal line: the production executor must be importable, the write
     # transport must resolve and the exact payload must still build. A failure here is provably
     # pre-write, so nothing is journaled as started and nothing is marked uncertain.
     if not callable(execute_live_field_plan):
-        raise RuntimeError(
-            "the production executor is unavailable; nothing was journaled and nothing was written"
+        _refuse_pre_write(
+            "the production executor is unavailable; nothing was journaled and nothing was written",
+            approval_file=approval,
         )
     sheets = _resolve_sheets(config, sheets_override)
     if sheets is None:
-        raise RuntimeError("Google authentication is required for a live Sheet read.")
+        _refuse_pre_write(
+            "Google authentication is required for a live Sheet read.", approval_file=approval
+        )
     controlled = _resolve_controlled_sheets(config, executor_override)
     if controlled is None:
-        raise RuntimeError("a controlled Sheets transport is required; nothing was written")
+        _refuse_pre_write(
+            "a controlled Sheets transport is required; nothing was written", approval_file=approval
+        )
 
     executions: List[Dict[str, Any]] = []
     held: List[Dict[str, Any]] = []
@@ -1433,16 +1606,43 @@ def run_sheet_batches(
             for batch in queue.get("batches") or []
         }
         current_fingerprint = snapshot_fingerprint(snapshot)
+        # v2.2.6.3: every batch with an unresolved attempt gets a read-only link evaluation. A
+        # validated not_written decision releases the batch for one fresh approval; anything else
+        # keeps it held with the failing checks named.
+        all_records = _journal_records(journal)
+        attempted_batches = {
+            str(record.get("batch_id"))
+            for record in all_records
+            if str(record.get("state")) in ("started", "uncertain")
+        }
+        recovery_links = {
+            str(item.get("batch_id")): evaluate_link(
+                queue=queue,
+                batch=item,
+                records=all_records,
+                cell_statuses=[
+                    str(cell.get("status") or "")
+                    for cell in (preconditions.get(str(item.get("batch_id"))) or {}).get("cells")
+                    or []
+                ],
+                tab=tab,
+            )
+            for item in queue.get("batches") or []
+            if str(item.get("batch_id")) in attempted_batches
+        }
         target_batch = None
         if batch_id and not executions:
             target_batch = next(
                 (b for b in queue["batches"] if str(b["batch_id"]) == str(batch_id)), None
             )
             if target_batch is None:
-                raise RuntimeError(f"batch {batch_id!r} is not in this queue")
+                _refuse_pre_write(
+                    f"batch {batch_id!r} is not in this queue", approval_file=approval
+                )
             if approved_batches.get(str(batch_id)) != str(target_batch.get("digest")):
-                raise RuntimeError(
-                    f"batch {batch_id!r} is not approved with its exact digest; approve it first"
+                _refuse_pre_write(
+                    f"batch {batch_id!r} is not approved with its exact digest; approve it first",
+                    approval_file=approval,
                 )
         if target_batch is None:
             target_batch = next_runnable_batch(
@@ -1451,6 +1651,7 @@ def run_sheet_batches(
                 approval=approval,
                 current_snapshot_fingerprint=current_fingerprint,
                 batch_preconditions=preconditions,
+                recovery_links=recovery_links,
             )
         if not target_batch:
             print("  No runnable batch remains for this approval.")
@@ -1473,7 +1674,11 @@ def run_sheet_batches(
             (
                 item
                 for item in classify_batches(
-                    queue, journal, approval=approval, batch_preconditions=preconditions
+                    queue,
+                    journal,
+                    approval=approval,
+                    batch_preconditions=preconditions,
+                    recovery_links=recovery_links,
                 )
                 if str(item.get("batch_id")) == str(target_batch["batch_id"])
             ),
@@ -1483,6 +1688,24 @@ def run_sheet_batches(
             print(f"  {target_batch['batch_id']} is already verified; it is never replayed.")
             executions.append({"batch_id": target_batch["batch_id"], "status": "skipped_already_verified"})
             break
+        if str(batch_state.get("state")) == STATE_RECOVERED:
+            evaluation = recovery_links.get(str(target_batch["batch_id"])) or {}
+            append_journal(
+                journal,
+                scoped_record(
+                    queue,
+                    link_record(queue, target_batch, evaluation),
+                    batch=target_batch,
+                ),
+            )
+            old_attempt = evaluation.get("old_attempt") or {}
+            decision = evaluation.get("decision") or {}
+            print(
+                f"  {target_batch['batch_id']}: one retry is authorised by a validated not_written "
+                f"recovery decision (old attempt {old_attempt.get('started_utc') or 'unknown'}, "
+                f"decision {str(decision.get('decision_sha256'))[:16]}…)."
+            )
+            print("  The link is consumed by this attempt and can never authorise a second one.")
         if str(batch_state.get("state")) == "uncertain":
             print(
                 f"  [!] Batch {target_batch['batch_id']} needs reconciliation: "
@@ -1640,6 +1863,40 @@ def run_sheet_batches(
         1 for item in executions if item.get("status") in ("applied_verified", "applied_verified_recovered", "already_applied_verified")
     )
     status = "executed" if verified_count else "held" if held else "nothing_to_do"
+    last_batch = next(
+        (
+            item
+            for item in queue.get("batches") or []
+            if str(item.get("batch_id")) == str((executions or [{}])[-1].get("batch_id") or "")
+        ),
+        None,
+    )
+    _sheet_attempt_report(
+        config,
+        action=action,
+        status=status,
+        queue=queue,
+        batch=last_batch,
+        approval=approval,
+        executor_called=bool(executions),
+        transport_attempted=bool(executions),
+        read_back={
+            "status": str((executions or [{}])[-1].get("status") or ""),
+            "batch_id": str((executions or [{}])[-1].get("batch_id") or ""),
+        },
+        next_action=(
+            str(held[0].get("reason") or held[0].get("detail") or held[0].get("status") or "")
+            if held
+            else "Nothing else is runnable for this approval."
+        ),
+        error=str((held or [{}])[0].get("detail") or "") if held else "",
+        extra={
+            "resume_totals": resume.get("totals") or {},
+            "reconciled": reconciled.get("counts") or {},
+            "held": held,
+            "statuses": [str(item.get("status")) for item in executions],
+        },
+    )
     return {
         "version": VERSION,
         "action": action,

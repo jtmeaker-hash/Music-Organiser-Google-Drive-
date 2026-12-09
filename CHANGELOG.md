@@ -1,5 +1,31 @@
 # Changelog
 
+## 2.2.6.3 — Production journal recovery hotfix
+
+- Fix: a fresh queue could never retry a batch whose earlier attempt ended `uncertain`, even after a
+  read-only recovery proved that no cell was written. The recovery decision belonged to the old queue
+  digest, and nothing could link it to the new queue. One shared ownership and retry contract
+  (`sheet_batch_linkage`) now validates the original attempt, the decision, the exact payload and
+  the live before values, then releases the batch as `recovered_not_written` for one fresh approval.
+- A recovery decision is not an approval. It is bound to the exact old attempt and payload by a
+  `link_id`, appended once as a `recovery_link` journal line when the retry starts, and never reused.
+  A tampered, incomplete or contradictory decision, a newer unresolved attempt, a foreign queue, a
+  changed payload, a changed live cell or an unreadable read holds the batch with the failing checks.
+- Fix: a foreign queue that reuses the batch name `pilot-b001` no longer stales another payload's
+  batch. Records are matched by payload digest; a same-name record with the same file IDs and a
+  different digest stays stale.
+- Queue selection uses the parsed generation timestamp, not the version-prefixed file name. Menu 61
+  and 62 show the true order, the version, the scope, the digests and the selected queue, and 62 asks
+  for an explicit queue number before any reconcile.
+- Every execution attempt writes a standalone `sheet_attempt_report_*.json` in the export directory,
+  including a pre-write refusal and an uncertain hold, with scope, approval, executor and transport
+  state, read-back, next action and the error. A failed export is printed.
+- Menu 62 offers a read-only retry authorization check and a guided fresh prepare of the same exact
+  IDs. Preview names why a provenance list is empty (`missing_provenance_reason`) instead of leaving
+  it blank.
+- `sheet-batches --action authorize` is new. Version 2.2.6.3; queue and journal formats stay readable
+  and the journal is append-only. No schema change, no live Sheet or Drive write from this workspace.
+
 ## 2.2.6.2 — Parent routing / execution parity hotfix
 
 - Fix: the parent movement preview chose a membership role by looking for `vault`, but the database

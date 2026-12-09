@@ -1118,6 +1118,7 @@ def build_parser() -> argparse.ArgumentParser:
             "run",
             "resume",
             "recover",
+            "authorize",
             "reconcile",
             "rollback",
         ),
