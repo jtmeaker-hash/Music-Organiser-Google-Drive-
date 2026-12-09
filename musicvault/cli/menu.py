@@ -690,6 +690,63 @@ def _key_provenance(config: Config, db: Database) -> None:
     )
 
 
+def _parent_plan_menu(config: Config, db: Database) -> None:
+    """Option 56: bounded parent preview, executable plan, then optional exact approval.
+
+    The preview is read-only. The executable plan comes from the same guarded planner that the
+    executor revalidates, so approval can only name items that pass the production preflight.
+    Approval defaults NO and covers exactly the listed file IDs and digest.
+    """
+    print("\n  Read-only preview. Nothing moves unless you approve the exact plan digest.")
+    scope = _ask("Library scope: all / source / vault", "all").strip().lower()
+    budget = _int_or_none(_ask("Bounded live verification budget (0 = none)", "0")) or 0
+    raw = _ask("Optional exact pilot IDs, comma separated (max 25)", "") or ""
+    pilot = [item.strip() for item in raw.split(",") if item.strip()]
+    if len(pilot) > 25:
+        print(f"[!] {len(pilot)} IDs given; only the first 25 are used.")
+        pilot = pilot[:25]
+    payload: dict = {}
+
+    def build() -> None:
+        payload.update(
+            run_parent_plan(
+                config,
+                db,
+                scope=scope,
+                export=True,
+                verify_limit=budget,
+                file_ids=pilot or None,
+            )
+        )
+
+    _safe("Parent movement plan", build, config)
+    executable = (payload or {}).get("executable_plan") or {}
+    plan_path = (payload or {}).get("executable_plan_path")
+    items = [str(item.get("file_id")) for item in (executable.get("items") or [])]
+    if not items or not plan_path:
+        print("[i] No executable plan. Nothing can be approved and nothing moved.")
+        return
+    print("\n  Approve only if these exact IDs, the Vault destination and the evidence are correct.")
+    print(f"  Items: {len(items)}  digest: {executable.get('plan_sha256')}")
+    print("  Approval covers exactly these items. It moves no other file.")
+    if not _confirm("Execute exactly this plan now"):
+        print("[i] No move. The plan is saved for a later approved run.")
+        return
+    journal = Path(str(plan_path)).with_suffix(".journal.jsonl")
+    _safe(
+        "Parent movement execution",
+        lambda: run_parent_route_batch_execute(
+            config,
+            db,
+            plan_path=Path(str(plan_path)),
+            confirm_sha256=str(executable.get("plan_sha256") or ""),
+            approve_file_ids=items,
+            journal_path=journal,
+        ),
+        config,
+    )
+
+
 def _sheet_batch_menu(config: Config, db: Database, choice: str) -> None:
     """Options 60/61/62: prepare, review/approve ONE batch, reconcile/recover/resume."""
     if choice == "60":
@@ -1248,16 +1305,7 @@ def main_menu(config: Config, db: Database) -> None:
                 print("  To act on this plan, use option 60 to prepare bounded batches.")
                 _pause()
             elif choice == "56":
-                _safe(
-                    "Parent movement plan",
-                    lambda: run_parent_plan(
-                        config,
-                        db,
-                        scope=_ask("Scope: all / source / vault", "all").lower(),
-                        export=_yes("Export the plan"),
-                    ),
-                    config,
-                )
+                _parent_plan_menu(config, db)
                 _pause()
             elif choice == "57":
                 _safe("Work report", lambda: run_work_report(config, db), config)

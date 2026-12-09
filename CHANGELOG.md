@@ -1,5 +1,31 @@
 # Changelog
 
+## 2.2.6.2 — Parent routing / execution parity hotfix
+
+- Fix: the parent movement preview chose a membership role by looking for `vault`, but the database
+  stores the Vault role as `destination`. Vault-only files were reported as source or unknown. One
+  boundary normaliser (`membership_role_contract`) now maps every stored spelling onto
+  `source` / `vault`, and reports `unknown` or `conflict` instead of guessing. An overlapping or
+  doubly-parented membership is held for review.
+- Fix: a missing Vault genre folder could be satisfied by a same-named source folder, because the
+  destination fell back through other roots. The organisation path now resolves strictly inside the
+  configured Vault root (`destination_root_only`). A missing Vault folder is `verified_missing` only
+  after a complete Vault read; it is never routed to a source folder.
+- Fix: ready did not mean executable. Option 56 now runs the real guarded parent-route planner for
+  its ready IDs and demotes every ID that preflight does not accept to `held_not_executable` with the
+  executor's own reason. Preview, executable plan and executor share one contract and one ID set.
+- Fix: a verified nested Vault placement (for example `Hardstyle/Rawstyle`) was reported ready to
+  move and would have been flattened. A live parent chain that is already inside the destination is
+  a verified no-op; intentional sub-folders are preserved.
+- Fix: preview telemetry ran a second, unverified benchmark and reported it next to live reads. One
+  run now reports its own observed verification, ancestry and folder reads, and labels the old-order
+  figure as modelled.
+- Option 56 asks for a bounded verification budget and optional exact pilot IDs, shows membership and
+  outcome counts, prints the executable plan digest and destinations, and offers execution of exactly
+  that plan with approval defaulting to NO. `parent-plan` gains `--file-id`.
+- Sheet v2.2.6.1 behaviour, queue/journal formats and all existing CLI commands are unchanged.
+  Version is 2.2.6.2. No schema change, no folder creation, no live write from this workspace.
+
 ## 2.2.6.1 — Sheet batch execution hotfix
 
 - Fix: the v2.2.6 batch entry point called `execute_live_field_plan` without importing it and raised

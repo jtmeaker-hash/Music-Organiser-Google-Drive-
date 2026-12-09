@@ -69,6 +69,8 @@ OUTCOME_HELD_CONFLICT = "held_for_genuine_conflict"
 OUTCOME_HELD_MANUAL = "held_for_manual_authority"
 OUTCOME_HELD_METADATA = "held_for_metadata"
 OUTCOME_HELD_AUTHORITY = "held_for_authority_conflict"
+OUTCOME_HELD_MEMBERSHIP = "held_for_membership"
+OUTCOME_HELD_NOT_EXECUTABLE = "held_not_executable"
 OUTCOME_REJECTED = "rejected"
 
 OUTCOMES: tuple = (
@@ -82,6 +84,8 @@ OUTCOMES: tuple = (
     OUTCOME_HELD_MANUAL,
     OUTCOME_HELD_METADATA,
     OUTCOME_HELD_AUTHORITY,
+    OUTCOME_HELD_MEMBERSHIP,
+    OUTCOME_HELD_NOT_EXECUTABLE,
     OUTCOME_REJECTED,
 )
 
@@ -136,8 +140,15 @@ def _destination_from_track(
     roots: Mapping[str, str],
     destination_root_id: str,
     destination_root_path: str,
+    destination_root_only: bool = False,
 ) -> Dict[str, Any]:
-    """Resolve this track's destination folder, keeping every folder fact separate."""
+    """Resolve this track's destination folder, keeping every folder fact separate.
+
+    ``destination_root_only`` enforces the organisation policy (v2.2.6.2): the destination is
+    resolved strictly inside the configured destination root (the Vault). A source folder can never
+    satisfy a missing Vault genre path, because a source root is a membership input, not a fallback
+    destination.
+    """
     explicit_path = _text(track.get("destination_folder_path"))
     explicit_id = _text(track.get("destination_folder_id"))
     explicit_verified = bool(track.get("destination_folder_verified", False))
@@ -172,6 +183,22 @@ def _destination_from_track(
             "root": _text(track.get("destination_root")),
         }
 
+    if destination_root_only:
+        root_id = destination_root_id or _text(track.get("destination_root_id"))
+        resolved = inventory.resolve(root_id, path)
+        resolved["root"] = _text(track.get("destination_root"))
+        if explicit_id and resolved.get("state") == STATE_EXISTS:
+            if explicit_id != _text(resolved.get("folder_id")):
+                return {
+                    **resolved,
+                    "state": STATE_AMBIGUOUS,
+                    "ambiguous_ids": sorted({explicit_id, _text(resolved.get("folder_id"))}),
+                    "detail": "the supplied destination ID is not the folder this path resolves to",
+                }
+        if not root_id:
+            resolved["detail"] = resolved.get("detail") or "no configured destination root"
+        return resolved
+
     if roots:
         resolved = inventory.resolve_in_roots(
             roots, path, preferred=_text(track.get("destination_root"))
@@ -204,6 +231,7 @@ def plan_parent_movements(
     destination_root_path: str = "",
     verify: Optional[Callable[[str], Mapping[str, Any]]] = None,
     stage_hook: Optional[Callable[[str, Mapping[str, Any]], None]] = None,
+    destination_root_only: bool = False,
 ) -> Dict[str, Any]:
     """Plan parent movements in the safe, cheap order.
 
@@ -214,8 +242,14 @@ def plan_parent_movements(
     ``source_root``.
 
     ``verify(file_id)`` must return ``{"verified": bool, "current_folder_id": str,
-    "current_folder_path": str, "trashed": bool, "missing": bool}``. It is called only for a locally
-    eligible candidate whose placement cannot be decided from verified facts.
+    "current_folder_path": str, "trashed": bool, "missing": bool}``. It may also return
+    ``origin`` (``source``/``vault``/``""``) and ``origin_reason`` when the caller walked the live
+    parent chain. A verified parent whose live ancestry resolves to no configured root is held, not
+    moved. It is called only for a locally eligible candidate whose placement cannot be decided from
+    verified facts.
+
+    ``track["membership_role"]`` (``source``/``vault``/``unknown``/``conflict``) is optional. When it
+    is present, ``unknown`` and ``conflict`` are held: neither root is assumed.
     """
     inv = inventory
     root_map = dict(roots or {})
@@ -235,9 +269,20 @@ def plan_parent_movements(
     held_manual: List[str] = []
     held_metadata: List[str] = []
     held_authority: List[str] = []
+    held_membership: List[str] = []
+    membership_details: Dict[str, str] = {}
     for track in rows:
         fid = _text(track.get("file_id"))
         if not fid:
+            continue
+        membership_role = _text(track.get("membership_role")).lower()
+        if membership_role in ("unknown", "conflict"):
+            held_membership.append(fid)
+            membership_details[fid] = _text(track.get("membership_detail")) or (
+                "the stored membership conflicts between roots"
+                if membership_role == "conflict"
+                else "the stored membership is unknown"
+            )
             continue
         parent = parent_authority(
             genre_value=track.get("parent_genre"),
@@ -282,6 +327,7 @@ def plan_parent_movements(
             roots=root_map,
             destination_root_id=destination_root_id,
             destination_root_path=destination_root_path,
+            destination_root_only=destination_root_only,
         )
         candidate["destination"] = resolved
         path = _text(resolved.get("path")) or _folder_path(destination_root_path, candidate["parent"]["parent_value"])
@@ -313,8 +359,23 @@ def plan_parent_movements(
         "held_for_manual_authority": len(held_manual),
         "held_for_metadata": len(held_metadata),
         "held_for_authority_conflict": len(held_authority),
+        "held_for_membership": len(held_membership),
+        "held_not_executable": 0,
         "rejected": 0,
     }
+    rows_by_id = {_text(track.get("file_id")): track for track in rows}
+    for fid in held_membership:
+        held_track = rows_by_id.get(fid) or {}
+        proposals.append(
+            {
+                "file_id": fid,
+                "name": _text(held_track.get("name")),
+                "outcome": OUTCOME_HELD_MEMBERSHIP,
+                "source_root": _text(held_track.get("source_root")),
+                "detail": membership_details.get(fid, "membership is not proven"),
+                "create_folder": False,
+            }
+        )
     for candidate in candidates:
         track = candidate["track"]
         parent_value = candidate["parent"]["parent_value"]
@@ -425,6 +486,20 @@ def plan_parent_movements(
             )
             continue
         verified = result.get("verified") is True
+        if verified and "origin" in result and not _text(result.get("origin")):
+            counts["held_for_membership"] += 1
+            proposals.append(
+                {
+                    **base,
+                    "outcome": OUTCOME_HELD_MEMBERSHIP,
+                    "detail": (
+                        "the live parent chain resolves to no configured root: "
+                        f"{_text(result.get('origin_reason')) or 'unproven'}"
+                    ),
+                    "live_ancestry": list(result.get("ancestry_chain") or []),
+                }
+            )
+            continue
         if result.get("current_folder_id"):
             current_id = _text(result["current_folder_id"])
         if result.get("current_folder_path"):
@@ -461,6 +536,22 @@ def plan_parent_movements(
                     "current_folder_id": current_id,
                     "current_folder_path": current_path,
                     "detail": "the verified current path is the destination path",
+                }
+            )
+            continue
+        live_chain = [str(item) for item in (result.get("ancestry_chain") or []) if str(item)]
+        if destination_id and destination_id in live_chain:
+            # The file is already inside the destination, in a preserved sub-folder. Flattening it
+            # would discard an intentional placement, so it is a verified no-op.
+            counts["already_correctly_placed"] += 1
+            proposals.append(
+                {
+                    **base,
+                    "outcome": OUTCOME_ALREADY_PLACED,
+                    "current_folder_id": current_id,
+                    "current_folder_path": current_path,
+                    "placement": "nested_under_destination",
+                    "detail": "the live parent chain is already inside the destination folder",
                 }
             )
             continue
@@ -506,16 +597,21 @@ def plan_parent_movements(
         "proposals": proposals,
         "outcome_counts": outcome_counts,
         "reconciliation": {
-            "candidates": len(candidates),
+            "candidates": len(candidates) + len(held_membership),
             "proposals": len(proposals),
             "accounted": accounted,
-            "balanced": accounted == len(candidates) == len(proposals),
+            "balanced": accounted == len(proposals) == len(candidates) + len(held_membership),
             "by_source": source_split,
         },
         "folder_decisions": sorted(folder_decisions.values(), key=lambda item: item["path"]),
         "folder_inventory": inv.snapshot() if inv is not None else None,
         "stages": stage_counts,
         "stage_order": list(STAGES),
+        "membership": {
+            "held": len(held_membership),
+            "details": membership_details,
+        },
+        "destination_policy": "vault_root_only" if destination_root_only else "configured_roots",
         "safety": {
             "no_drive_writes": True,
             "live_verification_only_for_candidates": True,
@@ -599,3 +695,64 @@ def benchmark_planner(
             else "The before figure is modelled; the after figure is observed from this run."
         ),
     }
+
+
+def apply_execution_parity(
+    plan: Mapping[str, Any],
+    *,
+    executable_ids: Iterable[str],
+    reasons: Optional[Mapping[str, str]] = None,
+    checked: bool = True,
+    detail: str = "",
+) -> Dict[str, Any]:
+    """Make ``ready_to_move`` mean executable (v2.2.6.2).
+
+    The caller runs the real movement planner/executor preflight for the ready IDs. A ready proposal
+    that the execution contract does not accept becomes ``held_not_executable`` with the executor's
+    own reason. Counts and outcome totals are recomputed from the same proposals, so the preview can
+    never claim more executable work than the executor will accept.
+
+    ``checked=False`` records that no execution preflight ran. Ready items are then held with
+    ``detail`` as the reason, because an unchecked plan is not executable.
+    """
+    allowed = {str(fid) for fid in (executable_ids or []) if str(fid)}
+    hold_reasons = {str(k): str(v) for k, v in dict(reasons or {}).items()}
+    out = {**dict(plan)}
+    proposals: List[Dict[str, Any]] = []
+    held = 0
+    for proposal in plan.get("proposals") or []:
+        item = dict(proposal)
+        if item.get("outcome") == OUTCOME_READY:
+            fid = _text(item.get("file_id"))
+            if fid not in allowed:
+                held += 1
+                item["outcome_before_parity"] = OUTCOME_READY
+                item["outcome"] = OUTCOME_HELD_NOT_EXECUTABLE
+                item["execution_hold"] = hold_reasons.get(fid) or (
+                    detail or "the execution preflight did not accept this file"
+                )
+        proposals.append(item)
+    outcome_counts = {outcome: 0 for outcome in OUTCOMES}
+    for item in proposals:
+        outcome_counts[item["outcome"]] = outcome_counts.get(item["outcome"], 0) + 1
+    counts = dict(plan.get("counts") or {})
+    counts["ready_to_move"] = outcome_counts.get(OUTCOME_READY, 0)
+    counts["held_not_executable"] = outcome_counts.get(OUTCOME_HELD_NOT_EXECUTABLE, 0)
+    out["proposals"] = proposals
+    out["counts"] = counts
+    out["outcome_counts"] = outcome_counts
+    out["parity"] = {
+        "checked": bool(checked),
+        "executable": len(allowed),
+        "held_after_check": held,
+        "detail": detail,
+        "contract": "ready means accepted by the guarded parent-route executor preflight",
+    }
+    out["safety"] = {**(plan.get("safety") or {}), "ready_means_executable": True}
+    recon = dict(plan.get("reconciliation") or {})
+    recon["accounted"] = len(proposals)
+    recon["balanced"] = sum(outcome_counts.values()) == len(proposals) == int(
+        recon.get("candidates") or len(proposals)
+    )
+    out["reconciliation"] = recon
+    return out

@@ -1094,6 +1094,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         help="Bound the read-only per-file placement checks (0 = none; no track is ready without one)",
     )
+    pp_p.add_argument(
+        "--file-id",
+        action="append",
+        default=None,
+        metavar="ID",
+        help="Exact file ID for a bounded pilot preview (repeatable, max 25)",
+    )
 
     sb_p = subparsers.add_parser(
         "sheet-batches",
@@ -2345,6 +2352,7 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 limit=args.limit,
                 live_folders=args.live_folders,
                 verify_limit=args.verify_limit,
+                file_ids=args.file_id or None,
             )
             return 0
         elif args.command == "sheet-batches":

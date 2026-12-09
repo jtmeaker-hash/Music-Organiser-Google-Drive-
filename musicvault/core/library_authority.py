@@ -299,6 +299,48 @@ def load_current_folders(db: Any, file_ids: Sequence[str]) -> Dict[str, Dict[str
     return out
 
 
+def load_membership_evidence(db: Any, file_ids: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+    """Canonical membership role per exact file ID, with its stored evidence (v2.2.6.2).
+
+    The database stores the Vault role as ``destination``. This reader normalises the role at the
+    boundary through :func:`musicvault.core.library_scope.membership_role_contract`, so a Vault-only
+    record is never reported as a source file and an overlapping record is a conflict, not a
+    preference. A file with no membership row is ``unknown``; that is not proof of either root.
+    """
+    from .library_scope import membership_role_contract
+
+    ids = [str(fid) for fid in file_ids if str(fid).strip()]
+    rows: Dict[str, List[Dict[str, str]]] = {}
+    if not ids:
+        return {}
+    try:
+        with db._get_connection() as conn:
+            for chunk in _chunks(ids):
+                placeholders = ",".join("?" for _ in chunk)
+                for row in conn.execute(
+                    "SELECT file_id, role, parent_id FROM root_membership "
+                    f"WHERE file_id IN ({placeholders})",
+                    tuple(chunk),
+                ).fetchall():
+                    rows.setdefault(str(row["file_id"]), []).append(
+                        {"role": str(row["role"] or ""), "parent_id": str(row["parent_id"] or "")}
+                    )
+    except Exception as exc:  # noqa: BLE001 - a failed read is unknown, never a guess
+        out = {
+            fid: {
+                **membership_role_contract([]),
+                "role": "unknown",
+                "detail": f"the membership read failed: {type(exc).__name__}",
+                "read_ok": False,
+            }
+            for fid in ids
+        }
+        return out
+    return {
+        fid: {**membership_role_contract(rows.get(fid) or []), "read_ok": True} for fid in ids
+    }
+
+
 def research_plan_records(
     loaded: Mapping[str, Any],
     research_inputs: Optional[Mapping[str, Mapping[str, Any]]] = None,

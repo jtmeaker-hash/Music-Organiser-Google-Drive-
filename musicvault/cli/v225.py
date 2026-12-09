@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 from ..config import Config
 from ..db import Database
 
-VERSION = "2.2.6.1"
+VERSION = "2.2.6.2"
 
 SHEET_BATCH_MAX_ROWS = 25
 
@@ -612,26 +612,55 @@ def _folder_inventory(config: Config, *, live: bool = True, cache: Any = None):
         return FolderInventory(None), None
 
 
-def _parent_verify(service: Any, limit: int) -> Optional[Any]:
-    """A bounded, read-only verification callback for eligible candidates."""
+def _parent_verify(
+    service: Any, limit: int, *, source_id: str = "", vault_id: str = ""
+) -> Optional[Any]:
+    """A bounded, read-only verification callback for eligible candidates.
+
+    The callback proves the immediate parent, then walks the live parent chain to a configured root.
+    A parent ID alone does not prove root membership, so the walk result is returned as ``origin``
+    evidence. An exhausted budget is reported as unverified, never as success.
+    """
     if service is None or int(limit or 0) <= 0:
         return None
-    state = {"used": 0}
+    from ..core.parent_route_batch import _ancestry
+
+    state = {"used": 0, "ancestry_reads": 0}
+    cache: Dict[str, List[str]] = {}
 
     def verify(file_id: str) -> Dict[str, Any]:
         if state["used"] >= int(limit):
-            return {"verified": False, "detail": "the verification budget is exhausted"}
+            return {
+                "verified": False,
+                "detail": "the verification budget is exhausted",
+                "budget_exhausted": True,
+            }
         state["used"] += 1
         info = service.inspect_file(file_id) or {}
-        parents = list(info.get("parents") or [])
-        return {
+        parents = [str(p) for p in (info.get("parents") or []) if str(p)]
+        result: Dict[str, Any] = {
             "verified": len(parents) == 1 and not info.get("trashed"),
             "current_folder_id": parents[0] if len(parents) == 1 else "",
             "current_folder_path": "",
             "trashed": bool(info.get("trashed")),
             "missing": False,
         }
+        if source_id and vault_id and len(parents) == 1 and not info.get("trashed"):
+            before = len(cache)
+            lineage = _ancestry(
+                service,
+                parents,
+                source_folder_id=source_id,
+                vault_folder_id=vault_id,
+                cache=cache,
+            )
+            state["ancestry_reads"] += max(0, len(cache) - before)
+            result["origin"] = str(lineage.get("origin") or "")
+            result["origin_reason"] = str(lineage.get("reason") or "")
+            result["ancestry_chain"] = list(lineage.get("chain") or [])
+        return result
 
+    verify.counter = state  # type: ignore[attr-defined]
     return verify
 
 
@@ -645,27 +674,42 @@ def run_parent_plan(
     live_folders: bool = True,
     verify_limit: int = 0,
     drive: Optional[Any] = None,
+    file_ids: Optional[Sequence[str]] = None,
+    sheets: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Plan parent movements against the real configured roots and folder inventory."""
-    from ..core.library_authority import load_current_folders
-    from ..core.parent_planner import benchmark_planner, plan_parent_movements
+    """Plan parent movements, then prove every ready item is executable (v2.2.6.2).
 
+    The membership role is read through the canonical scope contract, so the stored Vault role
+    ``destination`` is never mistaken for a source file. The destination resolves strictly inside
+    the Vault root. A file is ``ready_to_move`` only when the guarded parent-route planner accepts
+    the same exact ID, so this preview and the executor share one contract.
+    """
+    from ..core.library_authority import load_membership_evidence
+    from ..core.parent_planner import apply_execution_parity, plan_parent_movements
+
+    wanted = [str(f).strip() for f in (file_ids or []) if str(f).strip()]
     loaded = _load(config, db, scope, limit=limit)
-    ids = [str(record.get("file_id")) for record in loaded["tracks"]]
-    folders = load_current_folders(db, ids)
+    scope_ids = {str(record.get("file_id")) for record in loaded["tracks"]}
+    records = [
+        record
+        for record in loaded["tracks"]
+        if not wanted or str(record.get("file_id")) in set(wanted)
+    ]
+    ids = [str(record.get("file_id")) for record in records]
+    membership = load_membership_evidence(db, ids)
     roots = {
         "source": config.source_folder_id,
         "vault": config.vault_folder_id,
     }
     inventory, service = _folder_inventory(config, live=live_folders, cache=drive)
     tracks = []
-    for record in loaded["tracks"]:
+    for record in records:
         fid = str(record.get("file_id"))
         fields = record.get("fields") or {}
         genre = fields.get("genre") or {}
-        membership = folders.get(fid) or {}
-        role = "vault" if membership.get("vault") else "source" if membership.get("source") else ""
-        current_id = membership.get(role) or membership.get("vault") or membership.get("source") or ""
+        evidence = membership.get(fid) or {}
+        role = str(evidence.get("role") or "unknown")
+        current_id = str(evidence.get("vault_parent_id") or evidence.get("source_parent_id") or "")
         tracks.append(
             {
                 "file_id": fid,
@@ -685,11 +729,18 @@ def run_parent_plan(
                 "current_folder_id": current_id,
                 "current_folder_path": "",
                 "sheet_genre": (fields.get("genre") or {}).get("sheet_value") or "",
-                "source_root": role,
+                "source_root": role if role in ("source", "vault") else "unknown",
+                "membership_role": role,
+                "membership_detail": str(evidence.get("detail") or ""),
                 "destination_root": "vault",
             }
         )
-    verify = _parent_verify(service, verify_limit)
+    verify = _parent_verify(
+        service,
+        verify_limit,
+        source_id=roots["source"],
+        vault_id=roots["vault"],
+    )
     plan = plan_parent_movements(
         tracks,
         inventory=inventory,
@@ -697,53 +748,174 @@ def run_parent_plan(
         destination_root_id=roots["vault"],
         destination_root_path="",
         verify=verify,
+        destination_root_only=True,
     )
-    # The benchmark re-uses the same inventory so a cache hit stays a cache hit.
-    benchmark = benchmark_planner(
-        tracks,
-        inventory=inventory,
-        roots=roots,
-        destination_root_id=roots["vault"],
-        # The preview verification budget is spent by the plan. The benchmark reuses the same
-        # inventory cache and never invents a successful verification.
-        verify=None,
+
+    # ---- Execution parity: ready_to_move must pass the real guarded preflight ------------------
+    ready_ids = [
+        str(item.get("file_id"))
+        for item in plan["proposals"]
+        if item.get("outcome") == "ready_to_move"
+    ]
+    executable_plan: Optional[Dict[str, Any]] = None
+    parity_reasons: Dict[str, str] = {}
+    gate_detail = ""
+    if ready_ids:
+        gate_sheets = sheets
+        if service is None:
+            gate_detail = "no live Drive read: the executable preflight did not run"
+            parity_reasons = {fid: "no live Drive read" for fid in ready_ids}
+        else:
+            if gate_sheets is None:
+                try:
+                    from .commands import _resolve_sheets_service
+
+                    gate_sheets = _resolve_sheets_service(config)
+                except Exception:  # noqa: BLE001 - reported as a hold, never assumed
+                    gate_sheets = None
+            if gate_sheets is None:
+                gate_detail = "the Tracks sheet was not read: manual authority is never assumed"
+                parity_reasons = {fid: "manual_sheet_unavailable" for fid in ready_ids}
+            else:
+                from ..core.manual_state import build_manual_snapshot
+                from ..core.parent_route_batch import (
+                    BATCH_HARD_CAP_ITEMS,
+                    build_parent_route_batch_plan,
+                )
+
+                snapshot = build_manual_snapshot(
+                    db,
+                    sheets=gate_sheets,
+                    spreadsheet_id=config.sheet_id,
+                    file_ids=ready_ids,
+                )
+                executable_plan = build_parent_route_batch_plan(
+                    config,
+                    db,
+                    service,
+                    file_ids=ready_ids,
+                    max_items=min(len(ready_ids), BATCH_HARD_CAP_ITEMS),
+                    manual_snapshot=snapshot,
+                )
+                accepted = {str(item.get("file_id")) for item in executable_plan["items"]}
+                reasons: Dict[str, str] = {}
+                for hold in executable_plan.get("holds") or []:
+                    reasons[str(hold.get("file_id"))] = (
+                        f"{hold.get('reason')}: {hold.get('detail')}".strip(": ")
+                    )
+                for item in executable_plan.get("already_correct") or []:
+                    reasons[str(item.get("file_id"))] = "already correctly placed"
+                for proposal in executable_plan.get("folder_proposals") or []:
+                    reasons[str(proposal.get("file_id"))] = (
+                        "destination_folder_missing_requires_approved_creation"
+                    )
+                parity_reasons = {
+                    fid: reasons.get(fid, "the execution preflight held this file")
+                    for fid in ready_ids
+                    if fid not in accepted
+                }
+                if not accepted:
+                    gate_detail = "the guarded executor accepted none of the ready IDs"
+    plan = apply_execution_parity(
+        plan,
+        executable_ids=[
+            str(item.get("file_id")) for item in ((executable_plan or {}).get("items") or [])
+        ],
+        reasons=parity_reasons,
+        checked=executable_plan is not None,
+        detail=gate_detail,
     )
-    counts = plan["counts"]
-    print("\n=== PARENT MOVEMENT PLAN (REAL ROOTS AND FOLDER INVENTORY) ===")
-    print(f"  Scope:                      {loaded['scope']}")
-    print(f"  Tracks:                     {plan['tracks']}")
-    print(f"  Vault root:                 {roots['vault'] or '(not configured)'}")
+
+    # ---- Observed telemetry from this single run (no second, modelled benchmark) ---------------
+    counter = getattr(verify, "counter", {}) if verify is not None else {}
     inv = plan.get("folder_inventory") or {}
+    observed_calls = int(counter.get("used", 0)) + int(inv.get("requests", 0) or 0)
+    telemetry = {
+        "version": VERSION,
+        "modelled_before_calls": plan["tracks"],
+        "modelled_before_note": "one live inspection per track under the v2.2.4 order; a model",
+        "observed_verification_calls": int(counter.get("used", 0)),
+        "observed_ancestry_reads": int(counter.get("ancestry_reads", 0)),
+        "observed_folder_reads": int(inv.get("requests", 0) or 0),
+        "observed_folder_cache_hits": int(inv.get("cache_hits", 0) or 0),
+        "observed_executor_preflight": bool(executable_plan is not None),
+        "observed_after_calls": observed_calls,
+        "measured": service is not None,
+        "evidence": "modelled_before_vs_observed_after" if service is not None else "no_live_read",
+        "note": (
+            "The before figure is a model of the old order. The after figure counts the requests "
+            "this single run made. No second benchmark was run."
+        ),
+    }
+
+    counts = plan["counts"]
+    recon = plan.get("reconciliation") or {}
+    print("\n=== PARENT MOVEMENT PLAN (REAL ROOTS, VAULT-ONLY DESTINATION) ===")
+    print(f"  Scope:                      {loaded['scope']}")
+    print(f"  Tracks evaluated:           {plan['tracks']}")
+    if wanted:
+        absent = [fid for fid in wanted if fid not in scope_ids]
+        print(f"  Exact pilot IDs:            {len(wanted) - len(absent)} in scope, {len(absent)} not in scope")
+        for fid in absent:
+            print(f"    [!] not in scope:         {fid}")
+    print(f"  Vault root:                 {roots['vault'] or '(not configured)'}")
+    print(f"  Destination policy:         {plan.get('destination_policy')}")
     print(f"  Folder reads:               {inv.get('requests', 0)} (cache hits {inv.get('cache_hits', 0)})")
     print(f"  Metadata eligible:          {counts['metadata_eligible']}")
-    print(f"  Ready to move:              {counts['ready_to_move']}")
+    print(f"  Ready to move:              {counts['ready_to_move']} (executable preflight passed)")
+    print(f"  Held, not executable:       {counts.get('held_not_executable', 0)}")
     print(f"  Already correctly placed:   {counts['already_correctly_placed']}")
     print(f"  Missing destination folder: {counts['missing_destination_folder']} (verified missing only)")
     print(f"  Destination folder unknown: {counts['destination_folder_unknown']}")
-    print(f"  Destination ambiguous:     {counts['destination_folder_ambiguous']}")
+    print(f"  Destination ambiguous:      {counts['destination_folder_ambiguous']}")
     print(f"  Requires live verification: {counts['requires_live_verification']}")
     print(f"  Held for conflict:          {counts['held_for_genuine_conflict']}")
     print(f"  Held for manual authority:  {counts['held_for_manual_authority']}")
     print(f"  Held for metadata:          {counts['held_for_metadata']}")
     print(f"  Held for authority conflict:{counts['held_for_authority_conflict']:>5}")
+    print(f"  Held for membership:        {counts.get('held_for_membership', 0)}")
     print(f"  Rejected (missing/trashed): {counts['rejected']}")
-    recon = plan.get("reconciliation") or {}
     print(f"  Outcomes reconcile:         {recon.get('balanced')} ({recon.get('accounted')}/{recon.get('candidates')})")
     split = recon.get("by_source") or {}
-    print(f"  Source split:               source={split.get('source', 0)} vault={split.get('vault', 0)} unknown={split.get('unknown', 0)}")
+    print(f"  Membership split:           source={split.get('source', 0)} vault={split.get('vault', 0)} unknown={split.get('unknown', 0)}")
+    parity = plan.get("parity") or {}
+    print(f"  Execution parity:           checked={parity.get('checked')} executable={parity.get('executable', 0)}")
+    if parity.get("detail"):
+        print(f"    [!] {parity['detail']}")
+    for item in plan["proposals"]:
+        if item.get("outcome") == "held_not_executable":
+            print(f"    [hold] {item['file_id']} {item.get('name', '')}: {item.get('execution_hold', '')}")
     print(
-        f"  Drive calls: modelled-before={benchmark['modelled_before_calls']} "
-        f"observed-after={benchmark['observed_after_calls']} "
-        f"evidence={benchmark['evidence']}"
+        f"  Calls (observed, this run): verify={telemetry['observed_verification_calls']} "
+        f"ancestry={telemetry['observed_ancestry_reads']} "
+        f"folders={telemetry['observed_folder_reads']} "
+        f"cache_hits={telemetry['observed_folder_cache_hits']}"
     )
+    print(f"  Calls (modelled, old order): {telemetry['modelled_before_calls']} (not a measurement)")
     if verify is None:
         print("  No per-file verification ran, so no track is reported ready to move.")
-    payload = {"version": VERSION, "plan": plan, "benchmark": benchmark}
+    if executable_plan is not None:
+        print(f"  Executable plan digest:     {executable_plan.get('plan_sha256')}")
+        print(f"  Executable items:           {len(executable_plan.get('items') or [])}")
+        for item in executable_plan.get("items") or []:
+            print(
+                f"    {item['file_id']} -> Vault/{item.get('destination_parent_path') or item.get('parent_genre', '')} "
+                f"({item.get('route_kind')})"
+            )
+
+    payload: Dict[str, Any] = {"version": VERSION, "plan": plan, "telemetry": telemetry}
+    if executable_plan is not None:
+        payload["executable_plan"] = executable_plan
     if export:
         written = _export("master_parent_plan", payload, rows=plan["proposals"], config=config)
         print(f"[✓] JSON: {written['json_path']}")
         if written["csv_path"]:
             print(f"[✓] CSV:  {written['csv_path']}")
+        if executable_plan is not None:
+            target = _write_json_file(config, "parent_executable_plan", executable_plan)
+            payload["executable_plan_path"] = str(target)
+            print(f"[✓] Executable plan: {target}")
+            print(f"    Approve with digest {executable_plan.get('plan_sha256')}")
     return payload
 
 

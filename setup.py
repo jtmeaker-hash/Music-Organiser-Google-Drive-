@@ -5,7 +5,7 @@ from setuptools import setup, find_packages
 
 setup(
     name="musicvault",
-    version="2.2.6.1",
+    version="2.2.6.2",
     description="Standalone Audio Library & Metadata Organizer for Termux on Android",
     author="Jacob Tyler Meaker",
     author_email="jtmeaker@gmail.com",
