@@ -38,6 +38,19 @@ from ..services.sheets import (
 )
 from .acoustic import ACOUSTIC_ANALYZER_VERSION
 from .artist_rules import ArtistRule, artist_rule_to_sheet_row, load_artist_rules
+from .field_contract import (
+    CATEGORY_CONFIDENCE_UPGRADE,
+    CATEGORY_CORRECTION,
+    CATEGORY_EXISTING_TRANSFERRED,
+    CATEGORY_NEWLY_RESOLVED,
+    FIELD_CONTRACT_VERSION,
+    HOLD_CODES,
+    OUTCOME_WRITE,
+    evaluate_change,
+    is_placeholder,
+    load_field_authority,
+    values_agree,
+)
 from .licensing import resolve_cleared_families
 from .provider_policy import _families
 from .rules import (
@@ -138,6 +151,30 @@ def _acoustic_candidates_for_write(
             continue
         dropped += 1
     return kept, dropped, bpm_only
+
+
+def _outcome_bucket_for_decision(decision: str) -> str:
+    """Map a per-field decision code to the operator-facing reason a field was not proposed."""
+    code = str(decision or "").upper()
+    if code == "LOCKED":
+        return "locked_in_sheet"
+    if code == "REVIEW_HOLD":
+        return "human_review_hold"
+    if code == "TERMS_HOLD":
+        return "provider_terms_not_cleared"
+    if code == "PAIR_INCOMPATIBLE_HOLD":
+        return "incompatible_genre_subgenre_pair"
+    if code == "EXISTING_CONFLICT_REVIEW":
+        return "existing_sheet_value_disagrees"
+    if code == "REVIEW":
+        return "low_confidence_or_unresolved"
+    if code == "SCOPED_FIELD_EXCLUDED":
+        return "outside_field_selection"
+    if code == "LOCK_ERROR_HOLD":
+        return "malformed_lock_cells"
+    if code in ("EXISTING_UNVERIFIED", "MEDIUM_PROVISIONAL", "HIGH_LOCKED"):
+        return "sheet_populated"
+    return "no_usable_evidence"
 
 
 def _disabled_provider_families(config: Config) -> Set[str]:
@@ -329,6 +366,11 @@ def build_tracks_write_preview(
     )
 
     tracks_by_id = {t.file_id: t for t in db.get_all_tracks(live_only=False)}
+    # One read-only load of durable authority for the whole sheet. A resolved value, a manual lock or
+    # an unresolved conflict must decide a field before new evidence can propose a write (v2.2.3.1).
+    authority = load_field_authority(
+        db, [fid for fid in sheet_index.unique_rows_by_id if fid in tracks_by_id]
+    )
 
     selected_set = set(selected_ids) if selected_ids is not None else None
     selection_missing: List[str] = []
@@ -380,10 +422,29 @@ def build_tracks_write_preview(
         "catalogue_acoustic_candidates_excluded": 0,
         "mixed_provenance_held": 0,
         "pair_incompatible_fields_held": 0,
+        "authority_held_fields": 0,
+        "existing_metadata_transferred": 0,
+        "newly_resolved_metadata": 0,
+        "confidence_upgrades": 0,
+        "corrections": 0,
+        "supporting_review_cells": 0,
+        "terms_held_by_family": {},
     }
     held_by_field: Dict[str, int] = {f: 0 for f in FIELDS}
     terms_held_by_field: Dict[str, int] = {f: 0 for f in FIELDS}
     terms_held_hdrr_fields = 0
+    authority_held: List[Dict[str, Any]] = []
+    authority_held_by_reason: Dict[str, int] = {code: 0 for code in HOLD_CODES}
+    authority_held_by_field: Dict[str, int] = {f: 0 for f in FIELDS}
+    field_outcomes: Dict[str, Dict[str, Any]] = {
+        f: {"proposed": 0, "sheet_populated": 0, "blocked": {}} for f in FIELDS
+    }
+    category_counts = {
+        CATEGORY_EXISTING_TRANSFERRED: 0,
+        CATEGORY_NEWLY_RESOLVED: 0,
+        CATEGORY_CONFIDENCE_UPGRADE: 0,
+        CATEGORY_CORRECTION: 0,
+    }
 
     for fid, (row_num, canon_row) in sorted(sheet_index.unique_rows_by_id.items(), key=lambda kv: kv[1][0]):
         if selected_set is not None and fid not in selected_set:
@@ -536,7 +597,22 @@ def build_tracks_write_preview(
         # Double-verify that EVERY field in `changed_fields` is genuinely HIGH or MEDIUM (defense-in-depth!)
         verified_field_changes: List[Dict[str, Any]] = []
         cell_writes: List[Dict[str, Any]] = []
+        contract_held_fields: Set[str] = set()
         raw_orig = (raw_rows_by_num or {}).get(row_num)
+        candidate_bpms = [
+            {
+                "family": canonical_provider_family(c.source_family or c.provider),
+                "bpm": c.bpm,
+            }
+            for c in cands
+            if c.bpm is not None
+        ]
+        row_authority = {
+            "decisions": authority["decisions"].get(fid) or {},
+            "locks": authority["locks"].get(fid) or {},
+            "conflicts": authority["conflicts"].get(fid) or {},
+            "acoustic": authority["acoustic"].get(fid),
+        }
 
         for f_name in changed_fields:
             ov_set_f = set(proposal.get("artist_rule_override_fields") or [])
@@ -564,6 +640,22 @@ def build_tracks_write_preview(
                     ]
                 )
                 prov_f = _field_provenance_sources(tr, cleared_cands_f, f_name, proposal)
+            # A durable decision that already holds this exact value keeps its own confidence. Without
+            # this, an existing HIGH_LOCKED BPM transferred into an empty Sheet cell was reported as a
+            # brand-new MEDIUM proposal (the 706 previously resolved values in production).
+            durable_decision = row_authority["decisions"].get(f_name) or {}
+            durable_level = str(durable_decision.get("level") or "").upper()
+            durable_value = str(durable_decision.get("value") or "").strip()
+            durable_agrees = bool(durable_value) and values_agree(
+                f_name, durable_value, new_canon_row[COL[f_name]]
+            )
+            if durable_agrees and durable_level in ("HIGH", "MEDIUM"):
+                if {"LOW": 1, "MEDIUM": 2, "HIGH": 3}.get(durable_level, 0) > {
+                    "LOW": 1,
+                    "MEDIUM": 2,
+                    "HIGH": 3,
+                }.get(str(lvl_f).upper(), 0):
+                    lvl_f = durable_level
             if lvl_f not in ("HIGH", "MEDIUM"):
                 continue
             if lvl_f == "MEDIUM" and not save_medium:
@@ -580,6 +672,49 @@ def build_tracks_write_preview(
             after_val = sanitize_csv_cell(new_canon_row[COL[f_name]])
             if before_val == after_val:
                 continue
+            contract = evaluate_change(
+                f_name,
+                before=before_val,
+                after=after_val,
+                level=lvl_f,
+                provenance=prov_f,
+                proposal=proposal,
+                decision=row_authority["decisions"].get(f_name),
+                lock=row_authority["locks"].get(f_name),
+                conflicts=row_authority["conflicts"].get(f_name) or [],
+                acoustic_row=row_authority["acoustic"] if f_name in ("bpm", "key") else None,
+                candidate_bpms=candidate_bpms if f_name == "bpm" else None,
+                identity_known=bool(tr.metadata.artist and tr.metadata.title),
+            )
+            if contract["outcome"] != OUTCOME_WRITE:
+                code = str(contract["code"] or "unspecified")
+                contract_held_fields.add(f_name)
+                counts["authority_held_fields"] += 1
+                authority_held_by_reason[code] = authority_held_by_reason.get(code, 0) + 1
+                authority_held_by_field[f_name] += 1
+                bucket = field_outcomes[f_name]["blocked"]
+                bucket[code] = bucket.get(code, 0) + 1
+                if len(authority_held) < 100:
+                    authority_held.append(
+                        {
+                            "row_num": row_num,
+                            "file_id": fid,
+                            "track_name": tr.name,
+                            "field": f_name,
+                            "before": before_val,
+                            "proposed": after_val,
+                            "confidence": lvl_f,
+                            "provenance": prov_f,
+                            "code": code,
+                            "reason": contract["reason"],
+                            "durable_value": contract["authority"].get("durable_value", ""),
+                            "durable_state": contract["authority"].get("durable_state", ""),
+                        }
+                    )
+                continue
+            category_counts[contract["category"]] = (
+                category_counts.get(contract["category"], 0) + 1
+            )
             verified_field_changes.append({
                 "field": f_name,
                 "column": col_a1,
@@ -587,9 +722,16 @@ def build_tracks_write_preview(
                 "before": before_val,
                 "after": after_val,
                 "confidence": lvl_f,
-                "decision_state": f_decisions.get(f_name, ""),
+                "decision_state": (
+                    str(durable_decision.get("state") or "")
+                    if durable_agrees
+                    and str(durable_decision.get("state") or "").upper()
+                    in ("HIGH_LOCKED", "USER_LOCKED", "VERIFIED", "ACCEPTED")
+                    else f_decisions.get(f_name, "")
+                ),
                 "provenance": prov_f,
                 "reason": rsn_f,
+                "category": contract["category"],
             })
             cell_writes.append({
                 "range": f"Tracks!{col_a1}{row_num}",
@@ -597,6 +739,23 @@ def build_tracks_write_preview(
                 "before": before_val,
                 "after": after_val,
             })
+
+        # Explain every writable field on this row: proposed, already populated in the Sheet, or held
+        # for one named reason. This is what separates "already populated" from "genuinely blocked".
+        changed_names = {str(change.get("field") or "") for change in verified_field_changes}
+        for f_name in FIELDS:
+            if f_name in changed_names:
+                field_outcomes[f_name]["proposed"] += 1
+                continue
+            if f_name in contract_held_fields:
+                continue
+            canon_val = canon_row[COL[f_name]].strip()
+            if canon_val and not is_placeholder(f_name, canon_val):
+                field_outcomes[f_name]["sheet_populated"] += 1
+                continue
+            bucket = field_outcomes[f_name]["blocked"]
+            reason_bucket = _outcome_bucket_for_decision(f_decisions.get(f_name, ""))
+            bucket[reason_bucket] = bucket.get(reason_bucket, 0) + 1
 
         if not verified_field_changes:
             if selected_set is not None:
@@ -666,6 +825,25 @@ def build_tracks_write_preview(
                     "before": cur_h,
                     "after": h_name,
                 })
+
+    # Terms-held candidates are split by evidence family so a 310 total (286 AudioMeta + 24 HDRR)
+    # can be reconciled without opening every candidate row.
+    terms_held_by_family: Dict[str, int] = {}
+    for entry in terms_held_candidates:
+        families = [str(p) for p in (entry.get("provenance") or [])]
+        if not families:
+            families = ["unknown"]
+        for family in families:
+            terms_held_by_family[family] = terms_held_by_family.get(family, 0) + 1
+    counts["terms_held_by_family"] = dict(sorted(terms_held_by_family.items()))
+    counts["supporting_review_cells"] = sum(
+        max(0, len(item["cell_writes"]) - len(item["field_changes"]))
+        for item in proposed_row_updates
+    )
+    counts["existing_metadata_transferred"] = category_counts[CATEGORY_EXISTING_TRANSFERRED]
+    counts["newly_resolved_metadata"] = category_counts[CATEGORY_NEWLY_RESOLVED]
+    counts["confidence_upgrades"] = category_counts[CATEGORY_CONFIDENCE_UPGRADE]
+    counts["corrections"] = category_counts[CATEGORY_CORRECTION]
 
     approved_ar_rows = [
         artist_rule_to_sheet_row(r)
@@ -754,6 +932,11 @@ def build_tracks_write_preview(
         "preview_sha256": preview_sha,
         "summary": {
             **counts,
+            "field_contract_version": FIELD_CONTRACT_VERSION,
+            "field_outcomes": field_outcomes,
+            "authority_held_by_reason": authority_held_by_reason,
+            "authority_held_by_field": authority_held_by_field,
+            "write_categories": category_counts,
             "terms_held_field_candidates_count": len(terms_held_candidates),
             "terms_held_by_field": terms_held_by_field,
             "terms_held_hdrr_fields": terms_held_hdrr_fields,
@@ -764,6 +947,7 @@ def build_tracks_write_preview(
         },
         "header_writes": header_writes,
         "proposed_row_updates": proposed_row_updates,
+        "authority_held": authority_held,
         "terms_held_candidates": terms_held_candidates,
         "discrepancies_held_for_review": discrepancies_held,
         "low_or_conflict_held_sample": low_or_conflict_held,

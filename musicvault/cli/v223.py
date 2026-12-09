@@ -395,8 +395,42 @@ def run_master_sheet_plan(
     print(f"  Field counts:               {summary['field_counts']}")
     print(f"  Master digest:              {summary['plan_sha256']}")
     print(f"  Preview digest:             {summary['preview_sha256']}")
+    outcomes = plan.get("outcomes") or {}
+    if outcomes:
+        print("  Metadata outcomes:")
+        print(f"    Existing metadata transferred: {outcomes.get('existing_metadata_transferred', 0)}")
+        print(f"    Newly resolved metadata:       {outcomes.get('newly_resolved_metadata', 0)}")
+        print(f"    Confidence upgrades:           {outcomes.get('confidence_upgrades', 0)}")
+        print(f"    Corrections:                   {outcomes.get('corrections', 0)}")
+        print(
+            f"    Supporting review cells:       {outcomes.get('supporting_review_cells', 0)} "
+            "(not metadata recovered)"
+        )
+        held_reasons = outcomes.get("authority_held_by_reason") or {}
+        held_total = int(outcomes.get("authority_held_fields", 0) or 0)
+        if held_total:
+            detail = ", ".join(
+                f"{name}={count}"
+                for name, count in sorted(held_reasons.items())
+                if count
+            )
+            print(f"    Held by durable authority:     {held_total} ({detail})")
+        print("  Why each field was or was not proposed:")
+        for field_name, stats in (outcomes.get("field_outcomes") or {}).items():
+            blocked = {k: v for k, v in (stats.get("blocked") or {}).items() if v}
+            print(
+                f"    {field_name:<10} proposed {stats.get('proposed', 0)} | "
+                f"already in Sheet {stats.get('already_in_sheet', 0)} | "
+                f"blocked {blocked or '{}'}"
+            )
     holds = plan.get("holds") or {}
     print(f"  Terms-held fields:          {holds.get('terms_held_fields', 0)}")
+    terms_families = outcomes.get("terms_held_by_family") or {}
+    if terms_families:
+        print(
+            "  Terms-held candidates:      "
+            + ", ".join(f"{name} {count}" for name, count in terms_families.items())
+        )
     print(f"  Held for review:            {len(holds.get('low_or_conflict_held_sample') or [])}")
     print("  [!] Preview only. Nothing was written to Google Sheets.")
     _write_json(export_json, plan, config)

@@ -64,6 +64,70 @@ _HOLD_PRIORITY: Tuple[str, ...] = (
 _RESOLVED_STATES = ("CONFLICT", "PROVISIONAL", "RETAINED")
 _ACCEPTED_CONFIDENCE = ("HIGH", "MEDIUM")
 
+# Durable decision states that say "this value is disputed, not settled". They are populated in the
+# database but never treated as a resolved authority the Sheet planner may write silently.
+_AUTHORITY_CONFLICT_STATES = (
+    "CONFLICT",
+    "CONFLICT_REVIEW",
+    "EXISTING_CONFLICT_REVIEW",
+)
+_AUTHORITY_LOOKUP_CHUNK = 400
+
+
+def _load_field_authority(
+    db: Any, ids: Sequence[str]
+) -> Tuple[Dict[str, Dict[str, Dict[str, Any]]], Dict[str, Dict[str, List[Dict[str, Any]]]]]:
+    """Read the durable field authority for exact file IDs (read-only, no network).
+
+    Returns ``(decisions, conflicts)`` where ``decisions[file_id][field]`` is the persisted
+    ``field_decisions`` row and ``conflicts[file_id][field]`` lists unresolved
+    ``metadata_conflicts`` rows. Every query is chunked below SQLite's host-parameter limit and
+    wrapped, so a database without these tables degrades to "no durable authority" instead of a
+    crash or a false zero.
+    """
+    decisions: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    conflicts: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
+    clean_ids = [str(fid) for fid in ids if str(fid).strip()]
+    for start in range(0, len(clean_ids), _AUTHORITY_LOOKUP_CHUNK):
+        chunk = clean_ids[start : start + _AUTHORITY_LOOKUP_CHUNK]
+        placeholders = ",".join("?" for _ in chunk)
+        try:
+            with db._get_connection() as conn:
+                rows = conn.execute(
+                    "SELECT file_id, field_name, value, level, state, reason FROM field_decisions "
+                    f"WHERE file_id IN ({placeholders})",
+                    tuple(chunk),
+                ).fetchall()
+        except Exception:
+            rows = []
+        for row in rows:
+            decisions.setdefault(str(row["file_id"]), {})[str(row["field_name"])] = {
+                "value": str(row["value"] or ""),
+                "level": str(row["level"] or ""),
+                "state": str(row["state"] or ""),
+                "reason": str(row["reason"] or ""),
+            }
+        try:
+            with db._get_connection() as conn:
+                conflict_rows = conn.execute(
+                    "SELECT file_id, field_name, existing_value, incoming_value, created_utc "
+                    f"FROM metadata_conflicts WHERE resolved = 0 AND file_id IN ({placeholders})",
+                    tuple(chunk),
+                ).fetchall()
+        except Exception:
+            conflict_rows = []
+        for row in conflict_rows:
+            conflicts.setdefault(str(row["file_id"]), {}).setdefault(
+                str(row["field_name"]), []
+            ).append(
+                {
+                    "existing_value": str(row["existing_value"] or ""),
+                    "incoming_value": str(row["incoming_value"] or ""),
+                    "created_utc": str(row["created_utc"] or ""),
+                }
+            )
+    return decisions, conflicts
+
 
 def _utc_iso(now: Optional[datetime] = None) -> str:
     return (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
@@ -480,6 +544,7 @@ def build_completion_report(
             manual_locks.update(db.get_manual_field_locks(all_ids[start : start + 400]))
         except Exception:
             continue
+    durable_decisions, durable_conflicts = _load_field_authority(db, all_ids)
 
     placement_counts: Dict[str, int] = {}
     location_counts: Dict[str, int] = {}
@@ -501,6 +566,16 @@ def build_completion_report(
     field_held = {field: 0 for field in FIELD_ORDER}
     field_held_reasons: Dict[str, Dict[str, int]] = {field: {} for field in FIELD_ORDER}
     manual_protected_total = 0
+
+    # Durable authority (field_decisions / manual_field_locks / unresolved metadata_conflicts).
+    # This is what the Sheet planner and the tempo audit must agree with; a resolver result alone is
+    # never the decision state.
+    authority_resolved = {field: 0 for field in FIELD_ORDER}
+    authority_populated = {field: 0 for field in FIELD_ORDER}
+    authority_conflict_review = {field: 0 for field in FIELD_ORDER}
+    authority_locked = {field: 0 for field in FIELD_ORDER}
+    authority_unresolved_conflicts = {field: 0 for field in FIELD_ORDER}
+    authority_unresolved_no_durable = {field: 0 for field in FIELD_ORDER}
 
     research_complete = 0
     research_states: Dict[str, int] = {}
@@ -577,6 +652,22 @@ def build_completion_report(
             if protected:
                 field_protected[field] += 1
                 manual_protected_total += 1
+            durable = (durable_decisions.get(fid) or {}).get(field) or {}
+            durable_value = str(durable.get("value") or "").strip()
+            durable_state = str(durable.get("state") or "").strip().upper()
+            if durable_value:
+                authority_populated[field] += 1
+            if durable_value and durable_state not in _AUTHORITY_CONFLICT_STATES:
+                authority_resolved[field] += 1
+            else:
+                authority_unresolved_no_durable[field] += 1
+            if durable_state in _AUTHORITY_CONFLICT_STATES:
+                authority_conflict_review[field] += 1
+            if field in durable_locks:
+                authority_locked[field] += 1
+            unresolved_rows = (durable_conflicts.get(fid) or {}).get(field) or []
+            if unresolved_rows:
+                authority_unresolved_conflicts[field] += len(unresolved_rows)
             if _field_resolved(entry):
                 field_resolved[field] += 1
             else:
@@ -709,6 +800,36 @@ def build_completion_report(
             ),
         }
 
+    field_authority: Dict[str, Any] = {
+        "note": (
+            "The decision state is the durable field_decisions / manual_field_locks row, not a "
+            "resolver result. A value that is populated but marked conflict-review is not settled."
+        ),
+        "source": "field_decisions + manual_field_locks + unresolved metadata_conflicts",
+        "read_only": True,
+        "denominator": denominator,
+        "unresolved_conflicts_total": int(sum(authority_unresolved_conflicts.values())),
+        "fields": {},
+    }
+    for field in FIELD_ORDER:
+        resolved = int(authority_resolved[field])
+        unresolved_without_durable = int(authority_unresolved_no_durable[field])
+        field_authority["fields"][field] = {
+            "label": FIELD_LABELS[field],
+            "durable_resolved": resolved,
+            "already_populated_in_database": int(authority_populated[field]),
+            "durable_conflict_review": int(authority_conflict_review[field]),
+            "manual_locked": int(authority_locked[field]),
+            "unresolved_conflicts": int(authority_unresolved_conflicts[field]),
+            "unresolved_without_durable_value": unresolved_without_durable,
+            "denominator": denominator,
+            "percent_durable_resolved": _percent(resolved, denominator),
+            "reconciles": resolved + unresolved_without_durable == denominator,
+        }
+    field_authority["reconciles"] = all(
+        item["reconciles"] for item in field_authority["fields"].values()
+    )
+
     report: Dict[str, Any] = {
         "version": COMPLETION_VERSION,
         "generated_utc": _utc_iso(now),
@@ -794,6 +915,7 @@ def build_completion_report(
         "key_evidence": _optional_key_evidence(key_states),
         "acoustic_rows": _optional_acoustic_evidence(acoustic_rows),
         "metadata": fields_block,
+        "field_authority": field_authority,
         "sheet": sheet,
         "holds": {
             "tracks_held": tracks_held,
@@ -1115,6 +1237,21 @@ def completion_summary_lines(report: Mapping[str, Any]) -> List[str]:
         ),
         f"Holds: {attribution['tracks_held']} track(s) held, {attribution['reason_occurrences']} distinct reason(s)",
     ]
+    authority = (report.get("field_authority") or {}).get("fields") or {}
+    if authority:
+        lines.append(
+            "Authority: "
+            + " | ".join(
+                f"{FIELD_LABELS[field]} {authority.get(field, {}).get('durable_resolved', 0)} durable"
+                for field in FIELD_ORDER
+            )
+            + (
+                f" ({int((report.get('field_authority') or {}).get('unresolved_conflicts_total') or 0)} "
+                "unresolved conflict cell(s))"
+                if int((report.get("field_authority") or {}).get("unresolved_conflicts_total") or 0)
+                else ""
+            )
+        )
     if not (report.get("sheet") or {}).get("measured"):
         lines.append("Sheets: unmeasured (no Sheet summary supplied)")
     return lines

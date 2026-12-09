@@ -422,6 +422,36 @@ def _decisions(db: Any, file_ids: Sequence[str]) -> Dict[str, Dict[str, str]]:
     return out
 
 
+def _bpm_decisions(db: Any, file_ids: Sequence[str]) -> Dict[str, Dict[str, str]]:
+    """Read the durable BPM decision (``field_decisions``) for the in-scope file IDs.
+
+    The audit is read-only, but it must be able to state whether its own recommendation agrees with
+    the stored decision. Without this comparison a preview can propose a BPM that the completion
+    dashboard already holds at a different value, and nothing reports the disagreement.
+    """
+    out: Dict[str, Dict[str, str]] = {}
+    ids = [str(f) for f in file_ids if str(f).strip()]
+    if not ids:
+        return out
+    with db._get_connection() as conn:
+        for start in range(0, len(ids), 500):
+            chunk = ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                "SELECT file_id, value, level, state, reason FROM field_decisions "
+                f"WHERE field_name = 'bpm' AND file_id IN ({placeholders})",
+                tuple(chunk),
+            ).fetchall()
+            for row in rows:
+                out[str(row["file_id"])] = {
+                    "value": str(row["value"] or ""),
+                    "level": str(row["level"] or ""),
+                    "state": str(row["state"] or ""),
+                    "reason": str(row["reason"] or ""),
+                }
+    return out
+
+
 def _sources(row: Mapping[str, Any], candidates: Sequence[Any]) -> List[Dict[str, Any]]:
     version = str(row.get("version") or "")
     sources = _source_pairs(candidates, version)
@@ -504,6 +534,7 @@ def _classify_track(
     mode_bpm: Optional[int],
     mode_share: float,
     mode_significant: bool = False,
+    bpm_decisions: Optional[Mapping[str, Mapping[str, str]]] = None,
 ) -> Dict[str, Any]:
     from .acoustic_evidence import analyzer_version_supports_field
 
@@ -688,6 +719,61 @@ def _classify_track(
         "action": action,
         "recommendation": correction or {"action": action, "suggested_bpm": primary_int},
         "reasons": reasons,
+        **_durable_bpm_comparison(
+            file_id,
+            audited_int=primary_int,
+            action=action,
+            recommendation=correction or {"action": action, "suggested_bpm": primary_int},
+            durable=(bpm_decisions or {}).get(file_id),
+        ),
+    }
+
+
+def _durable_bpm_comparison(
+    file_id: str,
+    *,
+    audited_int: Optional[int],
+    action: str,
+    recommendation: Mapping[str, Any],
+    durable: Optional[Mapping[str, str]],
+) -> Dict[str, Any]:
+    """Reconcile an audit result with the durable BPM decision for the same file.
+
+    ``decision_conflict`` is true whenever a stored BPM exists and either the integer value differs
+    from the audited/recommended integer or the audit itself is not a clean ``keep``. A stored value
+    that matches the measurement still conflicts when the audit asks for review, because the tempo
+    question is unresolved and a later write must not treat it as settled.
+    """
+    record = dict(durable or {})
+    durable_value = str(record.get("value") or "").strip()
+    durable_int = _int_or_none(durable_value)
+    suggested = recommendation.get("bpm") if isinstance(recommendation, Mapping) else None
+    suggested_int = _int_or_none(suggested)
+    resolved_int = suggested_int if suggested_int is not None else audited_int
+    if durable_int is None:
+        return {
+            "durable_bpm": None,
+            "durable_state": "",
+            "durable_level": "",
+            "durable_reason": "",
+            "durable_source": "field_decisions(bpm)",
+            "decision_agrees": False,
+            "decision_conflict": False,
+        }
+    conflict = bool(
+        resolved_int is None
+        or durable_int != int(resolved_int)
+        or action != "keep"
+        or (audited_int is not None and durable_int != int(audited_int))
+    )
+    return {
+        "durable_bpm": durable_int,
+        "durable_state": str(record.get("state") or ""),
+        "durable_level": str(record.get("level") or ""),
+        "durable_reason": str(record.get("reason") or ""),
+        "durable_source": "field_decisions(bpm)",
+        "decision_agrees": bool(not conflict and audited_int is not None and durable_int == int(audited_int)),
+        "decision_conflict": conflict,
     }
 
 
@@ -705,6 +791,7 @@ def audit_bpm_evidence(
     ids = [str(row["file_id"]) for row in rows]
     candidates = db.get_candidates_map(ids) if ids else {}
     decisions = _decisions(db, ids)
+    bpm_decisions = _bpm_decisions(db, ids)
 
     preliminary = [
         _classify_track(
@@ -713,6 +800,7 @@ def audit_bpm_evidence(
             decisions,
             mode_bpm=None,
             mode_share=0.0,
+            bpm_decisions=bpm_decisions,
         )
         for row in rows
     ]
@@ -743,6 +831,7 @@ def audit_bpm_evidence(
             mode_bpm=mode_bpm,
             mode_share=mode_share,
             mode_significant=mode_significant,
+            bpm_decisions=bpm_decisions,
         )
         for row in rows
     ]
@@ -809,6 +898,17 @@ def audit_bpm_evidence(
             "multi_source": verdict_counts.get(VERDICT_MULTI_SOURCE, 0),
             "single_source": with_bpm - verdict_counts.get(VERDICT_MULTI_SOURCE, 0),
             "no_bpm": verdict_counts.get(VERDICT_NO_BPM, 0),
+        },
+        "durable_decisions": sum(1 for item in items if item.get("durable_bpm") is not None),
+        "durable_agreements": sum(1 for item in items if item.get("decision_agrees")),
+        "decision_conflicts": sum(1 for item in items if item.get("decision_conflict")),
+        "durable_reconciliation": {
+            "source": "field_decisions(bpm)",
+            "note": (
+                "A stored BPM that differs from the audit result, or any stored BPM whose audit "
+                "action is not keep, is reported as a decision conflict. The audit never rewrites "
+                "the stored decision and never treats an unresolved tempo question as settled."
+            ),
         },
         "integer_bpm": {
             "all_written_values_integer": all(
@@ -994,6 +1094,9 @@ def tempo_audit_summary(report: Mapping[str, Any]) -> Dict[str, Any]:
         "verdicts": dict(report.get("verdicts") or {}),
         "suspicious_count": report.get("suspicious_count", 0),
         "corrections_suggested": dict(report.get("corrections_suggested") or {}),
+        "durable_decisions": int(report.get("durable_decisions") or 0),
+        "durable_agreements": int(report.get("durable_agreements") or 0),
+        "decision_conflicts": int(report.get("decision_conflicts") or 0),
         "mode_bpm": cluster.get("mode_bpm"),
         "mode_share_percent": cluster.get("near_mode_share_percent"),
         "concentrated": cluster.get("concentrated", False),
@@ -1016,6 +1119,8 @@ def tempo_audit_lines(report: Mapping[str, Any], limit: int = 12) -> List[str]:
         "Verdicts: "
         + ", ".join(f"{name}={count}" for name, count in summary["verdicts"].items() if count),
         f"Corrections suggested: {summary['corrections_suggested'] or 'none'}",
+        f"Durable BPM decisions: {summary['durable_decisions']} | agrees "
+        f"{summary['durable_agreements']} | conflicts {summary['decision_conflicts']}",
         "No value was written by this audit.",
     ]
     for item in (report.get("items") or [])[:limit]:

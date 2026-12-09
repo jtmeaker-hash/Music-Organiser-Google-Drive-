@@ -224,6 +224,26 @@ def build_master_sheet_plan(
             "low_or_conflict_held_sample": preview.get("low_or_conflict_held_sample") or [],
             "held_by_field": summary.get("held_by_field") or {},
         },
+        "outcomes": {
+            "field_contract_version": str(summary.get("field_contract_version") or ""),
+            "existing_metadata_transferred": int(summary.get("existing_metadata_transferred") or 0),
+            "newly_resolved_metadata": int(summary.get("newly_resolved_metadata") or 0),
+            "confidence_upgrades": int(summary.get("confidence_upgrades") or 0),
+            "corrections": int(summary.get("corrections") or 0),
+            "supporting_review_cells": int(summary.get("supporting_review_cells") or 0),
+            "authority_held_fields": int(summary.get("authority_held_fields") or 0),
+            "authority_held_by_reason": dict(summary.get("authority_held_by_reason") or {}),
+            "authority_held_by_field": dict(summary.get("authority_held_by_field") or {}),
+            "field_outcomes": dict(summary.get("field_outcomes") or {}),
+            "terms_held_by_family": dict(summary.get("terms_held_by_family") or {}),
+            "note": (
+                "Existing metadata transferred repeats a value the database already resolved; newly "
+                "resolved is first-time evidence; confidence upgrades raise a stored level; "
+                "corrections replace a placeholder. Supporting review cells are audit writes, never "
+                "recovered metadata."
+            ),
+        },
+        "authority_held": preview.get("authority_held") or [],
         "safety": {
             "read_only_plan": True,
             "one_operator_approval": True,
@@ -254,6 +274,7 @@ def summarize_master_sheet_plan(plan: Mapping[str, Any]) -> Dict[str, Any]:
         "metadata_fields": int(plan.get("metadata_field_writes") or 0),
         "review_cells": int(plan.get("review_cell_writes") or 0),
         "field_counts": dict(plan.get("field_counts") or {}),
+        "outcomes": dict(plan.get("outcomes") or {}),
         "batches": (int(plan.get("row_count") or 0) + SHEETS_BATCH_HARD_CAP - 1)
         // SHEETS_BATCH_HARD_CAP,
     }
