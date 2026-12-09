@@ -441,6 +441,36 @@ def test_master_plan_carries_the_five_outcome_buckets(tmp_path, monkeypatch):
     assert summary["outcomes"]["supporting_review_cells"] == summary["review_cells"]
 
 
+def test_master_plan_prints_the_five_outcomes_and_per_field_reasons(tmp_path, monkeypatch, capsys):
+    from musicvault.cli import v223
+
+    cfg, db = _setup(tmp_path, monkeypatch)
+    fid = "fid_print_1"
+    _track(db, fid)
+    _acoustic(db, fid, bpm=174.0, key=None)
+    _decision(db, fid, "bpm", 150, level="MEDIUM", state="MEDIUM_PROVISIONAL")
+    entries = [(2, fid, f"{ARTIST} - {TITLE}.flac")]
+    rows = _sheet_rows(entries)
+    index = validate_and_index_tracks_sheet(HEADERS, rows)
+    raw = {2: rows[0]}
+    monkeypatch.setattr(v223, "_resolve_sheets", lambda config, override=None: object())
+    monkeypatch.setattr(
+        v223, "_read_tracks_sheet", lambda config, sheets: {"index": index, "raw_by_num": raw}
+    )
+
+    plan = v223.run_master_sheet_plan(cfg, db, fields="core")
+
+    out = capsys.readouterr().out
+    assert "Metadata outcomes:" in out
+    assert "Existing metadata transferred: 0" in out
+    assert "Newly resolved metadata:       0" in out
+    assert "Confidence upgrades:           0" in out
+    assert "Corrections:                   0" in out
+    assert "Held by durable authority:     1 (durable_conflict=1)" in out
+    assert "bpm" in out and "already in Sheet 0" in out
+    assert plan["outcomes"]["authority_held_by_reason"]["durable_conflict"] == 1
+
+
 def test_the_contract_api_returns_one_canonical_code_per_hold():
     proposal = {
         "genre": "Hardstyle",

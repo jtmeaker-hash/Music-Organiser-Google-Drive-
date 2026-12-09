@@ -110,9 +110,9 @@ already-populated fields apart from genuinely held ones.
   and the tempo audit reports `decision_agrees` / `decision_conflict` with summary counts.
 - **Unchanged:** manual overrides, existing Sheet values, provider retention terms, integer BPM,
   approval gates, plan digests, journals, rollback manifests and read-only previews. No schema change.
-- **Tests:** `tests/test_v2231_field_contract.py` (16 production-shaped cases),
+- **Tests:** `tests/test_v2231_field_contract.py` (17 production-shaped cases),
   `tests/test_v2231_completion_authority.py` (6) and `tests/test_v2231_tempo_authority.py` (7);
-  full suite `1,239 passed`. Operator note: `docs/FINDINGS_v2.2.3_production.md`.
+  full suite `1,240 passed`. Operator note: `docs/FINDINGS_v2.2.3_production.md`.
 
 ### Unchanged
 

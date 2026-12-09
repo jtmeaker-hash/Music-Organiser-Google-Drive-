@@ -379,7 +379,7 @@ The operator note is `docs/FINDINGS_v2.2.3_production.md`.
 
 ### Regressions for this reconciliation
 
-* `tests/test_v2231_field_contract.py` (16) — production-shaped: existing transfer, the six-conflict
+* `tests/test_v2231_field_contract.py` (17) — production-shaped: existing transfer, the six-conflict
   hold with durable value/state, manual lock, unresolved metadata conflict, tempo conflict,
   recording identity, stale key with live BPM, populated key vs blocked key, confidence upgrade,
   placeholder correction, newly resolved, terms split by family, read-only counts, master plan
@@ -395,8 +395,8 @@ has none, so the baseline was run with `FFMPEG_BINARY` pointing at a capability-
 binary (otherwise those two fail with "This test needs a working ffmpeg" — an environment gap, not a
 code failure).
 
-- **Full suite**: `1,239 passed` — the complete existing `1,159`-test baseline plus `22` BPM-contract,
-  `11` key-audit-reconciliation, `18` live-progress, `16` field-contract, `6` completion-authority
+- **Full suite**: `1,240 passed` — the complete existing `1,159`-test baseline plus `22` BPM-contract,
+  `11` key-audit-reconciliation, `18` live-progress, `17` field-contract, `6` completion-authority
   and `7` tempo-authority regression tests. Exit status `0`.
 - **New regression tests** (`tests/test_v2231_bpm_measurement_contract.py`):
   - structured measurements and the `raw_bpm` accessor;
