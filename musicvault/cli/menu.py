@@ -47,6 +47,10 @@ from .formatting import get_terminal_width
 from .v223 import (
     run_completion_dashboard,
     run_eligibility_comparison,
+    run_guided_advancement,
+    run_key_provenance_audit,
+    run_parent_routing_audit,
+    run_suggested_subgenre,
     run_evidence_recovery_apply,
     run_evidence_recovery_plan,
     run_hdrr_policy_audit,
@@ -610,6 +614,68 @@ def _subgenre_dropdown(config: Config, db: Database) -> None:
     print("  [i] Select or type a subgenre in the Tracks sheet, then run option 40.")
 
 
+def _guided_advance(config: Config, db: Database) -> None:
+    """Assess, show the safe cached recoveries, then apply only an approved digest."""
+    scope = _ask("Scope: all / source / vault", "all").lower()
+    plan = run_guided_advancement(config, db, scope=scope)
+    digest = str((plan or {}).get("safe_plan_sha256") or "")
+    safe_items = len(((plan or {}).get("safe_recovery_plan") or {}).get("items") or [])
+    if not digest or not safe_items:
+        print("  [i] Nothing is safe to persist from cached evidence right now.")
+        return
+    if not _confirm(
+        f"Persist cached evidence for exactly these {safe_items} track(s) from this digest"
+    ):
+        print("  [i] Cancelled; nothing was written.")
+        return
+    run_guided_advancement(
+        config,
+        db,
+        scope=scope,
+        apply=True,
+        approval=digest,
+        journal_path=Path(_ask("Journal path", "guided_advance_224.jsonl")),
+        checkpoint_path=Path(_ask("Checkpoint path", "guided_advance_224.checkpoint.json")),
+        export_json=Path(_ask("JSON report path", "guided_advance_224.json")),
+    )
+
+
+def _key_provenance(config: Config, db: Database) -> None:
+    audit = run_key_provenance_audit(config, db)
+    if not (audit or {}).get("counts"):
+        return
+    build = _confirm("Build the reversible provenance-correction plan")
+    if not build:
+        return
+    payload = run_key_provenance_audit(
+        config,
+        db,
+        build_plan=True,
+        export_json=Path(_ask("JSON report path", "key_provenance_224.json")),
+    )
+    plan = (payload or {}).get("plan") or {}
+    digest = str(plan.get("plan_sha256") or "")
+    if not digest or not (plan.get("items") or []):
+        print("  [i] No provenance correction is needed.")
+        return
+    if not _confirm(f"Apply the reason-only correction to exactly {len(plan['items'])} decision(s)"):
+        print("  [i] Cancelled; nothing was changed.")
+        return
+    approval = _ask("Paste the plan digest to confirm", "")
+    if approval.strip() != digest:
+        print("  [!] Refused: the digest does not match. Nothing was changed.")
+        return
+    run_key_provenance_audit(
+        config,
+        db,
+        apply=True,
+        approval_sha256=approval.strip(),
+        journal_path=Path(_ask("Journal path", "key_provenance_224.jsonl")),
+        allow_local_apply=_confirm("Allow this local database write"),
+        export_json=Path(_ask("JSON report path", "key_provenance_224_apply.json")),
+    )
+
+
 def main_menu(config: Config, db: Database) -> None:
     """Main interactive terminal interface with Ctrl+C safety."""
     while True:
@@ -668,6 +734,11 @@ def main_menu(config: Config, db: Database) -> None:
             print("  42. Subgenre rollback")
             print("  43. Editable subgenre dropdown")
             print("  44. Unified completion dashboard")
+            print("  ADVANCEMENT (v2.2.4)")
+            print("  46. Guided advancement (assess → approve → apply → report)")
+            print("  47. Key provenance audit + reversible reason plan")
+            print("  48. Parent routing audit (resolved but not routable)")
+            print("  49. Suggested Subgenre workflow (HDRR)")
             print("  ORGANISATION")
             print("  24. Parent organisation preview (whole library)")
             print("  25. Execute approved parent plan")
@@ -859,6 +930,36 @@ def main_menu(config: Config, db: Database) -> None:
                     config,
                 )
                 _pause()
+            elif choice == "46":
+                _safe("Guided advancement", lambda: _guided_advance(config, db), config)
+                _pause()
+            elif choice == "47":
+                _safe("Key provenance audit", lambda: _key_provenance(config, db), config)
+                _pause()
+            elif choice == "48":
+                _safe(
+                    "Parent routing audit",
+                    lambda: run_parent_routing_audit(
+                        config,
+                        db,
+                        scope=_ask("Scope: all / source / vault", "all").lower(),
+                        export_json=Path(_ask("Report path", "parent_routing_audit_224.json")),
+                    ),
+                    config,
+                )
+                _pause()
+            elif choice == "49":
+                _safe(
+                    "Suggested Subgenre workflow",
+                    lambda: run_suggested_subgenre(
+                        config,
+                        db,
+                        scope=_ask("Scope: all / source / vault", "all").lower(),
+                        export_json=Path(_ask("Report path", "suggested_subgenre_224.json")),
+                    ),
+                    config,
+                )
+                _pause()
             elif choice == "45":
                 _safe(
                     "Legacy bounded parent batch plan",
@@ -873,7 +974,7 @@ def main_menu(config: Config, db: Database) -> None:
                 )
                 _pause()
             else:
-                print("[!] Enter a number from 0 to 45.")
+                print("[!] Enter a number from 0 to 49.")
         except (KeyboardInterrupt, EOFError):
             print("\n[i] Interrupted cleanly. Checkpoints preserved.\n")
             break

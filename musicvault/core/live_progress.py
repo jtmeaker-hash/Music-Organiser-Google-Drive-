@@ -32,8 +32,14 @@ output at all" can no longer mean "frozen engine".
 **Termux-friendly output.** One compact line per event, ``flush=True`` on every write, no ANSI
 escape codes (in-place redraws are unusable in Termux scrollback), and a bounded line width.
 
-States are accurate: ``running``, ``completed``, ``failed``, ``interrupted`` and ``cancelled``.
-``SIGINT`` maps to ``interrupted`` and is re-raised; an explicit cancellation maps to ``cancelled``.
+States are accurate: ``running``, ``completed``, ``failed``, ``interrupted``, ``cancelled`` and
+``refused``. ``SIGINT`` maps to ``interrupted`` and is re-raised; an explicit cancellation maps to
+``cancelled``; a refused execution (DRY_RUN, a missing approval digest) maps to ``refused`` with its
+exact reason and is never reported as completed.
+
+**One stage, one denominator.** A stage opened with :meth:`LiveProgress.stage_scope` owns its own
+counters and total. Planning, research and apply are never added into one number, and a stage can
+never report more processed items than its own total.
 """
 from __future__ import annotations
 
@@ -50,7 +56,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional
 
-SCHEMA = "v2.2.3.1_live_progress"
+SCHEMA = "v2.2.4_live_progress"
 STATUS_DIRNAME = "live_progress"
 DEFAULT_HEARTBEAT_SECONDS = 10.0
 DEFAULT_STALL_SECONDS = 45.0
@@ -63,8 +69,19 @@ STATE_FAILED = "failed"
 STATE_INTERRUPTED = "interrupted"
 STATE_CANCELLED = "cancelled"
 STATE_STALLED = "stalled"
-TERMINAL_STATES = (STATE_COMPLETED, STATE_FAILED, STATE_INTERRUPTED, STATE_CANCELLED)
+# A refused operation never ran: DRY_RUN, a missing approval digest, a locked library or any other
+# approval restriction. It is a terminal state of its own, never ``completed``.
+STATE_REFUSED = "refused"
+TERMINAL_STATES = (
+    STATE_COMPLETED,
+    STATE_FAILED,
+    STATE_INTERRUPTED,
+    STATE_CANCELLED,
+    STATE_REFUSED,
+)
 
+# ``planned`` / ``applied`` / ``refused`` are first-class counters so a planning stage cannot
+# inflate an execution counter, and an apply stage counts approved actions instead of library size.
 COUNTER_FIELDS = (
     "eligible",
     "held",
@@ -72,6 +89,9 @@ COUNTER_FIELDS = (
     "skipped",
     "failed",
     "deferred",
+    "planned",
+    "applied",
+    "refused",
 )
 FLAG_FIELDS = ("retries", "rate_limits", "timeouts", "errors")
 
@@ -301,6 +321,9 @@ class LiveCounters:
     skipped: int = 0
     failed: int = 0
     deferred: int = 0
+    planned: int = 0
+    applied: int = 0
+    refused: int = 0
     retries: int = 0
     rate_limits: int = 0
     timeouts: int = 0
@@ -372,6 +395,17 @@ class LiveProgress:
         self.stage = "starting"
         self.stage_index = 0
         self.stages_seen: List[str] = []
+        # Stage-scoped accounting: each stage owns its own counters and denominator, so a planning
+        # stage, a research stage and an apply stage are never added into one number.
+        self.stage_counters = LiveCounters()
+        self.stage_total: Optional[int] = None
+        self.stages: List[Dict[str, Any]] = []
+        self._in_stage = False
+        self._stage_started_utc = ""
+        self._stage_overrun = 0
+        self._stage_overrun_noted = False
+        self.refusal_reason = ""
+        self.refusal_code = ""
         self.detail = str(detail or "")
         self.current_name = ""
         self.current_provider = ""
@@ -408,12 +442,13 @@ class LiveProgress:
         except Exception:
             return _wall_iso()
 
-    def _emit(self, text: str) -> None:
+    def _emit(self, text: str, *, truncate: bool = True) -> None:
         if not self.enabled:
             return
         line = text
         width = _terminal_width()
-        if len(line) > width:
+        # A refusal reason is never truncated: the operator must see the exact restriction.
+        if truncate and len(line) > width:
             line = line[: max(1, width - 1)] + "…"
         writer = self._write_fn or (lambda value: print(value, flush=True))
         try:
@@ -442,13 +477,15 @@ class LiveProgress:
 
     @property
     def percent(self) -> Optional[float]:
-        if self.total is None or self.total <= 0:
+        # No positive measurement means no percentage: 0/2295 is ``unknown``, never a silent 0%
+        # that a reader could mistake for "nothing to do", and never a false 100%.
+        if self.total is None or self.total <= 0 or self.processed <= 0:
             return None
         return min(100.0, 100.0 * self.processed / float(self.total))
 
     @property
     def eta_seconds(self) -> Optional[float]:
-        if self.total is None or self.total <= 0:
+        if self.total is None or self.total <= 0 or self.processed <= 0:
             return None
         remaining = self.total - self.processed
         if remaining <= 0:
@@ -457,6 +494,28 @@ class LiveProgress:
         if not rate:
             return None
         return remaining / rate
+
+    @property
+    def stage_processed(self) -> int:
+        return int(self.stage_counters.processed) if self._in_stage else 0
+
+    @property
+    def stage_percent(self) -> Optional[float]:
+        total = self.stage_total
+        if total is None or total <= 0 or self.stage_processed <= 0:
+            return None
+        return min(100.0, 100.0 * self.stage_processed / float(total))
+
+    @property
+    def stage_eta_seconds(self) -> Optional[float]:
+        total = self.stage_total
+        if total is None or total <= 0 or self.stage_processed <= 0:
+            return None
+        remaining = total - self.stage_processed
+        if remaining <= 0:
+            return None
+        rate = self.rate
+        return None if not rate else remaining / rate
 
     @property
     def stalled(self) -> bool:
@@ -485,6 +544,13 @@ class LiveProgress:
         if self.total is not None:
             eta = self.eta_seconds
             parts.append(f"eta {format_seconds(eta) if eta is not None else 'measuring'}")
+        if self._in_stage:
+            parts.append(
+                f"stage {self.stage} {self.stage_processed}"
+                + (f"/{self.stage_total}" if self.stage_total is not None else " (total unknown)")
+            )
+        if self.refusal_reason:
+            parts.append(f"REFUSED: {self.refusal_reason}")
         counters = self.counters.summary()
         if counters:
             parts.append(counters)
@@ -498,6 +564,20 @@ class LiveProgress:
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:
             stalled = self.stalled
+            stages = [dict(item) for item in self.stages]
+            if self._in_stage:
+                stages.append(
+                    {
+                        "name": self.stage,
+                        "total": self.stage_total,
+                        "processed": int(self.counters.processed),
+                        "started_utc": self._stage_started_utc,
+                        "finished_utc": "",
+                        "state": self.state or STATE_RUNNING,
+                        "active": True,
+                        "counters": self.counters.as_dict(),
+                    }
+                )
             return {
                 "schema": SCHEMA,
                 "id": self.run_id,
@@ -531,6 +611,20 @@ class LiveProgress:
                 "messages": list(self.messages[-MAX_NOTE_MESSAGES:]),
                 "detail": self.detail,
                 "database_writes": 0,
+                # v2.2.4 stage scope: the active stage owns these numbers, stages are never summed.
+                "stage_total": self.stage_total,
+                "stage_processed": self.stage_processed,
+                "stage_percent": None if self.stage_percent is None else round(self.stage_percent, 1),
+                "stage_eta_seconds": (
+                    None if self.stage_eta_seconds is None else round(self.stage_eta_seconds, 1)
+                ),
+                "stage_counters": (
+                    self.stage_counters.as_dict() if self._in_stage else LiveCounters().as_dict()
+                ),
+                "stages": stages,
+                "stage_overrun": int(self._stage_overrun),
+                "refusal_reason": self.refusal_reason,
+                "refusal_code": self.refusal_code,
             }
 
     def _persist(self) -> None:
@@ -591,9 +685,24 @@ class LiveProgress:
             except Exception:
                 continue
 
+    @staticmethod
+    def _clean_total(total: Any) -> Optional[int]:
+        """A denominator is a non-negative integer or ``None`` (unknown). Never negative."""
+        if total is None:
+            return None
+        try:
+            number = int(total)
+        except (TypeError, ValueError):
+            return None
+        return number if number >= 0 else None
+
     def set_total(self, total: Optional[int]) -> "LiveProgress":
+        """Set the current denominator. Inside a stage this is that stage's denominator."""
         with self._lock:
-            self.total = int(total) if total is not None and int(total) >= 0 else None
+            cleaned = self._clean_total(total)
+            self.total = cleaned
+            if self._in_stage:
+                self.stage_total = cleaned
             if self.total is not None:
                 self._emit(
                     f"[{_clock_text()}]   {self.label}: {self.processed}/{self.total} "
@@ -602,23 +711,95 @@ class LiveProgress:
             self._persist()
         return self
 
-    def set_stage(self, name: str, *, total: Any = _UNSET, detail: str = "") -> "LiveProgress":
-        """Start a named stage. ``total`` may reset the denominator; omit it to keep the current one."""
+    def set_stage_total(self, total: Optional[int]) -> "LiveProgress":
+        """Set the stage denominator. Outside a stage it is also the operation denominator."""
+        self.set_total(total)
         with self._lock:
-            self.stage = str(name or "working")
+            self.stage_total = self._clean_total(total)
+            self._persist()
+        return self
+
+    def _finalize_stage(self, state: str = STATE_COMPLETED) -> None:
+        """Freeze the current stage record. The counters object stays as the last reported view."""
+        if not self._in_stage:
+            return
+        self.stages.append(
+            {
+                "name": self.stage,
+                "total": self.stage_total,
+                "processed": int(self.counters.processed),
+                "started_utc": self._stage_started_utc,
+                "finished_utc": self._wall(),
+                "state": state,
+                "active": False,
+                "counters": self.counters.as_dict(),
+            }
+        )
+        self._in_stage = False
+
+    def begin_stage(
+        self, name: str, *, total: Any = _UNSET, detail: str = ""
+    ) -> "LiveProgress":
+        """Start a stage with its own counters and denominator.
+
+        The operation-level processed count mirrors the active stage; stages are never summed. Omit
+        ``total`` to keep the current denominator, pass ``None`` to state that it is unknown.
+        """
+        with self._lock:
+            stage_name = str(name or "working")
+            cleaned = _UNSET if total is _UNSET else self._clean_total(total)
+            if self._in_stage and self.stage == stage_name and (
+                cleaned is _UNSET or cleaned == self.stage_total
+            ):
+                self._touch()
+                self._persist()
+                return self
+            self._finalize_stage(STATE_COMPLETED)
+            self.stage = stage_name
             self.stage_index += 1
             if not self.stages_seen or self.stages_seen[-1] != self.stage:
                 self.stages_seen.append(self.stage)
-            if total is not _UNSET:
-                self.total = int(total) if total is not None and int(total) >= 0 else None
+            self.stage_counters = LiveCounters()
+            # One counters object per stage: an item can only ever advance the stage it belongs to.
+            self.counters = self.stage_counters
+            self._in_stage = True
+            self._stage_started_utc = self._wall()
+            self._stage_overrun = 0
+            self._stage_overrun_noted = False
+            if cleaned is not _UNSET:
+                self.stage_total = cleaned
+                self.total = cleaned
+            else:
+                self.stage_total = self.total
             if detail:
                 self.detail = str(detail)
             self._touch()
             self._last_emit = self._clock()
-            suffix = f" ({total} items)" if total is not _UNSET and total is not None else ""
+            suffix = (
+                f" ({self.stage_total} items)" if self.stage_total is not None else " (total unknown)"
+            )
             self._emit(f"[{_clock_text()}]   stage {self.stage_index}: {self.stage}{suffix}")
             self._persist()
         return self
+
+    @contextmanager
+    def stage_scope(self, name: str, *, total: Any = _UNSET) -> Iterator["LiveProgress"]:
+        """Run one stage and freeze its counters on exit (also on failure or interruption)."""
+        self.begin_stage(name, total=total)
+        try:
+            yield self
+        except KeyboardInterrupt:
+            self._finalize_stage(STATE_INTERRUPTED)
+            raise
+        except BaseException:
+            self._finalize_stage(STATE_FAILED)
+            raise
+        else:
+            self._finalize_stage(STATE_COMPLETED)
+
+    def set_stage(self, name: str, *, total: Any = _UNSET, detail: str = "") -> "LiveProgress":
+        """Compatibility wrapper: a named stage boundary (see :meth:`begin_stage`)."""
+        return self.begin_stage(name, total=total, detail=detail)
 
     def item(
         self,
@@ -633,7 +814,20 @@ class LiveProgress:
     ) -> "LiveProgress":
         """Record one processed item (a track, a batch, a Sheet row, ...)."""
         with self._lock:
-            self.counters.processed += max(0, int(advance))
+            step = max(0, int(advance))
+            if self._in_stage and self.stage_total is not None:
+                # A stage can never process more than its own denominator (the 4,590-of-2,295 bug).
+                room = max(0, int(self.stage_total) - int(self.counters.processed))
+                if step > room:
+                    self._stage_overrun += step - room
+                    if not self._stage_overrun_noted:
+                        self._stage_overrun_noted = True
+                        self._add_message(
+                            f"stage '{self.stage}' capped at {self.stage_total}: "
+                            f"{step - room} item(s) not counted in this stage"
+                        )
+                    step = room
+            self.counters.processed += step
             if counters:
                 for key, value in counters.items():
                     self.counters.add(str(key), int(value))
@@ -689,7 +883,12 @@ class LiveProgress:
         """Report absolute progress (used where a journal already carries cumulative counts)."""
         with self._lock:
             if processed is not None:
-                self.counters.processed = max(0, int(processed))
+                value = max(0, int(processed))
+                if self._in_stage and self.stage_total is not None:
+                    value = min(value, int(self.stage_total))
+                if value < max(0, int(processed)):
+                    self._stage_overrun += max(0, int(processed)) - value
+                self.counters.processed = value
             if total is not _UNSET:
                 self.total = int(total) if total is not None and int(total) >= 0 else None
             if counters:
@@ -813,6 +1012,24 @@ class LiveProgress:
         """Explicit, operator-requested cancellation (distinct from Ctrl+C ``interrupted``)."""
         return self.finish(STATE_CANCELLED, detail=detail)
 
+    def refuse(self, reason: str, *, code: str = "") -> "LiveProgress":
+        """Record that the operation refused to execute, and why.
+
+        The exact reason is kept (e.g. ``DRY_RUN must be false``, ``approval digest mismatch``), so a
+        refusal is reported as ``refused`` and never as a completed run.
+        """
+        with self._lock:
+            text = str(reason or "").strip() or "refused without a stated reason"
+            self.refusal_reason = text
+            self.refusal_code = str(code or "").strip()
+            self.counters.refused += 1
+            self.state = STATE_REFUSED
+            self._emit(f"[{_clock_text()}] ⚠ {self.label} REFUSED — {text}", truncate=False)
+            self._add_message(f"refused:{text}")
+            self._touch()
+            self._persist()
+        return self
+
     def finish(
         self,
         status: str = STATE_COMPLETED,
@@ -824,8 +1041,16 @@ class LiveProgress:
             if self._closed:
                 return self
             state = str(status or STATE_COMPLETED).strip().lower()
+            # A recorded refusal can never be reported as a completed run.
+            if self.refusal_reason and state == STATE_COMPLETED:
+                state = STATE_REFUSED
             if state not in TERMINAL_STATES:
                 state = STATE_COMPLETED
+            self._finalize_stage(
+                state
+                if state in (STATE_FAILED, STATE_INTERRUPTED, STATE_CANCELLED, STATE_REFUSED)
+                else STATE_COMPLETED
+            )
             self.state = state
             self.finished_utc = self._wall()
             if detail:
@@ -838,6 +1063,7 @@ class LiveProgress:
                 STATE_FAILED: "✗",
                 STATE_INTERRUPTED: "⏸",
                 STATE_CANCELLED: "⊘",
+                STATE_REFUSED: "⚠",
             }.get(state, "■")
             summary = (
                 f"[{_clock_text()}] {glyph} {self.label} {state} — {self.processed} processed"
@@ -847,9 +1073,11 @@ class LiveProgress:
             counters = self.counters.summary()
             if counters:
                 summary += f" ({counters})"
+            if state == STATE_REFUSED and self.refusal_reason:
+                summary += f" — REFUSED: {self.refusal_reason}"
             if self.detail:
                 summary += f" — {self.detail}"
-            self._emit(summary)
+            self._emit(summary, truncate=state != STATE_REFUSED)
             self._persist()
             self._closed = True
         return self
@@ -864,9 +1092,14 @@ class LiveProgress:
     def close(self) -> None:
         with self._lock:
             if not self._closed:
-                self.finish(
-                    STATE_COMPLETED if self.state == STATE_RUNNING else (self.state or STATE_COMPLETED)
-                )
+                if self.refusal_reason:
+                    self.finish(STATE_REFUSED)
+                else:
+                    self.finish(
+                        STATE_COMPLETED
+                        if self.state == STATE_RUNNING
+                        else (self.state or STATE_COMPLETED)
+                    )
             self._stop_heartbeat()
 
     # -- context manager ------------------------------------------------------------------
@@ -949,6 +1182,26 @@ def note_item(name: str = "", *, provider: str = "", advance: int = 1, **counter
     active = current()
     if active is not None:
         active.item(name, provider=provider, advance=advance, counters=counters or None)
+
+
+def begin_stage(name: str, *, total: Any = _UNSET) -> None:
+    """Deep code can open its own stage without holding a ``LiveProgress`` reference."""
+    active = current()
+    if active is not None:
+        active.begin_stage(name, total=total)
+
+
+def refuse(reason: str, *, code: str = "") -> None:
+    """Deep code can record a refusal (with its exact reason) on the active operation."""
+    active = current()
+    if active is not None:
+        active.refuse(reason, code=code)
+
+
+def set_total(total: Optional[int]) -> None:
+    active = current()
+    if active is not None:
+        active.set_total(total)
 
 
 @contextmanager
@@ -1114,6 +1367,12 @@ def read_live_operations(
                     "progress_age_seconds": None if progress_age is None else round(progress_age, 1),
                     "stalled": stalled or state == STATE_STALLED,
                     "path": str(record_path),
+                    # A refusal stays a refusal in every view, with its exact reason.
+                    "refused": state == STATE_REFUSED,
+                    "refusal_reason": str(record.get("refusal_reason") or ""),
+                    "refusal_code": str(record.get("refusal_code") or ""),
+                    "stage_total": record.get("stage_total"),
+                    "stage_processed": record.get("stage_processed"),
                 }
             )
             operations.append(entry)
@@ -1143,12 +1402,17 @@ def _operation_line(entry: Mapping[str, Any]) -> str:
         STATE_FAILED.upper(): "✗",
         STATE_INTERRUPTED.upper(): "⏸",
         STATE_CANCELLED.upper(): "⊘",
+        STATE_REFUSED.upper(): "⚠",
         STATE_STALLED.upper(): "!",
     }.get(state, "·")
     bits = [f"{prefix} {state:<11}", str(entry.get("label") or entry.get("operation") or "operation")]
     bits.append(f"pid {entry.get('pid')}")
     if entry.get("active"):
-        bits.append(f"stage {entry.get('stage') or 'working'}")
+        stage_total = entry.get("stage_total")
+        stage_text = f"stage {entry.get('stage') or 'working'}"
+        if stage_total:
+            stage_text += f" {entry.get('stage_processed') or 0}/{stage_total}"
+        bits.append(stage_text)
         total = entry.get("total")
         processed = entry.get("processed", 0)
         if total:
@@ -1172,6 +1436,14 @@ def _operation_line(entry: Mapping[str, Any]) -> str:
         finished = str(entry.get("finished_utc") or entry.get("updated_utc") or "")
         if finished:
             bits.append(f"finished {finished}")
+        stage_total = entry.get("stage_total")
+        if stage_total:
+            bits.append(
+                f"stage {entry.get('stage') or 'working'} "
+                f"{entry.get('stage_processed') or 0}/{stage_total}"
+            )
+    if entry.get("refusal_reason"):
+        bits.append(f"refused: {entry.get('refusal_reason')}")
     line = "  " + " | ".join(b for b in bits if b)
     if entry.get("stalled"):
         line += "  [STALLED]"

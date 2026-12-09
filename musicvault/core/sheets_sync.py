@@ -23,7 +23,7 @@ import stat
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from ..cli.formatting import sanitize_csv_cell
 from ..config import Config
@@ -44,11 +44,13 @@ from .field_contract import (
     CATEGORY_EXISTING_TRANSFERRED,
     CATEGORY_NEWLY_RESOLVED,
     FIELD_CONTRACT_VERSION,
+    HOLD_AUTHORITY_LOOKUP_FAILED,
     HOLD_CODES,
     OUTCOME_WRITE,
     evaluate_change,
     is_placeholder,
     load_field_authority,
+    provenance_class,
     values_agree,
 )
 from .licensing import resolve_cleared_families
@@ -60,11 +62,13 @@ from .rules import (
     STATE_COL,
     build_track_proposal,
     candidate_field_values,
+    format_display_bpm,
     hdrr_policy_from_config,
     evaluate_cleared_field_sufficiency,
     field_decision,
     parse_lock_states,
     planned_row,
+    usable_authority_decisions,
 )
 
 
@@ -269,6 +273,61 @@ def _field_provenance_sources(
     return []
 
 
+_PROVENANCE_FAMILIES = (
+    "local_acoustic",
+    "audiometa",
+    "musicbrainz",
+    "discogs",
+    "sonovault",
+    "getsongbpm",
+    "acousticbrainz",
+    "hdrr",
+    "embedded",
+    "artist_rule",
+)
+
+
+def _apply_durable_proposal(
+    proposal: Mapping[str, Any], decisions: Mapping[str, Mapping[str, Any]]
+) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    """Fill a proposal field from a usable durable decision when the resolver has no value.
+
+    A resolved key that has no fresh candidate used to reach the planner as an empty value, so the
+    Sheet key review state said "missing evidence" while the database already held a decision. Only
+    an empty or placeholder proposal is filled; a live conflict is never overwritten.
+    """
+    out = dict(proposal)
+    applied: Dict[str, str] = {}
+    for field, entry in (decisions or {}).items():
+        value = str(entry.get("value") or "").strip()
+        if not value:
+            continue
+        current = out.get(field)
+        if field == "bpm":
+            current_text = "" if current is None else format_display_bpm(current)
+        else:
+            current_text = str(current or "").strip()
+        if current_text and current_text.upper() != "CONFLICT" and not is_placeholder(field, current_text):
+            continue
+        if field == "bpm":
+            try:
+                out["bpm"] = int(round(float(value)))
+            except (TypeError, ValueError):
+                continue
+            out["bpm_display"] = format_display_bpm(out["bpm"])
+        else:
+            out[field] = value
+        applied[field] = value
+    return out, applied
+
+
+def _authority_provenance(entry: Optional[Mapping[str, Any]]) -> List[str]:
+    """Provenance for a durable transfer: the decision plus the families named in its reason."""
+    reason = str((entry or {}).get("reason") or "")
+    families = [family for family in _PROVENANCE_FAMILIES if family in reason]
+    return ["durable_decision", *families]
+
+
 def build_tracks_write_preview(
     db: Database,
     config: Config,
@@ -280,6 +339,7 @@ def build_tracks_write_preview(
     writable_fields: Optional[Iterable[str]] = None,
     catalogue_only: bool = False,
     master_preview: bool = False,
+    progress: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Generate a complete, non-destructive before-and-after write preview for `Tracks` and `Artist_Rules`.
@@ -371,6 +431,8 @@ def build_tracks_write_preview(
     authority = load_field_authority(
         db, [fid for fid in sheet_index.unique_rows_by_id if fid in tracks_by_id]
     )
+    # v2.2.4: a failed authority lookup fails closed. It is never read as "no locks, no conflicts".
+    authority_ok = bool(authority.get("complete", True))
 
     selected_set = set(selected_ids) if selected_ids is not None else None
     selection_missing: List[str] = []
@@ -423,6 +485,8 @@ def build_tracks_write_preview(
         "mixed_provenance_held": 0,
         "pair_incompatible_fields_held": 0,
         "authority_held_fields": 0,
+        "authority_lookup_failed": 0 if authority_ok else 1,
+        "durable_decisions_transferred": 0,
         "existing_metadata_transferred": 0,
         "newly_resolved_metadata": 0,
         "confidence_upgrades": 0,
@@ -446,7 +510,10 @@ def build_tracks_write_preview(
         CATEGORY_CORRECTION: 0,
     }
 
-    for fid, (row_num, canon_row) in sorted(sheet_index.unique_rows_by_id.items(), key=lambda kv: kv[1][0]):
+    sheet_rows = sorted(sheet_index.unique_rows_by_id.items(), key=lambda kv: kv[1][0])
+    for position, (fid, (row_num, canon_row)) in enumerate(sheet_rows, start=1):
+        if callable(progress):
+            progress(position, len(sheet_rows), fid)
         if selected_set is not None and fid not in selected_set:
             continue
         tr = tracks_by_id.get(fid)
@@ -488,6 +555,15 @@ def build_tracks_write_preview(
         cands, stale_acoustic_dropped, stale_key_fields_dropped = _acoustic_candidates_for_write(all_cands)
         counts["stale_acoustic_candidates_skipped"] += stale_acoustic_dropped
         counts["stale_acoustic_key_fields_skipped"] += stale_key_fields_dropped
+        row_authority = {
+            "decisions": authority["decisions"].get(fid) or {},
+            "locks": authority["locks"].get(fid) or {},
+            "conflicts": authority["conflicts"].get(fid) or {},
+            "acoustic": authority["acoustic"].get(fid),
+        }
+        # Durable decisions are consumed as authority, so a resolved key/genre/subgenre is proposed
+        # even when the current candidate set no longer supplies it.
+        durable_decisions = usable_authority_decisions(row_authority["decisions"])
         proposal = build_track_proposal(
             tr.metadata,
             cands,
@@ -495,6 +571,7 @@ def build_tracks_write_preview(
             file_id=fid,
             hdrr_policy=hdrr_policy_from_config(config),
         )
+        proposal, durable_applied = _apply_durable_proposal(proposal, durable_decisions)
         new_canon_row, f_decisions, changed_fields = planned_row(
             candidates=cands,
             proposal_row=proposal,
@@ -504,6 +581,7 @@ def build_tracks_write_preview(
             artist_rules=active_rules,
             cleared_families=cleared_fams,
             writable_fields=writable_set,
+            field_authority=durable_decisions,
         )
 
         # Also inspect what WOULD qualify if provider retention terms were cleared (for transparent reporting)
@@ -515,6 +593,7 @@ def build_tracks_write_preview(
             provider_terms_cleared=True,
             artist_rules=active_rules,
             writable_fields=writable_set,
+            field_authority=durable_decisions,
         )
 
         for f_name in FIELDS:
@@ -607,16 +686,22 @@ def build_tracks_write_preview(
             for c in cands
             if c.bpm is not None
         ]
-        row_authority = {
-            "decisions": authority["decisions"].get(fid) or {},
-            "locks": authority["locks"].get(fid) or {},
-            "conflicts": authority["conflicts"].get(fid) or {},
-            "acoustic": authority["acoustic"].get(fid),
-        }
-
         for f_name in changed_fields:
             ov_set_f = set(proposal.get("artist_rule_override_fields") or [])
-            if f_name in ov_set_f:
+            durable_entry = durable_decisions.get(f_name) or {}
+            durable_for_field = bool(durable_entry) and values_agree(
+                f_name, durable_entry.get("value"), new_canon_row[COL[f_name]]
+            )
+            if durable_for_field:
+                # A durable decision is authority: new-evidence sufficiency is not re-tested, because
+                # the decision already passed that gate when it was stored.
+                lvl_f = str(durable_entry.get("level") or "MEDIUM").upper()
+                rsn_f = (
+                    f"durable {str(durable_entry.get('state') or 'resolved').lower()} decision"
+                    f" {str(durable_entry.get('reason') or '')}"
+                ).strip()
+                prov_f = _authority_provenance(durable_entry)
+            elif f_name in ov_set_f:
                 lvl_f, rsn_f = field_decision(cands, f_name, proposal)
                 prov_f = ["artist_rule"]
             else:
@@ -640,10 +725,23 @@ def build_tracks_write_preview(
                     ]
                 )
                 prov_f = _field_provenance_sources(tr, cleared_cands_f, f_name, proposal)
-            # A durable decision that already holds this exact value keeps its own confidence. Without
-            # this, an existing HIGH_LOCKED BPM transferred into an empty Sheet cell was reported as a
-            # brand-new MEDIUM proposal (the 706 previously resolved values in production).
+            # A durable decision that already holds this exact value is the authority for the write:
+            # it keeps its own level, and its provenance names the decision instead of pretending a
+            # fresh candidate proposed it (the 706 previously resolved values in production).
             durable_decision = row_authority["decisions"].get(f_name) or {}
+            durable_transfer = bool(
+                durable_decisions.get(f_name)
+                and values_agree(f_name, durable_decisions[f_name].get("value"), new_canon_row[COL[f_name]])
+            )
+            if durable_transfer:
+                prov_f = _authority_provenance(durable_decisions[f_name])
+                auth_level = str(durable_decisions[f_name].get("level") or "").upper()
+                if {"LOW": 1, "MEDIUM": 2, "HIGH": 3}.get(auth_level, 0) >= {
+                    "LOW": 1,
+                    "MEDIUM": 2,
+                    "HIGH": 3,
+                }.get(str(lvl_f).upper(), 0):
+                    lvl_f = auth_level
             durable_level = str(durable_decision.get("level") or "").upper()
             durable_value = str(durable_decision.get("value") or "").strip()
             durable_agrees = bool(durable_value) and values_agree(
@@ -685,6 +783,8 @@ def build_tracks_write_preview(
                 acoustic_row=row_authority["acoustic"] if f_name in ("bpm", "key") else None,
                 candidate_bpms=candidate_bpms if f_name == "bpm" else None,
                 identity_known=bool(tr.metadata.artist and tr.metadata.title),
+                resolved_value=(durable_decisions.get(f_name) or {}).get("value", ""),
+                authority_lookup_failed=not authority_ok,
             )
             if contract["outcome"] != OUTCOME_WRITE:
                 code = str(contract["code"] or "unspecified")
@@ -715,6 +815,8 @@ def build_tracks_write_preview(
             category_counts[contract["category"]] = (
                 category_counts.get(contract["category"], 0) + 1
             )
+            if durable_transfer:
+                counts["durable_decisions_transferred"] += 1
             verified_field_changes.append({
                 "field": f_name,
                 "column": col_a1,
@@ -730,6 +832,8 @@ def build_tracks_write_preview(
                     else f_decisions.get(f_name, "")
                 ),
                 "provenance": prov_f,
+                "provenance_class": provenance_class(prov_f),
+                "authority_transfer": bool(durable_transfer),
                 "reason": rsn_f,
                 "category": contract["category"],
             })
@@ -845,6 +949,54 @@ def build_tracks_write_preview(
     counts["confidence_upgrades"] = category_counts[CATEGORY_CONFIDENCE_UPGRADE]
     counts["corrections"] = category_counts[CATEGORY_CORRECTION]
 
+    # v2.2.4: each field can be approved on its own. These sub-plans are advisory digests over one
+    # field's cells; the executable digest comes from rebuilding the preview with that field and the
+    # listed file IDs, which is the documented approval path.
+    field_plans: Dict[str, Dict[str, Any]] = {}
+    for f_name in field_list:
+        field_items: List[Dict[str, Any]] = []
+        for item in proposed_row_updates:
+            changes = [c for c in item["field_changes"] if str(c.get("field")) == f_name]
+            if not changes:
+                continue
+            cells = [
+                w
+                for w in item["cell_writes"]
+                if int(w.get("col_index_0", -1)) == int(phys_col_map[f_name])
+            ]
+            field_items.append(
+                {
+                    "row_num": int(item["row_num"]),
+                    "file_id": str(item["file_id"]),
+                    "field_changes": changes,
+                    "cell_writes": cells,
+                }
+            )
+        field_plans[f_name] = {
+            "field": f_name,
+            "rows": len(field_items),
+            "cells": sum(len(entry["cell_writes"]) for entry in field_items),
+            "file_ids": [entry["file_id"] for entry in field_items],
+            "sub_plan_sha256": _compute_preview_sha256(
+                config.sheet_id,
+                field_items,
+                [],
+                scope={
+                    "selected_file_ids": sorted(selected_ids or []),
+                    "fields": [f_name],
+                    "catalogue_only": bool(catalogue_only),
+                    "field_plan": f_name,
+                },
+            ),
+            "executable": bool(field_items),
+            "note": (
+                "Approve this field by rebuilding the preview with writable_fields=['"
+                f"{f_name}'] and file_ids as listed; that rebuild produces the executable digest."
+                if field_items
+                else "No eligible writes for this field."
+            ),
+        }
+
     approved_ar_rows = [
         artist_rule_to_sheet_row(r)
         for r in all_configured_rules
@@ -933,6 +1085,9 @@ def build_tracks_write_preview(
         "summary": {
             **counts,
             "field_contract_version": FIELD_CONTRACT_VERSION,
+            "authority_complete": authority_ok,
+            "authority_lookup_errors": list(authority.get("errors") or []),
+            "field_plans": field_plans,
             "field_outcomes": field_outcomes,
             "authority_held_by_reason": authority_held_by_reason,
             "authority_held_by_field": authority_held_by_field,

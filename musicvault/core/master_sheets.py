@@ -158,6 +158,7 @@ def build_master_sheet_plan(
     artist_rules: Optional[Iterable[Any]] = None,
     raw_rows_by_num: Optional[Dict[int, List[str]]] = None,
     catalogue_only: bool = False,
+    progress: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Build the single read-only whole-library Sheet write preview. Zero cloud writes."""
     selection = resolve_field_selection(fields)
@@ -172,6 +173,7 @@ def build_master_sheet_plan(
         writable_fields=selection["writable_fields"],
         catalogue_only=bool(catalogue_only),
         master_preview=True,
+        progress=progress,
     )
     rows: List[Dict[str, Any]] = []
     field_counts: Dict[str, int] = {field: 0 for field in FIELDS}
@@ -235,6 +237,10 @@ def build_master_sheet_plan(
             "authority_held_by_reason": dict(summary.get("authority_held_by_reason") or {}),
             "authority_held_by_field": dict(summary.get("authority_held_by_field") or {}),
             "field_outcomes": dict(summary.get("field_outcomes") or {}),
+            "field_plans": dict(summary.get("field_plans") or {}),
+            "durable_decisions_transferred": int(summary.get("durable_decisions_transferred") or 0),
+            "authority_complete": bool(summary.get("authority_complete", True)),
+            "authority_lookup_errors": list(summary.get("authority_lookup_errors") or []),
             "terms_held_by_family": dict(summary.get("terms_held_by_family") or {}),
             "note": (
                 "Existing metadata transferred repeats a value the database already resolved; newly "

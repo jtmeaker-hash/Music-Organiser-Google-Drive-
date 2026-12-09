@@ -378,6 +378,7 @@ def run_master_sheet_plan(
     if sheets is None:
         raise RuntimeError("Google authentication is required to preview Sheet writes.")
     read = _read_tracks_sheet(config, sheets)
+    _live_stage("planning Sheet writes", total=len(read["index"].unique_rows_by_id))
     plan = build_master_sheet_plan(
         db,
         config,
@@ -385,6 +386,7 @@ def run_master_sheet_plan(
         fields=fields,
         raw_rows_by_num=read["raw_by_num"],
         catalogue_only=catalogue_only,
+        progress=_live_track_counter(planned=1),
     )
     summary = summarize_master_sheet_plan(plan)
     print("\n=== MASTER SHEET WRITE PREVIEW (READ-ONLY) ===")
@@ -420,9 +422,31 @@ def run_master_sheet_plan(
             blocked = {k: v for k, v in (stats.get("blocked") or {}).items() if v}
             print(
                 f"    {field_name:<10} proposed {stats.get('proposed', 0)} | "
-                f"already in Sheet {stats.get('already_in_sheet', 0)} | "
+                f"already in Sheet {stats.get('sheet_populated', 0)} | "
                 f"blocked {blocked or '{}'}"
             )
+        print(
+            "    Durable decisions transferred: "
+            f"{outcomes.get('durable_decisions_transferred', 0)} "
+            "(existing metadata, not new discoveries)"
+        )
+        if not outcomes.get("authority_complete", True):
+            errors = ", ".join(
+                str(item.get("table")) for item in (outcomes.get("authority_lookup_errors") or [])
+            )
+            print(
+                "    [!] Authority lookup failed ("
+                f"{errors or 'unknown table'}); every write is held until it succeeds."
+            )
+        field_plans = outcomes.get("field_plans") or {}
+        if field_plans:
+            print("  Per-field approval plans (approve one field without the others):")
+            for field_name, field_plan in field_plans.items():
+                print(
+                    f"    {field_name:<10} rows {field_plan.get('rows', 0)} | "
+                    f"cells {field_plan.get('cells', 0)} | "
+                    f"digest {str(field_plan.get('sub_plan_sha256') or '')[:16]}…"
+                )
     holds = plan.get("holds") or {}
     print(f"  Terms-held fields:          {holds.get('terms_held_fields', 0)}")
     terms_families = outcomes.get("terms_held_by_family") or {}
@@ -460,8 +484,13 @@ def run_master_sheet_execute(
     if journal_path is None:
         raise RuntimeError("master-sheet-execute requires --journal.")
     plan = json.loads(Path(plan_path).read_text(encoding="utf-8"))
+    # The apply denominator is the number of approved rows, never the library size.
+    _live_stage("executing approved Sheet writes", total=int(plan.get("row_count") or 0))
     read_sheets = _resolve_sheets(config, sheets_override)
     if read_sheets is None:
+        live = live_progress.current()
+        if live is not None:
+            live.refuse("Google authentication is required to read the Tracks sheet before writing.", code="authentication_required")
         raise RuntimeError("Google authentication is required to read the Tracks sheet before writing.")
     controlled = _resolve_controlled_sheets(config, controlled_sheets_override)
     read = _read_tracks_sheet(config, read_sheets)
@@ -723,6 +752,7 @@ def run_key_only_recovery(
     plan = plan_key_only_recovery(
         db, config, scope=scope, progress_callback=_live_track_counter()
     )
+    approved_items = plan.get("items") or plan.get("work") or []
     summary = plan.get("summary") or {}
     reconciliation = plan.get("reconciliation") or {}
     print("\n=== TARGETED KEY-ONLY RECOVERY (READ-ONLY PLAN) ===")
@@ -748,7 +778,7 @@ def run_key_only_recovery(
     print(f"  Plan digest:                {plan.get('plan_sha256')}")
     payload: Dict[str, Any] = plan
     if apply:
-        _live_stage("applying approved keys")
+        _live_stage("applying approved keys", total=len(approved_items))
         result = apply_key_only_recovery(
             db,
             config,
@@ -919,7 +949,13 @@ def run_completion_dashboard(
         write_completion_exports,
     )
 
-    report = build_completion_report(db, config, scope=scope)
+    _live_stage("evaluating the library")
+    report = build_completion_report(
+        db, config, scope=scope, progress=_live_track_counter(processed=1)
+    )
+    live = live_progress.current()
+    if live is not None and live.total is None:
+        live.set_total(int(report.get("denominator") or 0))
     print("\n=== UNIFIED LIBRARY COMPLETION DASHBOARD ===")
     for line in completion_summary_lines(report):
         print(f"  {line}")
@@ -1102,3 +1138,218 @@ def run_subgenre_rollback(
         return {"plan": plan, "apply": result}
     print("  [!] Preview only. Pass --confirm-sha256 to execute exactly this digest.")
     return plan
+
+
+# ---------------------------------------------------------------------------
+# v2.2.4: guided advancement and the read-only authority audits
+# ---------------------------------------------------------------------------
+
+
+@progress_operation("Guided advancement", operation_name="guided_advance")
+def run_guided_advancement(
+    config: Config,
+    db: Database,
+    *,
+    scope: str = "all",
+    apply: bool = False,
+    approval: str = "",
+    journal_path: Optional[Path] = None,
+    checkpoint_path: Optional[Path] = None,
+    resume: bool = False,
+    export_json: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Assess, plan, apply approved local steps, revalidate and report real gains."""
+    from ..core.advance import (
+        advancement_summary_lines,
+        plan_advancement,
+        resume_advancement,
+        run_advancement,
+    )
+
+    _live_stage("assessing the library")
+    plan = plan_advancement(db, config, scope=scope)
+    live = live_progress.current()
+    if live is not None and live.total is None:
+        live.set_total(int((plan.get("assessment") or {}).get("denominator") or 0))
+    print("\n=== GUIDED ADVANCEMENT (READ-ONLY PLAN) ===")
+    for line in advancement_summary_lines(plan):
+        print(f"  {line}")
+    safe_plan = plan.get("safe_recovery_plan") or {}
+    print(f"  Safe recovery tracks:       {len(safe_plan.get('items') or [])}")
+    print(f"  Safe recovery digest:       {plan.get('safe_plan_sha256')}")
+    print(f"  Assessment digest:          {plan.get('assessment_digest')}")
+    print("  [i] Corrections, unresolved conflicts and provider-restricted values are excluded.")
+    if not apply:
+        print("  [!] Preview only. Approve the safe recovery digest to persist cached evidence.")
+        _write_json(export_json, plan, config)
+        return plan
+
+    approvals = {"persist_safe_evidence": str(approval or "").strip()}
+    if str(approval or "").strip() != str(plan.get("safe_plan_sha256") or ""):
+        live = live_progress.current()
+        if live is not None:
+            live.refuse(
+                "approval digest does not match this advancement plan's safe recovery digest",
+                code="approval_mismatch",
+            )
+        print("  [!] Refused: the approval digest does not match the plan. Nothing was applied.")
+        return {"plan": plan, "state": "refused", "reason": "approval_mismatch"}
+
+    _live_stage("applying approved local steps")
+    runner = (
+        resume_advancement
+        if resume and checkpoint_path
+        else run_advancement
+    )
+    kwargs: Dict[str, Any] = {
+        "approvals": approvals,
+        "scope": scope,
+        "journal_path": journal_path,
+        "checkpoint_path": checkpoint_path,
+    }
+    if resume and checkpoint_path:
+        kwargs["checkpoint_path"] = checkpoint_path
+    result = runner(db, config, **kwargs)
+    print("\n=== GUIDED ADVANCEMENT (RUN) ===")
+    print(f"  State:                      {result.get('state')}")
+    counts = result.get("counts") or {}
+    print(f"  Applied / refused / failed: {counts.get('applied', 0)} / {counts.get('refused', 0)} / {counts.get('failed', 0)}")
+    for item in result.get("steps") or []:
+        print(f"    {item.get('name')}: {item.get('state')} — {str(item.get('reason') or '')[:120]}")
+    comparison = result.get("comparison") or {}
+    totals = comparison.get("totals") or {}
+    if totals:
+        print(
+            "  Measured change:            "
+            f"newly resolved {totals.get('newly_resolved', 0)}, "
+            f"corrected {totals.get('corrected', 0)}, "
+            f"unchanged {totals.get('unchanged', 0)}, "
+            f"regressed {totals.get('regressed', 0)}"
+        )
+    print(f"  Improvement measured:       {result.get('improvement_measured')}")
+    _write_json(export_json, result, config)
+    return result
+
+
+@progress_operation("Key provenance audit", operation_name="key_provenance")
+def run_key_provenance_audit(
+    config: Config,
+    db: Database,
+    *,
+    build_plan: bool = False,
+    apply: bool = False,
+    approval_sha256: str = "",
+    journal_path: Optional[Path] = None,
+    allow_local_apply: bool = False,
+    export_json: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Read-only audit of stored key decisions, plus an optional reversible reason plan."""
+    from ..core.key_provenance import (
+        apply_key_provenance_remediation,
+        audit_key_decisions,
+        build_key_provenance_remediation_plan,
+        key_provenance_lines,
+    )
+
+    _live_stage("auditing stored key decisions")
+    audit = audit_key_decisions(db, config)
+    print("\n=== KEY PROVENANCE AUDIT (READ-ONLY) ===")
+    for line in key_provenance_lines(audit):
+        print(f"  {line}")
+    print(f"  Audit digest:               {audit.get('audit_sha256')}")
+    print("  [i] A local acoustic key is never labelled recording-verified catalogue evidence.")
+    payload: Dict[str, Any] = audit
+    if build_plan or apply:
+        plan = build_key_provenance_remediation_plan(db, audit)
+        print("\n=== KEY PROVENANCE REMEDIATION PLAN ===")
+        print(f"  Items:                      {len(plan.get('items') or [])}")
+        print(f"  Plan digest:                {plan.get('plan_sha256')}")
+        print("  [i] Reason text only. No key value is changed and no decision is deleted.")
+        payload = {"audit": audit, "plan": plan}
+        if apply:
+            if str(approval_sha256 or "").strip() != str(plan.get("plan_sha256") or ""):
+                live = live_progress.current()
+                if live is not None:
+                    live.refuse("approval digest does not match the remediation plan", code="approval_mismatch")
+                print("  [!] Refused: the approval digest does not match the plan.")
+                return {"audit": audit, "plan": plan, "state": "refused"}
+            result = apply_key_provenance_remediation(
+                db,
+                plan,
+                approval_sha256=str(approval_sha256).strip(),
+                journal_path=journal_path,
+                config=config,
+                allow_local_apply=allow_local_apply,
+            )
+            print(f"  Applied:                    {result.get('applied', 0)}")
+            print(f"  Refused / skipped:          {result.get('refused', 0)} / {result.get('skipped', 0)}")
+            payload = {"audit": audit, "plan": plan, "apply": result}
+    _write_json(export_json, payload, config)
+    return payload
+
+
+@progress_operation("Parent routing audit", operation_name="parent_routing_audit")
+def run_parent_routing_audit(
+    config: Config,
+    db: Database,
+    *,
+    scope: str = "all",
+    export_json: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Reconcile resolved parent genres with routing readiness by exact file ID."""
+    from ..core.parent_routing_audit import (
+        audit_parent_routing,
+        parent_routing_audit_lines,
+        plan_safe_parent_routes,
+        reconcile_blocked_resolved,
+    )
+
+    _live_stage("auditing parent routing")
+    audit = audit_parent_routing(db, config, scope=scope)
+    reconciliation = reconcile_blocked_resolved(audit)
+    safe_plan = plan_safe_parent_routes(audit)
+    print("\n=== PARENT ROUTING AUDIT (READ-ONLY) ===")
+    for line in parent_routing_audit_lines(audit):
+        print(f"  {line}")
+    print(f"  Resolved but not routable:  {reconciliation.get('blocked', 0)}")
+    print(f"  Hidden by the legacy gate:  {reconciliation.get('hidden_by_legacy_gate', 0)}")
+    print(f"  Recoverable / irreducible:  {reconciliation.get('recoverable_count', 0)} / {reconciliation.get('irreducible_count', 0)}")
+    unrelated = reconciliation.get("unrelated_provider_activity") or {}
+    print(
+        "  Held only by unrelated pending providers: "
+        f"{unrelated.get('count', 0)} (routable in the safe plan: {unrelated.get('routable_in_safe_plan', 0)})"
+    )
+    print("  Blocked by cause:")
+    for cause, number in (reconciliation.get("causes") or {}).items():
+        print(f"    {cause}: {number.get('count', 0)}")
+    print(f"  Safe route plan items:      {len(safe_plan.get('items') or [])}")
+    print(f"  Folders to create (plan):   {len(safe_plan.get('folders_to_create') or [])}")
+    print(f"  Safe plan digest:           {safe_plan.get('plan_sha256')}")
+    print("  [i] Thresholds and recording-identity protection are unchanged; subgenre is not required.")
+    payload = {"audit": audit, "reconciliation": reconciliation, "safe_plan": safe_plan}
+    _write_json(export_json, payload, config)
+    return payload
+
+
+@progress_operation("Suggested subgenre", operation_name="suggested_subgenre")
+def run_suggested_subgenre(
+    config: Config,
+    db: Database,
+    *,
+    scope: str = "all",
+    export_json: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """HDRR-backed Suggested Subgenre workflow (read-only, subgenre stays optional)."""
+    from ..core.suggested_subgenre import (
+        build_suggested_subgenre_workflow,
+        suggested_subgenre_lines,
+    )
+
+    _live_stage("building suggested subgenres")
+    report = build_suggested_subgenre_workflow(db, config, scope=scope)
+    print("\n=== SUGGESTED SUBGENRE WORKFLOW (READ-ONLY) ===")
+    for line in suggested_subgenre_lines(report):
+        print(f"  {line}")
+    print("  [i] Artist-derived hints are never recording-level evidence. Subgenre stays optional.")
+    _write_json(export_json, report, config)
+    return report

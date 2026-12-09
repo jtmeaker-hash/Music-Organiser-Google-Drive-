@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from .camelot import canonical_camelot  # noqa: F401  (imported for symmetry with key audit tests)
 from .genre import canonical_genre
 from .library_scope import normalize_scope, membership_sql_literal
+from .tempo_resolution import AMBIGUITY_CLASSES, resolve_tempo
 from ..providers.base import canonical_provider_family
 
 TEMPO_AUDIT_VERSION = "v2.2.3"
@@ -563,6 +564,7 @@ def _classify_track(
     verdicts: List[str] = []
     reasons: List[str] = []
     correction: Optional[Dict[str, Any]] = None
+    resolution: Optional[Dict[str, Any]] = None
 
     if primary_bpm is None or primary_int is None:
         verdicts.append(VERDICT_NO_BPM)
@@ -580,35 +582,51 @@ def _classify_track(
                 "acoustic BPM was produced by analyzer "
                 f"{str(acoustic.get('analyzer_version') or 'unknown')} and is not current evidence"
             )
-        slow_genre = band["judged"] and int(band["min"] or 0) >= 140
-        fast_genre = band["judged"] and int(band["max"] or 0) <= 135
-        sub_case = str(subgenre or "").casefold()
-        if (
-            slow_genre
-            and primary_bpm < 110.0
-            and sub_case != "slowtempo"
-            and corroboration["double"]
-        ):
+        # v2.2.4: one resolver decides every tempo question. It separates a real octave ambiguity
+        # from weak evidence, a wrong genre label, source disagreement, variable tempo, rounding and
+        # analyzer limits, and it never corrects without independent corroboration.
+        resolution = resolve_tempo(
+            primary_bpm,
+            evidence={
+                "genre": genre,
+                "subgenre": subgenre,
+                "genre_origin": genre_origin,
+                "confidence": confidence,
+                "prominence": prominence if acoustic else None,
+                "window_spread": spread_value,
+                "raw_bpm": row.get("aa_raw_bpm") if acoustic else None,
+                "embedded_bpm": row.get("embedded_bpm"),
+                "candidate_values": [
+                    {"family": item["family"], "bpm": float(item["bpm"])} for item in others
+                ],
+                "primary_family": str(primary["family"]) if primary else "local_acoustic",
+                "analyser_current": analyser_current if acoustic else None,
+            },
+        )
+        if resolution["action"] == "correct_double":
             verdicts.append(VERDICT_HALF)
             correction = {
                 "action": "correct_double",
-                "suggested_bpm": int(round(primary_bpm * 2.0)),
+                "suggested_bpm": int(resolution["bpm"]),
                 "evidence": corroboration["double"],
-                "explanation": "a slower reading is corroborated by an independent 2x measurement",
+                "explanation": resolution["explanation"],
             }
             reasons.append("half-tempo reading corroborated by an independent 2x source")
-        elif (
-            (fast_genre and primary_bpm > 140.0)
-            or (band["judged"] and int(band["max"] or 0) <= 190 and primary_bpm > 205.0)
-        ) and corroboration["half"]:
+        elif resolution["action"] == "correct_half":
             verdicts.append(VERDICT_DOUBLE)
             correction = {
                 "action": "correct_half",
-                "suggested_bpm": int(round(primary_bpm / 2.0)),
+                "suggested_bpm": int(resolution["bpm"]),
                 "evidence": corroboration["half"],
-                "explanation": "a fast reading is corroborated by an independent half-tempo measurement",
+                "explanation": resolution["explanation"],
             }
             reasons.append("double-tempo reading corroborated by an independent half-tempo source")
+        elif resolution["action"] == "review" and resolution["ambiguity_class"] in (
+            "half_double_ambiguity",
+            "genre_assumption_conflict",
+            "independent_source_disagreement",
+        ):
+            reasons.append(resolution["explanation"])
         if spread_value is not None and spread_value >= _VARIABLE_SPREAD:
             verdicts.append(VERDICT_VARIABLE)
             reasons.append(f"window tempo spread {spread_value:g} BPM suggests a variable-tempo track")
@@ -660,22 +678,13 @@ def _classify_track(
                 f"{primary_int} BPM is consistent with {band['family'] if band['judged'] else 'the stored evidence'}"
             )
 
-    action = "keep"
-    if correction:
-        action = correction["action"]
-    elif any(
-        verdict in verdicts
-        for verdict in (
-            VERDICT_WEAK,
-            VERDICT_SEPARATION,
-            VERDICT_VARIABLE,
-            VERDICT_STALE,
-            VERDICT_ROUNDING,
-        )
-    ):
-        action = "review"
-    elif VERDICT_GENRE_BIAS in verdicts or VERDICT_CLUSTER in verdicts:
-        action = "review"
+    # The resolver's action is authoritative. A genre label that disagrees with a strong measurement,
+    # or a library-wide tempo concentration, is reported as evidence but no longer forces a review:
+    # a wrong genre must not invalidate a trustworthy acoustic BPM.
+    action = str(resolution["action"]) if resolution is not None else "review"
+    ambiguity_class = str(resolution["ambiguity_class"]) if resolution is not None else "analyzer_limitation"
+    ambiguity_classes = list(resolution["ambiguity_classes"]) if resolution is not None else ["analyzer_limitation"]
+    genre_used = bool(resolution["genre_used"]) if resolution is not None else False
     return {
         "file_id": file_id,
         "name": str(row.get("name") or ""),
@@ -717,6 +726,10 @@ def _classify_track(
         "verdicts": verdicts,
         "primary_verdict": verdicts[0],
         "action": action,
+        "ambiguity_class": ambiguity_class,
+        "ambiguity_classes": ambiguity_classes,
+        "genre_used": genre_used,
+        "explanation": str(resolution["explanation"]) if resolution is not None else reasons[0] if reasons else "",
         "recommendation": correction or {"action": action, "suggested_bpm": primary_int},
         "reasons": reasons,
         **_durable_bpm_comparison(
@@ -842,10 +855,13 @@ def audit_bpm_evidence(
             genres_at_mode[item["band"]["family"] or "Unknown"] += 1
 
     verdict_counts = {verdict: 0 for verdict in VERDICTS}
+    ambiguity_counts = {name: 0 for name in AMBIGUITY_CLASSES}
     corrections: Counter = Counter()
     for item in items:
         for verdict in item["verdicts"]:
             verdict_counts[verdict] = verdict_counts.get(verdict, 0) + 1
+        name = str(item.get("ambiguity_class") or "none")
+        ambiguity_counts[name] = ambiguity_counts.get(name, 0) + 1
         if item["action"] in ("correct_half", "correct_double"):
             corrections[item["action"]] += 1
 
@@ -892,6 +908,7 @@ def audit_bpm_evidence(
             ),
         },
         "verdicts": verdict_counts,
+        "ambiguity_classes": ambiguity_counts,
         "corrections_suggested": dict(corrections),
         "suspicious_count": len(suspicious),
         "agreement": {
@@ -933,6 +950,7 @@ def audit_bpm_evidence(
                 "bpm": item["bpm"],
                 "verdicts": item["verdicts"],
                 "action": item["action"],
+                "ambiguity_class": item.get("ambiguity_class"),
                 "recommendation": item["recommendation"],
             }
             for item in items
@@ -949,137 +967,9 @@ def recommend_integer_bpm(value: Any, *, evidence: Optional[Mapping[str, Any]] =
     source corroborates the 2x/0.5x reading; otherwise the stored value is kept, even when it sits
     outside the typical band (a 138 BPM classic Hardstyle and a 175 BPM Hardstyle both survive).
     """
-    evidence = dict(evidence or {})
-    raw = _float_or_none(value)
-    if raw is None:
-        return {
-            "bpm": None,
-            "action": "review",
-            "confidence": "LOW",
-            "explanation": "no usable BPM measurement",
-            "band": genre_tempo_expectation(evidence.get("genre"), evidence.get("subgenre")),
-            "corroboration": {},
-        }
-    integer = int(round(raw))
-    genre = evidence.get("genre")
-    subgenre = evidence.get("subgenre")
-    band = genre_tempo_expectation(genre, subgenre)
-    primary_family = str(evidence.get("primary_family") or "local_acoustic")
-
-    others: List[Dict[str, Any]] = []
-    for entry in evidence.get("candidate_values") or []:
-        if isinstance(entry, Mapping):
-            family = str(entry.get("family") or "catalogue")
-            bpm = _float_or_none(entry.get("bpm"))
-        else:
-            family = "catalogue"
-            bpm = _float_or_none(entry)
-        if bpm is None or family == primary_family:
-            continue
-        others.append({"family": family, "bpm": bpm, "source": "candidate"})
-    embedded = _float_or_none(evidence.get("embedded_bpm"))
-    if embedded is not None:
-        others.append({"family": "embedded_tag", "bpm": embedded, "source": "embedded_tag"})
-    corroboration = _corroboration(raw, others)
-    confidence = str(evidence.get("confidence") or "LOW").upper()
-    prominence = float(evidence.get("prominence") or 0.0)
-    spread = evidence.get("window_spread")
-    spread_value = float(spread) if spread is not None else None
-    sub_case = str(subgenre or "").casefold()
-    weak = confidence == "LOW" and (
-        prominence < _WEAK_PROMINENCE or (spread_value is not None and spread_value > _WEAK_SPREAD)
-    )
-
-    if (
-        band["judged"]
-        and int(band["min"] or 0) >= 140
-        and raw < 110.0
-        and sub_case != "slowtempo"
-        and corroboration["double"]
-    ):
-        return {
-            "bpm": int(round(raw * 2.0)),
-            "action": "correct_double",
-            "confidence": confidence,
-            "explanation": (
-                "a slower reading is corroborated by an independent 2x measurement; "
-                "the genre band alone did not trigger this correction"
-            ),
-            "band": band,
-            "corroboration": {
-                "double": [{"family": item["family"], "bpm": round(item["bpm"], 2)} for item in corroboration["double"]]
-            },
-        }
-    if (
-        (
-            (band["judged"] and int(band["max"] or 0) <= 135 and raw > 140.0)
-            or (band["judged"] and int(band["max"] or 0) <= 190 and raw > 205.0)
-        )
-        and corroboration["half"]
-    ):
-        return {
-            "bpm": int(round(raw / 2.0)),
-            "action": "correct_half",
-            "confidence": confidence,
-            "explanation": (
-                "a fast reading is corroborated by an independent half-tempo measurement; "
-                "the genre band alone did not trigger this correction"
-            ),
-            "band": band,
-            "corroboration": {
-                "half": [{"family": item["family"], "bpm": round(item["bpm"], 2)} for item in corroboration["half"]]
-            },
-        }
-    raw_bpm = _float_or_none(evidence.get("raw_bpm"))
-    if raw_bpm is not None and int(round(raw_bpm)) != integer:
-        return {
-            "bpm": int(round(raw_bpm)),
-            "action": "review",
-            "confidence": confidence,
-            "explanation": (
-                f"stored BPM {integer} is not the integer rounding of the raw measurement {raw_bpm:g}; "
-                f"{int(round(raw_bpm))} is proposed for review, not written automatically"
-            ),
-            "band": band,
-            "corroboration": {},
-        }
-    if weak:
-        return {
-            "bpm": integer,
-            "action": "review",
-            "confidence": confidence,
-            "explanation": (
-                "weak rhythmic evidence (low prominence or high window spread); keep the integer "
-                "value for review rather than rewriting it"
-            ),
-            "band": band,
-            "corroboration": {},
-        }
-    outside = band["judged"] and (
-        integer < int(band["min"]) - 15 or integer > int(band["max"]) + 15
-    )
-    if outside:
-        return {
-            "bpm": integer,
-            "action": "review",
-            "confidence": confidence,
-            "explanation": (
-                f"{integer} BPM is outside the broad {band['family']} band {band['min']}-{band['max']} "
-                "and has no corroborating octave evidence; preserved, not forced"
-            ),
-            "band": band,
-            "corroboration": {},
-        }
-    return {
-        "bpm": integer,
-        "action": "keep",
-        "confidence": confidence,
-        "explanation": (
-            f"{integer} BPM is consistent with the {band['family'] if band['judged'] else 'stored'} evidence"
-        ),
-        "band": band,
-        "corroboration": {},
-    }
+    # v2.2.4: delegated to one resolver so the audit, the Sheet planner and the field contract cannot
+    # disagree about what an integer BPM should be, or about why it is uncertain.
+    return resolve_tempo(value, evidence=evidence)
 
 
 def tempo_audit_summary(report: Mapping[str, Any]) -> Dict[str, Any]:
@@ -1092,6 +982,7 @@ def tempo_audit_summary(report: Mapping[str, Any]) -> Dict[str, Any]:
         "tracks": report.get("tracks", 0),
         "tracks_with_bpm": report.get("tracks_with_bpm", 0),
         "verdicts": dict(report.get("verdicts") or {}),
+        "ambiguity_classes": dict(report.get("ambiguity_classes") or {}),
         "suspicious_count": report.get("suspicious_count", 0),
         "corrections_suggested": dict(report.get("corrections_suggested") or {}),
         "durable_decisions": int(report.get("durable_decisions") or 0),
@@ -1118,6 +1009,15 @@ def tempo_audit_lines(report: Mapping[str, Any], limit: int = 12) -> List[str]:
         f"({'warning' if summary['concentrated'] else 'no warning'})",
         "Verdicts: "
         + ", ".join(f"{name}={count}" for name, count in summary["verdicts"].items() if count),
+        "Tempo causes: "
+        + (
+            ", ".join(
+                f"{name}={count}"
+                for name, count in summary["ambiguity_classes"].items()
+                if count and name != "none"
+            )
+            or "none"
+        ),
         f"Corrections suggested: {summary['corrections_suggested'] or 'none'}",
         f"Durable BPM decisions: {summary['durable_decisions']} | agrees "
         f"{summary['durable_agreements']} | conflicts {summary['decision_conflicts']}",

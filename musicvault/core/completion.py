@@ -516,6 +516,7 @@ def build_completion_report(
     nested_folders: Optional[Mapping[str, Mapping[str, Sequence[str]]]] = None,
     include_records: bool = True,
     now: Optional[datetime] = None,
+    progress: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Build the whole-library completion report with independent, reconciling axes.
 
@@ -598,7 +599,10 @@ def build_completion_report(
     reason_occurrences = 0
     per_track_rows: List[Dict[str, Any]] = []
 
-    for record in records:
+    total_records = len(records)
+    for position, record in enumerate(records, start=1):
+        if callable(progress):
+            progress(position, total_records, str(record.get("file_id") or ""))
         fid = str(record.get("file_id") or "")
         placement = placements.get(fid) or {
             "placement": "unknown_placement",
@@ -830,6 +834,38 @@ def build_completion_report(
         item["reconciles"] for item in field_authority["fields"].values()
     )
 
+    # v2.2.4: one explicit definition of "library complete". Only BPM, key and parent genre count.
+    # Tests passed, research attempts, review cells, optional subgenre and folder membership are
+    # reported elsewhere and can never raise this number.
+    core_fields = ("bpm", "key", "genre")
+    core_resolved = sum(int(field_resolved[field]) for field in core_fields)
+    core_denominator = denominator * len(core_fields)
+    tracks_core_complete = sum(
+        1
+        for row in per_track_rows
+        if all(bool((row.get("fields") or {}).get(field, {}).get("resolved")) for field in core_fields)
+    )
+    core_completion = {
+        "fields": ["bpm", "key", "parent_genre"],
+        "excluded_from_completion": [
+            "subgenre (optional)",
+            "tests passed",
+            "research attempts",
+            "supporting review cells",
+            "folder membership alone",
+        ],
+        "resolved_values": core_resolved,
+        "field_slots": core_denominator,
+        "percent_values_resolved": _percent(core_resolved, core_denominator),
+        "tracks_with_all_three": tracks_core_complete,
+        "percent_tracks_complete": _percent(tracks_core_complete, denominator),
+        "by_field": {field: int(field_resolved[field]) for field in core_fields},
+        "note": (
+            "Core metadata completion counts resolved BPM, key and parent genre only. It is never a "
+            "count of tests, attempts, review cells or folder membership."
+        ),
+    }
+
     report: Dict[str, Any] = {
         "version": COMPLETION_VERSION,
         "generated_utc": _utc_iso(now),
@@ -915,8 +951,22 @@ def build_completion_report(
         "key_evidence": _optional_key_evidence(key_states),
         "acoustic_rows": _optional_acoustic_evidence(acoustic_rows),
         "metadata": fields_block,
+        "core_completion": core_completion,
         "field_authority": field_authority,
         "sheet": sheet,
+        "sheet_writes": {
+            "coverage": sheet.get("coverage") if isinstance(sheet, Mapping) else None,
+            "proposed_writes": int(
+                (sheet.get("proposed_row_updates") if isinstance(sheet, Mapping) else 0) or 0
+            ),
+            "completed_writes": int(
+                (sheet.get("applied_row_updates") if isinstance(sheet, Mapping) else 0) or 0
+            ),
+            "note": (
+                "Proposed and completed Sheet writes are reported separately. A proposed write is "
+                "not completion, and a supporting review cell is not a metadata write."
+            ),
+        },
         "holds": {
             "tracks_held": tracks_held,
             "clean_tracks": clean_tracks,
@@ -942,6 +992,9 @@ def build_completion_report(
             "acoustic_complete": axis("Acoustic complete", acoustic_complete),
             "evidence_accepted": axis("Tracks with accepted evidence", evidence_accepted_tracks),
             "tracks_held": axis("Tracks with at least one hold", tracks_held),
+            "core_metadata_complete_tracks": axis(
+                "Tracks with BPM, key and parent genre", tracks_core_complete
+            ),
             "bpm_resolved": axis("BPM resolved", field_resolved["bpm"]),
             "key_resolved": axis("Key resolved", field_resolved["key"]),
             "parent_genre_resolved": axis("Parent genre resolved", field_resolved["genre"]),
@@ -1108,6 +1161,59 @@ def completion_export_rows(report: Mapping[str, Any]) -> List[Dict[str, Any]]:
                 _percent(block.get(key), denominator),
                 note=str(block.get("note") or "") if key == "unresolved" else "",
             )
+
+    # v2.2.4: core completion, durable authority and proposed/completed writes each get their own
+    # rows, so a CSV consumer can never mistake one axis for another.
+    core = report.get("core_completion") or {}
+    add(
+        "completion",
+        "core_metadata_tracks",
+        "Tracks with BPM, key and parent genre",
+        core.get("tracks_with_all_three"),
+        denominator,
+        core.get("percent_tracks_complete"),
+        note="core completion counts BPM, key and parent genre only",
+    )
+    add(
+        "completion",
+        "core_metadata_values",
+        "Resolved BPM/key/parent-genre values",
+        core.get("resolved_values"),
+        core.get("field_slots"),
+        core.get("percent_values_resolved"),
+        unit="field values",
+    )
+    authority = report.get("field_authority") or {}
+    for field in FIELD_ORDER:
+        block = (authority.get("fields") or {}).get(field) or {}
+        for key in (
+            "durable_resolved",
+            "already_populated_in_database",
+            "durable_conflict_review",
+            "manual_locked",
+            "unresolved_conflicts",
+            "unresolved_without_durable_value",
+        ):
+            add(
+                "authority",
+                f"{field}_{key}",
+                f"{FIELD_LABELS[field]} authority {key.replace('_', ' ')}",
+                block.get(key),
+                denominator,
+                _percent(block.get(key), denominator),
+                note=str(authority.get("note") or "") if key == "durable_resolved" else "",
+            )
+    sheet_writes = report.get("sheet_writes") or {}
+    for key in ("proposed_writes", "completed_writes"):
+        add(
+            "sheet_writes",
+            key,
+            f"Sheet {key.replace('_', ' ')}",
+            sheet_writes.get(key),
+            denominator,
+            _percent(sheet_writes.get(key), denominator),
+            note="a proposed write is not completion",
+        )
 
     sheet = report.get("sheet") or {}
     for key in ("present", "proposed", "written", "protected", "held_for_review"):

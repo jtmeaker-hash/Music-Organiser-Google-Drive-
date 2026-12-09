@@ -38,7 +38,7 @@ from .rules import (
     normalize_key_to_camelot,
 )
 
-FIELD_CONTRACT_VERSION = "v2.2.3.1_field_contract"
+FIELD_CONTRACT_VERSION = "v2.2.4_field_contract"
 
 OUTCOME_WRITE = "write"
 OUTCOME_HOLD = "hold"
@@ -50,6 +50,10 @@ HOLD_METADATA_CONFLICT = "unresolved_metadata_conflict"
 HOLD_RECORDING_IDENTITY = "unresolved_recording_identity"
 HOLD_TEMPO_CONFLICT = "tempo_conflict"
 HOLD_STALE_ACOUSTIC = "stale_acoustic_evidence"
+# v2.2.4: a failed authority lookup is never read as "no locks, no conflicts". The write stops
+# with this explicit reason until the lookup succeeds.
+HOLD_AUTHORITY_LOOKUP_FAILED = "authority_lookup_failed"
+HOLD_PROVENANCE_EMPTY = "empty_structured_provenance"
 
 HOLD_CODES = (
     HOLD_MANUAL_LOCK,
@@ -58,6 +62,73 @@ HOLD_CODES = (
     HOLD_RECORDING_IDENTITY,
     HOLD_TEMPO_CONFLICT,
     HOLD_STALE_ACOUSTIC,
+    HOLD_AUTHORITY_LOOKUP_FAILED,
+    HOLD_PROVENANCE_EMPTY,
+)
+
+# Provenance classes. A write must state which class of evidence produced it; an acoustic reading and
+# a catalogue value are different claims and are never merged into one anonymous "evidence" label.
+PROVENANCE_ACOUSTIC = "acoustic"
+PROVENANCE_CATALOGUE = "catalogue"
+PROVENANCE_EMBEDDED = "embedded"
+PROVENANCE_ARTIST_RULE = "artist_rule"
+PROVENANCE_NONE = "none"
+PROVENANCE_MIXED = "mixed"
+
+_ACOUSTIC_FAMILIES = frozenset({"local_acoustic"})
+_EMBEDDED_FAMILIES = frozenset({"embedded", "embedded_tag", "local_tag"})
+_ARTIST_RULE_FAMILIES = frozenset({"artist_rule", "user", "manual"})
+_CATALOGUE_FAMILIES = frozenset(
+    {
+        "musicbrainz",
+        "discogs",
+        "audiometa",
+        "sonovault",
+        "getsongbpm",
+        "acousticbrainz",
+        "hdrr",
+        "hdrr_corroborated",
+        "beatport",
+        "deezer",
+        "spotify",
+        "lastfm",
+        "itunes",
+        "wikidata",
+    }
+)
+
+# v2.2.4 recovery classes. Every cached-evidence proposal lands in exactly one class, so a safe
+# transfer can proceed without approving a questionable correction.
+RECOVERY_READY_EXISTING = "existing_ready"
+RECOVERY_NEWLY_RESOLVED = "newly_resolved"
+RECOVERY_UPGRADE = "confidence_upgrade"
+RECOVERY_CORRECTION = "value_correction"
+RECOVERY_ALREADY_PERSISTED = "already_persisted"
+RECOVERY_CONFLICT_REVIEW = "conflict_review"
+RECOVERY_PROVIDER_RESTRICTED = "provider_restricted"
+
+RECOVERY_CLASSES = (
+    RECOVERY_READY_EXISTING,
+    RECOVERY_NEWLY_RESOLVED,
+    RECOVERY_UPGRADE,
+    RECOVERY_CORRECTION,
+    RECOVERY_ALREADY_PERSISTED,
+    RECOVERY_CONFLICT_REVIEW,
+    RECOVERY_PROVIDER_RESTRICTED,
+)
+
+# Classes that may be approved on their own without a review of any other class. A value correction
+# is deliberately absent: it changes a stored value and needs its own decision.
+SAFE_RECOVERY_CLASSES = (
+    RECOVERY_READY_EXISTING,
+    RECOVERY_NEWLY_RESOLVED,
+    RECOVERY_UPGRADE,
+)
+REVIEW_RECOVERY_CLASSES = (
+    RECOVERY_CORRECTION,
+    RECOVERY_CONFLICT_REVIEW,
+    RECOVERY_PROVIDER_RESTRICTED,
+    RECOVERY_ALREADY_PERSISTED,
 )
 
 # Write categories reported separately, so "metadata recovered" is never one anonymous total.
@@ -122,6 +193,136 @@ def is_placeholder(field: str, value: Any) -> bool:
     return False
 
 
+def _family_set(provenance: Iterable[Any]) -> set:
+    return {str(item or "").strip().lower() for item in provenance or [] if str(item or "").strip()}
+
+
+def provenance_classes(provenance: Iterable[Any]) -> List[str]:
+    """Every evidence class present in a provenance list, sorted and de-duplicated."""
+    out = set()
+    for family in _family_set(provenance):
+        if family in _ACOUSTIC_FAMILIES:
+            out.add(PROVENANCE_ACOUSTIC)
+        elif family in _EMBEDDED_FAMILIES:
+            out.add(PROVENANCE_EMBEDDED)
+        elif family in _ARTIST_RULE_FAMILIES:
+            out.add(PROVENANCE_ARTIST_RULE)
+        else:
+            out.add(PROVENANCE_CATALOGUE)
+    return sorted(out)
+
+
+def provenance_class(provenance: Iterable[Any]) -> str:
+    """One dominant class for a provenance list (``mixed`` when classes disagree)."""
+    classes = provenance_classes(provenance)
+    if not classes:
+        return PROVENANCE_NONE
+    if len(classes) > 1:
+        return PROVENANCE_MIXED
+    return classes[0]
+
+
+def is_acoustic_only(provenance: Iterable[Any]) -> bool:
+    """True when the only evidence behind a value is a local acoustic measurement."""
+    families = _family_set(provenance)
+    return bool(families) and families <= _ACOUSTIC_FAMILIES
+
+
+def classify_recovery(
+    field: str,
+    *,
+    evidence_value: Any,
+    resolved_value: Any = "",
+    sheet_value: Any = "",
+    decision: Optional[Mapping[str, Any]] = None,
+    level: str = "",
+    conflicts: Sequence[Mapping[str, Any]] = (),
+    provider_allowed: bool = True,
+    identity_known: bool = True,
+) -> Dict[str, Any]:
+    """Place one cached-evidence proposal in exactly one recovery class.
+
+    ``resolved_value`` is the value the resolver already holds for this file (a track column or a
+    durable decision), ``sheet_value`` is what the Sheet cell shows now. A value that repeats an
+    already resolved or already persisted value is never reported as a new discovery.
+    """
+    field = str(field or "").strip().lower()
+    proposed = str(evidence_value or "").strip()
+    resolved = str(resolved_value or "").strip()
+    sheet = str(sheet_value or "").strip()
+    proposed_level = str(level or "").upper()
+    prior_decision = dict(decision or {})
+    decision_value = str(prior_decision.get("value") or "").strip()
+    decision_level = str(prior_decision.get("level") or "").upper()
+
+    def record(name: str, detail: str) -> Dict[str, Any]:
+        return {
+            "field": field,
+            "recovery_class": name,
+            "safe_to_approve": name in SAFE_RECOVERY_CLASSES,
+            "detail": detail,
+            "proposed": proposed,
+            "resolved_value": resolved,
+            "sheet_value": sheet,
+            "already_persisted": name == RECOVERY_ALREADY_PERSISTED,
+        }
+
+    if not proposed:
+        return record(RECOVERY_CONFLICT_REVIEW, "no proposed value")
+    if conflicts:
+        return record(RECOVERY_CONFLICT_REVIEW, "unresolved stored conflict for this field")
+    if not provider_allowed:
+        return record(RECOVERY_PROVIDER_RESTRICTED, "provider retention terms do not allow this field")
+    prior = resolved or decision_value
+    if prior and values_agree(field, prior, proposed):
+        if sheet and values_agree(field, sheet, proposed):
+            return record(RECOVERY_ALREADY_PERSISTED, "the value is already in the resolution and the Sheet")
+        if sheet and not values_agree(field, sheet, proposed):
+            return record(
+                RECOVERY_CONFLICT_REVIEW,
+                f"the Sheet holds '{sheet}' and the resolved value is '{prior}'",
+            )
+        if proposed_level and decision_level and _LEVEL_RANK.get(proposed_level, 0) > _LEVEL_RANK.get(
+            decision_level, 0
+        ):
+            return record(
+                RECOVERY_UPGRADE,
+                f"the same value now has {proposed_level} evidence instead of {decision_level}",
+            )
+        return record(RECOVERY_READY_EXISTING, "the resolved value is ready for persistence")
+    if prior and not values_agree(field, prior, proposed):
+        return record(
+            RECOVERY_CORRECTION,
+            f"the proposal '{proposed}' differs from the resolved value '{prior}' and needs review",
+        )
+    if sheet and values_agree(field, sheet, proposed):
+        return record(RECOVERY_ALREADY_PERSISTED, "the value is already in the Sheet")
+    if sheet and not values_agree(field, sheet, proposed):
+        return record(
+            RECOVERY_CONFLICT_REVIEW,
+            f"the Sheet already holds a different value '{sheet}'",
+        )
+    if not identity_known:
+        return record(RECOVERY_CONFLICT_REVIEW, "the recording identity is unresolved")
+    return record(RECOVERY_NEWLY_RESOLVED, "new evidence, no stored value for this field")
+
+
+def summarize_recovery(records: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Count recovery classes, and state how many are safe to approve on their own."""
+    counts = {name: 0 for name in RECOVERY_CLASSES}
+    for item in records:
+        name = str(item.get("recovery_class") or "")
+        if name in counts:
+            counts[name] += 1
+    return {
+        "version": FIELD_CONTRACT_VERSION,
+        "classes": counts,
+        "safe_total": sum(counts[name] for name in SAFE_RECOVERY_CLASSES),
+        "review_total": sum(counts[name] for name in REVIEW_RECOVERY_CLASSES),
+        "total": sum(counts.values()),
+    }
+
+
 def load_field_authority(
     db: Any, file_ids: Sequence[str], *, include_acoustic: bool = True
 ) -> Dict[str, Any]:
@@ -135,6 +336,15 @@ def load_field_authority(
     locks: Dict[str, Dict[str, Dict[str, Any]]] = {}
     conflicts: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
     acoustic: Dict[str, Dict[str, Any]] = {}
+    # v2.2.4: a lookup that failed is not an absence of authority. Each table reports its own state so
+    # a consumer can fail closed on that table instead of silently writing through a failed read.
+    errors: List[Dict[str, str]] = []
+    tables: Dict[str, str] = {
+        "field_decisions": "not_queried",
+        "manual_field_locks": "not_queried",
+        "metadata_conflicts": "not_queried",
+        "acoustic_analyses": "not_queried" if include_acoustic else "not_requested",
+    }
     if not ids:
         return {
             "version": FIELD_CONTRACT_VERSION,
@@ -142,6 +352,9 @@ def load_field_authority(
             "locks": locks,
             "conflicts": conflicts,
             "acoustic": acoustic,
+            "errors": errors,
+            "tables": tables,
+            "complete": True,
         }
 
     with db._get_connection() as conn:
@@ -159,8 +372,10 @@ def load_field_authority(
                         "state": str(row["state"] or "").upper(),
                         "reason": str(row["reason"] or ""),
                     }
-            except Exception:
-                pass
+                tables["field_decisions"] = "ok"
+            except Exception as exc:  # noqa: BLE001 - recorded, never ignored
+                tables["field_decisions"] = "failed"
+                errors.append({"table": "field_decisions", "error": f"{type(exc).__name__}: {exc}"})
             try:
                 for row in conn.execute(
                     "SELECT file_id, field_name, value, source, note "
@@ -172,8 +387,10 @@ def load_field_authority(
                         "source": str(row["source"] or ""),
                         "note": str(row["note"] or ""),
                     }
-            except Exception:
-                pass
+                tables["manual_field_locks"] = "ok"
+            except Exception as exc:  # noqa: BLE001
+                tables["manual_field_locks"] = "failed"
+                errors.append({"table": "manual_field_locks", "error": f"{type(exc).__name__}: {exc}"})
             try:
                 for row in conn.execute(
                     "SELECT file_id, field_name, existing_value, incoming_value, "
@@ -193,8 +410,10 @@ def load_field_authority(
                             "incoming_source": str(row["incoming_source"] or ""),
                         }
                     )
-            except Exception:
-                pass
+                tables["metadata_conflicts"] = "ok"
+            except Exception as exc:  # noqa: BLE001
+                tables["metadata_conflicts"] = "failed"
+                errors.append({"table": "metadata_conflicts", "error": f"{type(exc).__name__}: {exc}"})
             if include_acoustic:
                 try:
                     for row in conn.execute(
@@ -218,8 +437,12 @@ def load_field_authority(
                             "key_confidence": str(row["key_confidence"] or "").upper(),
                             "content_version": str(row["content_version"] or ""),
                         }
-                except Exception:
-                    pass
+                    tables["acoustic_analyses"] = "ok"
+                except Exception as exc:  # noqa: BLE001
+                    tables["acoustic_analyses"] = "failed"
+                    errors.append(
+                        {"table": "acoustic_analyses", "error": f"{type(exc).__name__}: {exc}"}
+                    )
 
     return {
         "version": FIELD_CONTRACT_VERSION,
@@ -227,6 +450,9 @@ def load_field_authority(
         "locks": locks,
         "conflicts": conflicts,
         "acoustic": acoustic,
+        "errors": errors,
+        "tables": tables,
+        "complete": not errors,
     }
 
 
@@ -236,14 +462,22 @@ def _category(
     before: str,
     level: str,
     decision: Optional[Mapping[str, Any]],
+    resolved_value: Any = "",
 ) -> str:
     prior_value = str((decision or {}).get("value") or "")
+    resolved = str(resolved_value or "").strip()
+    # A value the resolver already holds is a transfer of existing metadata, not a discovery, even
+    # when no durable decision row was written for it yet.
+    if not prior_value and resolved and values_agree(field, resolved, after):
+        return CATEGORY_EXISTING_TRANSFERRED
     if prior_value and values_agree(field, prior_value, after):
         prior_level = str((decision or {}).get("level") or "").upper()
         if _LEVEL_RANK.get(level.upper(), 0) > _LEVEL_RANK.get(prior_level, 0):
             return CATEGORY_CONFIDENCE_UPGRADE
         return CATEGORY_EXISTING_TRANSFERRED
-    if not prior_value and before and is_placeholder(field, before):
+    if not prior_value and not (resolved and values_agree(field, resolved, after)) and before and is_placeholder(field, before):
+        return CATEGORY_CORRECTION
+    if resolved and not values_agree(field, resolved, after):
         return CATEGORY_CORRECTION
     return CATEGORY_NEWLY_RESOLVED
 
@@ -333,27 +567,35 @@ def evaluate_change(
     acoustic_row: Optional[Mapping[str, Any]] = None,
     candidate_bpms: Optional[Sequence[Mapping[str, Any]]] = None,
     identity_known: bool = True,
+    resolved_value: Any = "",
+    provider_allowed: bool = True,
+    authority_lookup_failed: bool = False,
 ) -> Dict[str, Any]:
     """Decide one proposed field write against the shared contract.
 
     ``identity_known`` is true when the file itself carries an embedded artist and title (or another
     verified identity). A MEDIUM acoustic value on a file with no identity at all is held, because no
     recording decision can be reconciled against it.
+
+    ``authority_lookup_failed`` makes the decision fail closed: a lookup that did not complete can
+    never be read as "no locks and no conflicts". ``resolved_value`` is the value the resolver already
+    holds, so a transfer of existing metadata is not counted as a new discovery.
     """
     field = str(field or "").strip().lower()
     before_text = format_display_bpm(before) if field == "bpm" else str(before or "")
     after_text = format_display_bpm(after) if field == "bpm" else str(after or "")
     level = str(level or "").upper()
     provenance = [str(p) for p in provenance or []]
-    acoustic_only = "local_acoustic" in provenance and not any(
-        p in provenance for p in ("musicbrainz", "discogs", "audiometa", "sonovault", "embedded", "hdrr")
-    )
+    acoustic_only = is_acoustic_only(provenance)
     authority: Dict[str, Any] = {
         "durable_value": str((decision or {}).get("value") or ""),
         "durable_state": str((decision or {}).get("state") or ""),
         "durable_level": str((decision or {}).get("level") or ""),
         "manual_lock": bool(lock),
         "unresolved_conflicts": len(conflicts or []),
+        "provenance_class": provenance_class(provenance),
+        "provenance_classes": provenance_classes(provenance),
+        "resolved_value": str(resolved_value or ""),
     }
 
     def hold(code: str, detail: str) -> Dict[str, Any]:
@@ -365,6 +607,18 @@ def evaluate_change(
             "category": "",
             "authority": authority,
         }
+
+    if authority_lookup_failed:
+        return hold(
+            HOLD_AUTHORITY_LOOKUP_FAILED,
+            "the durable authority lookup did not complete; this field is not written until it does",
+        )
+
+    if not provider_allowed:
+        return hold(
+            HOLD_METADATA_CONFLICT,
+            "the provider retention terms do not allow this field to be persisted",
+        )
 
     if lock and str(lock.get("value") or "").strip():
         if not values_agree(field, lock.get("value"), after_text):
@@ -428,7 +682,7 @@ def evaluate_change(
         "code": "",
         "reason": "",
         "category": _category(
-            field, after_text, before_text, level, decision
+            field, after_text, before_text, level, decision, resolved_value
         ),
         "authority": authority,
     }
@@ -453,4 +707,5 @@ def summarize_outcomes(records: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
         "write_total": sum(writes.values()),
         "holds": holds,
         "hold_total": sum(holds.values()),
+        "field_contract_version": FIELD_CONTRACT_VERSION,
     }

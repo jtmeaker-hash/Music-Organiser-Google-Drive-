@@ -247,7 +247,14 @@ def test_distribution_detects_the_160_concentration_and_attributes_genres(tmp_pa
     assert report["integer_bpm"]["all_written_values_integer"] is True
 
 
-def test_a_160_bpm_pop_track_is_a_cluster_hold_not_a_silent_rewrite(tmp_path):
+def test_a_160_bpm_pop_track_is_not_held_only_because_of_its_genre_label(tmp_path):
+    """v2.2.4: a broad Pop label no longer invalidates a strong 160 BPM measurement.
+
+    v2.2.3 held this track in review because the Pop band disagreed with the reading (the production
+    "Ghostbusters 160 BPM" case). The concentration is still reported as evidence, and the value is
+    still never rewritten, but the cause is named as a genre assumption conflict rather than a
+    tempo defect.
+    """
     cfg = _cfg(tmp_path)
     db = _db(cfg)
     for index in range(20):
@@ -262,9 +269,12 @@ def test_a_160_bpm_pop_track_is_a_cluster_hold_not_a_silent_rewrite(tmp_path):
     report = audit_bpm_evidence(db, cfg)
     item = _item(report, "pop")
     assert VERDICT_CLUSTER in item["verdicts"]
-    assert item["action"] == "review"
+    assert item["action"] == "keep"
+    assert item["ambiguity_class"] == "genre_assumption_conflict"
+    assert item["genre_used"] is False
     assert item["bpm"] == 160  # preserved: nothing is rewritten by an audit
     assert report["cluster_concentration"]["mode_bpm"] == 160
+    assert report["ambiguity_classes"]["genre_assumption_conflict"] == 1
 
 
 # ---------------------------------------------------------------------------------------------

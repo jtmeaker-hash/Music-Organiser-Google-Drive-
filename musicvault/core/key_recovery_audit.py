@@ -369,7 +369,10 @@ def _candidate_view(
     verification = str(getattr(candidate, "verification", "") or "")
     content_version = str(getattr(candidate, "content_version", "") or "")
     key = canonical_camelot(getattr(candidate, "key", None))
-    identity_verified = verification in STRONG_VERIFICATIONS
+    # v2.2.4: "ISRC supported" / "Duration supported" on a first-party acoustic candidate describes
+    # the file identity, not an independent catalogue match. A local reading is never recorded as
+    # recording-verified catalogue evidence.
+    identity_verified = verification in STRONG_VERIFICATIONS and family != "local_acoustic"
     version_compatible = _version_matches(content_version, track_version)
     persistence_allowed = _persistence_allowed(config, family, capability, cleared)
     confidence = _confidence(
@@ -840,6 +843,14 @@ def _plan_item(hold: Mapping[str, Any]) -> Dict[str, Any]:
     reusable = hold["reusable"] or {}
     key = canonical_camelot(reusable.get("key"))
     durable = hold.get("durable_authority") or {}
+    # The identity claim must come from the evidence that supplies the key, not from any candidate on
+    # the row (a first-party acoustic row used to make every plan item look identity-verified).
+    supporting = [
+        item
+        for item in hold.get("candidate_comparisons") or []
+        if key and canonical_camelot(item.get("key")) == key
+    ]
+    identity_verified = any(item.get("identity_verified") for item in supporting)
     return {
         "file_id": str(hold["file_id"]),
         "name": str(hold.get("name") or ""),
@@ -862,8 +873,9 @@ def _plan_item(hold: Mapping[str, Any]) -> Dict[str, Any]:
         "evidence_source": str(reusable.get("source") or ""),
         "agreement_count": int(reusable.get("agreement_count") or 0),
         "candidate_keys": list(reusable.get("candidate_keys") or []),
-        "recording_identity_verified": any(
-            item.get("identity_verified") for item in hold.get("candidate_comparisons") or []
+        "recording_identity_verified": identity_verified,
+        "evidence_class": (
+            "catalogue" if identity_verified else ("acoustic" if key else "none")
         ),
         "hold_reason": str(hold.get("reason") or ""),
         "hold_detail": str(hold.get("detail") or ""),

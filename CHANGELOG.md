@@ -1,5 +1,64 @@
 # Changelog
 
+## 2.2.4 — Metadata integration and production readiness
+
+Turns accumulated evidence into durable, usable metadata. One shared field contract decides every
+write; durable decisions are consumed by the Sheet planner, the completion dashboard, the tempo audit
+and the key audits. No schema change, no research reset, no live Google or production run.
+
+### Added
+
+- **Guided advancement** (`musicvault/core/advance.py`, menu 46): assess → safe cached recoveries →
+  digest-bound approval → local apply → revalidate → next plan → measured before/after by exact file
+  ID, with checkpoint resume and a tampered-checkpoint refusal. External Google steps are refused and
+  named, never executed.
+- **Recovery classes** (`field_contract.classify_recovery`, `summarize_recovery`): `existing_ready`,
+  `newly_resolved`, `confidence_upgrade`, `value_correction`, `already_persisted`, `conflict_review`,
+  `provider_restricted`. Only the first three are safe to approve on their own.
+- **Provenance classes** (`provenance_class`, `provenance_classes`): acoustic, catalogue, embedded,
+  artist-rule, mixed. An acoustic reading and a catalogue value are no longer one anonymous label.
+- **Key provenance audit and remediation** (`musicvault/core/key_provenance.py`, menu 47): read-only
+  audit of stored key decisions (`valid`, `provenance_correction_required`, `reanalysis_required`,
+  `unresolved`) plus a separately approved, journalled, reason-only remediation plan.
+- **Tempo resolution** (`musicvault/core/tempo_resolution.py`): one ambiguity class per track — weak
+  rhythmic evidence, half/double ambiguity, genre-assumption conflict, independent-source
+  disagreement, variable tempo, rounding, analyzer limitation. A Pop label can no longer hold a
+  strong 160 BPM hardstyle measurement.
+- **Parent routing audit** (`musicvault/core/parent_routing_audit.py`, menu 48): every track in
+  exactly one category that sums to the track count, a cause breakdown for resolved-but-not-routable
+  genres, and an opt-in safe route plan with folder proposals.
+- **Suggested Subgenre workflow** (`musicvault/core/suggested_subgenre.py`, menu 49): evidence kinds
+  `recording_specific`, `artist_derived`, `self_corroborated`, `manual_user`; artist-derived hints
+  can never reach HIGH; subgenre stays optional and editable.
+- **Core completion definition** (`completion.core_completion`): BPM + key + parent genre only. Tests
+  passed, research attempts, review cells, optional subgenre and folder membership are excluded by
+  name.
+- **Per-field Sheet approval plans**: `outcomes.field_plans` gives each field its own rows, cells and
+  advisory digest, so BPM can be approved without genre.
+
+### Fixed
+
+- **Existing metadata was counted as a discovery.** The planner read only the Sheet row. Durable
+  decisions, manual locks and unresolved conflicts are now read once and decide every field. A
+  repeated resolved value is `existing_transferred`; a disagreeing proposal is held.
+- **Durable decisions were invisible to the planner.** A durable key with no fresh candidate is now
+  proposed as a transfer with its own state, instead of a "missing evidence" review state.
+- **A first-party acoustic key was recorded as recording-verified catalogue evidence.** It is now
+  `exact_file` evidence; provenance names the class, family, verification and level.
+- **A failed authority lookup was read as "no locks, no conflicts".** It now fails closed with
+  `authority_lookup_failed` and the failing table name.
+- **Progress accounting.** Stage-scoped counters and denominators, `refused` as a terminal state,
+  apply denominators from approved actions, and real per-row progress in completion and Sheet
+  planning. `0/2295` reports `percent: null`, never 100%.
+- **A broad genre label could hold or double a strong BPM.** Specialist categories now outrank broad
+  labels, and no value is snapped to 150/155/160.
+
+### Changed behaviour to note
+
+- The live-progress record schema is now `v2.2.4_live_progress`. A reader ignores records written by
+  an older process; it does not misread them.
+- `percent` and `eta_seconds` are `null` while nothing has been processed.
+
 ## 2.2.3.1 — BPM measurement contract hotfix
 
 Production hotfix for menu 6 ("Targeted metadata recovery plan") crashing with

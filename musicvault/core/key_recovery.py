@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from ..models import Candidate
+from ..providers.base import canonical_provider_family
 from .acoustic_evidence import ACOUSTIC_FIELD_MIN_VERSIONS, analyzer_version_supports_field
 from .camelot import (
     CAMELOT_DROPDOWN_VALUES,
@@ -93,6 +94,109 @@ def _scope_clause(scope: str) -> str:
     return membership_sql_literal(scope, table_alias="t", file_column="file_id")
 
 
+# ------------------------------------------------------------------------------------------------
+# Evidence attribution (v2.2.4)
+# ------------------------------------------------------------------------------------------------
+# Production finding: 75 durable key decisions were attributed to "Local Acoustic DSP" while being
+# treated as recording-verified catalogue evidence. The cause was the verification label itself: the
+# local acoustic candidate is created with ``verification="ISRC supported"`` (or "Duration
+# supported") because the *file* carries an ISRC or a duration. That label says the file's identity is
+# usable; it never says an independent catalogue corroborated the recording. Counting it as
+# ``identity_verified`` let a first-party measurement pose as catalogue evidence.
+#
+# ``evidence_attribution`` is the one place that decides which class a value belongs to.
+EVIDENCE_CLASS_ACOUSTIC = "acoustic"
+EVIDENCE_CLASS_CATALOGUE = "catalogue"
+EVIDENCE_CLASS_MIXED = "acoustic+catalogue"
+EVIDENCE_CLASS_EMBEDDED = "embedded_tag"
+EVIDENCE_CLASS_MANUAL = "manual_lock"
+EVIDENCE_CLASS_NONE = "none"
+
+
+def is_first_party_evidence(family: Any = "", provider: Any = "") -> bool:
+    """True for a local acoustic measurement (a first-party reading of the owner's own file)."""
+    return canonical_provider_family(str(family or provider or "")) == "local_acoustic"
+
+
+def evidence_attribution(
+    *,
+    family: Any = "",
+    provider: Any = "",
+    verification: Any = "",
+    confidence: Any = "",
+    stale_for_key: bool = False,
+    analyzer_version: Any = "",
+) -> Dict[str, Any]:
+    """Describe one piece of key evidence: its class, family, verification and confidence.
+
+    ``recording_verified`` is true only for an independent catalogue family with recording-level
+    corroboration. A first-party acoustic measurement is ``own_file`` evidence even when the file
+    carries an ISRC or a duration.
+    """
+    canonical_family = canonical_provider_family(str(family or provider or "")) or str(family or "")
+    first_party = is_first_party_evidence(canonical_family, provider)
+    label_verification = str(verification or "")
+    recording_verified = bool(
+        label_verification in _STRONG_VERIFICATIONS and not first_party
+    )
+    return {
+        "evidence_class": EVIDENCE_CLASS_ACOUSTIC if first_party else EVIDENCE_CLASS_CATALOGUE,
+        "first_party": first_party,
+        "family": canonical_family,
+        "provider": str(provider or ""),
+        "verification": label_verification,
+        "recording_verified": recording_verified,
+        "confidence": str(confidence or "").upper(),
+        "stale_for_key": bool(stale_for_key),
+        "analyzer_version": str(analyzer_version or ""),
+    }
+
+
+def format_evidence_label(attribution: Dict[str, Any]) -> str:
+    """Stable, parseable provenance text: ``class:family:verification:confidence[:flags]``."""
+    verification = (
+        "own_file"
+        if attribution.get("first_party")
+        else str(attribution.get("verification") or "") or "own_file"
+    )
+    confident = str(attribution.get("confidence") or "").upper() or "UNKNOWN"
+    parts = [
+        str(attribution.get("evidence_class") or EVIDENCE_CLASS_CATALOGUE),
+        str(attribution.get("family") or "unknown"),
+        verification,
+        confident,
+    ]
+    label = ":".join(parts)
+    if attribution.get("stale_for_key"):
+        label += ":stale_analyzer"
+    return label
+
+
+def merge_evidence_attributions(
+    acoustic: Dict[str, Any], catalogue: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Combine agreeing acoustic and catalogue evidence into one mixed attribution."""
+    family = str(acoustic.get("family") or "local_acoustic")
+    catalogue_family = str(catalogue.get("family") or "catalogue")
+    return {
+        "evidence_class": EVIDENCE_CLASS_MIXED,
+        "first_party": False,
+        "family": f"{family}+{catalogue_family}",
+        "provider": str(catalogue.get("provider") or ""),
+        "verification": str(catalogue.get("verification") or ""),
+        "recording_verified": bool(catalogue.get("recording_verified")),
+        "confidence": str(
+            catalogue.get("confidence") or acoustic.get("confidence") or ""
+        ).upper(),
+        "stale_for_key": bool(acoustic.get("stale_for_key")),
+        "analyzer_version": str(acoustic.get("analyzer_version") or ""),
+        "components": {
+            "acoustic": dict(acoustic),
+            "catalogue": dict(catalogue),
+        },
+    }
+
+
 @dataclass
 class KeyState:
     """One track's current key knowledge and what would resolve it."""
@@ -112,6 +216,7 @@ class KeyState:
     current_key: str = ""
     confidence: str = "LOW"
     provenance: str = ""
+    provenance_detail: Dict[str, Any] = field(default_factory=dict)
     accepted: bool = False
     acoustic_key: str = ""
     acoustic_confidence: str = ""
@@ -144,6 +249,9 @@ class KeyState:
             "musical_key": camelot_to_musical(self.current_key),
             "confidence": self.confidence,
             "provenance": self.provenance,
+            "provenance_detail": dict(self.provenance_detail),
+            "evidence_class": str(self.provenance_detail.get("evidence_class") or ""),
+            "recording_verified": bool(self.provenance_detail.get("recording_verified")),
             "accepted": self.accepted,
             "acoustic_key": self.acoustic_key,
             "acoustic_confidence": self.acoustic_confidence,
@@ -276,18 +384,43 @@ def evaluate_key_state(
         if not key:
             continue
         family = str(getattr(cand, "source_family", "") or getattr(cand, "provider", ""))
-        capability = get_provider(family) or get_provider(str(getattr(cand, "provider", "") or ""))
+        provider = str(getattr(cand, "provider", "") or "")
+        capability = get_provider(family) or get_provider(provider)
         meta = getattr(cand, "source_metadata", {}) or {}
         verification = str(getattr(cand, "verification", "") or "")
         content_version = str(getattr(cand, "content_version", "") or "")
         version_compatible = not (content_version and state.content_version) or content_version == state.content_version
-        identity_verified = verification in _STRONG_VERIFICATIONS and version_compatible
+        attribution = evidence_attribution(
+            family=family,
+            provider=provider,
+            verification=verification,
+            confidence="",
+            stale_for_key=not analyzer_version_supports_field(
+                str(meta.get("analyzer_version") or ""), "key"
+            )
+            if is_first_party_evidence(family, provider)
+            else False,
+            analyzer_version=meta.get("analyzer_version"),
+        )
+        # A first-party acoustic candidate is exact-file evidence, never catalogue corroboration. Its
+        # "ISRC supported"/"Duration supported" label describes the file's identity, not an
+        # independent recording match.
+        identity_verified = bool(attribution["recording_verified"] and version_compatible)
+        exact_file = bool(
+            attribution["first_party"]
+            and version_compatible
+            and not attribution["stale_for_key"]
+        )
         confidence = _confidence(meta.get("key_confidence") or (capability.key_confidence_ceiling if capability else "MEDIUM"))
         persistence_allowed = _persistence_allowed(capability, family)
-        accepted = identity_verified and persistence_allowed and confidence in _ACCEPTED_CONFIDENCES
+        accepted = (
+            (identity_verified or exact_file)
+            and persistence_allowed
+            and confidence in _ACCEPTED_CONFIDENCES
+        )
         active.append(
             {
-                "provider": str(getattr(cand, "provider", "") or ""),
+                "provider": provider,
                 "source_family": family,
                 "key": key,
                 "verification": verification,
@@ -295,19 +428,27 @@ def evaluate_key_state(
                 "content_version": content_version,
                 "version_compatible": version_compatible,
                 "identity_verified": identity_verified,
+                "exact_file": exact_file,
+                "evidence_class": attribution["evidence_class"],
+                "recording_verified": bool(attribution["recording_verified"]),
                 "persistence": (capability.persistence if capability else ""),
                 "persistence_allowed": persistence_allowed,
                 "attribution": (capability.attribution if capability else ""),
                 "licence": (capability.licence if capability else ""),
                 "recording_id": _recording_id(meta),
+                "analyzer_version": str(meta.get("analyzer_version") or ""),
                 "candidate_title": str(getattr(cand, "title", "") or ""),
                 "candidate_artists": list(getattr(cand, "artists", []) or []),
                 "accepted": accepted,
                 "decision": (
                     "accepted"
                     if accepted
+                    else "stale_first_party_evidence"
+                    if attribution["first_party"]
                     else "identity_not_verified"
                     if not identity_verified
+                    else "content_version_changed"
+                    if not version_compatible
                     else "terms_gated_not_cleared"
                     if not persistence_allowed
                     else f"confidence_{confidence}_below_gate"
@@ -323,6 +464,16 @@ def evaluate_key_state(
         state.current_key = lock_value
         state.confidence = "HIGH"
         state.provenance = f"manual_lock:{(manual_lock or {}).get('source', 'manual')}"
+        state.provenance_detail = {
+            "evidence_class": EVIDENCE_CLASS_MANUAL,
+            "first_party": False,
+            "family": "manual_lock",
+            "provider": str((manual_lock or {}).get("source") or "manual"),
+            "verification": "manual",
+            "recording_verified": False,
+            "confidence": "HIGH",
+            "stale_for_key": False,
+        }
         state.accepted = True
         for item in active:
             if keys_conflict(item["key"], lock_value):
@@ -362,16 +513,27 @@ def evaluate_key_state(
 
     # Choose the best-supported value. Acoustic HIGH/MEDIUM measures the exact file; a catalogue
     # value is only usable with a recording-level identity.
-    acoustic_usable = acoustic_key and acoustic_conf in _ACCEPTED_CONFIDENCES
+    acoustic_attribution = evidence_attribution(
+        family="local_acoustic",
+        provider="Local Acoustic DSP",
+        verification="own_file",
+        confidence=acoustic_conf,
+        stale_for_key=bool(acoustic_key and not state.acoustic_key_current),
+        analyzer_version=acoustic_version,
+    )
+    acoustic_usable = bool(acoustic_key and acoustic_conf in _ACCEPTED_CONFIDENCES)
     best_key = acoustic_key if acoustic_usable else ""
     best_conf = acoustic_conf if acoustic_usable else ""
-    best_source = f"acoustic:{acoustic_conf}" if acoustic_usable else ""
+    best_source = format_evidence_label(acoustic_attribution) if acoustic_usable else ""
+    best_attribution: Dict[str, Any] = dict(acoustic_attribution) if acoustic_usable else {}
+    top: Dict[str, Any] = {}
 
     if not best_key and active:
         ranked = sorted(
             active,
             key=lambda item: (
                 1 if item.get("identity_verified") else 0,
+                1 if item.get("exact_file") else 0,
                 1 if item.get("persistence_allowed") else 0,
                 _VERIFICATION_RANK.get(item["verification"], 0),
                 CONFIDENCE_RANK.get(item["confidence"], 1),
@@ -380,10 +542,43 @@ def evaluate_key_state(
         )
         top = ranked[0]
         best_key = top["key"]
-        best_conf = top["confidence"] if top.get("identity_verified") else "LOW"
-        attribution = f"; {top['attribution']}" if top.get("attribution") else ""
-        best_source = f"provider:{top['provider']}{attribution}"
+        best_conf = (
+            top["confidence"]
+            if (top.get("identity_verified") or top.get("exact_file"))
+            else "LOW"
+        )
+        best_attribution = evidence_attribution(
+            family=top.get("source_family"),
+            provider=top.get("provider"),
+            verification=top.get("verification"),
+            confidence=best_conf,
+            stale_for_key=bool(top.get("evidence_class") == EVIDENCE_CLASS_ACOUSTIC and not top.get("exact_file")),
+            analyzer_version=top.get("analyzer_version") or "",
+        )
+        best_source = format_evidence_label(best_attribution)
         state.acceptance_reason = str(top.get("decision") or "")
+
+    # Agreement between the exact file measurement and an independent catalogue value is reported as
+    # mixed evidence, never as catalogue-only or acoustic-only.
+    if acoustic_usable and best_key:
+        agreeing = [
+            item
+            for item in active
+            if item.get("identity_verified")
+            and item.get("persistence_allowed")
+            and not keys_conflict(item["key"], best_key)
+        ]
+        if agreeing:
+            catalogue_attribution = evidence_attribution(
+                family=agreeing[0].get("source_family"),
+                provider=agreeing[0].get("provider"),
+                verification=agreeing[0].get("verification"),
+                confidence=agreeing[0].get("confidence") or best_conf,
+            )
+            best_attribution = merge_evidence_attributions(
+                acoustic_attribution, catalogue_attribution
+            )
+            best_source = format_evidence_label(best_attribution)
 
     if not best_key:
         if state.embedded_key:
@@ -391,6 +586,16 @@ def evaluate_key_state(
             state.current_key = state.embedded_key
             state.confidence = "LOW"
             state.provenance = "embedded_tag:reference_only"
+            state.provenance_detail = {
+                "evidence_class": EVIDENCE_CLASS_EMBEDDED,
+                "first_party": False,
+                "family": "embedded_tag",
+                "provider": "embedded tag",
+                "verification": "local_tag",
+                "recording_verified": False,
+                "confidence": "LOW",
+                "stale_for_key": False,
+            }
             state.accepted = False
             state.rejection_reason = "embedded_tag_reference_only"
             state.reasons.append("embedded tag is a reference hint, never sufficient on its own")
@@ -403,19 +608,32 @@ def evaluate_key_state(
         state.current_key = best_key
         state.confidence = best_conf or "LOW"
         state.provenance = best_source
+        state.provenance_detail = dict(best_attribution)
         # Align with the library resolver: HIGH *and* MEDIUM are usable when recording identity is
         # verified (or the measurement is the exact file) and no conflict exists. Confidence is
         # never inflated; a MEDIUM value stays MEDIUM while being accepted. Weak/text-only identity
         # and terms-gated persistence remain provisional, and conflicts remain conflicts.
         state.accepted = bool(
             state.confidence in _ACCEPTED_CONFIDENCES
-            and (acoustic_usable or (active and best_key == top["key"] and top.get("identity_verified") and top.get("persistence_allowed")))
+            and (
+                acoustic_usable
+                or (
+                    active
+                    and best_key == top.get("key")
+                    and (top.get("identity_verified") or top.get("exact_file"))
+                    and top.get("persistence_allowed")
+                )
+            )
         )
         state.status = "verified" if state.accepted else "provisional"
         if state.accepted:
             if acoustic_usable and best_key == acoustic_key:
                 state.acceptance_reason = f"acoustic_{acoustic_conf}_exact_file"
-            elif state.acceptance_reason == "accepted":
+            elif state.acceptance_reason == "accepted" and top.get("exact_file"):
+                # A first-party measurement is exact-file evidence, not a recording-verified catalogue
+                # match, even when the file carries an ISRC.
+                state.acceptance_reason = f"first_party_acoustic_{state.confidence}_exact_file"
+            elif state.acceptance_reason == "accepted" and top:
                 state.acceptance_reason = f"provider_{top['verification']}_{state.confidence}_identity_verified"
         elif not state.acceptance_reason:
             state.acceptance_reason = "provisional_identity_or_persistence_gate"
@@ -1070,6 +1288,37 @@ def research_key_candidates(
     }
 
 
+def _bpm_snapshot(db: Any, file_ids: Sequence[str]) -> Dict[str, str]:
+    """BPM state for exact file IDs, used to prove a key-only operation preserved it."""
+    ids = [str(fid) for fid in file_ids if str(fid).strip()]
+    if not ids:
+        return {}
+    snapshot: Dict[str, str] = {fid: "" for fid in ids}
+    with db._get_connection() as conn:
+        for start in range(0, len(ids), 400):
+            chunk = ids[start : start + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            for row in conn.execute(
+                "SELECT file_id, value, level, state FROM field_decisions "
+                f"WHERE field_name = 'bpm' AND file_id IN ({placeholders})",
+                tuple(chunk),
+            ).fetchall():
+                snapshot[str(row["file_id"])] = (
+                    f"decision:{row['value']}:{row['level']}:{row['state']}"
+                )
+            for row in conn.execute(
+                "SELECT file_id, bpm, raw_bpm, bpm_confidence, analyzer_version FROM acoustic_analyses "
+                f"WHERE file_id IN ({placeholders})",
+                tuple(chunk),
+            ).fetchall():
+                fid = str(row["file_id"])
+                snapshot[fid] = (
+                    snapshot.get(fid, "")
+                    + f"|acoustic:{row['bpm']}:{row['raw_bpm']}:{row['bpm_confidence']}:{row['analyzer_version']}"
+                )
+    return snapshot
+
+
 def _apply_gate(config: Any) -> bool:
     if bool(getattr(config, "dry_run", True)):
         return False
@@ -1121,6 +1370,8 @@ def apply_key_recovery(
         now_utc=now_utc,
     )
     by_id = {s.file_id: s for s in states}
+    plan_file_ids = [str(item.get("file_id") or "") for item in plan.get("work", []) if item.get("file_id")]
+    bpm_before = _bpm_snapshot(db, plan_file_ids)
     now = _utc_iso(now_utc)
     run_id = db.start_key_research_run(
         "apply", scope=plan.get("scope", SCOPE_ALL), selection={"approval_hash": approval_hash}, now_utc=now_utc
@@ -1132,6 +1383,11 @@ def apply_key_recovery(
     skipped: List[Dict[str, Any]] = []
     for item in plan.get("work", []):
         file_id = str(item.get("file_id") or "")
+        item_field = str(item.get("field") or item.get("field_name") or KEY_FIELD).strip().lower()
+        if item_field and item_field != KEY_FIELD:
+            # A key-only operation never persists any other field, whatever a hand-edited plan says.
+            skipped.append({"file_id": file_id, "reason": f"not_a_key_field:{item_field}"})
+            continue
         state = by_id.get(file_id)
         if state is None:
             skipped.append({"file_id": file_id, "reason": "no longer in scope"})
@@ -1188,6 +1444,15 @@ def apply_key_recovery(
             "level": level,
             "status": state.status,
             "provenance": state.provenance,
+            "evidence_class": str(state.provenance_detail.get("evidence_class") or ""),
+            "evidence_families": [
+                str(state.provenance_detail.get("family") or "").split("+")[0]
+            ]
+            if state.provenance_detail.get("family")
+            else [],
+            "verification": str(state.provenance_detail.get("verification") or ""),
+            "recording_verified": bool(state.provenance_detail.get("recording_verified")),
+            "decision_reason": f"key_recovery:{state.provenance}"[:300],
         }
         applied.append(record)
         db.save_key_research_work(
@@ -1204,6 +1469,8 @@ def apply_key_recovery(
         with journal_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps({"event": "apply_key_decision", "utc": now, **record}, sort_keys=True) + "\n")
 
+    bpm_after = _bpm_snapshot(db, plan_file_ids)
+    bpm_changed = [fid for fid in plan_file_ids if bpm_before.get(fid) != bpm_after.get(fid)]
     summary = {
         "version": KEY_RECOVERY_VERSION,
         "status": "completed" if not held else "partial",
@@ -1213,6 +1480,9 @@ def apply_key_recovery(
         "approval_hash": approval_hash,
         "journal": str(journal_path),
         "routing_blocker": False,
+        "bpm_values_preserved": len([fid for fid in plan_file_ids if fid not in bpm_changed]),
+        "bpm_values_written": 0,
+        "bpm_values_changed": bpm_changed,
     }
     db.finish_key_research_run(run_id, status=summary["status"], summary=summary, now_utc=now_utc)
     with journal_path.open("a", encoding="utf-8") as handle:

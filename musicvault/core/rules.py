@@ -1942,6 +1942,53 @@ def evaluate_cleared_field_sufficiency(
     return False, full_level, full_why
 
 
+_AUTHORITY_LEVEL_RANK = {"": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3}
+_AUTHORITY_UNUSABLE_STATES = frozenset(
+    {"REVIEW", "REVIEW_HOLD", "CONFLICT", "CONFLICT_REVIEW", "EXISTING_CONFLICT_REVIEW", "REJECTED"}
+)
+
+
+def _authority_agrees(field: str, left: Any, right: Any) -> bool:
+    """Field-aware equality for a durable decision and a proposal (no field_contract import)."""
+    a = str(left if left is not None else "").strip()
+    b = str(right if right is not None else "").strip()
+    if not a or not b:
+        return False
+    if field == "bpm":
+        try:
+            return int(round(float(a))) == int(round(float(b)))
+        except (TypeError, ValueError):
+            return False
+    if field == "key":
+        return normalize_key_to_camelot(a) == normalize_key_to_camelot(b) and bool(
+            normalize_key_to_camelot(a)
+        )
+    if field in ("genre", "subgenre"):
+        return (canonical_genre(a) or a.casefold()) == (canonical_genre(b) or b.casefold())
+    return a == b
+
+
+def usable_authority_decisions(
+    decisions: Optional[Mapping[str, Mapping[str, Any]]]
+) -> Dict[str, Dict[str, Any]]:
+    """Filter a durable decision map to fields a planner may consume as authority.
+
+    A decision is usable when it carries a value, a HIGH/MEDIUM level and a state that is not an
+    unresolved review/conflict. Anything else stays untouched and is left to the review pipeline.
+    """
+    out: Dict[str, Dict[str, Any]] = {}
+    for field, entry in (decisions or {}).items():
+        if field not in FIELDS:
+            continue
+        value = str((entry or {}).get("value") or "").strip()
+        level = str((entry or {}).get("level") or "").upper()
+        state = str((entry or {}).get("state") or "").upper()
+        if not value or level not in ("HIGH", "MEDIUM") or state in _AUTHORITY_UNUSABLE_STATES:
+            continue
+        out[field] = dict(entry)
+    return out
+
+
 def planned_row(
     candidates: List[Candidate],
     proposal_row: Dict[str, Any],
@@ -1952,6 +1999,7 @@ def planned_row(
     artist_rules: Optional[List[ArtistRule]] = None,
     cleared_families: Optional[Set[str]] = None,
     writable_fields: Optional[Set[str]] = None,
+    field_authority: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Tuple[List[str], Dict[str, str], List[str]]:
     """
     Compute proposed row updates while strictly preserving human locks (L/M/P & Q:AA),
@@ -1994,6 +2042,31 @@ def planned_row(
         if manual_override:
             level = "HIGH"
             why = "manual override"
+
+        # A durable decision (v2.2.4) is authority, not evidence: when it holds the same value as the
+        # proposal it keeps its own level and reason, so a resolved key with no fresh candidate is
+        # still transferred instead of being reported as missing evidence.
+        auth_entry = (field_authority or {}).get(field) or {}
+        authority_applied = False
+        authority_state = ""
+        if auth_entry and not manual_override:
+            auth_value = str(auth_entry.get("value") or "").strip()
+            auth_level = str(auth_entry.get("level") or "").upper()
+            if (
+                auth_value
+                and _authority_agrees(field, auth_value, val)
+                and auth_level in ("HIGH", "MEDIUM")
+                and _AUTHORITY_LEVEL_RANK.get(auth_level, 0)
+                >= _AUTHORITY_LEVEL_RANK.get(str(level or "").upper(), 0)
+            ):
+                level = auth_level
+                authority_state = str(auth_entry.get("state") or "").upper()
+                why = (
+                    f"durable {authority_state.lower() or 'resolved'} decision "
+                    f"({auth_level}) "
+                    f"{str(auth_entry.get('reason') or '').strip()}"
+                ).strip()
+                authority_applied = True
 
         existing = out[COL[field]].strip()
         prior = states.get(field, {}) if isinstance(states.get(field, {}), dict) else {}
@@ -2099,6 +2172,10 @@ def planned_row(
             write_why = why
             if manual_override or is_rule_override or implied_by_sub_override:
                 terms_ok_field = True
+            elif authority_applied:
+                # The decision was already persisted under the provider terms that applied then; new
+                # evidence is not required to re-clear them for a transfer of the same value.
+                terms_ok_field = True
             else:
                 terms_ok_field, write_level, write_why = evaluate_cleared_field_sufficiency(
                     candidates,
@@ -2132,6 +2209,13 @@ def planned_row(
                 changes.append(field)
             octave_adj = bool(field == "bpm" and effective_proposal.get("bpm_octave_adjusted"))
             state = "HIGH_LOCKED" if (write_level == "HIGH" and not is_umbrella_upgrade and not octave_adj) else "MEDIUM_PROVISIONAL"
+            if authority_applied and authority_state in (
+                "USER_LOCKED",
+                "HIGH_LOCKED",
+                "VERIFIED",
+                "MANUAL",
+            ):
+                state = "HIGH_LOCKED"
             if write_level == "HIGH" and is_umbrella_upgrade:
                 state = "HIGH_LOCKED"
                 reasons.append("genre: upgraded Dance/Club -> Hardstyle (HIGH recording agreement)")
@@ -2154,7 +2238,15 @@ def planned_row(
                 "source": (
                     "manual"
                     if manual_override
-                    else ("artist_rule" if is_rule_override else ("local_acoustic" if is_acoustic_only else "catalogue"))
+                    else (
+                        "artist_rule"
+                        if is_rule_override
+                        else (
+                            "durable_decision"
+                            if authority_applied
+                            else ("local_acoustic" if is_acoustic_only else "catalogue")
+                        )
+                    )
                 ),
                 "reviewed_utc": now_iso,
             }
