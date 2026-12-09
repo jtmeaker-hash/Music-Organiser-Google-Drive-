@@ -78,6 +78,42 @@ reports through one shared system (`musicvault/core/live_progress.py`).
 - **Unchanged safeguards:** approval gates, plan digests, journals, checkpoints, manual locks and
   read-only previews behave exactly as before; no schema change and no new database writes.
 
+### Fixed — Master Sheet preview reconciled with durable metadata authority
+
+The first whole-library Master Sheet preview (2,295 rows) proposed 712 BPM writes, all
+`MEDIUM_PROVISIONAL` / `local_acoustic`. 706 of them repeated a value the database had already
+resolved, and six contradicted the completion dashboard's decision state. The preview could not say
+which was which, and it proposed zero key, parent-genre and subgenre writes without explaining
+already-populated fields apart from genuinely held ones.
+
+- **Root cause:** the write planner read only the Sheet row (locks, cell value, placeholder). It
+  never read `field_decisions`, `manual_field_locks` or `metadata_conflicts`, so an empty cell hid a
+  resolved value and a contradicting MEDIUM acoustic value became eligible.
+- **One shared contract** (`musicvault/core/field_contract.py`), used by the Sheet writer, the
+  completion dashboard and the tempo audit:
+  - `manual_lock`, `durable_conflict`, `unresolved_metadata_conflict`,
+    `unresolved_recording_identity` and `tempo_conflict` hold a field; a hold never writes;
+  - a MEDIUM `local_acoustic` BPM/key needs a resolved recording identity, and a MEDIUM acoustic BPM
+    needs a tempo result of `keep` with the same integer (an unexplained independent disagreement is
+    a tempo conflict, not a write);
+  - an allowed write is classified as `existing_metadata_transferred`, `newly_resolved_metadata`,
+    `confidence_upgrade` or `correction`; supporting review cells stay outside all four;
+  - a durable decision that already holds the value keeps its own level and state, so a transferred
+    `HIGH_LOCKED` value is not downgraded to MEDIUM.
+- **The preview now explains every field:** `field_outcomes` separates `proposed`, `sheet_populated`
+  and `blocked` by reason per field; 768 stale acoustic key fields (analyzer older than 2.2.0) are
+  reported as skipped evidence, and the 310 terms-held candidates split by family
+  (`terms_held_by_family`: 286 AudioMeta, 24 HDRR). Held changes are listed in `authority_held` with
+  the durable value and state, and are absent from the plan and its digest.
+- **Dashboard and audit agree:** `completion-report` adds a per-field `field_authority` block
+  (durable resolved, populated in database, conflict review, manual locked, unresolved conflicts),
+  and the tempo audit reports `decision_agrees` / `decision_conflict` with summary counts.
+- **Unchanged:** manual overrides, existing Sheet values, provider retention terms, integer BPM,
+  approval gates, plan digests, journals, rollback manifests and read-only previews. No schema change.
+- **Tests:** `tests/test_v2231_field_contract.py` (16 production-shaped cases),
+  `tests/test_v2231_completion_authority.py` (6) and `tests/test_v2231_tempo_authority.py` (7);
+  full suite `1,239 passed`. Operator note: `docs/FINDINGS_v2.2.3_production.md`.
+
 ### Unchanged
 
 - Integer BPM display, half/double-tempo corroboration, confidence levels and provenance.

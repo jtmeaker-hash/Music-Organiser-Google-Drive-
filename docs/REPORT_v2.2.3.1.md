@@ -286,6 +286,107 @@ clean stdout; the machine-readable surface remains available.
   declining a preview), and checkpoints remain the resume mechanism.
 - Progress records are observability data, not a journal: deleting them changes nothing about a run.
 
+## Production Master Sheet preview reconciliation
+
+### What the first whole-library preview reported
+
+| Finding | Count |
+|---|---|
+| Unique indexed Sheet rows | 2,295 |
+| Proposed BPM writes, all `MEDIUM_PROVISIONAL` / `local_acoustic` | 712 |
+| Supporting review cells (Q:AA) | 4,898 |
+| Proposed key, parent-genre and subgenre writes | 0 |
+| BPM proposals that repeat an already resolved database value | 706 |
+| BPM proposals that contradict the completion decision state | 6 |
+| Stale acoustic key fields skipped | 768 |
+| Terms-held candidates | 310 (AudioMeta 286, HDRR 24) |
+
+`706 + 6 = 712` and `286 + 24 = 310`: both sums are exact, so the totals were not the defect.
+The defect was that the preview could not say which bucket a write belonged to, and it had no view of
+the durable decision at all.
+
+### Why the six conflicting BPM records became eligible
+
+`planned_row` (`musicvault/core/rules.py`) read only the Sheet row: lock/state columns M/P, the
+current cell, placeholder text and the new evidence confidence. `build_tracks_write_preview`
+(`musicvault/core/sheets_sync.py`) read only `candidates`, never `field_decisions`,
+`manual_field_locks` or `metadata_conflicts`.
+
+For each of the six, `field_decisions(bpm)` held a value and a state, the Sheet BPM cell was empty or
+a placeholder, and a fresh `local_acoustic` candidate proposed a different integer at MEDIUM. The
+planner took its "blank or placeholder" branch and wrote the new value as `MEDIUM_PROVISIONAL`
+without comparing it to the stored decision. The completion dashboard read the stored decision, so
+the two disagreed. The stored decision is correct; the planner treated an empty cell as unresolved.
+
+### Why 706 looked like new work
+
+Those 706 proposals repeated a value the database had already resolved. The value was not wrong —
+the Sheet cell was simply empty. That is a **transfer** of existing metadata, not a recovery. With no
+access to the decision, the planner reported all 712 as one anonymous total.
+
+### Why no key, parent-genre or subgenre write was proposed
+
+Two different reasons, now reported apart per field (`field_outcomes`):
+
+* **already populated** — the Sheet cell holds a concrete value, so `planned_row` protects it
+  (`EXISTING_UNVERIFIED` or the prior verified state); the field is not blocked;
+* **genuinely held** — `TERMS_HOLD`, `REVIEW`, `REVIEW_HOLD`, `PAIR_INCOMPATIBLE_HOLD`,
+  `EXISTING_CONFLICT_REVIEW`, or a new contract hold;
+* **skipped evidence** — 768 stale acoustic key fields are dropped by analyzer version (BPM needs
+  2.0.7, key needs 2.2.0), which is neither a populated field nor a blocked field.
+
+The terms-held total now splits by evidence family, because AudioMeta and HDRR have different terms:
+310 candidates = 286 AudioMeta + 24 HDRR.
+
+### The shared field eligibility contract
+
+New module `musicvault/core/field_contract.py`, used by the Sheet writer, the completion dashboard
+and the tempo audit:
+
+* `load_field_authority` bulk-reads `field_decisions`, `manual_field_locks`, unresolved
+  `metadata_conflicts` and `acoustic_analyses` for exact file IDs. Read-only, chunked, fail-closed.
+* `evaluate_change` returns `write` or `hold` with one canonical code:
+  `manual_lock`, `durable_conflict`, `unresolved_metadata_conflict`,
+  `unresolved_recording_identity`, `tempo_conflict`.
+* A MEDIUM `local_acoustic` BPM or key now needs a resolved recording identity. A MEDIUM acoustic
+  BPM also needs a tempo result of `keep` with the same integer; an independent BPM source that
+  disagrees without a 2x/0.5x explanation is a `tempo_conflict`, not a write.
+* An allowed write is classified as `existing_transferred`, `newly_resolved`, `confidence_upgrade`
+  or `correction`. A durable decision that already holds the value keeps its own level and state, so
+a transferred `HIGH_LOCKED` value is not downgraded to MEDIUM.
+
+### Counts the preview now reports
+
+`existing_metadata_transferred`, `newly_resolved_metadata`, `confidence_upgrades`, `corrections`,
+`supporting_review_cells` (never recovered metadata), `field_outcomes` per field, `authority_held`
+(sample with file ID, before/after, hold code and the durable value/state), and
+`terms_held_by_family`. The master plan carries the same block as `outcomes`; the approval digest
+still binds rows and cells only, so a held change is absent from the plan and cannot be approved.
+
+`completion-report` adds a `field_authority` block (durable resolved, populated in database,
+conflict review, manual locked, unresolved conflicts, per field) and the tempo audit compares each
+BPM verdict with the durable decision (`decision_agrees`, `decision_conflict`, summary counts), so
+the dashboard, the audit and the planner cannot disagree silently.
+
+### Preserved safeguards
+
+Manual overrides and locks still win; a concrete Sheet value is never overwritten; licensing and
+provider retention stay enforced per field; BPM stays an integer everywhere; approval gates,
+plan digests, journals, rollback manifests and read-only previews are unchanged (no schema change,
+no new write).
+
+The operator note is `docs/FINDINGS_v2.2.3_production.md`.
+
+### Regressions for this reconciliation
+
+* `tests/test_v2231_field_contract.py` (16) — production-shaped: existing transfer, the six-conflict
+  hold with durable value/state, manual lock, unresolved metadata conflict, tempo conflict,
+  recording identity, stale key with live BPM, populated key vs blocked key, confidence upgrade,
+  placeholder correction, newly resolved, terms split by family, read-only counts, master plan
+  outcome block and integer BPM.
+* `tests/test_v2231_completion_authority.py` (6) — dashboard `field_authority` buckets and read-only.
+* `tests/test_v2231_tempo_authority.py` (7) — audit vs durable BPM reconciliation.
+
 ## Verification
 
 Environment: Python 3.12.3, `pytest 9.2.0`, isolated temporary HOME/config/DB per test, external
@@ -294,8 +395,9 @@ has none, so the baseline was run with `FFMPEG_BINARY` pointing at a capability-
 binary (otherwise those two fail with "This test needs a working ffmpeg" — an environment gap, not a
 code failure).
 
-- **Full suite**: `1,210 passed` — the complete existing `1,159`-test baseline plus `22` BPM-contract,
-  `11` key-audit-reconciliation and `18` live-progress regression tests. Exit status `0`.
+- **Full suite**: `1,239 passed` — the complete existing `1,159`-test baseline plus `22` BPM-contract,
+  `11` key-audit-reconciliation, `18` live-progress, `16` field-contract, `6` completion-authority
+  and `7` tempo-authority regression tests. Exit status `0`.
 - **New regression tests** (`tests/test_v2231_bpm_measurement_contract.py`):
   - structured measurements and the `raw_bpm` accessor;
   - conflicting BPM candidates produce a plan instead of a crash;
@@ -353,4 +455,5 @@ Hotfix commit: `a8e958ddf4c5305495133c154964f0eb83e2d78e` on `release/v2.2.3.1`
 (parent `25890671173807ef45398b2871e9da9fea984c6b`).
 Key-audit reconciliation commit: `6344fb5a8cb34f999e3544bbe3c5294873461cd1`
 Live-progress reporting commit: `d0def5df198c59c6aac11faa1990755e636bc302`
+Master Sheet authority reconciliation commit: `5a03c9b1854013be9114db98aac2427eb8bc8415`
 (same branch, no schema or data change; `main` and `release/v2.2.3` remain untouched).
