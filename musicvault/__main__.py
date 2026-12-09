@@ -1050,6 +1050,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Evaluate HDRR specialist subgenre suggestions and parent reassessment",
     )
     ha_p.add_argument("--suggestions", type=str, default="")
+    ha_p.add_argument("--include-fixtures", action="store_true")
     ha_p.add_argument("--export", action="store_true")
 
     au_p = subparsers.add_parser(
@@ -1066,6 +1067,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sf_p.add_argument("--scope", choices=("source", "vault", "all"), default="all")
     sf_p.add_argument("--limit", type=int, default=0)
+    sf_p.add_argument("--live", action="store_true", help="Read the real Tracks tab and plan field-level writes")
+    sf_p.add_argument("--apply", action="store_true", help="Execute the approved live plan (default: preview)")
+    sf_p.add_argument("--confirm-sha256", type=str, default="", help="Exact plan digest printed by the preview")
+    sf_p.add_argument("--max-rows", type=int, default=25, help="Row cap per approved batch (1-25)")
     sf_p.add_argument("--export", action="store_true")
 
     pp_p = subparsers.add_parser(
@@ -2254,7 +2259,9 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
         elif args.command == "hdrr-authority":
             run_hdrr_authority(
                 config,
+                db,
                 suggestions_path=Path(args.suggestions) if args.suggestions else None,
+                include_fixtures=args.include_fixtures,
                 export=args.export,
             )
             return 0
@@ -2265,7 +2272,15 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
             return 0
         elif args.command == "sheet-field-plan":
             run_sheet_field_plan(
-                config, db, scope=args.scope, export=args.export, limit=args.limit
+                config,
+                db,
+                scope=args.scope,
+                export=args.export,
+                limit=args.limit,
+                live=args.live,
+                apply=args.apply,
+                confirm_sha256=args.confirm_sha256,
+                max_rows=args.max_rows,
             )
             return 0
         elif args.command == "parent-plan":

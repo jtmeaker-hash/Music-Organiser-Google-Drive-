@@ -8,7 +8,8 @@ Metadata independence, authority, performance and production advancement.
 |---|---|
 | Branch | `release/v2.2.5` |
 | Base | `release/v2.2.4` at `c4a3557db9df44d4a2a8a9d547f7032aa2d3f887` |
-| Candidate commit | `06d84bc3d7b4001bd16d1a53ae9e3a3fe23130c4` |
+| Candidate commit (RC1) | `06d84bc3d7b4001bd16d1a53ae9e3a3fe23130c4` |
+| RC2 integration commit | the child commit that adds `sheet_live.py`, `hdrr_store.py`, the RC2 tests and these sections; `git log --oneline release/v2.2.5` |
 | Report commit | the child commit that adds this file; `git log -1 release/v2.2.5` |
 | `main` | untouched |
 | Previous release branches | untouched |
@@ -34,6 +35,8 @@ be: the decisions are testable without a database, a network call or a Drive req
 | H — Progress and reliability | `core/work_telemetry.py` | 57 | `work-report` |
 | I — Export management | `core/exports.py` | 58 | `export-status` |
 | J — Operator workflow | `cli/v225.py` | 59 | `guided-advance` |
+| F (RC2) — Live Sheet read/plan/write | `core/sheet_live.py` | 55 | `sheet-field-plan --live` / `--apply` |
+| D (RC2) — Stored HDRR adapter | `core/hdrr_store.py` | 53 | `hdrr-authority` (default) |
 
 Menu numbering is backwards compatible: options 1–49 keep their v2.2.4 meaning and the new options
 are 50–59.
@@ -127,6 +130,8 @@ Eleven outcomes: `sufficient_evidence`, `missing_field_evidence`, `unresolved_re
 
 ### F — Master Sheets integration: implemented
 
+RC2 connects this plan to the real `Tracks` tab through `core/sheet_live.py`; see section 3.1.
+
 - Independent eligibility for BPM, key, parent genre and subgenre.
 - An existing populated cell is classified as `correct`, `incorrect_machine_value` or
   `manual_override_preserved`. A machine value is never assumed correct and never treated as a lock.
@@ -188,25 +193,98 @@ read-only plan → approval digest → authorised local apply → Sheet preview 
 It is read-only unless `--apply` and `--approve` are both given, and it reuses the existing
 digest-bound `run_advancement` gate.
 
+### 3.1 RC2 production integration: implemented
+
+RC1 proved the rules in isolation. RC2 connects them to the production readers and writers.
+
+**Live Sheet path (`core/sheet_live.py`, menu 55, `sheet-field-plan --live`).**
+
+`read_sheet_snapshot()` reads `Tracks!1:1` and `Tracks!A2:AA<n>` through the existing Sheets service,
+validates the layout with the production header contract, reads the same range a second time with
+`FORMULA` render, reads protected ranges from spreadsheet metadata, and records one fact per cell:
+`confirmed_empty`, `present`, `formula`, `protected` or `unknown`.
+
+| Fact | Meaning | Write allowed |
+|---|---|---|
+| `confirmed_empty` | a successful bounded read returned no value | yes |
+| `present` | a value that equals the resolved value | no (no-op) |
+| `present` | a value that equals a durable machine decision | yes (correction) |
+| `present` | any other populated value | no (held: unknown origin) |
+| `formula` | the formula render starts with `=` | no |
+| `protected` | the cell is inside a protected range | no |
+| `unknown` | the row, range or formula render could not be read | no |
+
+Nothing treats a failed read as empty: a failed header or row read sets the plan status to
+`read_failed` and proposes zero writes. A populated cell whose formula state could not be read is
+`unknown`, never `present`.
+
+Rows are matched by the exact Drive file ID in the header-contract ID column. A duplicate ID holds
+that row; a row without an ID is counted in `missing_id_rows` and never matched by title.
+
+`build_live_field_plan()` emits the exact payload shape the v2.2.4 executor already validates
+(`schema_valid`, `spreadsheet_id`, `proposed_row_updates[].cell_writes{range,col_index_0,before,after}`,
+`header_writes`, `approval_id`, `selected_file_ids`, `pilot_fields`, `max_row_updates`,
+`catalogue_only`) plus a digest over the spreadsheet ID, the cell writes and the scope.
+
+`execute_live_field_plan()` delegates to `execute_approved_tracks_writes`. The digest gate, the
+optimistic re-read of every target row and `before` value, the bounded batch, the pre-write JSON
+journal, the durable apply marker, the read-back verification and the rollback manifest are the
+v2.2.3/v2.2.4 code, not a copy. A concurrent edit between preview and apply fails closed.
+
+`--apply` also needs `--confirm-sha256`. Without the digest the command stops before it resolves a
+write-capable service.
+
+**Stored HDRR adapter (`core/hdrr_store.py`, menu 53, `hdrr-authority`).**
+
+`load_hdrr_suggestions()` reads `hdrr_tracks`, `hdrr_artists` and `hdrr_artist_tracks` and matches
+each library track in this order:
+
+1. ISRC → recording-specific, HIGH;
+2. normalized artist + title with a version signature match → recording-specific, MEDIUM;
+3. artist match only → `artist_derived`, MEDIUM, advisory.
+
+An artist-only hint carries **no** recording identifier (`recording_id`, `isrc`, `source_url` are
+empty), because `hdrr_authority.classify_basis()` reads a recording identifier as recording-specific
+evidence. Each suggestion also reports `freshness` (`fresh` ≤ 30 days, `stale`, `unknown_age`) from
+`updated_utc` and the count of library tracks with no stored HDRR row is reported as
+`no_hdrr_evidence`, never as a suggestion. The adapter makes no network call: it only reads SQLite.
+
+`hdrr-authority` now defaults to stored evidence. An import file still works through
+`--suggestions`; the six operator-confirmed fixtures are used only when no database is supplied or
+with `--include-fixtures`. An empty store therefore reports zero suggestions instead of six-fixture
+success.
+
+**Research and parent inputs.** `research-plan` now loads two stored inputs per track:
+the provider audit from `tracks.provider_calls_json` and reusable cached values from non-stale
+`candidates` rows. `parent-plan` now reads the current destination folder from `root_membership`
+instead of assuming none.
+
+**Exports.** The JSON and CSV of one export share a stem, the JSON is written through an atomic
+replace, the manifest records the version, batch, run, both paths, the row count and the SHA-256 of
+the JSON, and an existing name still gets `_r02`, `_r03`. No temporary file is left behind.
+
 ## 4. Test results
 
 | Suite | Result |
 |---|---|
 | Full regression suite (v2.2.4 baseline, before any change) | 1,345 passed, 2 failed |
-| Full regression suite (v2.2.5 candidate) | 1,409 passed, 2 failed |
+| Full suite, RC1 candidate (no `ffmpeg`) | 1,409 passed, 2 failed |
+| Full suite, RC2 candidate, with `ffmpeg` | **1,434 passed, 0 failed** |
 | New v2.2.5 tests (`tests/test_v225_workstreams.py`) | 64 passed |
+| New RC2 integration tests (`tests/test_v225_rc2_integration.py`) | 23 passed |
 
-The two baseline failures are environment-only: both need a working `ffmpeg` to build FLAC fixtures
+The two RC1 failures were environment-only: both need a working `ffmpeg` to build FLAC fixtures
 (`test_v206_flac_midfile_seeking_seektable_framesync_corrupt_and_short_tracks` and
-`test_v206_combined_hydration_key_policy_disagreements_and_versioned_reanalysis`). `ffmpeg` is not
-installed in this environment. They are not caused by v2.2.5.
+`test_v206_combined_hydration_key_policy_disagreements_and_versioned_reanalysis`). RC2 ran the suite
+with `FFMPEG_BINARY` set to the `imageio-ffmpeg` build, and both now pass. `ffprobe` is not provided
+by that package; no test in the suite needs it.
 
 ### 4.1 Candidate suite
 
-`2 failed, 1409 passed in 213.19s`
+`1434 passed in 218.21s (0:03:38)`, exit status 0.
 
-The two failures are the same two `ffmpeg`-only tests as the baseline, so the candidate adds 64
-passing tests and removes none. The baseline had 1,345 passing tests; 1,345 + 64 = 1,409.
+The count reconciles exactly: 1,409 RC1 passes + 23 RC2 tests + the 2 `ffmpeg`-only tests that now
+run = 1,434. No test was deleted, skipped or weakened.
 
 One existing test was updated on purpose: `test_version_bumped_to_2_0_1` pins the exact package
 version, and the release bumps it from `2.2.4` to `2.2.5`. `setup.py` and the `install.sh` banners
@@ -233,9 +311,53 @@ were updated to the same value, which the companion consistency test checks.
 | Missing destination folder planning | pass (test) |
 | Planner request reduction | measured on a 20-track fixture: 20 → 10 calls |
 | Dashboard, audit and planner agreement | pass (test) |
+| Live Sheet read → plan → production executor | pass (test, fake transport) |
+| Stored HDRR evidence → specialist authority | pass (test, seeded `hdrr_*` tables) |
+| Disabled acoustic mode: zero audio calls | pass (test, `subprocess` patched to raise) |
 
 No production benchmark was run. The planner reduction above is a fixture measurement with a stub
 verifier; it counts planner calls, not live Drive requests.
+
+### 5.1 Read-only parity run on a seeded snapshot
+
+A three-track SQLite snapshot (`FID_A` ISRC match, `FID_B` with a manual `genre` lock, `FID_C` with
+no evidence) plus two stored HDRR rows was seeded in this environment. Five commands ran against it
+with `--export`:
+
+```bash
+MUSICVAULT_CONFIG_DIR=/tmp/rc2snap/musicvault python -m musicvault authority-report --export
+MUSICVAULT_CONFIG_DIR=/tmp/rc2snap/musicvault python -m musicvault sheet-field-plan --export
+MUSICVAULT_CONFIG_DIR=/tmp/rc2snap/musicvault python -m musicvault hdrr-authority --export
+MUSICVAULT_CONFIG_DIR=/tmp/rc2snap/musicvault python -m musicvault research-plan --export
+MUSICVAULT_CONFIG_DIR=/tmp/rc2snap/musicvault python -m musicvault parent-plan --export
+```
+
+Reconciliation of the exact IDs and the per-field decisions:
+
+| Fact | `authority-report` | `sheet-field-plan` |
+|---|---|---|
+| Tracks | 3 | 3 |
+| bpm | resolved 2 / sheet-eligible 2 / held 1 | write 2 / none 1 |
+| key | resolved 2 / sheet-eligible 2 / held 1 | write 2 / none 1 |
+| genre | resolved 2 / sheet-eligible 1 / held 2 | write 1 / none 2 |
+| subgenre | resolved 2 / sheet-eligible 2 / held 1 | write 2 / none 1 |
+| Consumer agreement | `True` | — |
+
+`FID_C` is the single unresolved field per column. `FID_B`'s `genre` is the one extra hold: the
+manual lock disagrees with the resolved value, so the report counts it held and the plan proposes no
+write. The plan's 7 writes are exactly the report's 7 sheet-eligible fields.
+
+The other three commands agreed on the same three file IDs: `hdrr-authority` used the stored rows
+(`isrc=1`, 1 accepted, 0 network requests), `research-plan` planned 4 provider requests for the one
+track with missing field evidence, and `parent-plan` held 1 for manual authority, 1 for metadata and
+1 for a missing destination folder with 0 Drive requests.
+
+No table changed. A before/after hash of every row of every table was identical, and the
+`authority-report` scope, hold and eligibility numbers did not move. `sqlite` rewrote the file header
+on open, so the file-level hash changes; the content hash per table does not.
+
+This run used a seeded local snapshot, not the operator's production database. It is gate B, not
+gate C.
 
 ## 6. Database compatibility
 
@@ -266,18 +388,22 @@ not treated as metadata.
 
 ## 8. Known limitations and remaining defects
 
-1. **No live verification.** Nothing in this release was run against the live database, Drive or
-   Sheets. Every result above is an offline test or a fixture measurement.
-2. **Sheet values are not read by the new planner.** `sheet-field-plan` proposes from resolved values
-   and treats an unknown Sheet cell as empty. A live Sheet read must be wired before a real write.
+1. **No live verification.** Nothing in this release was run against the live Google Sheet, Drive or
+the operator's production database. Every result above is an offline test, a fake transport or a
+seeded local snapshot. Gate C is therefore NOT RUN.
+2. **The live Sheet path was exercised through a fake A1 transport, not the Google API.** The fake
+implements the same `fetch_header_row` / `read_values(…, value_render_option)` /
+`batch_read_values` / `batch_write_values_raw` / `get_spreadsheet_metadata` protocol, including
+protected ranges and `FORMULA` render. Real API behaviour (quota, JSON shape, 429 responses) is
+unproven until gate C.
 3. **Parent planner has no Drive adapter in the CLI.** `parent-plan` runs the local-first order and
    the request benchmark with a stub verifier. Live identity, ancestry and destination checks still
    come from the existing v2.2.4 execution path.
-4. **HDRR suggestions come from an export file or the six fixtures.** The new evaluator is not yet
-   connected to the stored HDRR tables.
-5. **Research plan uses empty provider state.** `research-plan` reads resolved fields and identity
-   from the database but does not yet load the stored provider audit per track, so cooldown and quota
-   outcomes are exercised by tests, not by the CLI path.
+4. **HDRR freshness is a fixed 30-day window** (`ttl_days`), not the per-artist `ttl_seconds`
+   stored in `hdrr_artists`. The adapter reports it as a diagnostic and never deletes a row.
+5. **Research cache hits depend on non-stale `candidates` rows.** A track whose only candidate is
+   stale is planned as a fresh request, which is correct but may be more work than the operator
+   expects.
 6. **The 322 MusicBrainz-blocked parent genres were not investigated live.** The contract now
    distinguishes a pending genre authority from unrelated pending work, which is the mechanism
    needed to release them, but the production count is unmeasured.
@@ -287,7 +413,9 @@ not treated as metadata.
 
 ## 9. Production verification instructions
 
-Run these in order on a copy of the production database. Every step is read-only except step 6.
+Run these in order on a copy of the production database. Every step is read-only. No step writes to
+the Sheet or to Drive; a Sheet apply is a separate, digest-bound decision that this list does not
+make for you.
 
 ```bash
 musicvault --version                      # expect 2.2.5
@@ -300,6 +428,8 @@ musicvault sheet-field-plan --scope all --export
 musicvault parent-plan --scope all --export
 musicvault work-report
 musicvault export-status
+musicvault hdrr-authority
+musicvault sheet-field-plan --scope all --live   # read-only; prints the digest, writes nothing
 ```
 
 Check that:
@@ -346,15 +476,36 @@ Termux before the first export.
 
 | Gate | Status |
 |---|---|
+| A — code gates: full suite, no weakened assertion | **pass** — 1,434 passed, 0 failed |
+| B — read-only parity on a seeded snapshot | **pass** — see section 5.1 |
+| C — live read-only audit of the operator's Sheet and Drive | **NOT RUN** — no Google credentials in this environment |
 | Branch isolated from `main` and previous releases | pass |
 | No schema change and no reset | pass |
-| Full regression suite | see section 4.1 |
-| New workstream tests | pass (63) |
-| No automatic production Sheet or Drive write | pass (no write path added) |
+| New workstream tests | pass (87 = 64 RC1 + 23 RC2) |
 | No LOW-confidence accepted metadata | pass (test) |
 | No fabricated provider independence | pass (test) |
 | Provider permissions respected | pass (test) |
-| Live production verification | **not run** |
+| No live write executed by this release preparation | pass — every write test used a fake transport |
 
-The release is a candidate, not a published release. It must not be published until the live
-verification in section 9 passes on a production copy.
+Gate C needs the operator's Google account: run section 9 on a copy of the production database and
+view the Sheet read-only. Until then this is a candidate, and the live Sheet write path stays
+unproven against the real API.
+
+## 13. RC2 operator steps
+
+1. `musicvault sheet-field-plan --live` — read-only. Confirm `Rows indexed by exact ID`, the cell
+   state line, `Held cells/rows`, and the plan digest. If `Read status` is not `ok`, stop.
+2. Copy the digest and run `musicvault sheet-field-plan --live --apply --confirm-sha256 <digest>`
+   only when every hold has been read. Expect `Apply status: applied_verified` and
+   `Mismatched cells: 0`.
+3. Confirm the journal file exists under `<config>/sheets_write_backups/` and that
+   `musicvault` reports the same `manifest_id` in the rollback manifest.
+4. Re-run step 1. The same cells must now show as no-ops (`Cells to write: 0`).
+5. `musicvault hdrr-authority` — expect `Evidence source: stored_hdrr` and
+   `Zero network requests`. Compare `isrc` / `artist+title` / `artist-only` counts with the size of
+   the HDRR tables.
+6. `musicvault export-status` — the directory must be the one the operator chose, and the manifest
+   must list a `sha256` for every export.
+
+If step 2 raises `Pre-flight Drift Detected`, the Sheet changed after the preview: do not retry with
+the old digest. Re-run step 1 and approve the new digest.

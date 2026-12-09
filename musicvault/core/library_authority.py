@@ -231,21 +231,99 @@ def acoustic_plan_records(loaded: Mapping[str, Any]) -> List[Dict[str, Any]]:
     return out
 
 
-def research_plan_records(loaded: Mapping[str, Any]) -> List[Dict[str, Any]]:
-    """Track rows for the field-specific research planner."""
+def load_research_inputs(db: Any, file_ids: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+    """Stored provider audit and reusable cached values for exact file IDs.
+
+    The provider audit comes from ``tracks.provider_calls_json``; a cached value comes from a
+    non-stale ``candidates`` row. Both are read-only and make no network call.
+    """
+    import json
+
+    out: Dict[str, Dict[str, Any]] = {}
+    ids = [str(fid) for fid in file_ids if str(fid).strip()]
+    if not ids:
+        return out
+    try:
+        with db._get_connection() as conn:
+            for chunk in _chunks(ids):
+                placeholders = ",".join("?" for _ in chunk)
+                for row in conn.execute(
+                    "SELECT file_id, provider_calls_json FROM tracks "
+                    f"WHERE file_id IN ({placeholders})",
+                    tuple(chunk),
+                ).fetchall():
+                    try:
+                        states = json.loads(str(row["provider_calls_json"] or "{}"))
+                    except (TypeError, ValueError):
+                        states = {}
+                    out.setdefault(str(row["file_id"]), {})["provider_states"] = (
+                        states if isinstance(states, dict) else {}
+                    )
+                for row in conn.execute(
+                    "SELECT file_id, bpm, key, genre_json FROM candidates "
+                    f"WHERE is_stale = 0 AND file_id IN ({placeholders})",
+                    tuple(chunk),
+                ).fetchall():
+                    entry = out.setdefault(str(row["file_id"]), {})
+                    cache = entry.setdefault("cache", {})
+                    if row["bpm"] is not None and "bpm" not in cache:
+                        cache["bpm"] = row["bpm"]
+                    if str(row["key"] or "").strip() and "key" not in cache:
+                        cache["key"] = str(row["key"])
+                    if str(row["genre_json"] or "").strip() and "genre" not in cache:
+                        cache["genre"] = str(row["genre_json"])
+    except Exception:  # noqa: BLE001 - a failed read leaves the field eligible, never resolved
+        return out
+    return out
+
+
+def load_current_folders(db: Any, file_ids: Sequence[str]) -> Dict[str, Dict[str, str]]:
+    """Current Vault folder per exact file ID, from stored root membership."""
+    out: Dict[str, Dict[str, str]] = {}
+    ids = [str(fid) for fid in file_ids if str(fid).strip()]
+    if not ids:
+        return out
+    try:
+        with db._get_connection() as conn:
+            for chunk in _chunks(ids):
+                placeholders = ",".join("?" for _ in chunk)
+                for row in conn.execute(
+                    "SELECT file_id, role, parent_id FROM root_membership "
+                    f"WHERE file_id IN ({placeholders})",
+                    tuple(chunk),
+                ).fetchall():
+                    entry = out.setdefault(str(row["file_id"]), {})
+                    entry[str(row["role"])] = str(row["parent_id"] or "")
+    except Exception:  # noqa: BLE001
+        return out
+    return out
+
+
+def research_plan_records(
+    loaded: Mapping[str, Any],
+    research_inputs: Optional[Mapping[str, Mapping[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """Track rows for the field-specific research planner.
+
+    ``research_inputs`` carries the stored provider audit and reusable cached values, so a field with
+    a usable cached value is a cache hit and a field whose providers are in cooldown is deferred.
+    """
+    inputs = dict(research_inputs or {})
     out: List[Dict[str, Any]] = []
     for record in loaded.get("tracks") or []:
         fields = record.get("fields") or {}
+        fid = str(record.get("file_id") or "")
+        stored = dict(inputs.get(fid) or {})
         out.append(
             {
-                "file_id": record.get("file_id"),
+                "file_id": fid,
                 "fields": {
                     name: {"resolved": bool((fields.get(name) or {}).get("resolved_value"))}
                     for name in FIELDS
                 },
                 "identity_verified": bool(record.get("identity_verified")),
-                "provider_states": {},
-                "cache": {},
+                "provider_states": dict(stored.get("provider_states") or {}),
+                "cache": dict(stored.get("cache") or {}),
                 "attempts": {},
                 "new_strategy": {},
             }

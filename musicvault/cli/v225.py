@@ -186,11 +186,13 @@ def run_research_plan(
     export: bool = False,
     limit: int = 0,
 ) -> Dict[str, Any]:
-    from ..core.library_authority import research_plan_records
+    from ..core.library_authority import load_research_inputs, research_plan_records
     from ..core.research_eligibility import plan_research, summarize_outcomes, targeted_fallback
 
     loaded = _load(config, db, scope, limit=limit)
-    result = plan_research(research_plan_records(loaded), scope=scope)
+    ids = [str(record.get("file_id")) for record in loaded["tracks"]]
+    inputs = load_research_inputs(db, ids)
+    result = plan_research(research_plan_records(loaded, inputs), scope=scope)
     summary = summarize_outcomes(result["records"])
     fallback = targeted_fallback(result["records"])
     print("\n=== FIELD-SPECIFIC RESEARCH PLAN ===")
@@ -225,40 +227,78 @@ def run_research_plan(
 
 def run_hdrr_authority(
     config: Config,
+    db: Optional[Database] = None,
     *,
     suggestions_path: Optional[Path] = None,
+    include_fixtures: bool = False,
     export: bool = False,
 ) -> Dict[str, Any]:
     import json
 
     from ..core.hdrr_authority import evaluate_all, operator_confirmed_fixtures
+    from ..core.hdrr_store import load_hdrr_suggestions
 
+    source = "fixtures"
     suggestions: List[Dict[str, Any]] = []
+    store_report: Dict[str, Any] = {}
     if suggestions_path:
         raw = json.loads(Path(suggestions_path).read_text(encoding="utf-8"))
         suggestions = list(raw.get("suggestions") or raw) if isinstance(raw, (dict, list)) else []
-    fixtures = operator_confirmed_fixtures()
-    for index, fixture in enumerate(fixtures):
-        suggestions.append(
-            {
-                "file_id": f"fixture-{index + 1}",
-                "artist": fixture["artist"],
-                "title": fixture["title"],
-                "accepted_parent": fixture["previous_parent"],
-                "subgenre": fixture["subgenre"],
-                "confidence": fixture["confidence"],
-                "recording_specific": True,
-            }
-        )
-    result = evaluate_all(suggestions)
+        source = "import_file"
+    elif db is not None:
+        store_report = load_hdrr_suggestions(db)
+        suggestions = list(store_report.get("suggestions") or [])
+        source = "stored_hdrr"
+    if include_fixtures or (db is None and not suggestions_path):
+        # Fixtures are a regression reference, never a substitute for stored evidence. They are
+        # used only when no database and no import file were supplied, or when asked for.
+        source = "fixtures" if not suggestions else f"{source}+fixtures"
+        for index, fixture in enumerate(operator_confirmed_fixtures()):
+            suggestions.append(
+                {
+                    "file_id": f"fixture-{index + 1}",
+                    "artist": fixture["artist"],
+                    "title": fixture["title"],
+                    "accepted_parent": fixture["previous_parent"],
+                    "subgenre": fixture["subgenre"],
+                    "confidence": fixture["confidence"],
+                    "recording_specific": True,
+                }
+            )
+
+    parents: Dict[str, str] = {}
+    if db is not None and suggestions:
+        from ..core.library_authority import load_authority_records
+
+        loaded = load_authority_records(db, config, scope="all")
+        for record in loaded["tracks"]:
+            genre = (record.get("fields") or {}).get("genre") or {}
+            if genre.get("resolved_value"):
+                parents[str(record.get("file_id"))] = str(genre["resolved_value"])
+    result = evaluate_all(suggestions, parents=parents, user_subgenres={})
     print("\n=== HDRR SPECIALIST AUTHORITY ===")
+    print(f"  Evidence source:            {source}")
+    if store_report:
+        counts = store_report.get("counts") or {}
+        print(f"  Stored HDRR tracks:         {(store_report.get('diagnostics') or {}).get('hdrr_tracks', 0)}")
+        print(
+            f"  Matches: isrc={counts.get('isrc_exact', 0)} "
+            f"artist+title={counts.get('artist_title_exact', 0)} "
+            f"artist-only={counts.get('artist_only', 0)} "
+            f"none={counts.get('no_hdrr_evidence', 0)}"
+        )
+        print(
+            f"  Freshness: fresh={counts.get('fresh', 0)} stale={counts.get('stale', 0)} "
+            f"unknown={counts.get('unknown_age', 0)}"
+        )
+        print("  Zero network requests: stored evidence is reused.")
     print(f"  Suggestions evaluated:      {result['total']}")
     print(f"  Persistable as accepted:    {result['persistable']}")
     for state, count in result["counts"].items():
         print(f"    {state:<38} {count}")
     print(f"  Parent reassessment needed: {len(result['parent_reassessment'])}")
     print("  Counts describe this batch only; they are not a library-wide accuracy figure.")
-    payload = {"version": VERSION, **result}
+    payload = {"version": VERSION, "source": source, "store": store_report, **result}
     if export:
         written = _export("hdrr_authority", payload, rows=result["records"], config=config)
         print(f"[✓] JSON: {written['json_path']}")
@@ -283,6 +323,8 @@ def run_authority_report(
         provenance_audit,
         reconcile_consumers,
     )
+    from ..core.hdrr_authority import evaluate_all
+    from ..core.hdrr_store import load_hdrr_suggestions
     from ..core.library_authority import key_provenance_records
 
     loaded = _load(config, db, scope, limit=limit)
@@ -290,6 +332,16 @@ def run_authority_report(
     reconciliation = reconcile_consumers(loaded["tracks"])
     provenance = provenance_audit(key_provenance_records(loaded))
     correction = plan_key_provenance_correction(key_provenance_records(loaded))
+    hdrr_store = load_hdrr_suggestions(db)
+    parents = {
+        str(record.get("file_id")): str(
+            ((record.get("fields") or {}).get("genre") or {}).get("resolved_value") or ""
+        )
+        for record in loaded["tracks"]
+    }
+    hdrr_evaluated = evaluate_all(
+        hdrr_store.get("suggestions") or [], parents=parents, user_subgenres={}
+    )
     print("\n=== UNIFIED METADATA AUTHORITY ===")
     print(f"  Scope:                      {loaded['scope']}")
     print(f"  Tracks:                     {summary['tracks']}")
@@ -306,12 +358,26 @@ def run_authority_report(
     print(f"  Consumers agree:            {reconciliation['agree']}")
     print(f"  Key provenance corrections: {correction['count']}")
     print(f"  Correction digest:          {correction['plan_sha256'][:16]}…")
+    hdrr_counts = hdrr_store.get("counts") or {}
+    print(f"  HDRR suggestions (stored):  {len(hdrr_store.get('suggestions') or [])}")
+    print(
+        f"    isrc={hdrr_counts.get('isrc_exact', 0)} "
+        f"artist+title={hdrr_counts.get('artist_title_exact', 0)} "
+        f"artist-only={hdrr_counts.get('artist_only', 0)} "
+        f"stale={hdrr_counts.get('stale', 0)}"
+    )
+    for state, count in sorted((hdrr_evaluated.get("counts") or {}).items()):
+        print(f"    {state:<32} {count}")
     payload = {
         "version": VERSION,
         "summary": summary,
         "reconciliation": reconciliation,
         "provenance": provenance,
         "key_provenance_correction": correction,
+        "hdrr": {
+            "store": {k: v for k, v in hdrr_store.items() if k != "suggestions"},
+            "evaluated": hdrr_evaluated,
+        },
         "authority_tables": loaded["authority_tables"],
     }
     if export:
@@ -331,10 +397,27 @@ def run_sheet_field_plan(
     scope: str = "all",
     export: bool = False,
     limit: int = 0,
+    live: bool = False,
+    sheets_override: Optional[Any] = None,
+    apply: bool = False,
+    confirm_sha256: str = "",
+    max_rows: int = 25,
 ) -> Dict[str, Any]:
     from ..core.sheet_field_plan import build_sheet_plan
 
     loaded = _load(config, db, scope, limit=limit)
+    if live:
+        return _run_live_sheet_plan(
+            config,
+            db,
+            loaded,
+            sheets_override=sheets_override,
+            apply=apply,
+            confirm_sha256=confirm_sha256,
+            max_rows=max_rows,
+            max_scan_rows=limit,
+            export=export,
+        )
     tracks = []
     for record in loaded["tracks"]:
         fields = record.get("fields") or {}
@@ -358,7 +441,7 @@ def run_sheet_field_plan(
             }
         )
     plan = build_sheet_plan(tracks)
-    print("\n=== MASTER SHEET FIELD PLAN ===")
+    print("\n=== MASTER SHEET FIELD PLAN (database only, no live read) ===")
     print(f"  Tracks:                     {plan['counts']['tracks']}")
     print(f"  Writes proposed:            {plan['writes']} across {plan['tracks_with_writes']} tracks")
     print(f"  Holds:                      {plan['counts']['hold']}")
@@ -376,6 +459,120 @@ def run_sheet_field_plan(
     return plan
 
 
+def _resolve_sheets(config: Config, override: Optional[Any] = None):
+    from .commands import _resolve_sheets_service
+
+    return _resolve_sheets_service(config, override)
+
+
+def _resolve_controlled_sheets(config: Config, override: Optional[Any] = None):
+    if override is not None:
+        return override
+    from ..auth import GoogleAuthManager
+    from ..services.sheets import ControlledSheetsService
+
+    creds = GoogleAuthManager(config).get_credentials()
+    if not creds:
+        raise RuntimeError("Google authentication is required for a controlled Sheets write.")
+    return ControlledSheetsService(creds)
+
+
+def _run_live_sheet_plan(
+    config: Config,
+    db: Database,
+    loaded: Mapping[str, Any],
+    *,
+    sheets_override: Optional[Any],
+    apply: bool,
+    confirm_sha256: str,
+    max_rows: int,
+    max_scan_rows: int,
+    export: bool,
+) -> Dict[str, Any]:
+    """Read the real Tracks tab, plan field-level writes, and optionally execute one approval."""
+    from ..core.sheet_live import (
+        CELL_STATES,
+        build_live_field_plan,
+        execute_live_field_plan,
+        read_sheet_snapshot,
+    )
+
+    sheets = _resolve_sheets(config, sheets_override)
+    if sheets is None:
+        raise RuntimeError("Google authentication is required for a live Sheet read.")
+    snapshot = read_sheet_snapshot(sheets, config.sheet_id, max_rows=max_scan_rows)
+    plan = build_live_field_plan(
+        snapshot,
+        loaded["tracks"],
+        approval_id=f"v225-live-{snapshot.spreadsheet_id[:8]}",
+        max_row_updates=max_rows,
+    )
+    print("\n=== MASTER SHEET FIELD PLAN (live Tracks read) ===")
+    print(f"  Spreadsheet:                {snapshot.spreadsheet_id}")
+    print(f"  Read status:                {snapshot.status}")
+    print(f"  Rows indexed by exact ID:   {len(snapshot.rows)}")
+    print(f"  Duplicate file IDs:         {len(snapshot.duplicates)}")
+    print(f"  Rows without a file ID:     {len(snapshot.missing_id_rows)}")
+    print(f"  Formula render read:        {snapshot.coverage.get('formula_read')}")
+    print(f"  Protected ranges:           {len(snapshot.protected_ranges)}")
+    cell_counts = {state: 0 for state in CELL_STATES}
+    for row in snapshot.rows.values():
+        for cell in row["cells"].values():
+            cell_counts[cell.state] = cell_counts.get(cell.state, 0) + 1
+    print("  Cell states:                " + ", ".join(f"{k}={v}" for k, v in cell_counts.items()))
+    counts = plan["counts"]
+    print(f"  Tracks compared:            {counts['rows']}")
+    print(f"  Cells to write:             {counts['write']}")
+    print(f"  No-op cells:                {counts['noop']}")
+    print(f"  Held cells/rows:            {counts['hold']}")
+    print(f"  Rows planned:               {plan.get('rows_planned', 0)}")
+    print(f"  Plan digest:                {str(plan.get('preview_sha256') or '')[:16]}…")
+    if snapshot.errors:
+        for error in snapshot.errors:
+            print(f"  [!] {error}")
+    reasons: Dict[str, int] = {}
+    for hold in plan.get("holds") or []:
+        reasons[hold["reason"]] = reasons.get(hold["reason"], 0) + 1
+    for reason, count in sorted(reasons.items()):
+        print(f"    hold {reason:<32} {count}")
+
+    payload = {k: v for k, v in plan.items() if k not in ("proposals", "snapshot")}
+    payload["snapshot"] = plan.get("snapshot")
+    if apply:
+        if not confirm_sha256:
+            raise RuntimeError(
+                "--apply needs --confirm-sha256 with the plan digest printed above"
+            )
+        controlled = _resolve_controlled_sheets(config)
+        execution = execute_live_field_plan(
+            config,
+            db,
+            controlled,
+            plan,
+            confirm_sha256=confirm_sha256,
+            max_row_updates=max_rows,
+        )
+        payload["execution"] = execution
+        print(f"  Apply status:               {execution.get('status')}")
+        print(f"  Rows updated:               {execution.get('rows_updated')}")
+        print(f"  Cells updated:              {execution.get('cells_updated')}")
+        verification = execution.get("verification") or {}
+        if verification:
+            print(f"  Read-back:                  {verification.get('status')}")
+            print(f"  Verified cells:             {verification.get('verified_cells')}")
+            print(f"  Mismatched cells:           {verification.get('mismatched_count')}")
+    else:
+        print("  No write requested. Approve the digest to execute through the production executor.")
+    if export:
+        written = _export(
+            "sheet_field_plan_live", payload, rows=plan.get("proposals") or [], config=config
+        )
+        print(f"[✓] JSON: {written['json_path']}")
+        if written["csv_path"]:
+            print(f"[✓] CSV:  {written['csv_path']}")
+    return payload
+
+
 # ------------------------------------------------------------------------------------------------
 # Workstream G -- parent movement planner
 # ------------------------------------------------------------------------------------------------
@@ -388,9 +585,11 @@ def run_parent_plan(
     export: bool = False,
     limit: int = 0,
 ) -> Dict[str, Any]:
+    from ..core.library_authority import load_current_folders
     from ..core.parent_planner import benchmark_planner, plan_parent_movements
 
     loaded = _load(config, db, scope, limit=limit)
+    folders = load_current_folders(db, [str(record.get("file_id")) for record in loaded["tracks"]])
     tracks = []
     for record in loaded["tracks"]:
         fields = record.get("fields") or {}
@@ -411,7 +610,9 @@ def run_parent_plan(
                 "pending_genre_authority": record.get("pending_genre_authority") or [],
                 "pending_unrelated_providers": record.get("pending_unrelated_providers") or [],
                 "subgenre_resolved": bool((fields.get("subgenre") or {}).get("resolved_value")),
-                "current_folder_id": "",
+                "current_folder_id": (folders.get(str(record.get("file_id"))) or {}).get(
+                    "destination", ""
+                ),
                 "current_folder_path": "",
                 "destination_folder_id": "",
                 "destination_folder_path": "",

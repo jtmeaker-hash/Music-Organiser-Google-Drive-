@@ -18,9 +18,11 @@ The module writes only inside the resolved export directory.
 from __future__ import annotations
 
 import csv
+import io
 import json
 import os
 from datetime import datetime, timezone
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
@@ -165,6 +167,13 @@ def _flatten_rows(rows: Iterable[Mapping[str, Any]]) -> tuple:
     return header, cells
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write one file through a temporary sibling and an atomic replace."""
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(text, encoding="utf-8")
+    temporary.replace(path)
+
+
 def write_export_pair(
     operation: str,
     payload: Any,
@@ -178,32 +187,43 @@ def write_export_pair(
     timestamp: Optional[datetime] = None,
     manifest: bool = True,
 ) -> Dict[str, Any]:
-    """Write JSON and CSV together, never overwriting, and record them in the manifest."""
+    """Write JSON and CSV together, never overwriting, and record them in the manifest.
+
+    The JSON is written first through an atomic replace; the CSV shares the JSON stem, so a pair is
+    always recognisable as one export. A checksum of the JSON is recorded in the manifest.
+    """
     resolved = resolve_export_dir(config, directory)
     folder = Path(resolved["path"])
     stamp = timestamp or datetime.now(timezone.utc)
     json_path = _unique_path(folder, export_filename(operation, version, batch=batch, run=run, ext="json", timestamp=stamp))
-    json_path.write_text(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False), encoding="utf-8")
+    json_text = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False)
+    _atomic_write_text(json_path, json_text)
+    checksum = sha256(json_text.encode("utf-8")).hexdigest()
 
     csv_path = None
     row_list = list(rows or [])
     if row_list:
         csv_target = json_path.with_suffix(".csv")
         header, cells = _flatten_rows(row_list)
-        with csv_target.open("w", encoding="utf-8", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=header)
-            writer.writeheader()
-            writer.writerows(cells)
+        buffer = io.StringIO()
+        writer = csv.DictWriter(buffer, fieldnames=header)
+        writer.writeheader()
+        writer.writerows(cells)
+        _atomic_write_text(csv_target, buffer.getvalue())
         csv_path = csv_target
 
     result = {
         "version": EXPORTS_VERSION,
         "operation": str(operation),
+        "version_tag": version_tag(version),
+        "batch": batch,
+        "run": run,
         "directory": str(folder),
         "directory_source": resolved["source"],
         "json_path": str(json_path),
         "csv_path": str(csv_path) if csv_path else "",
         "rows": len(row_list),
+        "sha256": checksum,
         "overwrote": False,
         "manifest_updated": False,
     }
@@ -225,9 +245,13 @@ def _update_manifest(folder: Path, entry: Mapping[str, Any], stamp: datetime) ->
     data["exports"].append(
         {
             "operation": entry.get("operation"),
+            "version": entry.get("version_tag"),
+            "batch": entry.get("batch"),
+            "run": entry.get("run"),
             "json_path": entry.get("json_path"),
             "csv_path": entry.get("csv_path"),
             "rows": entry.get("rows"),
+            "sha256": entry.get("sha256"),
             "written_utc": stamp.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
     )

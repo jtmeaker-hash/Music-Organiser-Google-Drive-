@@ -1039,8 +1039,9 @@ def main_menu(config: Config, db: Database) -> None:
                     "HDRR authority",
                     lambda: run_hdrr_authority(
                         config,
+                        db,
                         suggestions_path=(
-                            Path(_ask("Suggestion export path (blank uses the confirmed fixtures)"))
+                            Path(_ask("Suggestion export path (blank uses stored HDRR evidence)"))
                             if _ask("Load a suggestion export", "no").lower() in ("yes", "y")
                             else None
                         ),
@@ -1062,12 +1063,14 @@ def main_menu(config: Config, db: Database) -> None:
                 )
                 _pause()
             elif choice == "55":
+                live = _ask("Read the live Tracks tab (yes/no)", "yes").lower() in ("yes", "y")
                 _safe(
                     "Sheet field plan",
                     lambda: run_sheet_field_plan(
                         config,
                         db,
                         scope=_ask("Scope: all / source / vault", "all").lower(),
+                        live=live,
                         export=_yes("Export the plan"),
                     ),
                     config,

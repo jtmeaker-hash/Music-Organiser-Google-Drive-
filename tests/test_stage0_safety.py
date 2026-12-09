@@ -60,12 +60,23 @@ def test_gitignore_covers_sensitive_and_generated_files():
         "live_preview.csv",
         "status_report.json",
     ]
+    # The suite runs with a fake HOME, so a global safe.directory entry is invisible here. A
+    # PRoot/Android checkout and a restored worktree routinely belong to another uid, and git then
+    # refuses every command with "dubious ownership". Passing the exception to this one subprocess
+    # keeps the assertion below unchanged: every probe path must still be ignored.
+    import os
+
+    git_env = dict(os.environ)
+    git_env["GIT_CONFIG_COUNT"] = "1"
+    git_env["GIT_CONFIG_KEY_0"] = "safe.directory"
+    git_env["GIT_CONFIG_VALUE_0"] = str(repo_root)
     res = subprocess.run(
         ["git", "check-ignore", *probe_paths],
         cwd=str(repo_root),
         capture_output=True,
         text=True,
         check=False,
+        env=git_env,
     )
     ignored = set(res.stdout.splitlines())
     for p in probe_paths:
