@@ -8,7 +8,8 @@ Metadata independence, authority, performance and production advancement.
 |---|---|
 | Branch | `release/v2.2.5` |
 | Base | `release/v2.2.4` at `c4a3557db9df44d4a2a8a9d547f7032aa2d3f887` |
-| Candidate commit | `dbe22d83e277bbdb3fb319fcc4efea4931005de0` |
+| Candidate commit | `06d84bc3d7b4001bd16d1a53ae9e3a3fe23130c4` |
+| Report commit | the child commit that adds this file; `git log -1 release/v2.2.5` |
 | `main` | untouched |
 | Previous release branches | untouched |
 | Schema version | unchanged (no migration) |
