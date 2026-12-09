@@ -690,6 +690,169 @@ def _key_provenance(config: Config, db: Database) -> None:
     )
 
 
+def _sheet_batch_menu(config: Config, db: Database, choice: str) -> None:
+    """Options 60/61/62: prepare, review/approve ONE batch, reconcile/recover/resume."""
+    if choice == "60":
+        print("\n  This option only prepares a queue. It writes nothing to the Sheet.")
+        mode = _ask("Scope: pilot (exact IDs) or bulk (whole ledger)", "pilot").strip().lower()
+        pilot = mode not in ("bulk", "b", "all")
+        selected = None
+        if pilot:
+            raw = _ask("Exact file IDs, comma separated (max 25)", "") or ""
+            selected = [item.strip() for item in raw.split(",") if item.strip()][:25]
+            if not selected:
+                print("[!] A pilot needs at least one exact file ID. Nothing was prepared.")
+                return
+            print(f"  PILOT: {len(selected)} exact ID(s). Only these rows can enter the queue.")
+        else:
+            print("  BULK: the whole write ledger. Approval later covers ONE batch, never all.")
+        _safe(
+            "Sheet batch queue",
+            lambda: run_sheet_batches(
+                config,
+                db,
+                action="prepare",
+                scope=_ask("Library scope: all / source / vault", "all").lower(),
+                selected_file_ids=selected,
+                label="pilot" if pilot else "bulk",
+            ),
+            config,
+        )
+    elif choice == "61":
+        from .v225 import _export_root, load_sheet_queue
+
+        files = [
+            path
+            for path in sorted(_export_root(config).glob("sheet_batch_queue_*.json"))
+            if not path.name.endswith(".approval.json")
+        ]
+        if not files:
+            print("[!] No queue file. Run option 60 first.")
+            print("[i] Nothing was written.")
+            return
+        print("\n  Queue files (newest last):")
+        readable = []
+        for index, path in enumerate(files, start=1):
+            try:
+                probe = load_sheet_queue(path)
+            except Exception:
+                print(f"    {index}. {path.name}  [unreadable — skipped]")
+                return
+            readable.append((index, path, probe))
+            counts = probe.get("counts") or {}
+            print(
+                f"    {index}. {path.name}  label={str(probe.get('label') or 'bulk').upper()} "
+                f"batches={counts.get('batches', 0)} rows={counts.get('rows', 0)} "
+                f"cells={counts.get('cells', 0)}"
+            )
+        pick = _ask("Queue number to review", str(len(files)))
+        match = next((item for item in readable if str(item[0]) == str(pick).strip()), None)
+        if match is None:
+            print("[!] That is not a listed queue number. Nothing was read or written.")
+            return
+        queue_path, queue = match[1], match[2]
+        label = str(queue.get("label") or "bulk").lower()
+        counts = queue.get("counts") or {}
+        print(f"\n  Queue:   {queue_path}")
+        print(f"  Digest:  {queue.get('queue_sha256', '')}")
+        if label == "pilot":
+            print(
+                f"  SCOPE:   PILOT — {counts.get('rows', 0)} exact row(s), "
+                f"{counts.get('cells', 0)} cell(s)"
+            )
+        else:
+            print("  SCOPE:   BULK — the approval covers ONE batch, never the whole queue")
+        for item in queue.get("batches") or []:
+            print(
+                f"    {item['batch_id']:<14} rows={item['row_count']:<3} cells={item['cell_count']:<4} "
+                f"digest={item['digest'][:16]}…"
+            )
+        default_batch = str(((queue.get("batches") or [{}])[0]).get("batch_id") or "")
+        batch_id = _ask("Exact batch ID to review and approve", default_batch)
+        print("\n  Exact payload of the chosen batch:")
+        _safe(
+            "Batch preview",
+            lambda: run_sheet_batches(
+                config, db, action="preview", queue_path=queue_path, batch_id=batch_id
+            ),
+            config,
+        )
+        if not _confirm("Approve exactly this batch digest and run it once"):
+            print("[i] Not approved. Nothing was written.")
+            return
+
+        def _approve_and_run():
+            run_sheet_batches(
+                config,
+                db,
+                action="approve",
+                queue_path=queue_path,
+                confirm_sha256=str(queue.get("queue_sha256") or ""),
+                batch_id=batch_id,
+            )
+            return run_sheet_batches(
+                config,
+                db,
+                action="run",
+                queue_path=queue_path,
+                batch_id=batch_id,
+            )
+
+        _safe("Approve and run one batch", _approve_and_run, config)
+    elif choice == "62":
+        from .v225 import _export_root, load_sheet_queue
+
+        files = [
+            path
+            for path in sorted(_export_root(config).glob("sheet_batch_queue_*.json"))
+            if not path.name.endswith(".approval.json")
+        ]
+        if not files:
+            print("[!] No queue file. Run option 60 first.")
+            return
+        queue_path = files[-1]
+        try:
+            queue = load_sheet_queue(queue_path)
+        except Exception as exc:
+            print(f"[!] That queue file cannot be read: {config.redact(exc)}")
+            return
+        print(f"\n  Queue:  {queue_path}")
+        print(f"  Digest: {queue.get('queue_sha256', '')}")
+        print("  Step 1 — reconcile the exact cells (read-only, writes nothing):")
+        try:
+            result = run_sheet_batches(config, db, action="reconcile", queue_path=queue_path)
+        except Exception as exc:
+            print(f"[!] Reconcile failed: {config.redact(exc)}")
+            return
+        needs = list(((result or {}).get("resume") or {}).get("needs_reconcile") or [])
+        if needs:
+            if _confirm(f"Read the recovery evidence for {needs[0]} (no write)"):
+                _safe(
+                    "Pilot recovery",
+                    lambda: run_sheet_batches(
+                        config, db, action="recover", queue_path=queue_path, batch_id=needs[0]
+                    ),
+                    config,
+                )
+            print("[i] A held batch is not resumed. A retry needs a fresh prepare and approval.")
+            return
+        print("  Step 2 — resume:")
+        if not _confirm("Resume the approved pending batches now"):
+            print("[i] Not resumed. Nothing was written.")
+            return
+        _safe(
+            "Resume Sheet batch queue",
+            lambda: run_sheet_batches(
+                config,
+                db,
+                action="resume",
+                queue_path=queue_path,
+                max_batches=int(_ask("Maximum batches this run", "1") or "1"),
+            ),
+            config,
+        )
+
+
 def main_menu(config: Config, db: Database) -> None:
     """Main interactive terminal interface with Ctrl+C safety."""
     while True:
@@ -778,10 +941,10 @@ def main_menu(config: Config, db: Database) -> None:
             print("  57. Work report (count reconciliation)")
             print("  58. Export directory & manifest")
             print("  59. Guided workflow v2.2.5 (assess → plan → approve)")
-            print("  v2.2.6 EXECUTION (bounded, resumable)")
-            print("  60. Prepare Sheet write batches from the live plan")
-            print("  61. Approve & run the next Sheet batch (verified read-back)")
-            print("  62. Resume / reconcile the Sheet batch queue")
+            print("  v2.2.6.1 EXECUTION (bounded, resumable)")
+            print("  60. Prepare Sheet write batches (pilot or bulk)")
+            print("  61. Review, approve & run ONE Sheet batch (verified read-back)")
+            print("  62. Reconcile / recover / resume the Sheet batch queue")
             print("  63. Genre & HDRR quality diagnostics")
             print("   0. Exit")
             print("=" * width)
@@ -1114,91 +1277,8 @@ def main_menu(config: Config, db: Database) -> None:
                     config,
                 )
                 _pause()
-            elif choice == "60":
-                pilot = _ask("Build one pilot batch from up to 25 exact file IDs (yes/no)", "no").lower() in ("yes", "y")
-                selected = None
-                if pilot:
-                    raw = _ask("Exact file IDs, comma separated (max 25)", "") or ""
-                    selected = [item.strip() for item in raw.split(",") if item.strip()][:25]
-                _safe(
-                    "Sheet batch queue",
-                    lambda: run_sheet_batches(
-                        config,
-                        db,
-                        action="prepare",
-                        scope=_ask("Scope: all / source / vault", "all").lower(),
-                        selected_file_ids=selected,
-                        label="pilot" if pilot else "bulk",
-                    ),
-                    config,
-                )
-                _pause()
-            elif choice == "61":
-                from .v225 import _export_root, load_sheet_queue
-
-                latest = sorted(_export_root(config).glob("sheet_batch_queue_*.json"))
-                if not latest:
-                    print("[!] No queue file. Run option 60 first.")
-                    print("[i] Nothing was written.")
-                    _pause()
-                    continue
-                queue_path = latest[-1]
-                queue = load_sheet_queue(queue_path)
-                print(f"\n  Queue:   {queue_path}")
-                print(f"  Digest:  {queue.get('queue_sha256', '')}")
-                counts = queue.get("counts") or {}
-                print(
-                    f"  Scope:   {counts.get('batches', 0)} batches, {counts.get('rows', 0)} rows, "
-                    f"{counts.get('cells', 0)} cells"
-                )
-                if not _yes("Approve exactly this queue digest and run one batch"):
-                    print("[i] Not approved. Nothing was written.")
-                    _pause()
-                    continue
-
-                def _approve_and_run():
-                    run_sheet_batches(
-                        config,
-                        db,
-                        action="approve",
-                        queue_path=queue_path,
-                        confirm_sha256=str(queue.get("queue_sha256") or ""),
-                    )
-                    return run_sheet_batches(
-                        config,
-                        db,
-                        action="run",
-                        queue_path=queue_path,
-                    )
-
-                _safe("Approve and run one batch", _approve_and_run, config)
-                _pause()
-            elif choice == "62":
-                from .v225 import _export_root
-
-                latest = sorted(_export_root(config).glob("sheet_batch_queue_*.json"))
-                if not latest:
-                    print("[!] No queue file. Run option 60 first.")
-                    _pause()
-                    continue
-                _safe(
-                    "Resume Sheet batch queue",
-                    lambda: run_sheet_batches(
-                        config,
-                        db,
-                        action="resume",
-                        queue_path=latest[-1],
-                        max_batches=int(_ask("Maximum batches this run", "5") or "5"),
-                    ),
-                    config,
-                )
-                _safe(
-                    "Reconcile Sheet batch queue",
-                    lambda: run_sheet_batches(
-                        config, db, action="reconcile", queue_path=latest[-1]
-                    ),
-                    config,
-                )
+            elif choice in ("60", "61", "62"):
+                _sheet_batch_menu(config, db, choice)
                 _pause()
             elif choice == "63":
                 _safe(

@@ -1,5 +1,27 @@
 # Changelog
 
+## 2.2.6.1 — Sheet batch execution hotfix
+
+- Fix: the v2.2.6 batch entry point called `execute_live_field_plan` without importing it and raised
+  `NameError` after the operator approved the pilot batch. The production executor is now bound in
+  `run_sheet_batches`, and the transport and payload are validated before any journal line.
+- Replace the whole-Sheet fingerprint stale gate with per-batch cell preconditions
+  (`expected_before` / `expected_after` / `other` / `unknown`). The queue's own writes no longer stale
+  later batches; an unrelated edit no longer blocks the queue.
+- Scope every journal record and lookup to spreadsheet, tab, queue digest, batch digest and payload.
+  Reconcile and rollback no longer count or touch another queue's verified rows, and ambiguous legacy
+  records are held.
+- Approval requires the exact digest and one named batch; the approval file is SHA-256 verified before
+  execution. Menu 61 shows pilot vs bulk, the queue, the batch list and the exact payload, and
+  defaults to NO.
+- Add read-only pilot recovery (`sheet-batches --action recover`, menu 62): exact cell classification,
+  manifest and journal evidence, a durable decision file and a `recovery_decision` journal line.
+  No replay, no journal deletion, no `uncertain` downgrade.
+- Batch preview keeps before/after, field, confidence, category, provenance, evidence source and the
+  missing-provenance flag per exact cell. Add `--action preview`.
+- Menu 62 reconciles before it resumes. Version is 2.2.6.1; queue format stays v2.2.6 compatible.
+- No production write, bulk approval or parent movement is claimed or authorised by this release.
+
 ## 2.2.6 — Production execution and integration recovery
 
 Turns the v2.2.5 read-only planners into a resumable, bounded execution path and fixes the three

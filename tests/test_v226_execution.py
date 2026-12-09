@@ -438,12 +438,26 @@ def test_reconcile_counts_every_queued_row_once():
     records = [_record(f"FID{index}") for index in range(30)]
     queue = build_batch_queue(build_live_field_plan(_snapshot(rows), records), max_rows=25)
     first = queue["batches"][0]
-    journal = [{"batch_id": first["batch_id"], "state": "verified", "file_ids": first["file_ids"]}]
+    # v2.2.6.1: a journal record is bound to a batch by its exact payload digest as well as its ID.
+    journal = [
+        {
+            "batch_id": first["batch_id"],
+            "digest": first["digest"],
+            "state": "verified",
+            "file_ids": first["file_ids"],
+        }
+    ]
     reconciled = reconcile_queue(queue, journal)
     assert reconciled["reconciled"] is True
     assert reconciled["counts"]["verified_rows"] == 25
     assert reconciled["counts"]["not_attempted_rows"] == 5
     assert reconciled["counts"]["queued_rows"] == 30
+    # A record with no provable queue ownership and no payload digest is held, not counted.
+    unscoped = reconcile_queue(
+        queue, [{"batch_id": first["batch_id"], "state": "verified", "file_ids": first["file_ids"]}]
+    )
+    assert unscoped["counts"]["verified_rows"] == 0
+    assert unscoped["held_legacy_records"] == 1
 
 
 def test_batch_payload_executes_through_the_production_executor_with_readback(tmp_path):

@@ -38,6 +38,20 @@ STATE_UNCERTAIN = "uncertain"
 STATE_STALE = "stale"
 STATE_SKIPPED = "skipped_already_verified"
 
+# v2.2.6.1: one exact cell can be classified against the queued expectation on its own.
+CLASS_BEFORE = "expected_before"
+CLASS_AFTER = "expected_after"
+CLASS_OTHER = "other"
+CLASS_UNKNOWN = "unknown"
+
+PRECONDITION_READY = "ready"
+PRECONDITION_APPLIED = "already_applied"
+PRECONDITION_PARTIAL = "partial_after"
+PRECONDITION_CHANGED = "changed"
+PRECONDITION_UNREADABLE = "unreadable"
+
+KIND_RECOVERY = "recovery_decision"
+
 
 def _text(value: Any) -> str:
     return "" if value is None else str(value)
@@ -81,12 +95,72 @@ def compute_batch_digest(spreadsheet_id: str, rows: Sequence[Mapping[str, Any]])
     )
 
 
+def queue_scope(queue: Mapping[str, Any]) -> Dict[str, str]:
+    """The exact ownership a journal record must carry for this queue."""
+    return {
+        "spreadsheet_id": _text(queue.get("spreadsheet_id")),
+        "tab": _text(queue.get("tab")) or "Tracks",
+        "queue_sha256": _text(queue.get("queue_sha256")),
+        "queue_label": _text(queue.get("label")),
+    }
+
+
+def scoped_record(
+    queue: Mapping[str, Any],
+    record: Mapping[str, Any],
+    *,
+    batch: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Stamp a journal line with the queue, spreadsheet, batch and payload identity."""
+    entry: Dict[str, Any] = {**queue_scope(queue), **dict(record)}
+    if batch is not None:
+        entry.setdefault("batch_id", _text(batch.get("batch_id")))
+        entry.setdefault("digest", _text(batch.get("digest")))
+        entry.setdefault("file_ids", list(batch.get("file_ids") or []))
+        entry.setdefault("row_count", int(batch.get("row_count") or 0))
+        entry.setdefault("payload_sha256", _text(batch.get("digest")))
+    return entry
+
+
+def record_in_scope(queue: Mapping[str, Any], record: Mapping[str, Any]) -> bool:
+    """Whether a journal record provably belongs to this queue.
+
+    A record with a queue digest belongs only to that digest. A legacy record without one is adopted
+    only when its exact batch ID *and* payload digest match a batch of this queue; ambiguous legacy
+    ownership is held, never assigned by guess.
+    """
+    scope_sha = _text(queue.get("queue_sha256"))
+    rec_sha = _text(record.get("queue_sha256"))
+    if rec_sha:
+        return bool(scope_sha) and rec_sha == scope_sha
+    batch_id = _text(record.get("batch_id"))
+    digest = _text(record.get("digest"))
+    if not batch_id or not digest:
+        return False
+    spreadsheet = _text(record.get("spreadsheet_id"))
+    if spreadsheet and spreadsheet != _text(queue.get("spreadsheet_id")):
+        return False
+    return any(
+        _text(batch.get("batch_id")) == batch_id and _text(batch.get("digest")) == digest
+        for batch in queue.get("batches") or []
+    )
+
+
+def split_journal(journal: Any, queue: Mapping[str, Any]) -> Dict[str, Any]:
+    """Split a shared journal into this queue's records and held legacy records."""
+    records = _journal_records(journal)
+    scoped = [record for record in records if record_in_scope(queue, record)]
+    held = [record for record in records if not record_in_scope(queue, record)]
+    return {"records": scoped, "held_records": held, "total_records": len(records)}
+
+
 def build_batch_queue(
     plan: Mapping[str, Any],
     *,
     max_rows: int = BATCH_MAX_ROWS,
     selected_file_ids: Optional[Sequence[str]] = None,
     label: str = "bulk",
+    tab: str = "Tracks",
 ) -> Dict[str, Any]:
     """Split a live field plan into a deterministic queue of bounded batches.
 
@@ -99,6 +173,7 @@ def build_batch_queue(
     base: Dict[str, Any] = {
         "version": QUEUE_VERSION,
         "label": label,
+        "tab": _text(tab) or "Tracks",
         "status": status,
         "spreadsheet_id": spreadsheet_id,
         "snapshot_fingerprint": _text(plan.get("snapshot_fingerprint")),
@@ -175,22 +250,14 @@ def build_batch_queue(
                     "file_id": _text(row.get("file_id")),
                     "name": _text(row.get("name")),
                     "row_num": int(row.get("row_num") or 0),
-                    "changes": [
-                        {
-                            "field": _text(change.get("field")),
-                            "range": _text(change.get("range")),
-                            "before": _text(change.get("before")),
-                            "after": _text(change.get("after")),
-                            "confidence": _text(change.get("confidence")),
-                            "provenance": list(change.get("provenance") or []),
-                            "correction": bool(change.get("correction")),
-                        }
-                        for change in (row.get("cell_writes") or [])
-                    ],
+                    "changes": _preview_row_changes(row),
                 }
                 for row in chunk
             ],
         }
+        # The preview carries one entry per queued cell, so the operator can audit it exactly.
+        batch["preview_cell_count"] = sum(len(item["changes"]) for item in batch["preview"])
+        batch["preview_counts"] = _preview_counts(batch["preview"])
         batches.append(batch)
 
     counts = {
@@ -200,6 +267,11 @@ def build_batch_queue(
         "hold": len(holds_all),
         "noop": sum(1 for proposal in proposals if _text(proposal.get("outcome")) == "noop"),
     }
+    preview_cells = sum(batch["preview_cell_count"] for batch in batches)
+    preview_counts = _preview_counts([
+        {"changes": [change for item in batch["preview"] for change in item["changes"]]}
+        for batch in batches
+    ])
     manifest = {
         "version": QUEUE_VERSION,
         "label": label,
@@ -233,6 +305,8 @@ def build_batch_queue(
             {k: v for k, v in manifest.items() if k != "generated_utc"}
         ),
         "queue_sha256": queue_sha256,
+        "preview_counts": preview_counts,
+        "preview_reconciled": preview_cells == counts["cells"],
         "duplicate_rows": sorted(set(duplicates)),
         "missing_selected_ids": missing_selected,
         "detail": (
@@ -244,8 +318,69 @@ def build_batch_queue(
             "one_entry_per_file_id": True,
             "bounded_batches": True,
             "queue_digest_binds_the_displayed_set": True,
+            "preview_matches_queued_cells": preview_cells == counts["cells"],
         },
     }
+
+
+def _preview_row_changes(row: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """One preview entry per queued cell, with the field, confidence, category and provenance.
+
+    ``field_changes`` carries the review facts and ``cell_writes`` carries the exact target range;
+    they are joined on the range so a preview can never lose the field or its evidence.
+    """
+    changes = {
+        _text(change.get("range")): change for change in (row.get("field_changes") or [])
+    }
+    out: List[Dict[str, Any]] = []
+    for write in row.get("cell_writes") or []:
+        range_name = _text(write.get("range"))
+        change = changes.get(range_name) or {}
+        provenance = list(change.get("provenance") or [])
+        confidence = _text(change.get("confidence"))
+        correction = bool(change.get("correction", bool(_text(write.get("before")))))
+        out.append(
+            {
+                "field": _text(change.get("field")),
+                "range": range_name,
+                "before": _text(change.get("before", write.get("before"))),
+                "after": _text(change.get("after", write.get("after"))),
+                "confidence": confidence,
+                "provenance": provenance,
+                "evidence_source": _text(provenance[0]) if provenance else "",
+                "category": _text(change.get("category"))
+                or ("correction" if correction else "fill"),
+                "missing_provenance": not provenance,
+                "missing_confidence": not confidence,
+                "correction": correction,
+            }
+        )
+    return out
+
+
+def _preview_counts(previews: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Count the review facts the operator needs: category, confidence, provenance."""
+    counts: Dict[str, Any] = {
+        "cells": 0,
+        "by_category": {},
+        "missing_provenance": 0,
+        "missing_confidence": 0,
+        "by_evidence_source": {},
+    }
+    for item in previews or []:
+        for change in item.get("changes") or []:
+            counts["cells"] += 1
+            category = _text(change.get("category")) or "unknown"
+            counts["by_category"][category] = counts["by_category"].get(category, 0) + 1
+            if change.get("missing_provenance"):
+                counts["missing_provenance"] += 1
+            if change.get("missing_confidence"):
+                counts["missing_confidence"] += 1
+            source = _text(change.get("evidence_source")) or "none"
+            counts["by_evidence_source"][source] = counts["by_evidence_source"].get(source, 0) + 1
+    counts["by_category"] = dict(sorted(counts["by_category"].items()))
+    counts["by_evidence_source"] = dict(sorted(counts["by_evidence_source"].items()))
+    return counts
 
 
 def batch_payload(queue: Mapping[str, Any], batch: Mapping[str, Any]) -> Dict[str, Any]:
@@ -349,15 +484,124 @@ def _journal_records(journal: Any) -> List[Dict[str, Any]]:
     return records
 
 
+def batch_cells(batch: Mapping[str, Any], *, tab: str = "Tracks") -> List[Dict[str, Any]]:
+    """The exact target cells of one batch, with the queued before/after expectation."""
+    cells: List[Dict[str, Any]] = []
+    for row in batch.get("rows") or []:
+        fid = _text(row.get("file_id"))
+        changes = {_text(change.get("range")): change for change in (row.get("field_changes") or [])}
+        for write in row.get("cell_writes") or []:
+            range_name = _text(write.get("range"))
+            change = changes.get(range_name) or {}
+            cells.append(
+                {
+                    "file_id": fid,
+                    "row_num": int(row.get("row_num") or 0),
+                    "range": range_name,
+                    "tab": _text(tab) or "Tracks",
+                    "field": _text(change.get("field")),
+                    "category": _text(change.get("category")) or ("correction" if write.get("before") else "fill"),
+                    "expected_before": _text(write.get("before")),
+                    "expected_after": _text(write.get("after")),
+                }
+            )
+    return cells
+
+
+def observations_from_snapshot(snapshot: Any) -> Dict[str, Dict[str, Any]]:
+    """Map every read cell range to its value and protection fact."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for row in (getattr(snapshot, "rows", {}) or {}).values():
+        for cell in (row.get("cells") or {}).values():
+            out[_text(cell.range)] = {
+                "value": _text(cell.value),
+                "state": _text(cell.state),
+                "protected": _text(cell.state) == "protected",
+            }
+    return out
+
+
+def batch_precondition(
+    batch: Mapping[str, Any],
+    *,
+    observations: Mapping[str, Mapping[str, Any]],
+    tab: str = "Tracks",
+) -> Dict[str, Any]:
+    """Classify every target cell of one batch against its exact queued expectation.
+
+    A batch is runnable only when every one of its own cells still holds the expected before value.
+    A cell already at the expected after value is ambiguous without a verified record, so it is
+    reported, never replayed. An unrelated change elsewhere in the tab cannot make this batch stale.
+    """
+    counts = {CLASS_BEFORE: 0, CLASS_AFTER: 0, CLASS_OTHER: 0, CLASS_UNKNOWN: 0}
+    cells: List[Dict[str, Any]] = []
+    for cell in batch_cells(batch, tab=tab):
+        observed = observations.get(cell["range"])
+        actual = ""
+        if observed is None or observed.get("value") is None:
+            status = CLASS_UNKNOWN
+        else:
+            actual = _text(observed.get("value"))
+            if observed.get("protected"):
+                status = CLASS_UNKNOWN
+            elif actual == cell["expected_before"]:
+                status = CLASS_BEFORE
+            elif actual == cell["expected_after"]:
+                status = CLASS_AFTER
+            else:
+                status = CLASS_OTHER
+        counts[status] += 1
+        cells.append({**cell, "actual": actual, "status": status})
+    if counts[CLASS_UNKNOWN]:
+        status = PRECONDITION_UNREADABLE
+    elif counts[CLASS_OTHER]:
+        status = PRECONDITION_CHANGED
+    elif counts[CLASS_AFTER] and counts[CLASS_BEFORE]:
+        status = PRECONDITION_PARTIAL
+    elif counts[CLASS_AFTER]:
+        status = PRECONDITION_APPLIED
+    else:
+        status = PRECONDITION_READY
+    return {
+        "batch_id": _text(batch.get("batch_id")),
+        "digest": _text(batch.get("digest")),
+        "tab": _text(tab) or "Tracks",
+        "status": status,
+        "cells": cells,
+        "counts": counts,
+    }
+
+
+PRECONDITION_HELD_REASONS = {
+    PRECONDITION_APPLIED: "the target cells already hold the approved after values without a verified record",
+    PRECONDITION_PARTIAL: "some target cells hold the after value and some the before value",
+    PRECONDITION_CHANGED: "a target cell changed after this batch was queued",
+    PRECONDITION_UNREADABLE: "a target cell could not be read or is protected",
+}
+
+
+def verify_approval(approval: Mapping[str, Any]) -> Dict[str, Any]:
+    """Recompute an approval file's own digest. A changed approval is refused, never executed."""
+    payload = {key: value for key, value in dict(approval).items() if key != "approval_sha256"}
+    expected = _text(approval.get("approval_sha256"))
+    actual = _sha256(payload)
+    return {"valid": bool(expected) and expected == actual, "recorded": expected, "recomputed": actual}
+
+
 def classify_batches(
     queue: Mapping[str, Any],
     journal: Any = None,
     *,
     approval: Optional[Mapping[str, Any]] = None,
     current_snapshot_fingerprint: str = "",
+    batch_preconditions: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """Return every batch with its resumable state and why that state applies."""
-    records = _journal_records(journal)
+    records = [
+        record
+        for record in _journal_records(journal)
+        if record_in_scope(queue, record) and _text(record.get("kind")) != KIND_RECOVERY
+    ]
     approved_ids = {
         _text(item.get("batch_id")) for item in (approval or {}).get("batches") or []
     } if approval else None
@@ -372,6 +616,8 @@ def classify_batches(
         batch_id = _text(batch.get("batch_id"))
         record = latest.get(batch_id) or {}
         recorded_state = _text(record.get("state"))
+        precondition = (batch_preconditions or {}).get(batch_id)
+        precond_status = _text((precondition or {}).get("status"))
         stale = bool(fingerprint) and bool(batch.get("snapshot_fingerprint")) and (
             fingerprint != _text(batch.get("snapshot_fingerprint"))
         )
@@ -379,15 +625,29 @@ def classify_batches(
             state = STATE_STALE
             reason = "the journal digest differs from this batch digest"
         elif recorded_state == STATE_VERIFIED:
-            state = STATE_SKIPPED
-            reason = "already verified; never replayed"
+            if precond_status == PRECONDITION_READY:
+                # A verified record and untouched before values cannot both be true.
+                state = STATE_UNCERTAIN
+                reason = (
+                    "the journal says this batch was verified, but every target cell still holds "
+                    "its before value; inspect before any retry"
+                )
+            else:
+                state = STATE_SKIPPED
+                reason = "already verified; never replayed"
         elif recorded_state in (STATE_STARTED, STATE_UNCERTAIN):
             state = STATE_UNCERTAIN
             reason = "a previous attempt did not record a verified outcome; recheck before any retry"
         elif recorded_state == STATE_FAILED:
             state = STATE_FAILED
             reason = _text(record.get("detail")) or "a previous attempt failed; a retry needs approval"
-        elif stale:
+        elif precondition is not None and precond_status != PRECONDITION_READY:
+            if precond_status in (PRECONDITION_APPLIED, PRECONDITION_PARTIAL):
+                state = STATE_UNCERTAIN
+            else:
+                state = STATE_STALE
+            reason = PRECONDITION_HELD_REASONS.get(precond_status, "the batch preconditions do not hold")
+        elif precondition is None and stale:
             state = STATE_STALE
             reason = "the live Sheet changed after this batch was planned"
         elif approved_ids is not None and batch_id not in approved_ids:
@@ -416,6 +676,7 @@ def next_runnable_batch(
     journal: Any = None,
     approval: Optional[Mapping[str, Any]] = None,
     current_snapshot_fingerprint: str = "",
+    batch_preconditions: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Return the next batch that may execute now, or ``None``.
 
@@ -427,6 +688,7 @@ def next_runnable_batch(
         journal,
         approval=approval,
         current_snapshot_fingerprint=current_snapshot_fingerprint,
+        batch_preconditions=batch_preconditions,
     )
     blocking = [item for item in states if item["state"] == STATE_UNCERTAIN]
     if blocking:
@@ -438,6 +700,17 @@ def next_runnable_batch(
         }
     for item in states:
         if item["state"] == STATE_PENDING and item["approved"]:
+            # The batch's own cells must still hold their before values.
+            precondition = (batch_preconditions or {}).get(item["batch_id"])
+            if precondition is not None and _text(precondition.get("status")) != PRECONDITION_READY:
+                return {
+                    "batch_id": "",
+                    "blocked_by": item["batch_id"],
+                    "state": STATE_STALE,
+                    "reason": PRECONDITION_HELD_REASONS.get(
+                        _text(precondition.get("status")), "the batch preconditions do not hold"
+                    ),
+                }
             return next(
                 (batch for batch in queue.get("batches") or [] if batch.get("batch_id") == item["batch_id"]),
                 None,
@@ -451,6 +724,7 @@ def plan_resume(
     *,
     approval: Optional[Mapping[str, Any]] = None,
     current_snapshot_fingerprint: str = "",
+    batch_preconditions: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Summarise what a restart should do, without doing it."""
     states = classify_batches(
@@ -458,7 +732,9 @@ def plan_resume(
         journal,
         approval=approval,
         current_snapshot_fingerprint=current_snapshot_fingerprint,
+        batch_preconditions=batch_preconditions,
     )
+    scope = split_journal(journal, queue)
     totals: Dict[str, int] = {}
     for item in states:
         totals[item["state"]] = totals.get(item["state"], 0) + 1
@@ -478,6 +754,7 @@ def plan_resume(
         ),
         "needs_reconcile": [item["batch_id"] for item in states if item["state"] == STATE_UNCERTAIN],
         "stale": [item["batch_id"] for item in states if item["state"] == STATE_STALE],
+        "held_legacy_records": len(scope["held_records"]),
         "note": (
             "A verified batch is never replayed. A started or uncertain batch is rechecked first, "
             "because the remote write may or may not have happened."
@@ -504,9 +781,15 @@ def reconcile_queue(
     journal: Any = None,
     *,
     approval: Optional[Mapping[str, Any]] = None,
+    batch_preconditions: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Reconcile every queued row into one mutually exclusive outcome."""
-    records = _journal_records(journal)
+    """Reconcile every queued row into one mutually exclusive outcome.
+
+    Only records that provably belong to this queue are counted. Verified file IDs in another queue
+    never make a row of this queue look verified, and ambiguous legacy records are held.
+    """
+    scope = split_journal(journal, queue)
+    records = scope["records"]
     verified_files = {
         _text(fid)
         for record in records
@@ -529,6 +812,7 @@ def reconcile_queue(
     }
     details: List[Dict[str, Any]] = []
     for batch in queue.get("batches") or []:
+        precondition = (batch_preconditions or {}).get(_text(batch.get("batch_id"))) or {}
         for fid in batch.get("file_ids") or []:
             counts["queued_rows"] += 1
             if fid in verified_files:
@@ -540,7 +824,14 @@ def reconcile_queue(
             else:
                 counts["not_attempted_rows"] += 1
                 outcome = "not_attempted"
-            details.append({"file_id": fid, "batch_id": batch.get("batch_id"), "outcome": outcome})
+            details.append(
+                {
+                    "file_id": fid,
+                    "batch_id": batch.get("batch_id"),
+                    "outcome": outcome,
+                    "precondition": _text(precondition.get("status")),
+                }
+            )
     return {
         "version": QUEUE_VERSION,
         "queue_sha256": _text(queue.get("queue_sha256")),
@@ -553,4 +844,10 @@ def reconcile_queue(
         + counts["not_attempted_rows"],
         "details": details,
         "approval_id": _text((approval or {}).get("approval_id")),
+        "journal_records": len(records),
+        "held_legacy_records": len(scope["held_records"]),
+        "batch_preconditions": {
+            _text(batch.get("batch_id")): _text(((batch_preconditions or {}).get(_text(batch.get("batch_id"))) or {}).get("status"))
+            for batch in queue.get("batches") or []
+        },
     }

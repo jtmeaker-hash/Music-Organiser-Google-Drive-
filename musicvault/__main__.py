@@ -1097,11 +1097,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     sb_p = subparsers.add_parser(
         "sheet-batches",
-        help="Prepare, approve, run, resume or roll back bounded Sheet write batches",
+        help=(
+            "Prepare, review, approve, run, resume, recover, reconcile or roll back bounded "
+            "Sheet write batches"
+        ),
     )
     sb_p.add_argument(
         "--action",
-        choices=("prepare", "approve", "run", "resume", "reconcile", "rollback"),
+        choices=(
+            "prepare",
+            "preview",
+            "approve",
+            "run",
+            "resume",
+            "recover",
+            "reconcile",
+            "rollback",
+        ),
         default="prepare",
     )
     sb_p.add_argument("--scope", choices=("source", "vault", "all"), default="all")
@@ -1113,6 +1125,7 @@ def build_parser() -> argparse.ArgumentParser:
     sb_p.add_argument("--confirm-sha256", type=str, default="", help="Exact queue digest printed by prepare")
     sb_p.add_argument("--batch-id", type=str, default="")
     sb_p.add_argument("--label", type=str, default="bulk")
+    sb_p.add_argument("--tab", type=str, default="Tracks", help="Tracks tab name")
     sb_p.add_argument("--export", action="store_true")
 
     gq_p = subparsers.add_parser(
@@ -2348,6 +2361,7 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 confirm_sha256=args.confirm_sha256,
                 batch_id=args.batch_id,
                 label=args.label,
+                tab=args.tab,
                 export=args.export,
             )
             return 0
