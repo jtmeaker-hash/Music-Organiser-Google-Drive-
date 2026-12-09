@@ -1,34 +1,45 @@
-"""Parent movement planning in the correct order (v2.2.5, Workstream G).
+"""Parent movement planning in the correct order (v2.2.6, Workstream G).
 
-Production finding (v2.2.4): the parent planner performed an individual live Drive inspection for
-every track *before* it knew whether the track was locally eligible. A whole-library preview was
-deferred because of poor performance and absent measurable progress, and 359 resolved parent genres
-stayed blocked.
+Production finding (v2.2.5): the planner reported 323 metadata-eligible tracks and zero ready
+movements. ``run_parent_plan`` hardcoded ``current_folder_path``, ``destination_folder_id`` and
+``destination_folder_path`` to empty, so every candidate fell into "missing destination folder".
+The planner also read an absent folder ID as a missing folder, and it treated a missing verifier as
+a verified placement. The benchmark counted every track as a "measured" before figure and then
+invoked a synthetic verifier that always succeeded.
 
-This module reverses the order:
+This module keeps the cheap order (local eligibility first) and fixes the three defects:
 
-1. load the whole-library inventory (bulk, already stored);
-2. read manual authority;
-3. evaluate local parent eligibility with the shared authority contract;
-4. identify the candidates;
-5. discover and cache the destination folder structure;
-6. perform live verification only where it is required;
-7. produce exact movement and folder-creation proposals.
+1. Destination resolution goes through :class:`musicvault.core.folder_inventory.FolderInventory`, so
+   EXISTS, VERIFIED_MISSING, AMBIGUOUS, UNKNOWN and ERROR stay separate.
+2. No verification callback means no ready movement. A candidate without a verified current parent
+   is ``requires_live_verification``, never ``ready_to_move``.
+3. The benchmark reports a modelled before figure and an observed after figure, and says which is
+   which. A run without a real verifier is labelled a fixture.
 
 Safety is unchanged: live identity, ancestry, current location, destination and manual override are
-still checked before execution. Only the *order* changes, so a locally ineligible track costs zero
-Drive requests.
+still checked before execution. Only the *order* and the *facts* change.
 
-The module is pure: the caller supplies a folder cache and a verification callback, and the module
-counts every call it makes.
+The module is pure: the caller supplies the folder inventory and a verification callback, and the
+module counts every call it makes.
 """
 from __future__ import annotations
 
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from .authority_contract import parent_authority
+from .field_contract import values_agree
+from .folder_inventory import (
+    FolderInventory,
+    STATE_AMBIGUOUS,
+    STATE_ERROR,
+    STATE_EXISTS,
+    STATE_MISSING,
+    STATE_UNKNOWN,
+    normalise_name,
+    split_path,
+)
 
-PARENT_PLANNER_VERSION = "v2.2.5_parent_planner"
+PARENT_PLANNER_VERSION = "v2.2.6_parent_planner"
 
 STAGE_INVENTORY = "inventory"
 STAGE_MANUAL_AUTHORITY = "manual_authority"
@@ -51,34 +62,50 @@ STAGES: tuple = (
 OUTCOME_READY = "ready_to_move"
 OUTCOME_ALREADY_PLACED = "already_correctly_placed"
 OUTCOME_MISSING_FOLDER = "missing_destination_folder"
+OUTCOME_UNKNOWN_FOLDER = "destination_folder_unknown"
+OUTCOME_AMBIGUOUS_FOLDER = "destination_folder_ambiguous"
 OUTCOME_NEEDS_VERIFICATION = "requires_live_verification"
 OUTCOME_HELD_CONFLICT = "held_for_genuine_conflict"
 OUTCOME_HELD_MANUAL = "held_for_manual_authority"
 OUTCOME_HELD_METADATA = "held_for_metadata"
+OUTCOME_HELD_AUTHORITY = "held_for_authority_conflict"
+OUTCOME_REJECTED = "rejected"
+
+OUTCOMES: tuple = (
+    OUTCOME_READY,
+    OUTCOME_ALREADY_PLACED,
+    OUTCOME_MISSING_FOLDER,
+    OUTCOME_UNKNOWN_FOLDER,
+    OUTCOME_AMBIGUOUS_FOLDER,
+    OUTCOME_NEEDS_VERIFICATION,
+    OUTCOME_HELD_CONFLICT,
+    OUTCOME_HELD_MANUAL,
+    OUTCOME_HELD_METADATA,
+    OUTCOME_HELD_AUTHORITY,
+    OUTCOME_REJECTED,
+)
 
 
 class FolderCache:
-    """Verified folder ancestry cache. One lookup per folder ID, never per track."""
+    """Deprecated shim kept for callers from v2.2.5. Use FolderInventory instead."""
 
     def __init__(self) -> None:
-        self._entries: Dict[str, Dict[str, Any]] = {}
+        self._inventory = FolderInventory()
         self.lookups = 0
         self.hits = 0
 
     def get(self, folder_id: str) -> Optional[Dict[str, Any]]:
-        key = str(folder_id or "")
-        if key in self._entries:
-            self.hits += 1
-            return self._entries[key]
-        return None
+        return self._inventory._listings.get(str(folder_id or "")) and {
+            "verified": self._inventory._listings[str(folder_id or "")].complete
+        }
 
     def put(self, folder_id: str, entry: Mapping[str, Any]) -> None:
-        self._entries[str(folder_id or "")] = dict(entry)
+        self._inventory.seed(folder_id, {}, complete=bool(entry.get("verified", True)))
 
     def resolve(self, folder_id: str, loader: Callable[[str], Mapping[str, Any]]) -> Dict[str, Any]:
-        """Return a cached entry, or load it once and cache it."""
         cached = self.get(folder_id)
         if cached is not None:
+            self.hits += 1
             return cached
         self.lookups += 1
         entry = dict(loader(folder_id) or {})
@@ -86,7 +113,7 @@ class FolderCache:
         return entry
 
     def snapshot(self) -> Dict[str, Any]:
-        return {"folders": len(self._entries), "lookups": self.lookups, "hits": self.hits}
+        return {"folders": len(self._inventory._listings), "lookups": self.lookups, "hits": self.hits}
 
 
 def _text(value: Any) -> str:
@@ -94,31 +121,104 @@ def _text(value: Any) -> str:
 
 
 def _folder_path(parent_path: Any, parent_genre: Any) -> str:
-    base = _text(parent_path).rstrip("/")
+    base = "/".join(split_path(parent_path))
     genre = _text(parent_genre)
     if not genre:
         return base
     return f"{base}/{genre}" if base else genre
 
 
+def _destination_from_track(
+    track: Mapping[str, Any],
+    parent_genre: str,
+    *,
+    inventory: Optional[FolderInventory],
+    roots: Mapping[str, str],
+    destination_root_id: str,
+    destination_root_path: str,
+) -> Dict[str, Any]:
+    """Resolve this track's destination folder, keeping every folder fact separate."""
+    explicit_path = _text(track.get("destination_folder_path"))
+    explicit_id = _text(track.get("destination_folder_id"))
+    explicit_verified = bool(track.get("destination_folder_verified", False))
+    path = explicit_path or _folder_path(
+        _text(track.get("destination_root_path")) or destination_root_path, parent_genre
+    )
+
+    if explicit_id and explicit_verified:
+        return {
+            "state": STATE_EXISTS,
+            "folder_id": explicit_id,
+            "path": path,
+            "detail": "the caller supplied a verified destination folder ID",
+            "root": _text(track.get("destination_root")),
+        }
+    if inventory is None:
+        if explicit_id:
+            # A present ID is evidence that the folder was resolved elsewhere. Its existence was not
+            # re-read here, so the folder claim is used but the file placement still needs a verifier.
+            return {
+                "state": STATE_EXISTS,
+                "folder_id": explicit_id,
+                "path": path,
+                "detail": "a destination ID was supplied; the folder existence was not re-read",
+                "root": _text(track.get("destination_root")),
+            }
+        return {
+            "state": STATE_UNKNOWN,
+            "folder_id": "",
+            "path": path,
+            "detail": "no folder inventory and no destination folder ID: not read",
+            "root": _text(track.get("destination_root")),
+        }
+
+    if roots:
+        resolved = inventory.resolve_in_roots(
+            roots, path, preferred=_text(track.get("destination_root"))
+        )
+        if resolved.get("state") == STATE_EXISTS:
+            return resolved
+        if not destination_root_id and not explicit_path:
+            return resolved
+        # A configured single root narrows the search to that root.
+        if destination_root_id:
+            single = inventory.resolve(destination_root_id, path)
+            return {**single, "root": _text(track.get("destination_root"))}
+        return resolved
+
+    root_id = destination_root_id or _text(track.get("destination_root_id"))
+    resolved = inventory.resolve(root_id, path)
+    resolved["root"] = _text(track.get("destination_root"))
+    if explicit_id and resolved.get("state") != STATE_AMBIGUOUS:
+        # An explicit ID is only usable when the inventory does not contradict it.
+        return resolved
+    return resolved
+
+
 def plan_parent_movements(
     tracks: Iterable[Mapping[str, Any]],
     *,
-    folder_cache: Optional[FolderCache] = None,
-    folder_loader: Optional[Callable[[str], Mapping[str, Any]]] = None,
+    inventory: Optional[FolderInventory] = None,
+    roots: Optional[Mapping[str, str]] = None,
+    destination_root_id: str = "",
+    destination_root_path: str = "",
     verify: Optional[Callable[[str], Mapping[str, Any]]] = None,
-    destination_root: str = "",
     stage_hook: Optional[Callable[[str, Mapping[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     """Plan parent movements in the safe, cheap order.
 
     Each track mapping carries ``file_id``, ``name``, ``parent_genre``, ``parent_confidence``,
     ``parent_provenance``, ``manual_lock``, ``conflicts``, ``identity_verified``, ``quarantined``,
-    ``current_folder_id``, ``current_folder_path``, ``destination_folder_id`` and
-    ``destination_folder_path``. ``verify`` is called only for a locally eligible candidate whose
-    placement cannot be decided from the cached inventory.
+    ``current_folder_id``, ``current_folder_path``, ``destination_folder_path``,
+    ``destination_folder_id`` (with ``destination_folder_verified``), ``sheet_genre`` and
+    ``source_root``.
+
+    ``verify(file_id)`` must return ``{"verified": bool, "current_folder_id": str,
+    "current_folder_path": str, "trashed": bool, "missing": bool}``. It is called only for a locally
+    eligible candidate whose placement cannot be decided from verified facts.
     """
-    cache = folder_cache if folder_cache is not None else FolderCache()
+    inv = inventory
+    root_map = dict(roots or {})
     rows = list(tracks or [])
     stage_counts: Dict[str, int] = {stage: 0 for stage in STAGES}
 
@@ -134,6 +234,7 @@ def plan_parent_movements(
     held_conflict: List[str] = []
     held_manual: List[str] = []
     held_metadata: List[str] = []
+    held_authority: List[str] = []
     for track in rows:
         fid = _text(track.get("file_id"))
         if not fid:
@@ -162,37 +263,39 @@ def plan_parent_movements(
         if not parent["parent_routing_eligible"]:
             held_metadata.append(fid)
             continue
+        sheet_genre = _text(track.get("sheet_genre"))
+        if sheet_genre and not values_agree("genre", sheet_genre, parent["parent_value"]):
+            # The parent classification used by the move must be the accepted authority.
+            held_authority.append(fid)
+            continue
         candidates.append({"track": track, "parent": parent})
 
     stage(STAGE_CANDIDATES, {"candidates": len(candidates)})
 
-    # Destination folder structure is discovered once per folder, then cached.
     folder_decisions: Dict[str, Dict[str, Any]] = {}
     for candidate in candidates:
         track = candidate["track"]
-        path = _text(track.get("destination_folder_path")) or _folder_path(
-            destination_root, candidate["parent"]["parent_value"]
+        resolved = _destination_from_track(
+            track,
+            candidate["parent"]["parent_value"],
+            inventory=inv,
+            roots=root_map,
+            destination_root_id=destination_root_id,
+            destination_root_path=destination_root_path,
         )
-        candidate["destination_path"] = path
-        folder_id = _text(track.get("destination_folder_id"))
-        if folder_id:
-            if folder_loader is not None:
-                entry = cache.resolve(folder_id, folder_loader)
-                candidate["destination_verified"] = bool(entry.get("verified", True))
-            else:
-                entry = cache.get(folder_id) or {}
-                candidate["destination_verified"] = bool(entry.get("verified", False))
-            candidate["destination_folder_id"] = folder_id
-        else:
-            candidate["destination_folder_id"] = ""
-            candidate["destination_verified"] = False
+        candidate["destination"] = resolved
+        path = _text(resolved.get("path")) or _folder_path(destination_root_path, candidate["parent"]["parent_value"])
         folder_decisions.setdefault(
             path,
             {
                 "path": path,
-                "folder_id": candidate["destination_folder_id"],
-                "exists": bool(candidate["destination_folder_id"]),
-                "create_required": not bool(candidate["destination_folder_id"]),
+                "root": _text(resolved.get("root")),
+                "state": _text(resolved.get("state")),
+                "folder_id": _text(resolved.get("folder_id")),
+                "exists": resolved.get("state") == STATE_EXISTS,
+                "create_required": resolved.get("state") == STATE_MISSING,
+                "ambiguous_ids": list(resolved.get("ambiguous_ids") or []),
+                "detail": _text(resolved.get("detail")),
             },
         )
     stage(STAGE_FOLDER_STRUCTURE, {"folders": len(folder_decisions)})
@@ -204,67 +307,136 @@ def plan_parent_movements(
         "ready_to_move": 0,
         "already_correctly_placed": 0,
         "missing_destination_folder": 0,
+        "destination_folder_unknown": 0,
+        "destination_folder_ambiguous": 0,
         "held_for_genuine_conflict": len(held_conflict),
         "held_for_manual_authority": len(held_manual),
         "held_for_metadata": len(held_metadata),
+        "held_for_authority_conflict": len(held_authority),
+        "rejected": 0,
     }
     for candidate in candidates:
         track = candidate["track"]
+        parent_value = candidate["parent"]["parent_value"]
         fid = _text(track.get("file_id"))
         current_id = _text(track.get("current_folder_id"))
-        destination_id = candidate["destination_folder_id"]
         current_path = _text(track.get("current_folder_path"))
-        destination_path = candidate["destination_path"]
+        destination = candidate["destination"]
+        destination_state = _text(destination.get("state"))
+        destination_id = _text(destination.get("folder_id"))
+        destination_path = _text(destination.get("path")) or _folder_path(
+            destination_root_path, parent_value
+        )
+        base = {
+            "file_id": fid,
+            "name": _text(track.get("name")),
+            "parent_genre": parent_value,
+            "source_root": _text(track.get("source_root")),
+            "destination_root": _text(destination.get("root")),
+            "current_folder_id": current_id,
+            "current_folder_path": current_path,
+            "destination_folder_id": destination_id,
+            "destination_path": destination_path,
+        }
 
-        if destination_id and current_id and destination_id == current_id:
-            counts["already_correctly_placed"] += 1
+        if destination_state in (STATE_UNKNOWN, STATE_ERROR):
+            counts["destination_folder_unknown"] += 1
             proposals.append(
                 {
-                    "file_id": fid,
-                    "name": _text(track.get("name")),
-                    "outcome": OUTCOME_ALREADY_PLACED,
-                    "parent_genre": candidate["parent"]["parent_value"],
-                    "current_folder_id": current_id,
-                    "destination_folder_id": destination_id,
-                    "destination_path": destination_path,
+                    **base,
+                    "outcome": OUTCOME_UNKNOWN_FOLDER,
+                    "detail": _text(destination.get("detail")) or "the destination was not verified",
+                    "create_folder": False,
                 }
             )
             continue
-
-        if not destination_id:
+        if destination_state == STATE_AMBIGUOUS:
+            counts["destination_folder_ambiguous"] += 1
+            proposals.append(
+                {
+                    **base,
+                    "outcome": OUTCOME_AMBIGUOUS_FOLDER,
+                    "detail": _text(destination.get("detail")),
+                    "ambiguous_ids": list(destination.get("ambiguous_ids") or []),
+                    "create_folder": False,
+                }
+            )
+            continue
+        if destination_state == STATE_MISSING:
             counts["missing_destination_folder"] += 1
             proposals.append(
                 {
-                    "file_id": fid,
-                    "name": _text(track.get("name")),
+                    **base,
                     "outcome": OUTCOME_MISSING_FOLDER,
-                    "parent_genre": candidate["parent"]["parent_value"],
-                    "destination_path": destination_path,
+                    "detail": _text(destination.get("detail")),
                     "create_folder": True,
+                    "create_parent_id": _text(destination.get("parent_id")),
+                }
+            )
+            continue
+        if destination_state != STATE_EXISTS or not destination_id:
+            counts["destination_folder_unknown"] += 1
+            proposals.append(
+                {
+                    **base,
+                    "outcome": OUTCOME_UNKNOWN_FOLDER,
+                    "detail": "the destination state is not usable",
+                    "create_folder": False,
                 }
             )
             continue
 
-        verified = True
-        if verify is not None and not candidate["destination_verified"]:
+        # Placement facts. ID equality is proof. A path match is proof only for a verified folder.
+        if current_id and current_id == destination_id:
+            counts["already_correctly_placed"] += 1
+            proposals.append(
+                {**base, "outcome": OUTCOME_ALREADY_PLACED, "detail": "the current parent is the destination"}
+            )
+            continue
+        if current_path and normalise_name(current_path) == normalise_name(destination_path):
+            counts["already_correctly_placed"] += 1
+            proposals.append(
+                {**base, "outcome": OUTCOME_ALREADY_PLACED, "detail": "the current path is the destination path"}
+            )
+            continue
+
+        if verify is None:
             counts["requires_live_verification"] += 1
-            stage(STAGE_LIVE_VERIFICATION, {"file_id": fid})
-            result = dict(verify(fid) or {})
-            verified = bool(result.get("verified", False))
-            if result.get("current_folder_id"):
-                current_id = _text(result["current_folder_id"])
-            if result.get("current_folder_path"):
-                current_path = _text(result["current_folder_path"])
+            proposals.append(
+                {
+                    **base,
+                    "outcome": OUTCOME_NEEDS_VERIFICATION,
+                    "detail": "no verification callback: the current parent cannot be confirmed",
+                }
+            )
+            continue
+
+        counts["requires_live_verification"] += 1
+        stage(STAGE_LIVE_VERIFICATION, {"file_id": fid})
+        result = dict(verify(fid) or {})
+        if result.get("missing") or result.get("trashed"):
+            counts["rejected"] += 1
+            proposals.append(
+                {
+                    **base,
+                    "outcome": OUTCOME_REJECTED,
+                    "detail": "the file is missing, trashed or unreadable",
+                }
+            )
+            continue
+        verified = result.get("verified") is True
+        if result.get("current_folder_id"):
+            current_id = _text(result["current_folder_id"])
+        if result.get("current_folder_path"):
+            current_path = _text(result["current_folder_path"])
         if not verified:
             proposals.append(
                 {
-                    "file_id": fid,
-                    "name": _text(track.get("name")),
+                    **base,
                     "outcome": OUTCOME_NEEDS_VERIFICATION,
-                    "parent_genre": candidate["parent"]["parent_value"],
                     "current_folder_id": current_id,
-                    "destination_folder_id": destination_id,
-                    "destination_path": destination_path,
+                    "current_folder_path": current_path,
+                    "detail": "the verifier did not confirm the current parent",
                 }
             )
             continue
@@ -272,38 +444,76 @@ def plan_parent_movements(
             counts["already_correctly_placed"] += 1
             proposals.append(
                 {
-                    "file_id": fid,
-                    "name": _text(track.get("name")),
+                    **base,
                     "outcome": OUTCOME_ALREADY_PLACED,
-                    "parent_genre": candidate["parent"]["parent_value"],
                     "current_folder_id": current_id,
-                    "destination_folder_id": destination_id,
-                    "destination_path": destination_path,
+                    "current_folder_path": current_path,
+                    "detail": "the verified current parent is the destination",
+                }
+            )
+            continue
+        if current_path and normalise_name(current_path) == normalise_name(destination_path):
+            counts["already_correctly_placed"] += 1
+            proposals.append(
+                {
+                    **base,
+                    "outcome": OUTCOME_ALREADY_PLACED,
+                    "current_folder_id": current_id,
+                    "current_folder_path": current_path,
+                    "detail": "the verified current path is the destination path",
+                }
+            )
+            continue
+        if not current_id:
+            proposals.append(
+                {
+                    **base,
+                    "outcome": OUTCOME_NEEDS_VERIFICATION,
+                    "current_folder_id": "",
+                    "current_folder_path": current_path,
+                    "detail": "the verifier returned no current parent ID",
                 }
             )
             continue
         counts["ready_to_move"] += 1
         proposals.append(
             {
-                "file_id": fid,
-                "name": _text(track.get("name")),
+                **base,
                 "outcome": OUTCOME_READY,
-                "parent_genre": candidate["parent"]["parent_value"],
                 "current_folder_id": current_id,
                 "current_folder_path": current_path,
-                "destination_folder_id": destination_id,
-                "destination_path": destination_path,
+                "detail": "the verified current parent differs from the verified destination",
             }
         )
     stage(STAGE_PROPOSALS, {"proposals": len(proposals)})
+
+    outcome_counts = {outcome: 0 for outcome in OUTCOMES}
+    for proposal in proposals:
+        outcome_counts[proposal["outcome"]] = outcome_counts.get(proposal["outcome"], 0) + 1
+    accounted = sum(outcome_counts.values())
+    source_split = {"source": 0, "vault": 0, "unknown": 0}
+    for proposal in proposals:
+        role = _text(proposal.get("source_root")).lower()
+        if role in ("source", "vault"):
+            source_split[role] += 1
+        else:
+            source_split["unknown"] += 1
 
     return {
         "version": PARENT_PLANNER_VERSION,
         "tracks": len(rows),
         "counts": counts,
         "proposals": proposals,
+        "outcome_counts": outcome_counts,
+        "reconciliation": {
+            "candidates": len(candidates),
+            "proposals": len(proposals),
+            "accounted": accounted,
+            "balanced": accounted == len(candidates) == len(proposals),
+            "by_source": source_split,
+        },
         "folder_decisions": sorted(folder_decisions.values(), key=lambda item: item["path"]),
-        "folder_cache": cache.snapshot(),
+        "folder_inventory": inv.snapshot() if inv is not None else None,
         "stages": stage_counts,
         "stage_order": list(STAGES),
         "safety": {
@@ -311,10 +521,14 @@ def plan_parent_movements(
             "live_verification_only_for_candidates": True,
             "manual_authority_preserved": True,
             "no_arbitrary_folder_creation": True,
+            "no_ready_move_without_verification": True,
+            "ambiguous_folder_never_created": True,
+            "incomplete_read_never_creates": True,
         },
         "note": (
             "Local eligibility is decided before any live inspection, so an ineligible track costs "
-            "no Drive request. Folder creation is proposed once per path."
+            "no Drive request. A folder is created once per verified-missing path, and only after "
+            "approval. No track is ready to move without a verified current parent."
         ),
     }
 
@@ -322,38 +536,66 @@ def plan_parent_movements(
 def benchmark_planner(
     tracks: Sequence[Mapping[str, Any]],
     *,
+    inventory: Optional[FolderInventory] = None,
+    roots: Optional[Mapping[str, str]] = None,
+    destination_root_id: str = "",
+    destination_root_path: str = "",
     verify: Optional[Callable[[str], Mapping[str, Any]]] = None,
-    destination_root: str = "",
 ) -> Dict[str, Any]:
-    """Measure Drive requests before and after the reversed order.
+    """Compare the modelled v2.2.4 order with observed calls in this order.
 
-    "Before" is one live inspection per track (the v2.2.4 order). "After" is the number of calls the
-    planner actually makes. Both numbers are measured, not estimated.
+    ``modelled_before_calls`` is exactly ``len(tracks)``: one live inspection per track under the
+    v2.2.4 order. It is a model, not a measurement. ``observed_after_calls`` counts the verification
+    calls and folder-inventory reads that this planner actually made. When no verifier is supplied
+    the run is a fixture: nothing is reported as measured.
     """
     calls = {"count": 0}
 
     def counting_verify(file_id: str) -> Mapping[str, Any]:
         calls["count"] += 1
-        if verify is not None:
-            return verify(file_id)
-        return {"verified": True}
+        if verify is None:
+            raise RuntimeError("no verifier was supplied to the benchmark")
+        return verify(file_id)
 
+    before_inventory_requests = inventory.requests if inventory is not None else 0
     plan = plan_parent_movements(
         tracks,
-        verify=counting_verify,
-        destination_root=destination_root,
+        inventory=inventory,
+        roots=roots,
+        destination_root_id=destination_root_id,
+        destination_root_path=destination_root_path,
+        verify=counting_verify if verify is not None else None,
     )
-    before = len(list(tracks or []))
-    after = calls["count"]
+    after_inventory_requests = inventory.requests if inventory is not None else 0
+    modelled_before = len(list(tracks or []))
+    observed_after = calls["count"] + max(0, after_inventory_requests - before_inventory_requests)
+    is_fixture = verify is None
     return {
         "version": PARENT_PLANNER_VERSION,
-        "tracks": before,
-        "drive_requests_before": before,
-        "drive_requests_after": after,
-        "reduction": before - after,
-        "reduction_percent": round(100.0 * (before - after) / before, 2) if before else 0.0,
+        "tracks": modelled_before,
+        "modelled_before_calls": modelled_before,
+        "observed_after_calls": observed_after,
+        "observed_verification_calls": calls["count"],
+        "observed_folder_reads": max(0, after_inventory_requests - before_inventory_requests),
+        "reduction": modelled_before - observed_after,
+        "reduction_percent": (
+            round(100.0 * (modelled_before - observed_after) / modelled_before, 2)
+            if modelled_before
+            else 0.0
+        ),
         "counts": plan["counts"],
-        "folder_cache": plan["folder_cache"],
-        "measured": True,
-        "note": "Both figures are counted from executed calls, not estimated.",
+        "folder_inventory": plan.get("folder_inventory"),
+        "measured": not is_fixture,
+        "evidence": (
+            "fixture_planner_calls_only" if is_fixture else "modelled_before_vs_observed_after"
+        ),
+        "before_is_modelled": True,
+        "after_is_observed": True,
+        "note": (
+            "The before figure models the v2.2.4 order (one request per track). The after figure "
+            "counts the calls this run made. A fixture run makes no live Drive call and is not a "
+            "production measurement."
+            if is_fixture
+            else "The before figure is modelled; the after figure is observed from this run."
+        ),
     }

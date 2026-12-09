@@ -75,10 +75,12 @@ from .v225 import (
     run_authority_report,
     run_catalogue_authority,
     run_export_status,
+    run_genre_quality,
     run_guided_workflow,
     run_hdrr_authority,
     run_parent_plan,
     run_research_plan,
+    run_sheet_batches,
     run_sheet_field_plan,
     run_work_report,
 )
@@ -776,10 +778,15 @@ def main_menu(config: Config, db: Database) -> None:
             print("  57. Work report (count reconciliation)")
             print("  58. Export directory & manifest")
             print("  59. Guided workflow v2.2.5 (assess → plan → approve)")
+            print("  v2.2.6 EXECUTION (bounded, resumable)")
+            print("  60. Prepare Sheet write batches from the live plan")
+            print("  61. Approve & run the next Sheet batch (verified read-back)")
+            print("  62. Resume / reconcile the Sheet batch queue")
+            print("  63. Genre & HDRR quality diagnostics")
             print("   0. Exit")
             print("=" * width)
 
-            choice = input("Select an option [0-59]: ").strip().lower()
+            choice = input("Select an option [0-63]: ").strip().lower()
             if choice in ("0", "q", "exit"):
                 print("\nExiting MusicVault. Checkpoints are preserved.\n")
                 break
@@ -1075,6 +1082,7 @@ def main_menu(config: Config, db: Database) -> None:
                     ),
                     config,
                 )
+                print("  To act on this plan, use option 60 to prepare bounded batches.")
                 _pause()
             elif choice == "56":
                 _safe(
@@ -1106,8 +1114,106 @@ def main_menu(config: Config, db: Database) -> None:
                     config,
                 )
                 _pause()
+            elif choice == "60":
+                pilot = _ask("Build one pilot batch from up to 25 exact file IDs (yes/no)", "no").lower() in ("yes", "y")
+                selected = None
+                if pilot:
+                    raw = _ask("Exact file IDs, comma separated (max 25)", "") or ""
+                    selected = [item.strip() for item in raw.split(",") if item.strip()][:25]
+                _safe(
+                    "Sheet batch queue",
+                    lambda: run_sheet_batches(
+                        config,
+                        db,
+                        action="prepare",
+                        scope=_ask("Scope: all / source / vault", "all").lower(),
+                        selected_file_ids=selected,
+                        label="pilot" if pilot else "bulk",
+                    ),
+                    config,
+                )
+                _pause()
+            elif choice == "61":
+                from .v225 import _export_root, load_sheet_queue
+
+                latest = sorted(_export_root(config).glob("sheet_batch_queue_*.json"))
+                if not latest:
+                    print("[!] No queue file. Run option 60 first.")
+                    print("[i] Nothing was written.")
+                    _pause()
+                    continue
+                queue_path = latest[-1]
+                queue = load_sheet_queue(queue_path)
+                print(f"\n  Queue:   {queue_path}")
+                print(f"  Digest:  {queue.get('queue_sha256', '')}")
+                counts = queue.get("counts") or {}
+                print(
+                    f"  Scope:   {counts.get('batches', 0)} batches, {counts.get('rows', 0)} rows, "
+                    f"{counts.get('cells', 0)} cells"
+                )
+                if not _yes("Approve exactly this queue digest and run one batch"):
+                    print("[i] Not approved. Nothing was written.")
+                    _pause()
+                    continue
+
+                def _approve_and_run():
+                    run_sheet_batches(
+                        config,
+                        db,
+                        action="approve",
+                        queue_path=queue_path,
+                        confirm_sha256=str(queue.get("queue_sha256") or ""),
+                    )
+                    return run_sheet_batches(
+                        config,
+                        db,
+                        action="run",
+                        queue_path=queue_path,
+                    )
+
+                _safe("Approve and run one batch", _approve_and_run, config)
+                _pause()
+            elif choice == "62":
+                from .v225 import _export_root
+
+                latest = sorted(_export_root(config).glob("sheet_batch_queue_*.json"))
+                if not latest:
+                    print("[!] No queue file. Run option 60 first.")
+                    _pause()
+                    continue
+                _safe(
+                    "Resume Sheet batch queue",
+                    lambda: run_sheet_batches(
+                        config,
+                        db,
+                        action="resume",
+                        queue_path=latest[-1],
+                        max_batches=int(_ask("Maximum batches this run", "5") or "5"),
+                    ),
+                    config,
+                )
+                _safe(
+                    "Reconcile Sheet batch queue",
+                    lambda: run_sheet_batches(
+                        config, db, action="reconcile", queue_path=latest[-1]
+                    ),
+                    config,
+                )
+                _pause()
+            elif choice == "63":
+                _safe(
+                    "Genre quality diagnostics",
+                    lambda: run_genre_quality(
+                        config,
+                        db,
+                        scope=_ask("Scope: all / source / vault", "all").lower(),
+                        export=_yes("Export the diagnostics"),
+                    ),
+                    config,
+                )
+                _pause()
             else:
-                print("[!] Enter a number from 0 to 59.")
+                print("[!] Enter a number from 0 to 63.")
         except (KeyboardInterrupt, EOFError):
             print("\n[i] Interrupted cleanly. Checkpoints preserved.\n")
             break

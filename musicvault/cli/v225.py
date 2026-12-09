@@ -14,7 +14,9 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 from ..config import Config
 from ..db import Database
 
-VERSION = "2.2.5"
+VERSION = "2.2.6"
+
+SHEET_BATCH_MAX_ROWS = 25
 
 
 def _export(operation: str, payload: Mapping[str, Any], *, rows: Optional[Sequence[Mapping[str, Any]]] = None, config: Config, batch: Optional[int] = None) -> Dict[str, Any]:
@@ -523,10 +525,17 @@ def _run_live_sheet_plan(
     counts = plan["counts"]
     print(f"  Tracks compared:            {counts['rows']}")
     print(f"  Cells to write:             {counts['write']}")
+    print(
+        f"    fill / correction / placeholder: {counts.get('fill_write', 0)} / "
+        f"{counts.get('correction_write', 0)} / {counts.get('placeholder_write', 0)}"
+    )
     print(f"  No-op cells:                {counts['noop']}")
     print(f"  Held cells/rows:            {counts['hold']}")
     print(f"  Rows planned:               {plan.get('rows_planned', 0)}")
     print(f"  Plan digest:                {str(plan.get('preview_sha256') or '')[:16]}…")
+    if plan.get("batch_estimate"):
+        print(f"  Bounded batches needed:     {plan['batch_estimate']} at 25 rows each")
+        print("  The full ledger is kept. Use option 60 to prepare executable batches.")
     if snapshot.errors:
         for error in snapshot.errors:
             print(f"  [!] {error}")
@@ -577,6 +586,55 @@ def _run_live_sheet_plan(
 # Workstream G -- parent movement planner
 # ------------------------------------------------------------------------------------------------
 
+def _folder_inventory(config: Config, *, live: bool = True, cache: Any = None):
+    """Build a verified folder inventory from the real Drive service, or report why not.
+
+    Without credentials the inventory has no lister. Every unresolved path is then UNKNOWN, never
+    VERIFIED_MISSING, so a preview cannot propose a duplicate folder from no evidence.
+    """
+    from ..core.folder_inventory import FolderInventory
+
+    if cache is not None and hasattr(cache, "get_children_folders"):
+        return FolderInventory(cache.get_children_folders), cache
+    if not live:
+        return FolderInventory(None), None
+    try:
+        from ..auth import GoogleAuthManager
+        from ..services.drive import DriveService
+
+        creds = GoogleAuthManager(config).get_credentials(allow_interactive=False)
+        if not creds:
+            return FolderInventory(None), None
+        service = DriveService(creds)
+        return FolderInventory(service.get_children_folders), service
+    except Exception as exc:  # noqa: BLE001 - the inventory reports the limitation
+        print(f"  [!] Live folder inventory unavailable: {type(exc).__name__}: {exc}")
+        return FolderInventory(None), None
+
+
+def _parent_verify(service: Any, limit: int) -> Optional[Any]:
+    """A bounded, read-only verification callback for eligible candidates."""
+    if service is None or int(limit or 0) <= 0:
+        return None
+    state = {"used": 0}
+
+    def verify(file_id: str) -> Dict[str, Any]:
+        if state["used"] >= int(limit):
+            return {"verified": False, "detail": "the verification budget is exhausted"}
+        state["used"] += 1
+        info = service.inspect_file(file_id) or {}
+        parents = list(info.get("parents") or [])
+        return {
+            "verified": len(parents) == 1 and not info.get("trashed"),
+            "current_folder_id": parents[0] if len(parents) == 1 else "",
+            "current_folder_path": "",
+            "trashed": bool(info.get("trashed")),
+            "missing": False,
+        }
+
+    return verify
+
+
 def run_parent_plan(
     config: Config,
     db: Database,
@@ -584,19 +642,33 @@ def run_parent_plan(
     scope: str = "all",
     export: bool = False,
     limit: int = 0,
+    live_folders: bool = True,
+    verify_limit: int = 0,
+    drive: Optional[Any] = None,
 ) -> Dict[str, Any]:
+    """Plan parent movements against the real configured roots and folder inventory."""
     from ..core.library_authority import load_current_folders
     from ..core.parent_planner import benchmark_planner, plan_parent_movements
 
     loaded = _load(config, db, scope, limit=limit)
-    folders = load_current_folders(db, [str(record.get("file_id")) for record in loaded["tracks"]])
+    ids = [str(record.get("file_id")) for record in loaded["tracks"]]
+    folders = load_current_folders(db, ids)
+    roots = {
+        "source": config.source_folder_id,
+        "vault": config.vault_folder_id,
+    }
+    inventory, service = _folder_inventory(config, live=live_folders, cache=drive)
     tracks = []
     for record in loaded["tracks"]:
+        fid = str(record.get("file_id"))
         fields = record.get("fields") or {}
         genre = fields.get("genre") or {}
+        membership = folders.get(fid) or {}
+        role = "vault" if membership.get("vault") else "source" if membership.get("source") else ""
+        current_id = membership.get(role) or membership.get("vault") or membership.get("source") or ""
         tracks.append(
             {
-                "file_id": record.get("file_id"),
+                "file_id": fid,
                 "name": record.get("name"),
                 "parent_genre": genre.get("resolved_value"),
                 "parent_confidence": genre.get("confidence"),
@@ -610,33 +682,62 @@ def run_parent_plan(
                 "pending_genre_authority": record.get("pending_genre_authority") or [],
                 "pending_unrelated_providers": record.get("pending_unrelated_providers") or [],
                 "subgenre_resolved": bool((fields.get("subgenre") or {}).get("resolved_value")),
-                "current_folder_id": (folders.get(str(record.get("file_id"))) or {}).get(
-                    "destination", ""
-                ),
+                "current_folder_id": current_id,
                 "current_folder_path": "",
-                "destination_folder_id": "",
-                "destination_folder_path": "",
+                "sheet_genre": (fields.get("genre") or {}).get("sheet_value") or "",
+                "source_root": role,
+                "destination_root": "vault",
             }
         )
-    plan = plan_parent_movements(tracks)
-    benchmark = benchmark_planner(tracks)
+    verify = _parent_verify(service, verify_limit)
+    plan = plan_parent_movements(
+        tracks,
+        inventory=inventory,
+        roots=roots,
+        destination_root_id=roots["vault"],
+        destination_root_path="",
+        verify=verify,
+    )
+    # The benchmark re-uses the same inventory so a cache hit stays a cache hit.
+    benchmark = benchmark_planner(
+        tracks,
+        inventory=inventory,
+        roots=roots,
+        destination_root_id=roots["vault"],
+        # The preview verification budget is spent by the plan. The benchmark reuses the same
+        # inventory cache and never invents a successful verification.
+        verify=None,
+    )
     counts = plan["counts"]
-    print("\n=== PARENT MOVEMENT PLAN (LOCAL FIRST) ===")
+    print("\n=== PARENT MOVEMENT PLAN (REAL ROOTS AND FOLDER INVENTORY) ===")
+    print(f"  Scope:                      {loaded['scope']}")
     print(f"  Tracks:                     {plan['tracks']}")
+    print(f"  Vault root:                 {roots['vault'] or '(not configured)'}")
+    inv = plan.get("folder_inventory") or {}
+    print(f"  Folder reads:               {inv.get('requests', 0)} (cache hits {inv.get('cache_hits', 0)})")
     print(f"  Metadata eligible:          {counts['metadata_eligible']}")
     print(f"  Ready to move:              {counts['ready_to_move']}")
     print(f"  Already correctly placed:   {counts['already_correctly_placed']}")
-    print(f"  Missing destination folder: {counts['missing_destination_folder']}")
+    print(f"  Missing destination folder: {counts['missing_destination_folder']} (verified missing only)")
+    print(f"  Destination folder unknown: {counts['destination_folder_unknown']}")
+    print(f"  Destination ambiguous:     {counts['destination_folder_ambiguous']}")
     print(f"  Requires live verification: {counts['requires_live_verification']}")
     print(f"  Held for conflict:          {counts['held_for_genuine_conflict']}")
     print(f"  Held for manual authority:  {counts['held_for_manual_authority']}")
     print(f"  Held for metadata:          {counts['held_for_metadata']}")
+    print(f"  Held for authority conflict:{counts['held_for_authority_conflict']:>5}")
+    print(f"  Rejected (missing/trashed): {counts['rejected']}")
+    recon = plan.get("reconciliation") or {}
+    print(f"  Outcomes reconcile:         {recon.get('balanced')} ({recon.get('accounted')}/{recon.get('candidates')})")
+    split = recon.get("by_source") or {}
+    print(f"  Source split:               source={split.get('source', 0)} vault={split.get('vault', 0)} unknown={split.get('unknown', 0)}")
     print(
-        f"  Drive requests: before={benchmark['drive_requests_before']} "
-        f"after={benchmark['drive_requests_after']} "
-        f"reduction={benchmark['reduction']} ({benchmark['reduction_percent']}%)"
+        f"  Drive calls: modelled-before={benchmark['modelled_before_calls']} "
+        f"observed-after={benchmark['observed_after_calls']} "
+        f"evidence={benchmark['evidence']}"
     )
-    print("  Request counts are measured from executed planner calls; no live Drive call was made.")
+    if verify is None:
+        print("  No per-file verification ran, so no track is reported ready to move.")
     payload = {"version": VERSION, "plan": plan, "benchmark": benchmark}
     if export:
         written = _export("master_parent_plan", payload, rows=plan["proposals"], config=config)
@@ -647,8 +748,390 @@ def run_parent_plan(
 
 
 # ------------------------------------------------------------------------------------------------
+# Workstream L -- bounded Sheet batch queue
+# ------------------------------------------------------------------------------------------------
+
+def _export_root(config: Config) -> Path:
+    from ..core.exports import resolve_export_dir
+
+    return Path(str(resolve_export_dir(config)["path"]))
+
+
+def _write_json_file(config: Config, name: str, payload: Mapping[str, Any]) -> Path:
+    """Atomic, collision-safe JSON write inside the resolved export directory."""
+    import json
+
+    base = _export_root(config)
+    base.mkdir(parents=True, exist_ok=True)
+    from datetime import datetime, timezone
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    target = base / f"{name}_{VERSION}_{stamp}.json"
+    temp = target.with_suffix(".tmp")
+    temp.write_text(json.dumps(payload, sort_keys=True, indent=2, ensure_ascii=False), encoding="utf-8")
+    temp.replace(target)
+    return target
+
+
+def _read_json_file(path: Any) -> Dict[str, Any]:
+    import json
+
+    return dict(json.loads(Path(str(path)).read_text(encoding="utf-8")))
+
+
+def load_sheet_queue(path: Any) -> Dict[str, Any]:
+    """Load a saved Sheet batch queue for the menu and the CLI."""
+    payload = _read_json_file(path)
+    return dict(payload.get("queue") or payload)
+
+
+def run_sheet_batches(
+    config: Config,
+    db: Database,
+    *,
+    action: str = "prepare",
+    scope: str = "all",
+    max_rows: int = SHEET_BATCH_MAX_ROWS,
+    selected_file_ids: Optional[Sequence[str]] = None,
+    queue_path: Optional[Any] = None,
+    journal_path: Optional[Any] = None,
+    confirm_sha256: str = "",
+    batch_id: str = "",
+    max_batches: int = 1,
+    export: bool = False,
+    live: bool = True,
+    sheets_override: Optional[Any] = None,
+    label: str = "bulk",
+) -> Dict[str, Any]:
+    """Prepare, approve, run, resume and reconcile bounded Sheet batches.
+
+    ``prepare`` reads the live Tracks tab once and writes the full queue with one digest per batch.
+    ``approve`` binds the exact displayed queue digest. ``run`` executes at most one batch through
+    the production executor, with real read-back. ``resume`` continues a queue that a restart
+    interrupted. ``reconcile`` reports every queued row exactly once.
+    """
+    from ..core.sheet_batch_queue import (
+        JOURNAL_NAME,
+        append_journal,
+        approve_queue,
+        batch_payload,
+        build_batch_queue,
+        next_runnable_batch,
+        plan_resume,
+        reconcile_queue,
+    )
+    from ..core.sheet_live import build_live_field_plan, read_sheet_snapshot, snapshot_fingerprint
+
+    action = str(action or "prepare").strip().lower()
+    journal = Path(str(journal_path)) if journal_path else _export_root(config) / JOURNAL_NAME
+
+    if action == "prepare":
+        if not live:
+            raise RuntimeError("Preparing Sheet batches needs a live Tracks read.")
+        sheets = _resolve_sheets(config, sheets_override)
+        if sheets is None:
+            raise RuntimeError("Google authentication is required for a live Sheet read.")
+        snapshot = read_sheet_snapshot(sheets, config.sheet_id)
+        loaded = _load(config, db, scope)
+        plan = build_live_field_plan(
+            snapshot,
+            loaded["tracks"],
+            approval_id=f"v226-{snapshot.spreadsheet_id[:8]}",
+            max_row_updates=max_rows,
+        )
+        queue = build_batch_queue(
+            plan, max_rows=max_rows, selected_file_ids=selected_file_ids, label=label
+        )
+        print("\n=== SHEET WRITE QUEUE (FULL LEDGER, BOUNDED BATCHES) ===")
+        print(f"  Spreadsheet:                {snapshot.spreadsheet_id}")
+        print(f"  Read status:                {snapshot.status}")
+        print(f"  Write rows in ledger:       {plan.get('counts', {}).get('write', 0)}")
+        counts = plan.get("counts") or {}
+        print(f"  Fill / correction / placeholder: {counts.get('fill_write', 0)} / {counts.get('correction_write', 0)} / {counts.get('placeholder_write', 0)}")
+        if queue.get("status") != "queued":
+            print(f"  [!] {queue.get('detail')}")
+            return {"version": VERSION, "action": action, "queue": queue}
+        qcounts = queue["counts"]
+        print(f"  Batches:                    {qcounts['batches']} (max {queue['max_rows_per_batch']} rows each)")
+        print(f"  Rows queued:                {qcounts['rows']} (each row exactly once)")
+        print(f"  Cells queued:               {qcounts['cells']}")
+        print(f"  Queue digest:               {queue['queue_sha256']}")
+        for batch in queue["batches"][:5]:
+            print(
+                f"    {batch['batch_id']} rows={batch['row_count']} cells={batch['cell_count']} "
+                f"digest={batch['digest'][:16]}…"
+            )
+        if len(queue["batches"]) > 5:
+            print(f"    … {len(queue['batches']) - 5} more batches in the manifest")
+        path = _write_json_file(config, "sheet_batch_queue", {"version": VERSION, "queue": queue})
+        print(f"[✓] Queue file: {path}")
+        print("  Approve this exact digest before any write. Each batch is revalidated and read back.")
+        if export:
+            written = _export(
+                "sheet_batch_queue",
+                {k: v for k, v in queue.items() if k not in ("batches",)},
+                rows=[
+                    {"batch_id": b["batch_id"], "digest": b["digest"], "row_count": b["row_count"]}
+                    for b in queue["batches"]
+                ],
+                config=config,
+            )
+            print(f"[✓] Manifest JSON: {written['json_path']}")
+        return {"version": VERSION, "action": action, "queue": queue, "queue_path": str(path)}
+
+    # Every other action works from a saved queue.
+    if not queue_path:
+        raise RuntimeError(f"--queue-path is required for the '{action}' action")
+    payload = _read_json_file(queue_path)
+    queue = dict(payload.get("queue") or payload)
+    if not queue.get("queue_sha256"):
+        raise RuntimeError("the queue file has no queue digest")
+
+    if action == "approve":
+        approval = approve_queue(
+            queue,
+            queue_sha256=confirm_sha256 or str(queue["queue_sha256"]),
+            batch_ids=[batch_id] if batch_id else None,
+        )
+        target = Path(str(queue_path)).with_name(Path(str(queue_path)).stem + ".approval.json")
+        target.write_text(
+            __import__("json").dumps(approval, sort_keys=True, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        print("\n=== QUEUE APPROVAL ===")
+        print(f"  Queue digest:               {queue['queue_sha256']}")
+        print(f"  Approved batches:           {len(approval['batches'])}")
+        print(f"  Approval digest:            {approval['approval_sha256']}")
+        print(f"[✓] Approval file: {target}")
+        print("  Only these exact batches and digests can execute.")
+        return {"version": VERSION, "action": action, "approval": approval, "approval_path": str(target)}
+
+    if action == "reconcile":
+        resume = plan_resume(queue, journal)
+        reconciled = reconcile_queue(queue, journal)
+        print("\n=== SHEET QUEUE RECONCILIATION ===")
+        print(f"  Queue digest:               {queue['queue_sha256']}")
+        for state, count in (resume.get("totals") or {}).items():
+            print(f"    {state:<28} {count}")
+        counts = reconciled["counts"]
+        print(f"  Queued rows:                {counts['queued_rows']}")
+        print(f"  Verified rows:              {counts['verified_rows']}")
+        print(f"  Uncertain rows:             {counts['uncertain_rows']}")
+        print(f"  Not attempted rows:         {counts['not_attempted_rows']}")
+        print(f"  Totals reconcile:           {reconciled['reconciled']}")
+        if resume.get("needs_reconcile"):
+            print(f"  [!] Recheck before retry:   {', '.join(resume['needs_reconcile'])}")
+        return {"version": VERSION, "action": action, "resume": resume, "reconciled": reconciled}
+
+    if action == "rollback":
+        if str(confirm_sha256 or "") != str(queue.get("queue_sha256")):
+            raise RuntimeError("rollback needs the exact queue digest as explicit approval")
+        import json as _json
+
+        from ..core.sheets_sync import rollback_sheets_manifest
+
+        records = []
+        if journal.exists():
+            for line in journal.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    try:
+                        records.append(_json.loads(line))
+                    except _json.JSONDecodeError:
+                        continue
+        verified = [
+            record
+            for record in records
+            if str(record.get("state")) == "verified" and record.get("manifest_id")
+        ]
+        if batch_id:
+            verified = [record for record in verified if str(record.get("batch_id")) == str(batch_id)]
+        if not verified:
+            print("  No verified batch with a rollback manifest was found in the journal.")
+            return {"version": VERSION, "action": action, "status": "nothing_to_rollback"}
+        controlled = _resolve_controlled_sheets(config)
+        results = []
+        for record in reversed(verified):
+            try:
+                outcome = rollback_sheets_manifest(
+                    config, db, controlled, str(record["manifest_id"])
+                )
+                results.append({"batch_id": record["batch_id"], **outcome})
+                append_journal(
+                    journal,
+                    {
+                        "batch_id": record["batch_id"],
+                        "digest": record.get("digest"),
+                        "state": "rolled_back",
+                        "file_ids": list(record.get("file_ids") or []),
+                        "manifest_id": record["manifest_id"],
+                        "detail": str(outcome.get("status") or ""),
+                    },
+                )
+                print(
+                    f"  {record['batch_id']}: {outcome.get('status')} "
+                    f"rows_restored={outcome.get('rows_restored')}"
+                )
+            except Exception as exc:  # noqa: BLE001 - reported, never forced
+                results.append(
+                    {"batch_id": record["batch_id"], "status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+                )
+                print(f"  [!] {record['batch_id']}: rollback failed: {type(exc).__name__}: {exc}")
+        return {"version": VERSION, "action": action, "status": "rolled_back", "results": results}
+
+    if action not in ("run", "resume"):
+        raise RuntimeError(f"unknown batch action {action!r}")
+
+    approval_path = Path(str(queue_path)).with_name(Path(str(queue_path)).stem + ".approval.json")
+    if not approval_path.exists():
+        raise RuntimeError("approve the queue digest first; no approval file was found")
+    approval = _read_json_file(approval_path)
+    if str(approval.get("queue_sha256")) != str(queue.get("queue_sha256")):
+        raise RuntimeError("the approval belongs to a different queue digest")
+
+    sheets = _resolve_sheets(config, sheets_override)
+    if sheets is None:
+        raise RuntimeError("Google authentication is required for a live Sheet read.")
+    snapshot = read_sheet_snapshot(sheets, config.sheet_id)
+    current_fingerprint = snapshot_fingerprint(snapshot)
+    if current_fingerprint != str(queue.get("snapshot_fingerprint")):
+        print("[!] The live Sheet changed after this queue was planned. Every batch is stale.")
+        print("    Re-run 'prepare' and approve a fresh queue. Nothing was written.")
+        return {
+            "version": VERSION,
+            "action": action,
+            "status": "stale_snapshot",
+            "queue_sha256": queue["queue_sha256"],
+        }
+
+    controlled = _resolve_controlled_sheets(config)
+    executions = []
+    rounds = max(1, int(max_batches or 1))
+    for _ in range(rounds if action != "run" else 1):
+        target_batch = None
+        if batch_id and not executions:
+            target_batch = next(
+                (b for b in queue["batches"] if str(b["batch_id"]) == str(batch_id)), None
+            )
+        if target_batch is None:
+            target_batch = next_runnable_batch(
+                queue,
+                journal=journal,
+                approval=approval,
+                current_snapshot_fingerprint=current_fingerprint,
+            )
+        if not target_batch:
+            print("  No runnable batch remains for this approval.")
+            break
+        if target_batch.get("blocked_by"):
+            print(
+                f"  [!] Batch {target_batch['blocked_by']} has an uncertain outcome. "
+                "Recheck it before any retry; nothing is replayed automatically."
+            )
+            break
+        write_payload = batch_payload(queue, target_batch)
+        append_journal(
+            journal,
+            {
+                "batch_id": target_batch["batch_id"],
+                "digest": target_batch["digest"],
+                "state": "started",
+                "file_ids": list(target_batch["file_ids"]),
+                "approval_id": approval.get("approval_id"),
+            },
+        )
+        print(f"\n  Executing {target_batch['batch_id']} ({target_batch['row_count']} rows)…")
+        try:
+            execution = execute_live_field_plan(
+                config,
+                db,
+                controlled,
+                write_payload,
+                confirm_sha256=write_payload["preview_sha256"],
+                max_row_updates=int(queue.get("max_rows_per_batch") or max_rows),
+            )
+        except Exception as exc:  # noqa: BLE001 - recorded as uncertain, never retried blindly
+            append_journal(
+                journal,
+                {
+                    "batch_id": target_batch["batch_id"],
+                    "digest": target_batch["digest"],
+                    "state": "uncertain",
+                    "file_ids": list(target_batch["file_ids"]),
+                    "detail": f"{type(exc).__name__}: {exc}"[:300],
+                },
+            )
+            print(f"  [!] Execution outcome is uncertain: {type(exc).__name__}: {exc}")
+            executions.append({"batch_id": target_batch["batch_id"], "status": "uncertain"})
+            break
+        verification = execution.get("verification") or {}
+        verified = str(verification.get("status") or "") == "verified"
+        state = "verified" if verified else "failed"
+        append_journal(
+            journal,
+            {
+                "batch_id": target_batch["batch_id"],
+                "digest": target_batch["digest"],
+                "state": state,
+                "file_ids": list(target_batch["file_ids"]),
+                "cells_updated": execution.get("cells_updated"),
+                "manifest_id": execution.get("manifest_id"),
+                "verification": verification,
+                "detail": "" if verified else "read-back did not confirm every cell",
+            },
+        )
+        print(f"  Status: {execution.get('status')}  rows={execution.get('rows_updated')} cells={execution.get('cells_updated')}")
+        print(f"  Read-back: {verification.get('status')} verified={verification.get('verified_cells')} mismatched={verification.get('mismatched_count')}")
+        executions.append({"batch_id": target_batch["batch_id"], "status": execution.get("status"), "execution": execution})
+        if not verified:
+            print("  [!] The read-back did not verify this batch. It is not replayed automatically.")
+            break
+
+    resume = plan_resume(
+        queue, journal, approval=approval, current_snapshot_fingerprint=current_fingerprint
+    )
+    print(f"\n  Queue totals: {resume['totals']}")
+    print(f"  Journal: {journal}")
+    return {
+        "version": VERSION,
+        "action": action,
+        "status": "executed" if executions else "nothing_to_do",
+        "executions": executions,
+        "resume": resume,
+        "journal_path": str(journal),
+    }
+
+
+# ------------------------------------------------------------------------------------------------
 # Workstream H -- work telemetry
 # ------------------------------------------------------------------------------------------------
+
+def run_genre_quality(config: Config, db: Database, *, scope: str = "all", export: bool = False) -> Dict[str, Any]:
+    """Explain genre and HDRR quality from stored evidence. No writes, no new labels."""
+    from ..core.genre_diagnostics import build_genre_quality_report
+    from ..core.hdrr_store import load_hdrr_suggestions
+
+    loaded = _load(config, db, scope)
+    store = load_hdrr_suggestions(db)
+    report = build_genre_quality_report(loaded["tracks"], store.get("suggestions") or [])
+    print("\n=== GENRE / HDRR QUALITY DIAGNOSTICS ===")
+    placeholders = report.get("placeholder_counts") or {}
+    for field, count in placeholders.items():
+        print(f"  Placeholder {field:<10} {count}")
+    breakdown = report.get("hdrr_unknown_breakdown") or {}
+    for reason, count in sorted(breakdown.items()):
+        print(f"    unknown {reason:<28} {count}")
+    print(f"  Specialist conflicts:       {len(report.get('specialist_conflicts') or [])}")
+    agreement = report.get("parent_evidence_agreement") or {}
+    for state, count in sorted(agreement.items()):
+        print(f"    parent agreement {state:<22} {count}")
+    print(f"  Suggestions without parent: {report.get('suggestions_without_parent_count', 0)}")
+    print("  These are diagnostics, not writes. They do not authorise a route or a Sheet value.")
+    payload = {"version": VERSION, "report": report}
+    if export:
+        written = _export("genre_quality", payload, config=config)
+        print(f"[✓] JSON: {written['json_path']}")
+    return payload
+
 
 def run_work_report(
     config: Config,

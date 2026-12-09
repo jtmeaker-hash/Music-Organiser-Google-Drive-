@@ -68,10 +68,12 @@ from .cli.v225 import (
     run_authority_report,
     run_catalogue_authority,
     run_export_status,
+    run_genre_quality,
     run_guided_workflow,
     run_hdrr_authority,
     run_parent_plan,
     run_research_plan,
+    run_sheet_batches,
     run_sheet_field_plan,
     run_work_report,
 )
@@ -1075,11 +1077,49 @@ def build_parser() -> argparse.ArgumentParser:
 
     pp_p = subparsers.add_parser(
         "parent-plan",
-        help="Parent movement plan in the local-first order, with a measured request count",
+        help="Parent movement plan against the real roots and a verified folder inventory",
     )
     pp_p.add_argument("--scope", choices=("source", "vault", "all"), default="all")
     pp_p.add_argument("--limit", type=int, default=0)
     pp_p.add_argument("--export", action="store_true")
+    pp_p.add_argument(
+        "--no-live-folders",
+        dest="live_folders",
+        action="store_false",
+        help="Do not read live folder listings (every unresolved path is reported unknown)",
+    )
+    pp_p.add_argument(
+        "--verify-limit",
+        type=int,
+        default=0,
+        help="Bound the read-only per-file placement checks (0 = none; no track is ready without one)",
+    )
+
+    sb_p = subparsers.add_parser(
+        "sheet-batches",
+        help="Prepare, approve, run, resume or roll back bounded Sheet write batches",
+    )
+    sb_p.add_argument(
+        "--action",
+        choices=("prepare", "approve", "run", "resume", "reconcile", "rollback"),
+        default="prepare",
+    )
+    sb_p.add_argument("--scope", choices=("source", "vault", "all"), default="all")
+    sb_p.add_argument("--max-rows", type=int, default=25, help="Changed rows per batch (1-25)")
+    sb_p.add_argument("--max-batches", type=int, default=1)
+    sb_p.add_argument("--file-id", action="append", default=[], help="Exact IDs for a pilot batch (repeatable)")
+    sb_p.add_argument("--queue-path", type=str, default="", help="Saved queue file for approve/run/resume")
+    sb_p.add_argument("--journal", type=str, default="", help="Journal file (default: export directory)")
+    sb_p.add_argument("--confirm-sha256", type=str, default="", help="Exact queue digest printed by prepare")
+    sb_p.add_argument("--batch-id", type=str, default="")
+    sb_p.add_argument("--label", type=str, default="bulk")
+    sb_p.add_argument("--export", action="store_true")
+
+    gq_p = subparsers.add_parser(
+        "genre-quality", help="Explain genre and HDRR quality from stored evidence (read-only)"
+    )
+    gq_p.add_argument("--scope", choices=("source", "vault", "all"), default="all")
+    gq_p.add_argument("--export", action="store_true")
 
     wr_p = subparsers.add_parser("work-report", help="Reconcile the latest run's counts (read-only)")
     wr_p.add_argument("--export", action="store_true")
@@ -2285,8 +2325,34 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
             return 0
         elif args.command == "parent-plan":
             run_parent_plan(
-                config, db, scope=args.scope, export=args.export, limit=args.limit
+                config,
+                db,
+                scope=args.scope,
+                export=args.export,
+                limit=args.limit,
+                live_folders=args.live_folders,
+                verify_limit=args.verify_limit,
             )
+            return 0
+        elif args.command == "sheet-batches":
+            run_sheet_batches(
+                config,
+                db,
+                action=args.action,
+                scope=args.scope,
+                max_rows=args.max_rows,
+                max_batches=args.max_batches,
+                selected_file_ids=args.file_id or None,
+                queue_path=Path(args.queue_path) if args.queue_path else None,
+                journal_path=Path(args.journal) if args.journal else None,
+                confirm_sha256=args.confirm_sha256,
+                batch_id=args.batch_id,
+                label=args.label,
+                export=args.export,
+            )
+            return 0
+        elif args.command == "genre-quality":
+            run_genre_quality(config, db, scope=args.scope, export=args.export)
             return 0
         elif args.command == "work-report":
             run_work_report(config, db, export=args.export)

@@ -82,6 +82,23 @@ def _text(value: Any) -> str:
     return str(value or "").strip()
 
 
+def _exact_key(value: Any) -> str:
+    """A strict comparison key for manual authority.
+
+    A user lock is compared as the user wrote it, not as a taxonomy family. ``Rawstyle`` and
+    ``Hardstyle`` are the same family but different user choices, so automation must not treat the
+    lock as satisfied.
+    """
+    text = " ".join(str(value or "").replace("\u00a0", " ").split()).casefold()
+    try:
+        number = float(text)
+        if number.is_integer():
+            text = str(int(number))
+    except (TypeError, ValueError):
+        pass
+    return text
+
+
 def _digest(payload: Any) -> str:
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
@@ -135,7 +152,7 @@ def field_authority(
         hold = HOLD_QUARANTINE
     elif not authority_read_ok:
         hold = HOLD_AUTHORITY_UNREADABLE
-    elif lock_value and value and not values_agree(name, lock_value, value):
+    elif lock_value and value and _exact_key(lock_value) != _exact_key(value):
         hold = HOLD_MANUAL_LOCK
     elif conflicts:
         hold = HOLD_CONFLICT

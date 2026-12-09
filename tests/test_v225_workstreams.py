@@ -634,20 +634,24 @@ def test_planner_decides_local_eligibility_before_any_live_call():
     assert plan["counts"]["held_for_genuine_conflict"] == 1
 
 
-def test_benchmark_measures_the_request_reduction():
+def test_benchmark_labels_a_modelled_before_figure_and_a_fixture_run():
+    # v2.2.6: the before figure models the v2.2.4 order and names itself modelled. Without a real
+    # verifier the run is a fixture, so it is never reported as measured.
     tracks = [_parent_track(f"f{index}") for index in range(10)]
     tracks += [_parent_track(f"held{index}", genre="", confidence="") for index in range(10)]
     benchmark = parent_planner.benchmark_planner(tracks)
-    assert benchmark["drive_requests_before"] == 20
-    assert benchmark["drive_requests_after"] == 10
-    assert benchmark["reduction"] == 10
-    assert benchmark["measured"] is True
+    assert benchmark["modelled_before_calls"] == 20
+    assert benchmark["observed_after_calls"] == 0
+    assert benchmark["measured"] is False
+    assert benchmark["evidence"] == "fixture_planner_calls_only"
 
 
-def test_missing_destination_folder_is_planned_not_created():
+def test_absent_destination_folder_id_is_unknown_not_missing():
+    # v2.2.6: an absent ID is not evidence that the folder does not exist.
     plan = parent_planner.plan_parent_movements([_parent_track("f1", destination="")])
-    assert plan["counts"]["missing_destination_folder"] == 1
-    assert plan["folder_decisions"][0]["create_required"] is True
+    assert plan["counts"]["missing_destination_folder"] == 0
+    assert plan["counts"]["destination_folder_unknown"] == 1
+    assert plan["folder_decisions"][0]["create_required"] is False
     assert plan["safety"]["no_arbitrary_folder_creation"] is True
 
 

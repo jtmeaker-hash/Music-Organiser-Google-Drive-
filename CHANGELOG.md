@@ -1,5 +1,50 @@
 # Changelog
 
+## 2.2.6 — Production execution and integration recovery
+
+Turns the v2.2.5 read-only planners into a resumable, bounded execution path and fixes the three
+defects that blocked it. No schema change, no database reset, no acoustic run, no automatic
+provider sweep, and no live Google write from the development environment. See
+`docs/REPORT_v2.2.6.md` for the gate status and the exact unrun production checks.
+
+### Fixed
+
+- **Absent folder ID is unknown, not missing** (`musicvault/core/folder_inventory.py`, new):
+  `exists`, `verified_missing`, `ambiguous`, `unknown` and `error` stay separate. Folder creation is
+  planned once per root and path, and only after a complete read proves the folder absent. A partial
+  or failed read never authorises a duplicate.
+- **No ready move without verification** (`musicvault/core/parent_planner.py`): a missing verifier
+  yields `requires_live_verification`; a missing or trashed file is rejected; a Sheet/parent genre
+  contradiction holds the move. Outcomes are mutually exclusive and reconciled with a source/Vault
+  split.
+- **Honest benchmark**: `modelled_before_calls` and `observed_after_calls` are named separately, and
+  a run without a real verifier is labelled a fixture. The synthetic always-true verifier is gone.
+- **Real parent preview wiring** (`musicvault/cli/v225.py`): configured source/Vault roots, a real
+  read-only folder inventory, stored current parents and a bounded `--verify-limit`. No hardcoded
+  destination IDs or paths.
+- **Manual locks compared exactly** (`musicvault/core/authority_contract.py`): a lock of `Rawstyle`
+  is not satisfied by a resolved `Hardstyle`, so automation can no longer overwrite a family-adjacent
+  user choice.
+
+### Added
+
+- **Bounded Sheet batch queue** (`musicvault/core/sheet_batch_queue.py`, menu 60–62,
+  `sheet-batches`): the full ledger becomes a deterministic queue of at most 25 changed rows per
+  batch, one entry per exact file ID, with a per-batch digest, a queue digest, a manifest, a
+  snapshot fingerprint, a resume journal, stale-approval refusal and verified read-back. Reuses
+  `execute_approved_tracks_writes`; rollback reuses `rollback_sheets_manifest`.
+- **Placeholder replacement category** (`musicvault/core/sheet_live.py`,
+  `musicvault/core/sheet_field_plan.py`): Genre `Unclassified` and Subgenre `Needs Review` /
+  `pending` are separate reviewable writes. A manual lock, conflict, formula or protected cell still
+  wins; a substantive genre or unknown token is never treated as a placeholder.
+- **Genre and HDRR diagnostics** (`musicvault/core/genre_diagnostics.py`, menu 63,
+  `genre-quality`): named unknown-subgenre reasons with raw payload and freshness, specialist
+  conflicts against generic labels, Sheet/authority parent agreement, and suggestions without a
+  parent listed by exact ID with no auto-routing claim.
+- **Headless OAuth fallback** (`musicvault/auth.py`): the real authorization URL is printed before
+  the loopback callback, `BROWSER` is respected, a busy port falls back to an ephemeral one, failure
+  causes are named, and the old token is kept until a successful replacement.
+
 ## 2.2.5 — Metadata independence, authority and production advancement
 
 Makes acoustics optional, rebuilds field authority around recording identity, and gives every

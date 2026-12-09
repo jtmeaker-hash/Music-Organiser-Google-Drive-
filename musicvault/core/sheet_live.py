@@ -34,8 +34,13 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from ..services.sheets import _col_letter, resolve_tracks_headers
 from .authority_contract import track_authority
 from .field_contract import values_agree
+from .genre_diagnostics import is_placeholder_value
 
-SHEET_LIVE_VERSION = "v2.2.5_rc2_sheet_live"
+SHEET_LIVE_VERSION = "v2.2.6_sheet_live"
+
+CATEGORY_FILL = "fill"
+CATEGORY_CORRECTION = "correction"
+CATEGORY_PLACEHOLDER = "placeholder_replacement"
 
 CELL_CONFIRMED_EMPTY = "confirmed_empty"
 CELL_PRESENT = "present"
@@ -70,6 +75,8 @@ HOLD_NO_VALUE = "no_resolved_value"
 HOLD_LOW_CONFIDENCE = "confidence_below_write_floor"
 HOLD_SCHEMA = "schema_invalid"
 HOLD_READ_FAILED = "sheet_read_failed"
+HOLD_PLACEHOLDER_UNRESOLVED = "placeholder_without_resolved_value"
+HOLD_PLACEHOLDER_ORIGIN = "placeholder_origin_not_machine"
 
 _LEVEL_RANK = {"": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3}
 WRITE_FLOOR = "MEDIUM"
@@ -332,6 +339,35 @@ def read_sheet_snapshot(
     return snapshot
 
 
+def snapshot_fingerprint(snapshot: SheetSnapshot) -> str:
+    """One stable fingerprint of the exact cells this plan was built from.
+
+    A batch carries this value. If the live Sheet changed after planning, every batch is stale and
+    the queue refuses to execute it.
+    """
+    import hashlib
+    import json
+
+    payload = {
+        "spreadsheet_id": snapshot.spreadsheet_id,
+        "tab": snapshot.tab,
+        "headers": list(snapshot.headers),
+        "rows": [
+            {
+                "file_id": fid,
+                "row_num": int(row.get("row_num") or 0),
+                "cells": {
+                    name: [cell.state, cell.value]
+                    for name, cell in sorted((row.get("cells") or {}).items())
+                },
+            }
+            for fid, row in sorted(snapshot.rows.items())
+        ],
+    }
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
 def _machine_owned(
     field: str,
     cell_value: str,
@@ -386,7 +422,16 @@ def build_live_field_plan(
     proposals: List[Dict[str, Any]] = []
     holds: List[Dict[str, Any]] = []
     row_updates: List[Dict[str, Any]] = []
-    counts = {"write": 0, "noop": 0, "hold": 0, "rows": 0}
+    counts = {
+        "write": 0,
+        "noop": 0,
+        "hold": 0,
+        "rows": 0,
+        "placeholder_write": 0,
+        "correction_write": 0,
+        "fill_write": 0,
+        "by_category": {CATEGORY_FILL: 0, CATEGORY_CORRECTION: 0, CATEGORY_PLACEHOLDER: 0},
+    }
     floor = _LEVEL_RANK[WRITE_FLOOR]
 
     for record in records or []:
@@ -456,6 +501,19 @@ def build_live_field_plan(
                 holds.append({**base, "reason": HOLD_CONFLICT, "detail": "an unresolved conflict holds this field"})
                 counts["hold"] += 1
                 continue
+            if cell.value and is_placeholder_value(name, cell.value) and (
+                not resolved or is_placeholder_value(name, resolved)
+            ):
+                # A placeholder with no real replacement stays visible as a hold, not as a no-op.
+                holds.append(
+                    {
+                        **base,
+                        "reason": HOLD_PLACEHOLDER_UNRESOLVED,
+                        "detail": "no non-placeholder resolved value is available",
+                    }
+                )
+                counts["hold"] += 1
+                continue
             if not resolved:
                 proposals.append({**base, "outcome": OUTCOME_NOOP, "reason": HOLD_NO_VALUE})
                 counts["noop"] += 1
@@ -464,11 +522,36 @@ def build_live_field_plan(
                 proposals.append({**base, "outcome": OUTCOME_NOOP, "reason": "already_correct"})
                 counts["noop"] += 1
                 continue
+            # The three exact field placeholders are unfinished metadata. They are a separate,
+            # reviewable category. A placeholder is never a blanket permission to overwrite, and a
+            # manual lock or conflict above still holds it.
+            placeholder = bool(cell.value) and is_placeholder_value(name, cell.value)
+            if placeholder and is_placeholder_value(name, resolved):
+                holds.append(
+                    {
+                        **base,
+                        "reason": HOLD_PLACEHOLDER_UNRESOLVED,
+                        "detail": "the resolved value is also a placeholder",
+                    }
+                )
+                counts["hold"] += 1
+                continue
+            category = (
+                CATEGORY_PLACEHOLDER
+                if placeholder
+                else CATEGORY_CORRECTION
+                if cell.value
+                else CATEGORY_FILL
+            )
             if _LEVEL_RANK.get(confidence, 0) < floor:
                 holds.append({**base, "reason": HOLD_LOW_CONFIDENCE, "detail": f"confidence {confidence or 'unknown'}"})
                 counts["hold"] += 1
                 continue
-            if cell.value and not _machine_owned(name, cell.value, resolved=resolved, durable=durable):
+            if (
+                cell.value
+                and not placeholder
+                and not _machine_owned(name, cell.value, resolved=resolved, durable=durable)
+            ):
                 holds.append(
                     {
                         **base,
@@ -495,10 +578,27 @@ def build_live_field_plan(
                     "confidence": confidence,
                     "provenance": list(entry.get("provenance") or []),
                     "correction": bool(cell.value),
+                    "category": category,
+                    "placeholder": placeholder,
                 }
             )
-            proposals.append({**base, "outcome": OUTCOME_WRITE, "reason": "correction" if cell.value else "fill"})
+            proposals.append(
+                {
+                    **base,
+                    "outcome": OUTCOME_WRITE,
+                    "reason": category,
+                    "category": category,
+                    "placeholder": placeholder,
+                }
+            )
             counts["write"] += 1
+            counts["by_category"][category] += 1
+            if placeholder:
+                counts["placeholder_write"] += 1
+            elif cell.value:
+                counts["correction_write"] += 1
+            else:
+                counts["fill_write"] += 1
         if cell_writes:
             row_updates.append(
                 {
@@ -518,6 +618,15 @@ def build_live_field_plan(
         "catalogue_only": False,
     }
     digest = _compute_preview_sha256(snapshot.spreadsheet_id, row_updates, [], scope=scope)
+    fingerprint = snapshot_fingerprint(snapshot)
+    # The full ledger is always returned. A bounded plan never truncates or omits a proposal; the
+    # over-limit case keeps every write row so the batch queue can cover it exactly once.
+    ledger = {
+        "write_rows": row_updates,
+        "ledger": proposals,
+        "eligible_row_count": len(row_updates),
+        "snapshot_fingerprint": fingerprint,
+    }
     if len(row_updates) > int(max_row_updates):
         return {
             "version": SHEET_LIVE_VERSION,
@@ -531,7 +640,16 @@ def build_live_field_plan(
             "holds": holds,
             "proposals": proposals,
             "counts": counts,
-            "detail": f"{len(row_updates)} rows exceed the bounded limit of {max_row_updates}",
+            "detail": (
+                f"{len(row_updates)} rows exceed the bounded limit of {max_row_updates}; "
+                "prepare bounded batches from the full ledger"
+            ),
+            "batch_estimate": (
+                (len(row_updates) + int(max_row_updates) - 1) // int(max_row_updates)
+                if int(max_row_updates) > 0
+                else 0
+            ),
+            **ledger,
             "snapshot": snapshot.to_dict(),
         }
     return {
@@ -552,6 +670,7 @@ def build_live_field_plan(
         "counts": counts,
         "rows_planned": len(row_updates),
         "cells_planned": sum(len(item["cell_writes"]) for item in row_updates),
+        **ledger,
         "snapshot": snapshot.to_dict(),
         "note": (
             "The Sheets API is not transactional. The executor re-reads every target cell and fails "

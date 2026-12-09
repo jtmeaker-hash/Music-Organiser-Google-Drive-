@@ -31,8 +31,11 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from .authority_contract import FIELDS, field_authority
 from .field_contract import values_agree
+from .genre_diagnostics import is_placeholder_value
 
-SHEET_PLAN_VERSION = "v2.2.5_sheet_field_plan"
+SHEET_PLAN_VERSION = "v2.2.6_sheet_field_plan"
+
+PROPOSAL_CATEGORY_PLACEHOLDER = "placeholder_replacement"
 
 STATE_MISSING = "missing"
 STATE_CORRECT = "correct"
@@ -42,6 +45,7 @@ STATE_HELD_CONFLICT = "held_conflict"
 STATE_HELD_AUTHORITY = "held_authority_unreadable"
 STATE_RESTRICTED = "provider_restricted"
 STATE_NO_VALUE = "no_resolved_value"
+STATE_PLACEHOLDER = "placeholder_replacement"
 STATE_ADVISORY = "advisory_only"
 
 PROPOSAL_WRITE = "write"
@@ -94,6 +98,10 @@ def classify_cell(
         state = STATE_MANUAL_PRESERVED
     elif not resolved:
         state = STATE_NO_VALUE
+    elif sheet and is_placeholder_value(name, sheet) and not is_placeholder_value(name, resolved):
+        # Unfinished metadata, kept in its own reviewable category. A manual lock, conflict or
+        # protected cell above still wins.
+        state = STATE_PLACEHOLDER
     elif not sheet:
         state = STATE_MISSING
     elif values_agree(name, sheet, resolved):
@@ -171,7 +179,7 @@ def build_sheet_plan(
                 outcome = PROPOSAL_HOLD
                 hold_reason = "provider_restricted"
                 counts["restricted_suppressed"] += 1
-            elif state in (STATE_MISSING, STATE_INCORRECT_MACHINE):
+            elif state in (STATE_MISSING, STATE_INCORRECT_MACHINE, STATE_PLACEHOLDER):
                 outcome = PROPOSAL_WRITE
                 hold_reason = ""
             elif state in (STATE_HELD_CONFLICT, STATE_HELD_AUTHORITY, STATE_RESTRICTED):
@@ -197,6 +205,8 @@ def build_sheet_plan(
                 "confidence": _text(entry.get("confidence")).upper(),
                 "source": list(entry.get("provenance") or []),
                 "hold_reason": hold_reason,
+                "category": PROPOSAL_CATEGORY_PLACEHOLDER if state == STATE_PLACEHOLDER else "",
+                "placeholder": state == STATE_PLACEHOLDER,
                 "machine_generated": classification["machine_generated"],
                 "manual_lock": classification["manual_lock"],
                 "advisory_suggestion": classification["suggestion"],
