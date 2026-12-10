@@ -1,5 +1,61 @@
 # Changelog
 
+## 2.2.8.1 — Typed BPM Repair Preflight Hotfix
+
+Narrowly scoped hotfix built directly on verified `origin/release/v2.2.8`
+(`5bad100ad4d448e11d0d173eb15cdce9d81d0b0c`) fixing the live type-only BPM repair preflight refusal
+without disturbing the working supervised numeric BPM fill path, DB schema (`SCHEMA_VERSION = 4`),
+`QUEUE_VERSION = "v2.2.7_sheet_batch_queue"` compatibility, acoustic DSP, metadata scoring, routing
+policy, trust thresholds, or provider clearance rules. No live Google Sheets writes or Drive moves
+were executed by this candidate build. See `docs/REPORT_v2.2.8.1.md` and
+`docs/TEST_SUMMARY_v2.2.8.1.txt` for root-cause evidence, before/after preflight classifications,
+isolated acceptance tests, and owner handoff commands.
+
+### Fixed
+
+- **Typed BPM Repair Preflight `actual_type=unknown` Refusal (`musicvault/services/sheets.py`, `musicvault/core/sheet_live.py`, `musicvault/core/bpm_type_audit.py`, `musicvault/core/sheet_batch_queue.py`, `musicvault/cli/v225.py`)**:
+  - Diagnosed exact live failure: `run_sheet_batches` (`run`/`resume`/`reconcile`/`recover`) resolved
+    read-only `SheetsService` (which previously lacked `read_values` and `get_spreadsheet_metadata`)
+    and passed it to `read_sheet_snapshot` without querying raw `userEnteredValue`, causing every
+    populated BPM cell to receive `raw_type="unknown"` and all 4 repair batches (`25/25/25/14`) to
+    fail closed as `unreadable`/`stale` while `bpm-type-audit` explicitly called
+    `read_cells_user_entered` and saw all 89 strings.
+  - Added read-only `read_values` and `get_spreadsheet_metadata` (including `protectedRanges`) to
+    `SheetsService` (and added `protectedRanges` to `ControlledSheetsService.get_spreadsheet_metadata`,
+    removing its duplicate `read_cells_user_entered` definition).
+  - Hardened `parse_user_entered_value` and `read_cells_user_entered_grid` under one authoritative
+    `userEnteredValue` interpretation contract respecting `sheets(properties(title))` tab identity,
+    nonzero `startRow`/`startColumn` offsets, sparse `GridData`, distinct `formattedValue` /
+    `effectiveValue` / `userEnteredValue`, and strict `empty` vs `unknown` separation.
+  - Introduced shared `enrich_snapshot_raw_types()` in `sheet_live.py` and wired it across both
+    `audit_bpm_cell_types` and `run_sheet_batches` (`run`, `resume`, `reconcile`, `recover`), failing
+    closed on permission/grid errors or missing ranges with structured refusal categories
+    (`transport_failure`, `raw_type_unavailable`, `protected`, `manual_locked`, `identity_mismatch`,
+    `stale_or_changed_value`) and zero false `started`/`uncertain` journal records.
+- **Type-Only Repair Integrity, Rollback Raw-Type Verification & Crash Recovery Hardening (`musicvault/core/sheets_sync.py`, `musicvault/core/sheet_batch_queue.py`, `musicvault/core/sheet_batch_recovery.py`, `musicvault/core/bpm_type_audit.py`)**:
+  - Preserved exact original raw strings (not just canonical BPM) through queue preparation, preflight,
+    and rollback manifests (`live_before_raw_values`), enforcing BPM-only targets, equal canonical
+    BPM `[40, 350]`, DB/Sheet manual-lock exclusion, and `protectedRanges` checks before mutation.
+  - Hardened `_read_single_cells_typed`, `_reconcile_apply_cells`, `_verify_applied_cells`,
+    `reconcile_batch_recovery`, and `rollback_sheets_manifest` so neither apply verification, crash
+    recovery, nor rollback can certify on display equality alone, and both apply readback and
+    rollback verify exact row Drive File IDs and raw storage types (`numberValue` on apply,
+    `stringValue` on rollback).
+  - Explicitly rejected `bool` and non-finite/non-integer values in `serialize_cell_value` and BPM
+    classification.
+
+### Improved
+
+- **Repair Preview, Exact-ID Proposal UX & Queue Discovery (`musicvault/core/sheet_live.py`, `musicvault/core/bpm_type_audit.py`, `musicvault/core/sheet_batch_queue.py`, `musicvault/cli/v225.py`, `musicvault/cli/menu.py`)**:
+  - Included track filenames in repair queues/previews directly from the already-read verified
+    snapshot (`Original Filename` / `Title` header, zero extra network calls).
+  - Updated `sheet-batches --action preview` to display original and target raw storage types
+    (`'167' (string) -> '167' (number)`) and `canonical_bpm=167` alongside exact file IDs and ranges.
+  - Reported ineligible `--file-id` selections explicitly during `bpm-type-audit --propose-repair`,
+    added optional comma-separated exact file IDs in menu option `64`, extended
+    `discover_sheet_queues` to discover `bpm_type_repair_queue_*.json`, and updated stale `v2.2.7`
+    recovery guidance strings.
+
 ## 2.2.8 — Metadata Intelligence, Trust Calibration & Typed BPM Sheet Writes
 
 Quality-focused release built directly on verified `origin/release/v2.2.7.1`

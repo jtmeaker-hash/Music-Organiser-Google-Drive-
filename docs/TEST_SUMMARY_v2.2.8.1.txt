@@ -1,0 +1,44 @@
+MusicVault v2.2.8.1 — Isolated Verification & Regression Test Summary
+Date: 2026-12-10
+Base commit: 5bad100ad4d448e11d0d173eb15cdce9d81d0b0c (origin/release/v2.2.8)
+Candidate branch: release/v2.2.8.1
+Environment: Isolated git clone (/root/mv2281), isolated virtualenv (/root/mv2281/.venv, Python 3.13.5, pytest 8.3.5), isolated per-shard TMPDIR / MUSICVAULT_CONFIG_DIR / MUSICVAULT_DEFAULT_EXPORT_DIR, zero live Google Sheets/Drive writes, zero production DB/config/ref mutations.
+
+1. Pre-Fix Live Refusal Reproduction (Before Production Edits)
+   Wiring: Real production SheetsService + ControlledSheetsService over API-shaped Google Sheets v4 fake (sanitized 2,295 rows: 28 numeric, 89 string, 2,178 empty).
+   Result: Reproduced exact production failure:
+   - bpm-type-audit: type_inspection_method=user_entered_value, 28 numeric / 89 string / 2,178 empty, 4 batches (25/25/25/14).
+   - sheet-batches --action run: status=held, executions=[], all 4 batches unreadable (unknown=25,25,25,14; expected_before=0; actual_type=unknown), resume.totals={stale: 4}, not_attempted_rows=89, wire_writes=0.
+
+2. New v2.2.8.1 Mandatory Acceptance Suite (Groups A-F)
+   File: tests/test_v2281_typed_bpm_repair_preflight_hotfix.py
+   Result: 12 passed, 0 failed, 0 skipped, 0 xfailed
+   Coverage:
+   - Group A: 89-target display-only fail-closed reproduction vs real SheetsService expected_before (25/25/25/14), queue discovery, preview raw types + filenames, approve, run, readback, reconcile, repeat-run 0 writes.
+   - Group B: Exact-ID 3-cell pilot repair ("167"->167, "155"->155, "160"->160), RAW Python int wire payload, numberValue readback, unrelated cell invariance, 28->31 numeric / 89->86 string, ineligible ID reporting without widening, already-numeric & mixed states, exact whitespace raw string (" 160 ") rollback preservation.
+   - Group C: Explicit-approval rollback to exact stringValue + raw-type verification, refusal on value drift or Drive File ID drift, corrupt rollback mismatch detection, injected wrong-type readback ("160" string despite int), uncertain/partial write recovery (partial_or_conflicting), and crash reconciliation refusal to certify by display equality.
+   - Group D: Sparse GridData, nonzero startRow/startColumn offsets, out-of-bounds offset, missing GridData, stripped userEnteredValue with formattedValue/effectiveValue, HTTP 403 permission error, tab mismatch, protectedRanges, DB manual_field_locks, Sheet USER_LOCKED state, formulas, booleans, errorValue, fractional floats, non-integer strings, reordered rows, duplicate IDs, changed live BPM, digest mismatch, tampered queue, stale approval, missing controlled transport, and per-batch live freshness reread.
+   - Group E: Full 4-batch 89-cell isolated simulation (28/89/2178 -> 53/64/2178 -> 78/39/2178 -> 103/14/2178 -> 117/0/2178), zero musical BPM changes, zero unrelated mutations, zero uncertain rows, zero writes on rerun, non-staleness of later approved batches, and cross-workstream isolation from numeric fills and parent routing.
+   - Group F: Regular 3-track numeric BPM fill pilot (E891/E1861/E1845: 25->28 numeric, 2181->2178 empty, 89 string unchanged) with legacy JSONL preservation & SQLite recovery, parse_user_entered_value unit contract, real CLI main() exact-ID workflow, and menu option 64 exact-ID wiring.
+
+3. Focused Sheet / OS-Lock / v2.2.8 Regression Suites (9 Files)
+   Files: test_v207_apply_lifecycle.py, test_v207_sheets_pilot.py, test_v225_rc2_integration.py, test_v226_execution.py, test_v2261_execution_hotfix.py, test_v227_option_b_regressions.py, test_v2271_database_self_lock_hotfix.py, test_v228_bpm_filter_numeric_writes_and_drive_counts.py, test_v228_metadata_intelligence_and_benchmark.py
+   Result: 130 passed, 0 failed, 0 skipped, 0 xfailed in 407.66s (incl. all 20 v2.2.7.1 OS-lock/entry-point tests and all 20 v2.2.8 tests).
+
+4. Full Isolated Regression Suite (All 112 Test Files, 1,561 Collected Tests)
+   Collected: 1,561 tests across 112 test files (1,549 preserved baseline + 12 new v2.2.8.1 tests)
+   Shard 1/4 (28 files, rc=0): 458 passed (wall 338.58s, pytest 1809.51s)
+   Shard 2/4 (28 files, rc=0): 421 passed (wall 594.64s, pytest 2988.17s)
+   Shard 3/4 (28 files, rc=0): 357 passed (wall 594.63s, pytest 1276.29s)
+   Shard 4/4 (28 files, rc=0): 325 passed (wall 594.63s, pytest 1226.00s)
+   FULL SUITE TOTAL: 1,561 passed, 0 failed, 0 skipped, 0 xfailed, 0 errors across 112 files in 594.70s wall time.
+
+5. Real Installed CLI Smoke Verification (CWD=/tmp, Isolated Config & Export Dirs)
+   - /root/mv2281/.venv/bin/musicvault --version -> musicvault 2.2.8.1 (rc=0)
+   - /root/mv2281/.venv/bin/musicvault bpm-type-audit --help -> confirms --tab, --propose-repair, --file-id, --max-rows, --label, --export (rc=0)
+   - /root/mv2281/.venv/bin/musicvault sheet-batches --help -> confirms all 8 actions and exact flags (rc=0)
+   - /root/mv2281/.venv/bin/musicvault trust-benchmark --export -> confirms BLOCKED/SUPERVISED_ONLY gates preserved, writes versioned trust_benchmark_2281_*.json (rc=0)
+   - /root/mv2281/.venv/bin/musicvault export-status -> confirms writable isolated export directory (rc=0)
+
+6. Intentional Changes to Existing Test Assertions (1 File, Zero Weakened Assertions)
+   - tests/test_stage1_installer.py:26: updated exact package version assertion from "2.2.8" to "2.2.8.1" to match the bumped package version checked by test_package_version_is_exact_and_consistent_across_every_declaration.

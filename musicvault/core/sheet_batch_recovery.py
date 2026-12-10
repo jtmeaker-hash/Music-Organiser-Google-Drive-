@@ -177,7 +177,19 @@ def reconcile_batch_recovery(
         decision = DECISION_PARTIAL
         detail = "some cells hold the after value and some hold the before value"
     elif precondition["status"] == PRECONDITION_APPLIED:
-        if proven:
+        type_unverified = [
+            c
+            for c in cells
+            if (c.get("type_only_repair") or _text(c.get("expected_after_type")) == "number")
+            and _text(c.get("actual_type")) != (_text(c.get("expected_after_type")) or "number")
+        ]
+        if type_unverified:
+            decision = DECISION_HELD
+            detail = (
+                "cell display value matches after value, but raw storage type does not confirm "
+                "the expected numeric type; cannot certify by display equality"
+            )
+        elif proven:
             decision = DECISION_WRITTEN_VERIFIED
             detail = "every cell holds the approved after value and a verified execution record exists"
         else:
@@ -249,6 +261,6 @@ def reconcile_batch_recovery(
         "notes": [
             "This report is read-only on the Sheet and preserves the legacy journal file byte-for-byte.",
             "The verified recovery decision is persisted durably in SQLite (rollback_manifests).",
-            "A retry never reuses the old approval: prepare a fresh v2.2.7 queue and approve the new digest.",
+            "A retry never reuses the old approval: prepare a fresh queue and approve the new digest.",
         ],
     }

@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import re
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -255,6 +257,39 @@ def verify_queue_integrity(queue: Mapping[str, Any]) -> Dict[str, Any]:
                         "valid": False,
                         "reason": f"batch {bid!r} violates fill_only policy at {non_fill[0]}",
                     }
+            queue_type_repair = bool(queue.get("type_only_repair", False))
+            for r in rows:
+                fc_by_rng = {_text(fc.get("range")): fc for fc in (r.get("field_changes") or [])}
+                for cw in r.get("cell_writes") or []:
+                    is_tr = bool(cw.get("type_only_repair", False)) or queue_type_repair
+                    if not is_tr:
+                        continue
+                    rng = _text(cw.get("range"))
+                    fc = fc_by_rng.get(rng) or {}
+                    fname = (_text(cw.get("field")) or _text(fc.get("field"))).strip().lower()
+                    if fname != "bpm":
+                        return {
+                            "valid": False,
+                            "reason": f"batch {bid!r} type-only repair targets non-BPM field {fname!r} at {rng}",
+                        }
+                    if _text(cw.get("before_value_type")) != "string" or _text(cw.get("value_type")) != "number":
+                        return {
+                            "valid": False,
+                            "reason": f"batch {bid!r} type-only repair requires string->number types at {rng}",
+                        }
+                    b_str = _text(cw.get("before")).strip()
+                    a_str = _text(cw.get("after")).strip()
+                    if not re.fullmatch(r"\d+", b_str) or not re.fullmatch(r"\d+", a_str):
+                        return {
+                            "valid": False,
+                            "reason": f"batch {bid!r} type-only repair carries non-integer BPM at {rng}",
+                        }
+                    b_int, a_int = int(b_str), int(a_str)
+                    if b_int != a_int or not (40 <= a_int <= 350):
+                        return {
+                            "valid": False,
+                            "reason": f"batch {bid!r} type-only repair changes or invalidates canonical BPM at {rng} ({b_str!r} -> {a_str!r})",
+                        }
     return {"valid": True, "reason": "ok", "recorded": recorded_sha, "recomputed": recomputed_sha}
 
 
@@ -580,12 +615,18 @@ def _preview_row_changes(row: Mapping[str, Any]) -> List[Dict[str, Any]]:
         provenance = list(change.get("provenance") or [])
         confidence = _text(change.get("confidence"))
         correction = bool(change.get("correction", bool(_text(write.get("before")))))
+        field_name = _text(change.get("field")) or _text(write.get("field"))
+        after_text = _text(change.get("after", write.get("after")))
+        canonical_bpm: Optional[int] = None
+        if field_name == "bpm" and re.fullmatch(r"\d+", after_text.strip()):
+            canonical_bpm = int(after_text.strip())
         out.append(
             {
-                "field": _text(change.get("field")),
+                "field": field_name,
                 "range": range_name,
                 "before": _text(change.get("before", write.get("before"))),
-                "after": _text(change.get("after", write.get("after"))),
+                "after": after_text,
+                "canonical_bpm": canonical_bpm,
                 "value_type": _text(write.get("value_type") or change.get("value_type")),
                 "before_value_type": _text(write.get("before_value_type") or change.get("before_value_type")),
                 "type_only_repair": bool(write.get("type_only_repair", change.get("type_only_repair", False))),
@@ -661,6 +702,7 @@ def batch_payload(
         "status": "ok",
         "schema_valid": True,
         "spreadsheet_id": _text(queue.get("spreadsheet_id")),
+        "tab": _text(queue.get("tab")) or "Tracks",
         "proposed_row_updates": rows,
         "header_writes": [],
         "preview_sha256": digest,
@@ -668,6 +710,7 @@ def batch_payload(
         "selected_file_ids": scope["selected_file_ids"],
         "pilot_fields": scope["fields"],
         "fill_only": fill_only,
+        "type_only_repair": bool(queue.get("type_only_repair", False)),
         "catalogue_only": False,
         "metadata_only": True,
         "max_row_updates": int(queue.get("max_rows_per_batch") or BATCH_MAX_ROWS),
@@ -781,17 +824,55 @@ def batch_cells(batch: Mapping[str, Any], *, tab: str = "Tracks") -> List[Dict[s
 
 
 def observations_from_snapshot(snapshot: Any) -> Dict[str, Dict[str, Any]]:
-    """Map every read cell range to its value, raw type and protection fact."""
+    """Map every read cell range to its value, raw value/type, identity, lock and protection facts."""
     out: Dict[str, Dict[str, Any]] = {}
-    for row in (getattr(snapshot, "rows", {}) or {}).values():
+    snap_tab = _text(getattr(snapshot, "tab", ""))
+    for fid, row in (getattr(snapshot, "rows", {}) or {}).items():
+        row_num = int(row.get("row_num") or 0)
         for cell in (row.get("cells") or {}).values():
             out[_text(cell.range)] = {
                 "value": _text(cell.value),
+                "raw_value": getattr(cell, "raw_value", ""),
                 "raw_type": _text(getattr(cell, "raw_type", "")),
                 "state": _text(cell.state),
                 "protected": _text(cell.state) == "protected",
+                "locked": bool(getattr(cell, "locked", False)),
+                "file_id": _text(fid),
+                "row_num": row_num,
+                "tab": snap_tab,
             }
     return out
+
+
+def _range_tab(range_name: str) -> str:
+    text = _text(range_name).strip()
+    if "!" not in text:
+        return ""
+    tab_part = text.split("!", 1)[0].strip()
+    if tab_part.startswith("'") and tab_part.endswith("'") and len(tab_part) >= 2:
+        tab_part = tab_part[1:-1].replace("''", "'")
+    return tab_part
+
+
+def _exact_integer_value(raw_val: Any) -> Optional[int]:
+    if isinstance(raw_val, bool):
+        return None
+    if isinstance(raw_val, int):
+        return raw_val
+    if isinstance(raw_val, float):
+        if math.isfinite(raw_val) and raw_val.is_integer():
+            return int(raw_val)
+        return None
+    text = _text(raw_val).strip()
+    if not text:
+        return None
+    try:
+        fv = float(text)
+    except ValueError:
+        return None
+    if math.isfinite(fv) and fv.is_integer():
+        return int(fv)
+    return None
 
 
 def batch_precondition(
@@ -802,40 +883,109 @@ def batch_precondition(
 ) -> Dict[str, Any]:
     """Classify every target cell of one batch against its exact queued expectation.
 
-    A batch is runnable only when every one of its own cells still holds the expected before value.
+    A batch is runnable only when every one of its own cells still holds the expected before value
+    (and, for type-only repairs, the confirmed expected raw storage type and exact Drive File ID).
     A cell already at the expected after value is ambiguous without a verified record, so it is
     reported, never replayed. An unrelated change elsewhere in the tab cannot make this batch stale.
     """
     counts = {CLASS_BEFORE: 0, CLASS_AFTER: 0, CLASS_OTHER: 0, CLASS_UNKNOWN: 0}
+    diagnostics: Dict[str, int] = {}
     cells: List[Dict[str, Any]] = []
-    for cell in batch_cells(batch, tab=tab):
+    expected_tab = _text(tab) or "Tracks"
+
+    for cell in batch_cells(batch, tab=expected_tab):
         observed = observations.get(cell["range"])
         actual = ""
         actual_type = ""
-        if observed is None or observed.get("value") is None:
+        diagnostic = ""
+        cell_tab = _range_tab(cell["range"])
+        if cell_tab and cell_tab != expected_tab:
             status = CLASS_UNKNOWN
+            diagnostic = "tab_mismatch"
+        elif observed is None or observed.get("value") is None:
+            status = CLASS_UNKNOWN
+            diagnostic = "cell_unavailable"
         else:
             actual = _text(observed.get("value"))
             actual_type = _text(observed.get("raw_type"))
-            if observed.get("protected"):
+            obs_state = _text(observed.get("state"))
+            obs_tab = _text(observed.get("tab"))
+            obs_fid = _text(observed.get("file_id"))
+            if obs_tab and obs_tab != expected_tab:
                 status = CLASS_UNKNOWN
+                diagnostic = "tab_mismatch"
+            elif obs_fid and cell.get("file_id") and obs_fid != _text(cell.get("file_id")):
+                status = CLASS_OTHER
+                diagnostic = "identity_mismatch"
+            elif observed.get("protected") or obs_state == "protected":
+                status = CLASS_UNKNOWN
+                diagnostic = "protected"
+            elif observed.get("locked"):
+                status = CLASS_UNKNOWN
+                diagnostic = "manual_locked"
+            elif obs_state == "unknown":
+                status = CLASS_UNKNOWN
+                diagnostic = "raw_type_unavailable"
             elif cell.get("type_only_repair"):
-                if actual != cell["expected_before"]:
-                    status = CLASS_OTHER
-                elif actual_type == (cell.get("expected_before_type") or "string"):
-                    status = CLASS_BEFORE
-                elif actual_type == (cell.get("expected_after_type") or "number"):
-                    status = CLASS_AFTER
-                else:
+                if actual_type in ("", "unknown"):
                     status = CLASS_UNKNOWN
+                    diagnostic = "raw_type_unavailable"
+                elif obs_state == "formula" or actual_type == "formula":
+                    status = CLASS_OTHER
+                    diagnostic = "formula"
+                else:
+                    raw_val = (
+                        observed.get("raw_value")
+                        if ("raw_value" in observed and observed.get("raw_value") not in (None, ""))
+                        else actual
+                    )
+                    exp_before = _text(cell["expected_before"])
+                    exp_after_s = _text(cell["expected_after"]).strip()
+                    exp_after_int = int(exp_after_s) if re.fullmatch(r"\d+", exp_after_s) else None
+                    exp_before_type = _text(cell.get("expected_before_type")) or "string"
+                    exp_after_type = _text(cell.get("expected_after_type")) or "number"
+
+                    if exp_after_int is None or not (40 <= exp_after_int <= 350):
+                        status = CLASS_OTHER
+                        diagnostic = "invalid_repair_target"
+                    elif actual_type == exp_before_type:
+                        raw_str = _text(raw_val)
+                        if (
+                            raw_str == exp_before
+                            and re.fullmatch(r"\d+", raw_str.strip())
+                            and int(raw_str.strip()) == exp_after_int
+                        ):
+                            status = CLASS_BEFORE
+                        else:
+                            status = CLASS_OTHER
+                            diagnostic = "value_changed"
+                    elif actual_type == exp_after_type:
+                        obs_int = _exact_integer_value(raw_val)
+                        if obs_int is not None and obs_int == exp_after_int:
+                            status = CLASS_AFTER
+                        else:
+                            status = CLASS_OTHER
+                            diagnostic = "non_integer_or_changed_number"
+                    else:
+                        status = CLASS_OTHER
+                        diagnostic = f"unsupported_type:{actual_type}"
+            elif obs_state == "formula" or actual_type == "formula":
+                status = CLASS_OTHER
+                diagnostic = "formula"
             elif actual == cell["expected_before"]:
                 status = CLASS_BEFORE
             elif actual == cell["expected_after"]:
                 status = CLASS_AFTER
             else:
                 status = CLASS_OTHER
+                diagnostic = "value_changed"
         counts[status] += 1
-        cells.append({**cell, "actual": actual, "actual_type": actual_type, "status": status})
+        if diagnostic:
+            diagnostics[diagnostic] = diagnostics.get(diagnostic, 0) + 1
+        cell_entry = {**cell, "actual": actual, "actual_type": actual_type, "status": status}
+        if diagnostic:
+            cell_entry["diagnostic"] = diagnostic
+        cells.append(cell_entry)
     if counts[CLASS_UNKNOWN]:
         status = PRECONDITION_UNREADABLE
     elif counts[CLASS_OTHER]:
@@ -849,10 +999,11 @@ def batch_precondition(
     return {
         "batch_id": _text(batch.get("batch_id")),
         "digest": _text(batch.get("digest")),
-        "tab": _text(tab) or "Tracks",
+        "tab": expected_tab,
         "status": status,
         "cells": cells,
         "counts": counts,
+        "diagnostics": dict(sorted(diagnostics.items())),
     }
 
 

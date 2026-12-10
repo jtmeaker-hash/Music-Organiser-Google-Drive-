@@ -3,11 +3,12 @@ Google Sheets v4 API client for read-only master library index loading, header s
 verification, duplicate/missing Drive ID detection, and audited write helpers.
 """
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 
@@ -295,23 +296,78 @@ def _col_letter(index_1_based: int) -> str:
 
 
 VALIDATION_SPAN_FIELDS = "sheets(data(startRow,startColumn,rowData(values(dataValidation))))"
-USER_ENTERED_CELL_FIELDS = "sheets(data(startRow,startColumn,rowData(values(userEnteredValue,formattedValue))))"
+USER_ENTERED_CELL_FIELDS = (
+    "sheets(properties(title),"
+    "data(startRow,startColumn,rowData(values(userEnteredValue,effectiveValue,formattedValue))))"
+)
+SPREADSHEET_METADATA_FIELDS = (
+    "properties(title),"
+    "sheets(properties(sheetId,title,index,gridProperties(rowCount,columnCount)),"
+    "protectedRanges(range,unprotectedRanges,warningOnly,description))"
+)
+_SINGLE_CELL_A1_RE = re.compile(r"^(?:(?:'((?:[^']|'')+)'|([^'!]+))!)?\$?([A-Za-z]+)\$?(\d+)$")
+
+
+def _col_letters_to_index_0(letters: str) -> int:
+    idx = 0
+    for ch in letters.upper():
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return idx - 1
+
+
+def _parse_single_cell_a1(a1_range: str) -> Optional[Tuple[str, int, int]]:
+    """Parse a single-cell A1 range (e.g. ``Tracks!E59`` or ``'My Tab'!E59``) into ``(tab, row_0, col_0)``."""
+    text = str(a1_range or "").strip()
+    if not text or ":" in text:
+        return None
+    m = _SINGLE_CELL_A1_RE.fullmatch(text)
+    if not m:
+        return None
+    quoted_tab, plain_tab, col_letters, row_str = m.groups()
+    tab = (quoted_tab.replace("''", "'") if quoted_tab is not None else (plain_tab or "")).strip()
+    row_1 = int(row_str)
+    if row_1 < 1:
+        return None
+    return tab, row_1 - 1, _col_letters_to_index_0(col_letters)
+
+
+def _unknown_cell_info(detail: str, *, formatted_value: str = "") -> Dict[str, Any]:
+    return {
+        "raw_type": "unknown",
+        "raw_value": "",
+        "formatted_value": formatted_value,
+        "user_entered_value": {},
+        "detail": detail,
+    }
 
 
 def parse_user_entered_value(cell_data: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """Classify one Google Sheets ``CellData`` dict by raw ``userEnteredValue`` type.
+    """Authoritatively classify one Google Sheets ``CellData`` dict by raw ``userEnteredValue`` type.
 
     Distinguishes true numeric ``numberValue`` from string-typed ``stringValue`` (e.g. ``170`` vs
-    ``"170"``), formulas (``formulaValue``), booleans (``boolValue``) and empty cells.
+    ``"170"``), formulas (``formulaValue``), booleans (``boolValue``), errors (``errorValue``),
+    confirmed empty cells, and unavailable/missing ``userEnteredValue`` data (``unknown``).
+
+    Never infers a raw storage type from ``formattedValue`` or ``effectiveValue``, and preserves
+    the exact original string in ``raw_value`` without stripping whitespace.
     """
-    cell = dict(cell_data or {})
+    if cell_data is None or not isinstance(cell_data, Mapping):
+        return _unknown_cell_info("cell data unavailable")
+    cell = dict(cell_data)
     uev = cell.get("userEnteredValue")
+    ev = cell.get("effectiveValue")
     fmt = "" if cell.get("formattedValue") is None else str(cell.get("formattedValue"))
-    if not isinstance(uev, dict) or not uev:
+    has_nonempty_ev = isinstance(ev, Mapping) and bool(ev)
+    if uev is None or not isinstance(uev, Mapping) or not uev:
+        if fmt != "" or has_nonempty_ev:
+            return _unknown_cell_info(
+                "userEnteredValue missing for non-empty cell",
+                formatted_value=fmt,
+            )
         return {
             "raw_type": "empty",
             "raw_value": "",
-            "formatted_value": fmt,
+            "formatted_value": "",
             "user_entered_value": {},
         }
     if "formulaValue" in uev:
@@ -321,14 +377,37 @@ def parse_user_entered_value(cell_data: Optional[Dict[str, Any]]) -> Dict[str, A
             "formatted_value": fmt,
             "user_entered_value": dict(uev),
         }
+    if "errorValue" in uev:
+        err_obj = uev["errorValue"]
+        err_val = err_obj.get("type") if isinstance(err_obj, Mapping) else err_obj
+        return {
+            "raw_type": "error",
+            "raw_value": str(err_val or ""),
+            "formatted_value": fmt or str(err_val or ""),
+            "user_entered_value": dict(uev),
+        }
+    if "boolValue" in uev:
+        return {
+            "raw_type": "bool",
+            "raw_value": bool(uev["boolValue"]),
+            "formatted_value": fmt or str(uev["boolValue"]),
+            "user_entered_value": dict(uev),
+        }
     if "numberValue" in uev:
         num = uev["numberValue"]
+        if isinstance(num, bool) or not isinstance(num, (int, float)) or not math.isfinite(float(num)):
+            return {
+                "raw_type": "other",
+                "raw_value": fmt,
+                "formatted_value": fmt,
+                "user_entered_value": dict(uev),
+            }
         if isinstance(num, float) and num.is_integer():
             num = int(num)
         return {
             "raw_type": "number",
             "raw_value": num,
-            "formatted_value": fmt or str(num),
+            "formatted_value": fmt if fmt != "" else str(num),
             "user_entered_value": dict(uev),
         }
     if "stringValue" in uev:
@@ -339,13 +418,6 @@ def parse_user_entered_value(cell_data: Optional[Dict[str, Any]]) -> Dict[str, A
             "formatted_value": fmt if fmt != "" else sval,
             "user_entered_value": dict(uev),
         }
-    if "boolValue" in uev:
-        return {
-            "raw_type": "bool",
-            "raw_value": bool(uev["boolValue"]),
-            "formatted_value": fmt or str(uev["boolValue"]),
-            "user_entered_value": dict(uev),
-        }
     return {
         "raw_type": "other",
         "raw_value": fmt,
@@ -354,13 +426,100 @@ def parse_user_entered_value(cell_data: Optional[Dict[str, Any]]) -> Dict[str, A
     }
 
 
+def _extract_cell_from_grid_block(
+    block: Any,
+    target_row_0: int,
+    target_col_0: int,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Extract one exact ``CellData`` dict from a Google Sheets ``GridData`` block.
+
+    Honours ``startRow``/``startColumn`` offsets and Google Sheets sparse ``GridData`` omission of
+    trailing empty rows/cells, while failing closed (returning ``(None, reason)``) when a block
+    does not cover the requested coordinate or omits nonzero anchor coordinates.
+    """
+    if not isinstance(block, Mapping):
+        return None, "missing GridData block"
+    has_sr = "startRow" in block and block.get("startRow") is not None
+    has_sc = "startColumn" in block and block.get("startColumn") is not None
+    try:
+        start_row = int(block.get("startRow") or 0)
+        start_col = int(block.get("startColumn") or 0)
+    except (TypeError, ValueError):
+        return None, "invalid GridData startRow/startColumn"
+    if start_row < 0 or start_col < 0:
+        return None, "negative GridData offset"
+    if start_row > target_row_0 or start_col > target_col_0:
+        return None, f"GridData offset ({start_row},{start_col}) starts after target ({target_row_0},{target_col_0})"
+
+    r_off = target_row_0 - start_row
+    c_off = target_col_0 - start_col
+    row_data = block.get("rowData")
+    if row_data is None:
+        # In protobuf JSON, startRow==0 / startColumn==0 are omitted. For nonzero target coords,
+        # a completely empty {} block lacking both anchors and rowData cannot prove emptiness.
+        if (target_row_0 > 0 and not has_sr) or (target_col_0 > 0 and not has_sc):
+            return None, "GridData missing nonzero startRow/startColumn anchor"
+        return {}, ""
+    if not isinstance(row_data, list):
+        return None, "malformed GridData rowData"
+    if r_off >= len(row_data):
+        if target_row_0 > 0 and not has_sr:
+            return None, "GridData rowData shorter than target without explicit startRow anchor"
+        return {}, ""
+    row_entry = row_data[r_off]
+    if row_entry is None:
+        return {}, ""
+    if not isinstance(row_entry, Mapping):
+        return None, "malformed GridData rowData entry"
+    values = row_entry.get("values")
+    if values is None:
+        return {}, ""
+    if not isinstance(values, list):
+        return None, "malformed GridData rowData.values"
+    if c_off >= len(values):
+        if target_col_0 > 0 and not has_sc and target_row_0 > 0 and not has_sr:
+            return None, "GridData row values shorter than target without explicit anchor"
+        return {}, ""
+    cell = values[c_off]
+    if cell is None:
+        return {}, ""
+    if not isinstance(cell, Mapping):
+        return None, "malformed GridData CellData"
+    return dict(cell), ""
+
+
+def _match_sheet_for_tab(sheets: List[Any], tab: str, *, single_tab_request: bool) -> Optional[Mapping[str, Any]]:
+    """Find the exact sheet entry matching ``tab``, failing closed on title mismatch."""
+    valid_sheets = [s for s in (sheets or []) if isinstance(s, Mapping)]
+    if not valid_sheets:
+        return None
+    titled = [
+        (str((s.get("properties") or {}).get("title") or ""), s)
+        for s in valid_sheets
+        if isinstance(s.get("properties"), Mapping) and (s.get("properties") or {}).get("title") is not None
+    ]
+    if titled:
+        for title, sheet in titled:
+            if title == tab:
+                return sheet
+        return None
+    if single_tab_request and len(valid_sheets) == 1:
+        return valid_sheets[0]
+    return None
+
+
 def read_cells_user_entered_grid(
     service: Any,
     spreadsheet_id: str,
     ranges: List[str],
     chunk_size: int = 100,
 ) -> Dict[str, Dict[str, Any]]:
-    """Read raw ``userEnteredValue`` + ``formattedValue`` for exact single-cell A1 ranges."""
+    """Read raw ``userEnteredValue`` + ``formattedValue`` for exact single-cell A1 ranges.
+
+    Respects sheet/tab identity, ``startRow``/``startColumn`` offsets, and sparse ``GridData``,
+    preserving an explicit distinction between confirmed empty cells (``empty``) and missing or
+    unreadable grid data (``unknown``).
+    """
     out: Dict[str, Dict[str, Any]] = {}
     clean_ranges = [str(r) for r in ranges if str(r).strip()]
     for start in range(0, len(clean_ranges), max(1, int(chunk_size))):
@@ -371,14 +530,48 @@ def read_cells_user_entered_grid(
             includeGridData=True,
             fields=USER_ENTERED_CELL_FIELDS,
         ).execute(num_retries=3)
-        sheets = resp.get("sheets") or []
-        data_blocks = (sheets[0].get("data") if sheets else None) or []
-        for idx, rng in enumerate(chunk):
-            block = data_blocks[idx] if idx < len(data_blocks) else {}
-            row_data = block.get("rowData") or []
-            values = (row_data[0].get("values") if row_data else None) or []
-            cell = values[0] if values else {}
-            out[rng] = parse_user_entered_value(cell)
+        sheets = (resp or {}).get("sheets") or []
+        parsed_chunk = [(rng, _parse_single_cell_a1(rng)) for rng in chunk]
+        tabs_in_chunk = {p[0] for _, p in parsed_chunk if p is not None}
+        single_tab = len(tabs_in_chunk) <= 1
+        tab_positions: Dict[str, int] = {}
+
+        for rng, parsed in parsed_chunk:
+            if parsed is None:
+                out[rng] = _unknown_cell_info(f"unparseable single-cell A1 range: {rng!r}")
+                continue
+            tab_name, row_0, col_0 = parsed
+            pos_idx = tab_positions.get(tab_name, 0)
+            tab_positions[tab_name] = pos_idx + 1
+
+            sheet = _match_sheet_for_tab(sheets, tab_name, single_tab_request=single_tab)
+            if sheet is None:
+                out[rng] = _unknown_cell_info(f"sheet/tab {tab_name!r} missing or mismatched in GridData response")
+                continue
+            data_blocks = sheet.get("data")
+            if not isinstance(data_blocks, list) or not data_blocks:
+                out[rng] = _unknown_cell_info("GridData missing for requested sheet")
+                continue
+
+            # Prefer the exact positional GridData block for this range; if the server returned
+            # consolidated/wider blocks, search for an anchored block covering (row_0, col_0).
+            cell_dict: Optional[Dict[str, Any]] = None
+            err_detail = "GridData block missing for range"
+            if pos_idx < len(data_blocks):
+                cell_dict, err_detail = _extract_cell_from_grid_block(data_blocks[pos_idx], row_0, col_0)
+            if cell_dict is None:
+                for candidate_idx, candidate_block in enumerate(data_blocks):
+                    if candidate_idx == pos_idx:
+                        continue
+                    cand_cell, _cand_err = _extract_cell_from_grid_block(candidate_block, row_0, col_0)
+                    if cand_cell is not None:
+                        cell_dict = cand_cell
+                        err_detail = ""
+                        break
+            if cell_dict is None:
+                out[rng] = _unknown_cell_info(err_detail)
+            else:
+                out[rng] = parse_user_entered_value(cell_dict)
     return out
 
 
@@ -445,6 +638,26 @@ class SheetsService:
     ) -> Dict[str, Dict[str, Any]]:
         """Read exact raw ``userEnteredValue`` metadata for single-cell ranges (read-only)."""
         return read_cells_user_entered_grid(self.service, spreadsheet_id, ranges, chunk_size=chunk_size)
+
+    def get_spreadsheet_metadata(self, spreadsheet_id: str) -> Dict[str, Any]:
+        """Fetch spreadsheet tab metadata and protected ranges (read-only)."""
+        return self.service.spreadsheets().get(
+            spreadsheetId=spreadsheet_id,
+            fields=SPREADSHEET_METADATA_FIELDS,
+        ).execute(num_retries=3)
+
+    def read_values(
+        self,
+        spreadsheet_id: str,
+        range_name: str,
+        value_render_option: Optional[str] = None,
+    ) -> List[List[Any]]:
+        """Read one range with optional ``valueRenderOption`` (read-only)."""
+        params: Dict[str, Any] = {"spreadsheetId": spreadsheet_id, "range": range_name}
+        if value_render_option:
+            params["valueRenderOption"] = value_render_option
+        resp = self.service.spreadsheets().values().get(**params).execute(num_retries=3)
+        return resp.get("values", [])
 
     def fetch_header_row(self, spreadsheet_id: str, range_name: str = "Tracks!1:1") -> List[Any]:
         """Fetch header row from master spreadsheet (read-only)."""
@@ -592,7 +805,7 @@ class ControlledSheetsService:
     def get_spreadsheet_metadata(self, spreadsheet_id: str) -> Dict[str, Any]:
         return self.service.spreadsheets().get(
             spreadsheetId=spreadsheet_id,
-            fields="properties(title),sheets(properties(sheetId,title,index,gridProperties(rowCount,columnCount)))",
+            fields=SPREADSHEET_METADATA_FIELDS,
         ).execute(num_retries=3)
 
     def read_values(
@@ -648,12 +861,6 @@ class ControlledSheetsService:
                 vr = v_ranges[idx] if idx < len(v_ranges) else {}
                 out.append(vr.get("values", []))
         return out
-
-    def read_cells_user_entered(
-        self, spreadsheet_id: str, ranges: List[str], chunk_size: int = 100
-    ) -> Dict[str, Dict[str, Any]]:
-        """Read exact raw ``userEnteredValue`` metadata for single-cell ranges (read-only)."""
-        return read_cells_user_entered_grid(self.service, spreadsheet_id, ranges, chunk_size=chunk_size)
 
     def ensure_tab_exists(self, spreadsheet_id: str, tab_name: str, rows: int = 100, cols: int = 18) -> None:
         meta = self.get_spreadsheet_metadata(spreadsheet_id)

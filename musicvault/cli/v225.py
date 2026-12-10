@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 from ..config import Config
 from ..db import Database
 
-VERSION = "2.2.8"
+VERSION = "2.2.8.1"
 
 SHEET_BATCH_MAX_ROWS = 25
 
@@ -979,7 +979,7 @@ def _parse_version_from_file(path: Path, payload: Mapping[str, Any], queue: Mapp
         text = str(raw or "").strip()
         if text and any(ch.isdigit() for ch in text):
             return text
-    match = re.search(r"sheet_batch_queue_(\d+(?:\.\d+)+)_", path.name)
+    match = re.search(r"(?:sheet_batch_queue|bpm_type_repair_queue)_(\d+(?:\.\d+)+)_", path.name)
     if match:
         return match.group(1)
     qver = str(queue.get("version") or "")
@@ -1003,7 +1003,10 @@ def discover_sheet_queues(export_dir: Any) -> Dict[str, Any]:
     if not root.exists():
         return {"queues": [], "skipped": []}
 
-    for path in sorted(root.glob("sheet_batch_queue_*.json")):
+    candidate_paths = sorted(
+        set(root.glob("sheet_batch_queue_*.json")) | set(root.glob("bpm_type_repair_queue_*.json"))
+    )
+    for path in candidate_paths:
         if path.name.endswith(".approval.json"):
             continue
         try:
@@ -1117,6 +1120,7 @@ def run_sheet_batches(
     )
     from ..core.sheet_live import (
         build_live_field_plan,
+        enrich_snapshot_raw_types,
         execute_live_field_plan,
         read_sheet_snapshot,
         snapshot_fingerprint,
@@ -1130,6 +1134,56 @@ def run_sheet_batches(
 
     def _history() -> List[Dict[str, Any]]:
         return load_combined_sheet_history(db, journal)
+
+    def _read_live_observations(sheets_reader: Any, queue_obj: Mapping[str, Any], target_batches: Optional[Sequence[Mapping[str, Any]]] = None):
+        snap = read_sheet_snapshot(sheets_reader, config.sheet_id, tab=tab)
+        if snap.status != "ok":
+            return snap, {}, {"ok": False, "method": "unavailable", "error": "; ".join(snap.errors)[:300]}
+        batches_to_check = list(target_batches if target_batches is not None else (queue_obj.get("batches") or []))
+        has_type_repair = bool(queue_obj.get("type_only_repair", False))
+        typed_ranges: List[str] = []
+        for b in batches_to_check:
+            for r in b.get("rows") or []:
+                for cw in r.get("cell_writes") or []:
+                    is_tr = bool(cw.get("type_only_repair", False))
+                    if is_tr:
+                        has_type_repair = True
+                    if is_tr or str(cw.get("value_type") or "") == "number":
+                        rng = str(cw.get("range") or "").strip()
+                        if rng:
+                            typed_ranges.append(rng)
+        enrich_info: Dict[str, Any] = {"ok": True, "method": "none", "checked": 0, "unknown_count": 0, "error": ""}
+        if typed_ranges:
+            enrich_info = enrich_snapshot_raw_types(
+                sheets_reader,
+                snap,
+                typed_ranges,
+                db=db,
+                check_bpm_locks=has_type_repair,
+            )
+        return snap, observations_from_snapshot(snap), enrich_info
+
+    def _classify_refusal_category(
+        precondition: Mapping[str, Any],
+        enrich_info: Mapping[str, Any],
+        snap: Any,
+        batch_obj: Optional[Mapping[str, Any]] = None,
+    ) -> str:
+        if getattr(snap, "status", "") != "ok" or not enrich_info.get("ok", True):
+            return "transport_failure"
+        diags = dict(precondition.get("diagnostics") or {})
+        if diags.get("protected"):
+            return "protected"
+        if diags.get("manual_locked"):
+            return "manual_locked"
+        if diags.get("identity_mismatch") or diags.get("tab_mismatch"):
+            return "identity_mismatch"
+        dups = getattr(snap, "duplicates", None) or {}
+        if batch_obj and any(str(fid) in dups for fid in (batch_obj.get("file_ids") or [])):
+            return "identity_mismatch"
+        if diags.get("raw_type_unavailable") or diags.get("cell_unavailable"):
+            return "raw_type_unavailable"
+        return "stale_or_changed_value"
 
     def _export_refusal(reason_code: str, details: Mapping[str, Any]) -> str:
         refusal_path = _write_json_file(
@@ -1288,21 +1342,31 @@ def run_sheet_batches(
                 for change in item.get("changes") or []:
                     source = change.get("evidence_source") or "none"
                     vtype = change.get("value_type") or ("legacy_string" if change.get("field") == "bpm" else "string")
+                    btype = change.get("before_value_type") or ""
                     flag = " [!] no provenance" if change.get("missing_provenance") else ""
-                    print(
-                        f"      {change['field']:<9} {change['range']:<12} "
-                        f"'{change['before']}' -> '{change['after']}'  "
-                        f"type={vtype} category={change.get('category')} confidence={change.get('confidence') or '-'} "
-                        f"evidence={source}{flag}"
-                    )
+                    if change.get("type_only_repair"):
+                        cbpm = change.get("canonical_bpm")
+                        print(
+                            f"      {change['field']:<9} {change['range']:<12} "
+                            f"'{change['before']}' ({btype or 'string'}) -> '{change['after']}' ({vtype})  "
+                            f"canonical_bpm={cbpm if cbpm is not None else change['after']} "
+                            f"type={vtype} category={change.get('category')} confidence={change.get('confidence') or '-'} "
+                            f"evidence={source}{flag}"
+                        )
+                    else:
+                        print(
+                            f"      {change['field']:<9} {change['range']:<12} "
+                            f"'{change['before']}' -> '{change['after']}'  "
+                            f"type={vtype} category={change.get('category')} confidence={change.get('confidence') or '-'} "
+                            f"evidence={source}{flag}"
+                        )
         return {"version": VERSION, "action": action, "queue": queue, "batches": chosen}
 
     if action == "reconcile":
         sheets = _resolve_sheets(config, sheets_override)
         if sheets is None:
             raise RuntimeError("Google authentication is required for a live Sheet read.")
-        snapshot = read_sheet_snapshot(sheets, config.sheet_id, tab=tab)
-        observations = observations_from_snapshot(snapshot) if snapshot.status == "ok" else {}
+        snapshot, observations, _enrich = _read_live_observations(sheets, queue)
         preconditions = {
             str(batch.get("batch_id")): batch_precondition(batch, observations=observations, tab=tab)
             for batch in queue.get("batches") or []
@@ -1445,8 +1509,7 @@ def run_sheet_batches(
             sheets = _resolve_sheets(config, sheets_override)
             if sheets is None:
                 raise RuntimeError("Google authentication is required for a live Sheet read.")
-            snapshot = read_sheet_snapshot(sheets, config.sheet_id, tab=tab)
-            observations = observations_from_snapshot(snapshot) if snapshot.status == "ok" else {}
+            snapshot, observations, _enrich = _read_live_observations(sheets, queue, target_batches=[batch])
             manifest: Dict[str, Any] = {}
             marker: Dict[str, Any] = {}
             for record in reversed(scope["records"]):
@@ -1524,7 +1587,7 @@ def run_sheet_batches(
             print(f"[✓] Recovery evidence: {target}")
             print(f"  SQLite store:               durable recovery recorded (legacy {journal.name} untouched)")
             if recovery["retry_allowed"]:
-                print("  No write was observed. A retry needs a fresh v2.2.7 prepare, review and approval.")
+                print(f"  No write was observed. A retry needs a fresh v{VERSION} prepare, review and approval.")
             else:
                 print("  No replay is allowed. This batch is held for investigation.")
             return {
@@ -1541,7 +1604,7 @@ def run_sheet_batches(
     if not is_queue_compatible(queue):
         msg = (
             f"Refusing live write: queue version {queue.get('version')!r} predates the v2.2.7 policy "
-            "contract (licensing, truthful provenance, and subgenre lock safety). Prepare a fresh v2.2.7 "
+            f"contract (licensing, truthful provenance, and subgenre lock safety). Prepare a fresh v{VERSION} "
             "queue and approve it explicitly."
         )
         print(f"  [!] {msg}")
@@ -1602,12 +1665,17 @@ def run_sheet_batches(
     rounds = 1 if action == "run" else max(1, int(max_batches or 1))
     with ensure_database_lock(config.db_path):
         for _ in range(rounds):
-            snapshot = read_sheet_snapshot(sheets, config.sheet_id, tab=tab)
+            snapshot, observations, enrich_info = _read_live_observations(sheets, queue)
             if snapshot.status != "ok":
                 print(f"  [!] The live Tracks read failed ({snapshot.status}). No batch was attempted.")
-                held.append({"status": "read_failed", "detail": "; ".join(snapshot.errors)[:300]})
+                held.append(
+                    {
+                        "status": "read_failed",
+                        "refusal_category": "transport_failure",
+                        "detail": "; ".join(snapshot.errors)[:300],
+                    }
+                )
                 break
-            observations = observations_from_snapshot(snapshot)
             preconditions = {
                 str(batch.get("batch_id")): batch_precondition(batch, observations=observations, tab=tab)
                 for batch in queue.get("batches") or []
@@ -1634,9 +1702,44 @@ def run_sheet_batches(
                     batch_preconditions=preconditions,
                 )
             if not target_batch:
-                print("  No runnable batch remains for this approval.")
+                stale_approved = [
+                    item
+                    for item in classify_batches(
+                        queue, history, approval=approval, batch_preconditions=preconditions
+                    )
+                    if item.get("approved") and str(item.get("state")) == "stale"
+                ]
+                if stale_approved:
+                    st = stale_approved[0]
+                    st_pc = preconditions.get(st["batch_id"]) or {}
+                    st_b = next(
+                        (b for b in queue.get("batches") or [] if str(b.get("batch_id")) == st["batch_id"]),
+                        None,
+                    )
+                    ref_cat = _classify_refusal_category(st_pc, enrich_info, snapshot, st_b)
+                    print(
+                        f"  [!] Approved batch {st['batch_id']} is held ({ref_cat}): "
+                        f"{st.get('reason') or 'preconditions do not hold'}"
+                    )
+                    held.append(
+                        {
+                            "batch_id": st["batch_id"],
+                            "status": str(st_pc.get("status") or "stale"),
+                            "refusal_category": ref_cat,
+                            "diagnostics": dict(st_pc.get("diagnostics") or {}),
+                            "detail": str(enrich_info.get("error") or ""),
+                            "reason": str(st.get("reason") or ""),
+                        }
+                    )
+                else:
+                    print("  No runnable batch remains for this approval.")
                 break
             if target_batch.get("blocked_by"):
+                blocked_pc = preconditions.get(str(target_batch["blocked_by"])) or {}
+                blocked_b = next(
+                    (b for b in queue.get("batches") or [] if str(b.get("batch_id")) == str(target_batch["blocked_by"])),
+                    None,
+                )
                 print(
                     f"  [!] Batch {target_batch['blocked_by']} needs reconciliation: "
                     f"{target_batch.get('reason') or 'its outcome is not proven'}"
@@ -1646,6 +1749,7 @@ def run_sheet_batches(
                     {
                         "batch_id": target_batch["blocked_by"],
                         "status": "needs_reconcile",
+                        "refusal_category": _classify_refusal_category(blocked_pc, enrich_info, snapshot, blocked_b),
                         "reason": str(target_batch.get("reason") or ""),
                     }
                 )
@@ -1665,6 +1769,7 @@ def run_sheet_batches(
                 executions.append({"batch_id": target_batch["batch_id"], "status": "skipped_already_verified"})
                 break
             if str(batch_state.get("state")) == "uncertain":
+                unc_pc = preconditions.get(str(target_batch["batch_id"])) or {}
                 print(
                     f"  [!] Batch {target_batch['batch_id']} needs reconciliation: "
                     f"{batch_state.get('reason') or 'its outcome is not proven'}"
@@ -1674,26 +1779,34 @@ def run_sheet_batches(
                     {
                         "batch_id": target_batch["batch_id"],
                         "status": "needs_reconcile",
+                        "refusal_category": _classify_refusal_category(unc_pc, enrich_info, snapshot, target_batch),
                         "reason": str(batch_state.get("reason") or ""),
                     }
                 )
                 break
             precondition = preconditions.get(str(target_batch["batch_id"])) or {}
             if str(precondition.get("status")) != PRECONDITION_READY:
+                ref_cat = _classify_refusal_category(precondition, enrich_info, snapshot, target_batch)
                 print(
-                    f"  [!] Batch {target_batch['batch_id']} is held: "
+                    f"  [!] Batch {target_batch['batch_id']} is held ({ref_cat}): "
                     f"{PRECONDITION_HELD_REASONS.get(str(precondition.get('status')), 'preconditions do not hold')}"
                 )
+                if enrich_info.get("error"):
+                    print(f"      Raw grid error: {enrich_info['error']}")
                 for cell in precondition.get("cells") or []:
                     if str(cell.get("status")) != CLASS_BEFORE:
+                        diag = f" ({cell['diagnostic']})" if cell.get("diagnostic") else ""
                         print(
                             f"      {cell['range']} expected '{cell['expected_before']}' "
-                            f"found '{cell['actual']}' [{cell['status']}]"
+                            f"found '{cell['actual']}' [{cell['status']}]{diag}"
                         )
                 held.append(
                     {
                         "batch_id": target_batch["batch_id"],
                         "status": str(precondition.get("status")),
+                        "refusal_category": ref_cat,
+                        "diagnostics": dict(precondition.get("diagnostics") or {}),
+                        "detail": str(enrich_info.get("error") or ""),
                         "reason": PRECONDITION_HELD_REASONS.get(str(precondition.get("status")), ""),
                     }
                 )
@@ -1831,11 +1944,11 @@ def run_sheet_batches(
                 )
                 break
 
-        final_snapshot = read_sheet_snapshot(sheets, config.sheet_id, tab=tab)
+        final_snapshot, final_obs, _final_enrich = _read_live_observations(sheets, queue)
         final_preconditions = (
             {
                 str(batch.get("batch_id")): batch_precondition(
-                    batch, observations=observations_from_snapshot(final_snapshot), tab=tab
+                    batch, observations=final_obs, tab=tab
                 )
                 for batch in queue.get("batches") or []
             }
@@ -2116,7 +2229,7 @@ def run_bpm_type_audit(
     sheets = _resolve_sheets(config, sheets_override)
     if sheets is None:
         raise RuntimeError("Google authentication is required for a live Sheet read.")
-    audit = audit_bpm_cell_types(sheets, config.sheet_id, tab=tab)
+    audit = audit_bpm_cell_types(sheets, config.sheet_id, tab=tab, db=db)
     counts = audit.get("counts") or {}
     print("\n=== BPM RAW CELL TYPE AUDIT (READ-ONLY) ===")
     print(f"  Spreadsheet:                {config.sheet_id}")
@@ -2125,7 +2238,12 @@ def run_bpm_type_audit(
     print(f"  Numeric integer BPM:        {counts.get('numeric_integer', 0)}")
     print(f"  String-typed integer BPM:   {counts.get('string_integer', 0)}")
     print(f"  Empty BPM cells:            {counts.get('empty', 0)}")
-    print(f"  Formula / protected / other: {counts.get('formula', 0)} / {counts.get('protected', 0)} / {counts.get('numeric_float', 0) + counts.get('string_non_integer', 0) + counts.get('other', 0)}")
+    other_cnt = counts.get('numeric_float', 0) + counts.get('string_non_integer', 0) + counts.get('other', 0)
+    print(f"  Formula / protected / other: {counts.get('formula', 0)} / {counts.get('protected', 0)} / {other_cnt}")
+    if counts.get("manual_locked"):
+        print(f"  Manual-locked BPM cells:    {counts.get('manual_locked', 0)}")
+    if counts.get("unknown"):
+        print(f"  Unknown / unreadable cells: {counts.get('unknown', 0)}")
     print("  No Sheet cells were modified.")
 
     result: Dict[str, Any] = {"version": VERSION, "audit": audit, "repair_queue": None, "repair_queue_path": ""}
@@ -2137,6 +2255,11 @@ def run_bpm_type_audit(
             label=label,
         )
         result["repair_queue"] = queue
+        ineligible = queue.get("ineligible_selected_ids") or []
+        if ineligible:
+            print(f"  [!] Selected IDs excluded (not repairable string BPM): {len(ineligible)}")
+            for ex in ineligible[:10]:
+                print(f"      {ex['file_id']}: {ex['reason']}")
         if queue.get("status") == "queued":
             qpath = _write_json_file(config, "bpm_type_repair_queue", {"version": VERSION, "queue": queue})
             result["repair_queue_path"] = str(qpath)

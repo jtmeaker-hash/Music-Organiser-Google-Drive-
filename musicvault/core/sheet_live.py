@@ -35,6 +35,7 @@ from ..services.sheets import _col_letter, resolve_tracks_headers
 from .authority_contract import track_authority
 from .field_contract import values_agree
 from .genre_diagnostics import is_placeholder_value
+from .matcher import norm
 
 SHEET_LIVE_VERSION = "v2.2.6_sheet_live"
 
@@ -102,6 +103,8 @@ class CellFact:
     range: str = ""
     detail: str = ""
     raw_type: str = ""
+    raw_value: Any = ""
+    locked: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -112,6 +115,8 @@ class CellFact:
             "range": self.range,
             "detail": self.detail,
             "raw_type": self.raw_type,
+            "raw_value": self.raw_value,
+            "locked": self.locked,
         }
 
 
@@ -327,6 +332,43 @@ def read_sheet_snapshot(
     if not prot_ok:
         snapshot.errors.append(prot_err)
     drive_col = snapshot.drive_id_col
+    norm_headers = [norm(h) for h in snapshot.headers]
+    name_col: Optional[int] = None
+    for aliases in (
+        {"originalfilename", "originalname", "originalfile", "filename"},
+        {"title", "tracktitle", "songtitle"},
+    ):
+        matches = [i for i, h in enumerate(norm_headers) if h in aliases]
+        if len(matches) == 1:
+            name_col = matches[0]
+            break
+    bpm_state_col = next((i for i, h in enumerate(norm_headers) if h == "bpmstate"), None)
+    lock_json_col = next((i for i, h in enumerate(norm_headers) if h == "metadatalockjson"), None)
+
+    def _sheet_bpm_manual_locked(row_vals: Sequence[Any]) -> bool:
+        import json as _json
+
+        manual_states = {"USER_LOCKED", "MANUAL_OVERRIDE", "MANUAL"}
+        if bpm_state_col is not None and bpm_state_col < len(row_vals):
+            if _text(row_vals[bpm_state_col]).strip().upper() in manual_states:
+                return True
+        if lock_json_col is not None and lock_json_col < len(row_vals):
+            raw_lock = _text(row_vals[lock_json_col]).strip()
+            if raw_lock:
+                try:
+                    parsed = _json.loads(raw_lock)
+                except (TypeError, ValueError):
+                    return True  # Fail closed on malformed lock JSON
+                if not isinstance(parsed, Mapping):
+                    return True
+                bpm_entry = parsed.get("bpm")
+                if isinstance(bpm_entry, Mapping):
+                    if _text(bpm_entry.get("state")).strip().upper() in manual_states:
+                        return True
+                elif bpm_entry is True:
+                    return True
+        return False
+
     seen: Dict[str, List[int]] = {}
     for offset, raw in enumerate(rows):
         row_num = offset + 2
@@ -338,6 +380,8 @@ def read_sheet_snapshot(
             snapshot.missing_id_rows.append(row_num)
             continue
         seen.setdefault(fid, []).append(row_num)
+        row_name = _text(values[name_col]).strip() if (name_col is not None and name_col < len(values)) else ""
+        bpm_sheet_locked = _sheet_bpm_manual_locked(values)
         formula_values = (
             list(formula_rows[offset] or [])
             if formula_rows is not None and offset < len(formula_rows)
@@ -356,18 +400,26 @@ def read_sheet_snapshot(
                 _text(formula_values[col]).strip() if col < len(formula_values) else ""
             )
             unfmt_cell = unformatted_values[col] if col < len(unformatted_values) else None
+            cell_raw_val: Any = ""
             if not raw_value:
                 cell_raw_type = "empty"
+                cell_raw_val = ""
             elif formula_value.startswith("="):
                 cell_raw_type = "formula"
+                cell_raw_val = formula_value
             elif isinstance(unfmt_cell, bool):
                 cell_raw_type = "bool"
+                cell_raw_val = unfmt_cell
             elif isinstance(unfmt_cell, (int, float)):
                 cell_raw_type = "number"
+                cell_raw_val = int(unfmt_cell) if isinstance(unfmt_cell, float) and unfmt_cell.is_integer() else unfmt_cell
             elif unformatted_rows is not None and isinstance(unfmt_cell, str) and unfmt_cell != "":
                 cell_raw_type = "string"
+                cell_raw_val = unfmt_cell
             else:
                 cell_raw_type = "unknown"
+                cell_raw_val = ""
+            is_locked = bool(name == "bpm" and bpm_sheet_locked)
             cell_range = f"{tab}!{_col_letter(col + 1)}{row_num}"
             if not snapshot.protection_read_ok:
                 cells[name] = CellFact(
@@ -378,6 +430,8 @@ def read_sheet_snapshot(
                     range=cell_range,
                     detail=prot_err or "protected range metadata could not be read",
                     raw_type=cell_raw_type,
+                    raw_value=cell_raw_val,
+                    locked=is_locked,
                 )
                 continue
             if _is_protected(row_num, col, snapshot.protected_ranges):
@@ -389,6 +443,8 @@ def read_sheet_snapshot(
                     range=cell_range,
                     detail="the cell is inside a protected range",
                     raw_type=cell_raw_type,
+                    raw_value=cell_raw_val,
+                    locked=is_locked,
                 )
                 continue
             if formula_value.startswith("="):
@@ -400,6 +456,8 @@ def read_sheet_snapshot(
                     range=cell_range,
                     detail="the cell holds a formula",
                     raw_type="formula",
+                    raw_value=formula_value,
+                    locked=is_locked,
                 )
                 continue
             if formula_rows is None and raw_value:
@@ -412,6 +470,8 @@ def read_sheet_snapshot(
                     range=cell_range,
                     detail=formula_error or "the formula render read was unavailable",
                     raw_type=cell_raw_type,
+                    raw_value=cell_raw_val,
+                    locked=is_locked,
                 )
                 continue
             cells[name] = CellFact(
@@ -422,8 +482,10 @@ def read_sheet_snapshot(
                 range=cell_range,
                 detail="" if raw_value else "a successful bounded read returned no value",
                 raw_type=cell_raw_type,
+                raw_value=cell_raw_val,
+                locked=is_locked,
             )
-        snapshot.rows[fid] = {"row_num": row_num, "cells": cells}
+        snapshot.rows[fid] = {"row_num": row_num, "name": row_name, "cells": cells}
 
     for fid, row_numbers in seen.items():
         if len(row_numbers) > 1:
@@ -441,6 +503,205 @@ def read_sheet_snapshot(
         "missing_id_rows": len(snapshot.missing_id_rows),
     }
     return snapshot
+
+
+def enrich_snapshot_raw_types(
+    reader: Any,
+    snapshot: SheetSnapshot,
+    target_ranges: Optional[Sequence[str]] = None,
+    *,
+    db: Any = None,
+    check_bpm_locks: bool = False,
+) -> Dict[str, Any]:
+    """Authoritatively populate raw ``userEnteredValue`` storage types on ``snapshot`` cells.
+
+    Shared single contract used by both ``bpm-type-audit`` and all type-sensitive ``sheet-batches``
+    lifecycle stages (``run``, ``resume``, ``reconcile``, ``recover``).
+
+    Fail-closed rules:
+    * When ``reader`` exposes ``read_cells_user_entered``, queries exact ``userEnteredValue`` for
+      every requested range. Transport/permission errors or omitted ranges mark affected cells as
+      ``raw_type='unknown'`` (never silently falling back to ``'empty'`` or inferring ``'string'``
+      from formatted text).
+    * Existing ``CELL_PROTECTED`` and ``CELL_FORMULA`` states are strictly preserved.
+    * Optionally applies durable DB ``manual_field_locks`` for BPM targets (failing closed on DB
+      read error).
+    """
+    if snapshot.status != "ok":
+        return {"ok": False, "method": "unavailable", "checked": 0, "unknown_count": 0, "error": "; ".join(snapshot.errors)}
+
+    cell_by_range: Dict[str, Tuple[str, str, CellFact]] = {}
+    for fid, row in snapshot.rows.items():
+        for field_name, cell in (row.get("cells") or {}).items():
+            if cell.range:
+                cell_by_range[cell.range] = (fid, field_name, cell)
+
+    if target_ranges is None:
+        unique_ranges = list(cell_by_range.keys())
+    else:
+        seen_r: set = set()
+        unique_ranges = []
+        for rng in target_ranges:
+            r_text = _text(rng).strip()
+            if r_text and r_text not in seen_r:
+                seen_r.add(r_text)
+                unique_ranges.append(r_text)
+
+    if check_bpm_locks and db is not None:
+        try:
+            if callable(getattr(db, "get_manual_field_locks", None)):
+                target_fids = sorted(
+                    {
+                        cell_by_range[r][0]
+                        for r in unique_ranges
+                        if r in cell_by_range and cell_by_range[r][1] == "bpm"
+                    }
+                )
+                locked_map: Dict[str, Any] = {}
+                for idx in range(0, len(target_fids), 400):
+                    locked_map.update(db.get_manual_field_locks(file_ids=target_fids[idx : idx + 400], field_name="bpm"))
+                for r in unique_ranges:
+                    item = cell_by_range.get(r)
+                    if item and item[1] == "bpm" and item[0] in locked_map:
+                        item[2].locked = True
+        except Exception as exc:  # noqa: BLE001 - fail closed if lock authority cannot be read
+            err = f"manual lock read failed: {type(exc).__name__}: {exc}"[:300]
+            for r in unique_ranges:
+                item = cell_by_range.get(r)
+                if item:
+                    cell = item[2]
+                    cell.raw_type = "unknown"
+                    cell.raw_value = ""
+                    if cell.state not in (CELL_PROTECTED, CELL_FORMULA):
+                        cell.state = CELL_UNKNOWN
+                        cell.detail = err
+            return {"ok": False, "method": "manual_lock_error", "checked": len(unique_ranges), "unknown_count": len(unique_ranges), "error": err}
+
+    if not unique_ranges:
+        return {"ok": True, "method": "none", "checked": 0, "unknown_count": 0, "error": ""}
+
+    uev_reader = getattr(reader, "read_cells_user_entered", None)
+    if callable(uev_reader):
+        try:
+            uev_map = uev_reader(snapshot.spreadsheet_id, unique_ranges)
+        except Exception as exc:  # noqa: BLE001 - fail closed on transport/permission error
+            err = f"raw grid read failed: {type(exc).__name__}: {exc}"[:300]
+            for r in unique_ranges:
+                item = cell_by_range.get(r)
+                if item:
+                    cell = item[2]
+                    cell.raw_type = "unknown"
+                    cell.raw_value = ""
+                    if cell.state not in (CELL_PROTECTED, CELL_FORMULA):
+                        cell.state = CELL_UNKNOWN
+                        cell.detail = err
+            return {
+                "ok": False,
+                "method": "user_entered_value",
+                "checked": len(unique_ranges),
+                "unknown_count": len(unique_ranges),
+                "error": err,
+            }
+        if not isinstance(uev_map, Mapping):
+            err = "raw grid read returned a non-mapping response"
+            for r in unique_ranges:
+                item = cell_by_range.get(r)
+                if item:
+                    cell = item[2]
+                    cell.raw_type = "unknown"
+                    cell.raw_value = ""
+                    if cell.state not in (CELL_PROTECTED, CELL_FORMULA):
+                        cell.state = CELL_UNKNOWN
+                        cell.detail = err
+            return {
+                "ok": False,
+                "method": "user_entered_value",
+                "checked": len(unique_ranges),
+                "unknown_count": len(unique_ranges),
+                "error": err,
+            }
+
+        unknown_count = 0
+        for r in unique_ranges:
+            item = cell_by_range.get(r)
+            if not item:
+                continue
+            _fid, _fname, cell = item
+            info = uev_map.get(r)
+            if not isinstance(info, Mapping):
+                cell.raw_type = "unknown"
+                cell.raw_value = ""
+                if cell.state not in (CELL_PROTECTED, CELL_FORMULA):
+                    cell.state = CELL_UNKNOWN
+                    cell.detail = "raw userEnteredValue missing for range"
+                unknown_count += 1
+                continue
+
+            raw_type = _text(info.get("raw_type")) or "unknown"
+            raw_val = info.get("raw_value", "")
+            fmt_val = _text(info.get("formatted_value"))
+            cell.raw_type = raw_type
+            cell.raw_value = raw_val
+
+            if cell.state == CELL_PROTECTED:
+                continue
+            if not snapshot.protection_read_ok:
+                cell.state = CELL_UNKNOWN
+                if raw_type == "unknown":
+                    unknown_count += 1
+                continue
+            if raw_type == "formula" or cell.state == CELL_FORMULA:
+                cell.state = CELL_FORMULA
+                cell.raw_type = "formula"
+                cell.detail = cell.detail or "the cell holds a formula"
+                continue
+            if raw_type == "unknown":
+                cell.state = CELL_UNKNOWN
+                cell.detail = _text(info.get("detail")) or "raw userEnteredValue unavailable"
+                unknown_count += 1
+                continue
+            if raw_type == "empty":
+                if cell.value or fmt_val:
+                    cell.raw_type = "unknown"
+                    cell.raw_value = ""
+                    cell.state = CELL_UNKNOWN
+                    cell.detail = "raw grid reported empty for a cell with non-empty formatted value"
+                    unknown_count += 1
+                else:
+                    cell.state = CELL_CONFIRMED_EMPTY
+                    cell.value = ""
+                    cell.raw_value = ""
+                continue
+            cell.state = CELL_PRESENT
+            if not cell.value and fmt_val:
+                cell.value = fmt_val.strip()
+
+        return {
+            "ok": True,
+            "method": "user_entered_value",
+            "checked": len(unique_ranges),
+            "unknown_count": unknown_count,
+            "error": "",
+        }
+
+    # Fallback when a test transport does not expose read_cells_user_entered: preserve any
+    # UNFORMATTED_VALUE raw types already read on snapshot, never inventing a type from display text.
+    unknown_count = sum(
+        1
+        for r in unique_ranges
+        if r in cell_by_range and cell_by_range[r][2].raw_type in ("", "unknown")
+    )
+    has_any_known = any(
+        r in cell_by_range and cell_by_range[r][2].raw_type not in ("", "unknown")
+        for r in unique_ranges
+    )
+    return {
+        "ok": True,
+        "method": "unformatted_value" if has_any_known else "unavailable",
+        "checked": len(unique_ranges),
+        "unknown_count": unknown_count,
+        "error": "",
+    }
 
 
 def snapshot_fingerprint(snapshot: SheetSnapshot) -> str:

@@ -793,7 +793,7 @@ def _sheet_batch_menu(config: Config, db: Database, choice: str) -> None:
         if not chosen["compatible"]:
             print(
                 "[!] Held: this queue predates v2.2.7 policy enforcement (licensing, provenance, "
-                "and subgenre lock safety). Run option 60 to prepare a fresh v2.2.7 preview first."
+                "and subgenre lock safety). Run option 60 to prepare a fresh queue first."
             )
             return
 
@@ -862,10 +862,10 @@ def _sheet_batch_menu(config: Config, db: Database, choice: str) -> None:
                     ),
                     config,
                 )
-            print("[i] A held batch is not resumed directly. Prepare a fresh v2.2.7 queue (option 60) after not_written recovery.")
+            print("[i] A held batch is not resumed directly. Prepare a fresh queue (option 60) after not_written recovery.")
             return
         if not chosen["compatible"]:
-            print("[i] Legacy queue cannot resume live writes. Run option 60 to prepare a fresh v2.2.7 queue.")
+            print("[i] Legacy queue cannot resume live writes. Run option 60 to prepare a fresh queue.")
             return
         print("  Step 2 — resume:")
         if not _confirm("Resume the approved pending batches now"):
@@ -1345,12 +1345,19 @@ def main_menu(config: Config, db: Database) -> None:
                 )
                 _pause()
             elif choice == "64":
+                propose = _confirm("Also generate an optional digest-bound type-only repair queue (not executed)")
+                selected_ids = None
+                if propose:
+                    raw_ids = _ask("Optional exact file IDs, comma separated (blank = all repairable)", "") or ""
+                    parsed_ids = [item.strip() for item in raw_ids.split(",") if item.strip()]
+                    selected_ids = parsed_ids or None
                 _safe(
                     "BPM raw cell type audit",
                     lambda: run_bpm_type_audit(
                         config,
                         db,
-                        propose_repair=_confirm("Also generate an optional digest-bound type-only repair queue (not executed)"),
+                        propose_repair=propose,
+                        selected_file_ids=selected_ids,
                         export=_yes("Export the BPM type audit"),
                     ),
                     config,

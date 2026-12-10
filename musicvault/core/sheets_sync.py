@@ -18,7 +18,9 @@ Safety Invariants:
 """
 import hashlib
 import json
+import math
 import os
+import re
 import stat
 import uuid
 from datetime import datetime, timezone
@@ -1240,13 +1242,17 @@ def serialize_cell_value(value: Any, *, field: str = "", value_type: str = "") -
         return ""
     vtype = str(value_type or "").strip().lower()
     if vtype == "number":
+        if isinstance(value, bool):
+            raise PreWriteRefusalError(
+                f"Refusing numeric serialization for field {field!r}: boolean value {value!r} is not numeric."
+            )
         try:
             fval = float(text)
         except ValueError as exc:
             raise PreWriteRefusalError(
                 f"Refusing numeric serialization for field {field!r}: value {value!r} is not numeric."
             ) from exc
-        if not fval.is_integer():
+        if not math.isfinite(fval) or not fval.is_integer():
             raise PreWriteRefusalError(
                 f"Refusing integer BPM serialization for field {field!r}: value {value!r} is not an integer."
             )
@@ -1340,13 +1346,22 @@ def _read_single_cells_typed(
                 values: Dict[str, str] = {}
                 types: Dict[str, str] = {}
                 for rng in range_list:
-                    info = uev_map.get(rng) or {}
-                    raw_type = str(info.get("raw_type") or "empty")
+                    info = uev_map.get(rng)
+                    if not isinstance(info, Mapping) or not info.get("raw_type"):
+                        values[rng] = ""
+                        types[rng] = "unknown"
+                        continue
+                    raw_type = str(info.get("raw_type"))
                     raw_val = info.get("raw_value", "")
                     if raw_type == "empty":
                         values[rng] = ""
+                    elif raw_type == "unknown":
+                        values[rng] = ""
                     elif raw_type == "number":
-                        if isinstance(raw_val, float) and raw_val.is_integer():
+                        if isinstance(raw_val, bool):
+                            values[rng] = str(raw_val)
+                            raw_type = "bool"
+                        elif isinstance(raw_val, float) and math.isfinite(raw_val) and raw_val.is_integer():
                             values[rng] = str(int(raw_val))
                         else:
                             values[rng] = str(raw_val)
@@ -1478,32 +1493,123 @@ def _read_cells_for_guard(
         return None, str(exc)
 
 
+def _extract_range_tab(range_name: str, default: str = "Tracks") -> str:
+    text = str(range_name or "").strip()
+    if "!" not in text:
+        return default
+    tab_part = text.split("!", 1)[0].strip()
+    if tab_part.startswith("'") and tab_part.endswith("'") and len(tab_part) >= 2:
+        tab_part = tab_part[1:-1].replace("''", "'")
+    return tab_part or default
+
+
+def _verify_row_identities(
+    controlled_sheets: Any,
+    spreadsheet_id: str,
+    row_updates: Sequence[Mapping[str, Any]],
+    *,
+    tab: str = "Tracks",
+) -> Tuple[bool, List[Dict[str, Any]], str]:
+    """Read back each target row's Drive File ID and confirm exact identity match."""
+    rows = [dict(r) for r in (row_updates or []) if int(r.get("row_num") or 0) > 0 and str(r.get("file_id") or "").strip()]
+    if not rows:
+        return True, [], ""
+    range_specs: List[str] = []
+    for item in rows:
+        r_num = int(item["row_num"])
+        drv_col = int(item.get("drive_id_col_0", 14))
+        last_col = _col_letter(max([drv_col + 1, 27] + [int(cw["col_index_0"]) + 1 for cw in (item.get("cell_writes") or [])]))
+        range_specs.append(f"{tab}!A{r_num}:{last_col}{r_num}")
+    try:
+        if hasattr(controlled_sheets, "batch_read_values"):
+            fetched_all = controlled_sheets.batch_read_values(spreadsheet_id, range_specs)
+        elif hasattr(controlled_sheets, "read_values"):
+            fetched_all = [controlled_sheets.read_values(spreadsheet_id, rng) for rng in range_specs]
+        else:
+            return False, [], "service does not expose row identity read-back"
+        if not isinstance(fetched_all, list) or len(fetched_all) != len(rows):
+            return False, [], "row identity read-back returned unexpected count"
+    except Exception as exc:  # noqa: BLE001
+        return False, [], f"row identity read-back failed: {type(exc).__name__}: {exc}"[:300]
+
+    mismatches: List[Dict[str, Any]] = []
+    for item, fetched in zip(rows, fetched_all):
+        r_num = int(item["row_num"])
+        fid = str(item["file_id"]).strip()
+        drv_col = int(item.get("drive_id_col_0", 14))
+        live_r = fetched[0] if isinstance(fetched, list) and fetched and isinstance(fetched[0], list) else (
+            fetched if isinstance(fetched, list) and fetched and not isinstance(fetched[0], list) else []
+        )
+        live_fid = str(live_r[drv_col]).strip() if drv_col < len(live_r) else ""
+        if live_fid != fid:
+            mismatches.append(
+                {
+                    "row_num": r_num,
+                    "expected_file_id": fid,
+                    "found_file_id": live_fid,
+                    "reason": "identity_mismatch",
+                }
+            )
+    return len(mismatches) == 0, mismatches, ""
+
+
 def _reconcile_apply_cells(
     controlled_sheets: Any, spreadsheet_id: str, cells: List[Dict[str, Any]]
 ) -> Dict[str, Any]:
     """
     Classify what an interrupted apply actually did, without writing anything.
 
-    `complete` (every cell is at its approved value), `pending` (nothing was written), `partial`
-    (some cells were written; `pending_cells` may be resumed) or `unknown` (drift or unreadable).
+    Uses raw value + raw storage type inspection so type-only repairs and typed numeric BPM writes
+    can NEVER be certified ``complete`` by display equality alone.
     """
-    observed, err = _read_cells_for_guard(controlled_sheets, spreadsheet_id, cells)
+    has_type_repair = any(bool(c.get("type_only_repair")) for c in cells)
+    observed, observed_types, type_supported, err = _read_single_cells_typed(
+        controlled_sheets, spreadsheet_id, [c["range"] for c in cells]
+    )
+    if observed is None:
+        if has_type_repair:
+            return {"status": "unknown", "detail": err or "raw-type read-back unavailable", "pending_cells": [], "observed": {}}
+        observed, err = _read_cells_for_guard(controlled_sheets, spreadsheet_id, cells)
+        observed_types = {}
+        type_supported = False
     if observed is None:
         return {"status": "unknown", "detail": err or "read-back unavailable", "pending_cells": [], "observed": {}}
+
     pending: List[Dict[str, Any]] = []
     drifted: List[Dict[str, Any]] = []
     for c in cells:
-        cur = observed.get(c["range"], "")
-        if cur == str(c["after"]):
+        rng = c["range"]
+        cur = observed.get(rng, "")
+        cur_type = observed_types.get(rng, "unknown") if type_supported else "unknown"
+        exp_after = str(c["after"])
+        exp_before = str(c["before"])
+        exp_after_type = str(c.get("value_type") or "")
+        exp_before_type = str(c.get("before_value_type") or "string")
+
+        if c.get("type_only_repair"):
+            if not type_supported or cur_type in ("", "unknown"):
+                drifted.append({"range": rng, "expected": [exp_before, exp_after], "found": cur, "found_type": cur_type, "reason": "raw_type_unavailable"})
+            elif cur == exp_after and cur_type == (exp_after_type or "number"):
+                continue
+            elif cur == exp_before and cur_type == exp_before_type:
+                pending.append(c)
+            else:
+                drifted.append({"range": rng, "expected": [exp_before, exp_after], "found": cur, "found_type": cur_type, "reason": "type_or_value_drift"})
             continue
-        if cur == str(c["before"]):
+
+        if cur == exp_after:
+            if exp_after_type == "number" and exp_after != "" and type_supported and cur_type != "number":
+                drifted.append({"range": rng, "expected": exp_after, "expected_type": "number", "found": cur, "found_type": cur_type, "reason": "type_mismatch"})
+                continue
+            continue
+        if cur == exp_before:
             pending.append(c)
         else:
-            drifted.append({"range": c["range"], "expected": [str(c["before"]), str(c["after"])], "found": cur})
+            drifted.append({"range": rng, "expected": [exp_before, exp_after], "found": cur})
     if drifted:
         return {
             "status": "unknown",
-            "detail": f"{len(drifted)} cell(s) changed outside this approval",
+            "detail": f"{len(drifted)} cell(s) changed or failed raw-type verification outside this approval",
             "pending_cells": [],
             "observed": observed,
             "drifted_cells": drifted[:20],
@@ -1521,9 +1627,14 @@ def _reconcile_apply_cells(
 
 
 def _verify_applied_cells(
-    controlled_sheets: Any, spreadsheet_id: str, cells: List[Dict[str, Any]]
+    controlled_sheets: Any,
+    spreadsheet_id: str,
+    cells: List[Dict[str, Any]],
+    *,
+    row_updates: Optional[Sequence[Mapping[str, Any]]] = None,
+    tab: str = "Tracks",
 ) -> Dict[str, Any]:
-    """Before/after verification of every approved cell (single-cell reads + raw type check)."""
+    """Before/after verification of every approved cell (single-cell reads + raw type + row identity)."""
     values, types, type_supported, err = _read_single_cells_typed(
         controlled_sheets, spreadsheet_id, [c["range"] for c in cells]
     )
@@ -1538,32 +1649,72 @@ def _verify_applied_cells(
         exp_val = str(c["after"])
         exp_type = str(c.get("value_type") or "")
         val_ok = found_val == exp_val
-        type_ok = (
-            not type_supported
-            or not exp_type
-            or exp_val == ""
-            or found_type == exp_type
-        )
+        is_repair = bool(c.get("type_only_repair"))
+        if is_repair:
+            type_ok = bool(type_supported) and found_type == (exp_type or "number")
+        else:
+            type_ok = (
+                not type_supported
+                or not exp_type
+                or exp_val == ""
+                or found_type == exp_type
+            )
         if not val_ok or not type_ok:
+            reason = (
+                "value_mismatch"
+                if not val_ok
+                else ("type_unverified" if (not type_supported or found_type in ("", "unknown")) else "type_mismatch")
+            )
             entry = {
                 "range": rng,
                 "expected": exp_val,
                 "found": found_val,
                 "expected_type": exp_type or "any",
                 "found_type": found_type,
-                "reason": "value_mismatch" if not val_ok else "type_mismatch",
+                "reason": reason,
             }
             mismatched.append(entry)
             if val_ok and not type_ok:
                 type_mismatches.append(entry)
+
+    identity_verified = True
+    identity_mismatches: List[Dict[str, Any]] = []
+    if row_updates:
+        id_ok, id_mismatches, id_err = _verify_row_identities(
+            controlled_sheets, spreadsheet_id, row_updates, tab=tab
+        )
+        if id_err:
+            return {
+                "status": "unavailable",
+                "error": id_err,
+                "verified_cells": 0,
+                "mismatched_cells": mismatched[:20],
+                "type_verified": bool(type_supported),
+                "identity_verified": False,
+            }
+        if not id_ok:
+            identity_verified = False
+            identity_mismatches = id_mismatches
+            for mm in id_mismatches:
+                mismatched.append(
+                    {
+                        "range": f"{tab}!row:{mm['row_num']}",
+                        "expected": mm["expected_file_id"],
+                        "found": mm["found_file_id"],
+                        "reason": "identity_mismatch",
+                    }
+                )
+
     return {
         "status": "verified" if not mismatched else "mismatch",
-        "verified_cells": len(cells) - len(mismatched),
+        "verified_cells": max(0, len(cells) - len(mismatched)),
         "mismatched_count": len(mismatched),
         "mismatched_cells": mismatched[:20],
-        "type_verified": bool(type_supported),
+        "type_verified": bool(type_supported and not any(m.get("reason") == "type_unverified" for m in mismatched)),
         "type_mismatch_count": len(type_mismatches),
         "type_mismatches": type_mismatches[:20],
+        "identity_verified": identity_verified,
+        "identity_mismatches": identity_mismatches[:20],
     }
 
 
@@ -1878,19 +2029,94 @@ def execute_approved_tracks_writes(
                 continue
             batch_data.append({"range": hw["range"], "values": [[str(hw["after"])]]})
 
+    target_tab = str(preview_payload.get("tab") or "").strip()
+    if not target_tab:
+        first_rng = next(
+            (str(cw.get("range") or "") for it in row_updates for cw in (it.get("cell_writes") or []) if cw.get("range")),
+            "",
+        )
+        target_tab = _extract_range_tab(first_rng, default="Tracks")
+    for item in row_updates:
+        for cw in item.get("cell_writes") or []:
+            rng = str(cw.get("range") or "")
+            c_tab = _extract_range_tab(rng, default=target_tab)
+            if c_tab != target_tab:
+                raise PreWriteRefusalError(
+                    f"Refusing live Tracks write: cell range {rng!r} targets tab {c_tab!r}, expected {target_tab!r}."
+                )
+
+    has_any_type_repair = bool(preview_payload.get("type_only_repair", False)) or any(
+        bool(cw.get("type_only_repair", False))
+        for it in row_updates
+        for cw in (it.get("cell_writes") or [])
+    )
+    if has_any_type_repair:
+        for item in row_updates:
+            fc_by_rng = {str(fc.get("range") or ""): fc for fc in (item.get("field_changes") or [])}
+            for cw in item.get("cell_writes") or []:
+                if not bool(cw.get("type_only_repair", False)) and not bool(preview_payload.get("type_only_repair", False)):
+                    continue
+                rng = str(cw.get("range") or "")
+                fc = fc_by_rng.get(rng) or {}
+                fname = str(cw.get("field") or fc.get("field") or "").strip().lower()
+                if fname != "bpm":
+                    raise PreWriteRefusalError(
+                        f"Refusing type-only repair at {rng}: target field must be 'bpm', got {fname!r}."
+                    )
+                b_str = str(cw.get("before") or "").strip()
+                a_str = str(cw.get("after") or "").strip()
+                if not re.fullmatch(r"\d+", b_str) or not re.fullmatch(r"\d+", a_str):
+                    raise PreWriteRefusalError(
+                        f"Refusing type-only repair at {rng}: before/after BPM must be integer strings ({b_str!r} -> {a_str!r})."
+                    )
+                if int(b_str) != int(a_str) or not (40 <= int(a_str) <= 350):
+                    raise PreWriteRefusalError(
+                        f"Refusing type-only repair at {rng}: canonical BPM mismatch or out of range ({b_str!r} -> {a_str!r})."
+                    )
+        # Enforce durable DB manual locks for BPM before writing
+        if db is not None and callable(getattr(db, "get_manual_field_locks", None)):
+            fids_to_check = sorted({str(it.get("file_id") or "") for it in row_updates if str(it.get("file_id") or "")})
+            try:
+                bpm_locks = db.get_manual_field_locks(file_ids=fids_to_check, field_name="bpm")
+            except Exception as exc:  # noqa: BLE001
+                raise PreWriteRefusalError(
+                    f"Refusing type-only repair: could not read manual BPM locks ({type(exc).__name__}: {exc})."
+                ) from exc
+            if bpm_locks:
+                locked_sample = sorted(bpm_locks.keys())[0]
+                raise PreWriteRefusalError(
+                    f"Refusing type-only repair: BPM field is manually locked for file ID {locked_sample!r}."
+                )
+        # Enforce protectedRanges directly on the write transport when available
+        if callable(getattr(controlled_sheets, "get_spreadsheet_metadata", None)):
+            from .sheet_live import _is_protected, _protected_ranges
+
+            prot_ranges, prot_ok, prot_err = _protected_ranges(controlled_sheets, spreadsheet_id, target_tab)
+            if not prot_ok:
+                raise PreWriteRefusalError(
+                    f"Refusing type-only repair: could not verify Sheet protected ranges ({prot_err})."
+                )
+            for item in row_updates:
+                r_num = int(item["row_num"])
+                for cw in item.get("cell_writes") or []:
+                    if _is_protected(r_num, int(cw["col_index_0"]), prot_ranges):
+                        raise PreWriteRefusalError(
+                            f"Refusing type-only repair at {cw['range']}: cell is inside a protected range."
+                        )
+
     range_specs: List[str] = []
     for item in row_updates:
         r_num = int(item["row_num"])
         drv_col = int(item.get("drive_id_col_0", 14))
         last_col = _col_letter(max([drv_col + 1, 27] + [int(cw["col_index_0"]) + 1 for cw in item["cell_writes"]]))
-        range_specs.append(f"Tracks!A{r_num}:{last_col}{r_num}")
+        range_specs.append(f"{target_tab}!A{r_num}:{last_col}{r_num}")
 
     if hasattr(controlled_sheets, "batch_read_values"):
         fetched_all = controlled_sheets.batch_read_values(spreadsheet_id, range_specs)
     else:
         fetched_all = [controlled_sheets.read_values(spreadsheet_id, rng) for rng in range_specs]
 
-    # Optional raw cell type pre-flight read when transport exposes userEnteredValue/UNFORMATTED_VALUE
+    # Authoritative raw cell type pre-flight read when transport exposes userEnteredValue/UNFORMATTED_VALUE
     target_cell_ranges = [str(cw["range"]) for it in row_updates for cw in (it.get("cell_writes") or [])]
     live_typed_vals, live_typed_types, preflight_type_supported, _type_err = _read_single_cells_typed(
         controlled_sheets, spreadsheet_id, target_cell_ranges
@@ -1899,6 +2125,7 @@ def execute_approved_tracks_writes(
         live_typed_types = {}
         preflight_type_supported = False
     live_before_types: Dict[str, str] = {}
+    live_before_raw_values: Dict[str, str] = {}
 
     for item, fetched in zip(row_updates, fetched_all):
         r_num = int(item["row_num"])
@@ -1908,7 +2135,7 @@ def execute_approved_tracks_writes(
         live_fid = str(live_r[drv_col]).strip() if drv_col < len(live_r) else ""
         if live_fid != fid:
             raise PreWriteRefusalError(
-                f"Pre-flight Drift Detected on Tracks row {r_num}: expected Drive ID '{fid}', found '{live_fid}'. Aborting."
+                f"Pre-flight Drift Detected on {target_tab} row {r_num}: expected Drive ID '{fid}', found '{live_fid}'. Aborting."
             )
         fc_by_range = {str(fc.get("range") or ""): fc for fc in (item.get("field_changes") or [])}
         for cw in item["cell_writes"]:
@@ -1916,31 +2143,40 @@ def execute_approved_tracks_writes(
             rng = str(cw["range"])
             cur_raw = live_r[c_idx] if c_idx < len(live_r) else ""
             cur_cell, fallback_type = _classify_raw_cell_value(cur_raw)
-            cur_type = live_typed_types.get(rng) if preflight_type_supported else (
+            cur_type = live_typed_types.get(rng, "unknown") if preflight_type_supported else (
                 "empty" if cur_cell == "" else fallback_type
             )
+            cur_typed_val = live_typed_vals.get(rng, cur_cell) if (preflight_type_supported and live_typed_vals is not None) else cur_cell
             live_before_types[rng] = cur_type or ("empty" if cur_cell == "" else "unknown")
+            live_before_raw_values[rng] = str(cur_typed_val)
             fc = fc_by_range.get(rng) or {}
             fc_field = str(cw.get("field") or fc.get("field") or "")
             expected_type = str(cw.get("value_type") or "")
             is_type_repair = bool(cw.get("type_only_repair", False))
 
             if is_type_repair:
-                if not preflight_type_supported:
+                if not preflight_type_supported or live_typed_vals is None or cur_type in ("", "unknown"):
                     raise PreWriteRefusalError(
-                        f"Refusing type-only repair at {rng}: transport does not expose raw entered cell types."
+                        f"Refusing type-only repair at {rng}: raw userEnteredValue type is unavailable ({_type_err or cur_type})."
                     )
-                if cur_cell != str(cw["before"]):
-                    raise PreWriteRefusalError(
-                        f"Pre-flight Drift Detected at {rng}: type-only repair requires exact value "
-                        f"'{cw['before']}', found '{cur_cell}'. Aborting."
-                    )
+                exp_before_raw = str(cw["before"])
+                exp_after_int = int(str(cw["after"]).strip())
                 if cur_type == (expected_type or "number"):
-                    continue
+                    # Already stored as numeric: skip ONLY if exact integer equals canonical BPM; otherwise abort!
+                    if re.fullmatch(r"\d+", str(cur_typed_val).strip()) and int(str(cur_typed_val).strip()) == exp_after_int:
+                        continue
+                    raise PreWriteRefusalError(
+                        f"Pre-flight Drift Detected at {rng}: numeric cell value '{cur_typed_val}' does not match canonical BPM '{exp_after_int}'. Aborting."
+                    )
                 if cur_type != str(cw.get("before_value_type") or "string"):
                     raise PreWriteRefusalError(
                         f"Pre-flight Type Drift Detected at {rng}: expected raw type "
                         f"'{cw.get('before_value_type') or 'string'}', found '{cur_type}'. Aborting."
+                    )
+                if str(cur_typed_val) != exp_before_raw:
+                    raise PreWriteRefusalError(
+                        f"Pre-flight Drift Detected at {rng}: type-only repair requires exact raw string "
+                        f"{exp_before_raw!r}, found {cur_typed_val!r}. Aborting."
                     )
                 serialized = serialize_cell_value(
                     cw["after"], field=fc_field, value_type=expected_type or "number"
@@ -1978,6 +2214,7 @@ def execute_approved_tracks_writes(
         "manifest_id": manifest_id,
         "kind": "tracks_approved_write",
         "spreadsheet_id": spreadsheet_id,
+        "tab": target_tab,
         "preview_sha256": expected_sha,
         "approval_id": approval_id,
         "apply_marker": apply_marker,
@@ -1985,6 +2222,7 @@ def execute_approved_tracks_writes(
         "row_updates": row_updates,
         "live_before_rows": live_before_rows,
         "live_before_types": live_before_types,
+        "live_before_raw_values": live_before_raw_values,
         "created_utc": _utc_iso(),
     }
     backup_file.write_text(json.dumps(manifest_payload, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -2001,7 +2239,7 @@ def execute_approved_tracks_writes(
     )
     prior_col_count = None
     if not metadata_only and hasattr(controlled_sheets, "ensure_tab_min_columns") and max_col_1_based > 16:
-        prior_col_count = controlled_sheets.ensure_tab_min_columns(spreadsheet_id, "Tracks", max_col_1_based)
+        prior_col_count = controlled_sheets.ensure_tab_min_columns(spreadsheet_id, target_tab, max_col_1_based)
         if prior_col_count is not None:
             manifest_payload["prior_column_count"] = prior_col_count
 
@@ -2016,7 +2254,13 @@ def execute_approved_tracks_writes(
     if batch_data:
         controlled_sheets.batch_write_values_raw(spreadsheet_id, batch_data)
 
-    verification = _verify_applied_cells(controlled_sheets, spreadsheet_id, all_cells)
+    verification = _verify_applied_cells(
+        controlled_sheets,
+        spreadsheet_id,
+        all_cells,
+        row_updates=row_updates,
+        tab=target_tab,
+    )
     apply_status = (
         "applied_verified"
         if verification.get("status") == "verified"
@@ -2143,10 +2387,34 @@ def rollback_sheets_manifest(
                 "Refusing Sheets rollback: the current cell values cannot be read, so intervening manual "
                 f"edits cannot be ruled out ({read_err}). Nothing was written."
             )
-        _typed_vals, current_types, rb_type_supported, _ = _read_single_cells_typed(
+        manifest_rows = list(manifest.get("row_updates") or [])
+        rb_tab = str(manifest.get("tab") or "").strip() or _extract_range_tab(cells[0]["range"], default="Tracks")
+        if manifest_rows:
+            id_ok, id_mismatches, id_err = _verify_row_identities(
+                controlled_sheets, spreadsheet_id, manifest_rows, tab=rb_tab
+            )
+            if id_err:
+                raise RuntimeError(
+                    f"Refusing Sheets rollback: row Drive File IDs could not be verified ({id_err}). Nothing was written."
+                )
+            if not id_ok:
+                mm = id_mismatches[0]
+                raise RuntimeError(
+                    f"Refusing Sheets rollback: Drive File ID mismatch on {rb_tab} row {mm['row_num']} "
+                    f"(expected {mm['expected_file_id']!r}, found {mm['found_file_id']!r}). Nothing was written."
+                )
+
+        rb_typed_vals, current_types, rb_type_supported, rb_type_err = _read_single_cells_typed(
             controlled_sheets, spreadsheet_id, [c["range"] for c in cells]
         )
+        has_type_repair = any(bool(c.get("type_only_repair")) for c in cells)
+        if has_type_repair and (not rb_type_supported or rb_typed_vals is None):
+            raise RuntimeError(
+                "Refusing Sheets rollback: raw cell storage types cannot be read for type-only repair "
+                f"({rb_type_err or 'transport lacks raw type inspection'}). Nothing was written."
+            )
         saved_before_types = dict(manifest.get("live_before_types") or {})
+        saved_before_raw_values = dict(manifest.get("live_before_raw_values") or {})
 
         to_restore: List[Dict[str, Any]] = []
         already_restored: List[str] = []
@@ -2154,36 +2422,41 @@ def rollback_sheets_manifest(
         for c in cells:
             rng = c["range"]
             cur = current.get(rng, "")
+            cur_raw = rb_typed_vals.get(rng, cur) if (rb_type_supported and rb_typed_vals is not None) else cur
             cur_type = current_types.get(rng, "unknown") if rb_type_supported else "unknown"
+            orig_raw_val = str(saved_before_raw_values.get(rng, c["before"]))
             orig_type = str(
                 saved_before_types.get(rng)
                 or c.get("before_value_type")
-                or ("empty" if str(c["before"]) == "" else "string")
+                or ("empty" if orig_raw_val == "" else "string")
             )
             if c.get("type_only_repair"):
-                if cur != str(c["after"]):
+                exp_after_type = str(c.get("value_type") or "number")
+                if cur_type == orig_type and cur_raw == orig_raw_val:
+                    already_restored.append(rng)
+                elif cur_type == exp_after_type and cur_raw == str(c["after"]):
+                    to_restore.append({**c, "_restore_type": orig_type, "_restore_raw_value": orig_raw_val})
+                else:
                     manual_edits.append({
                         "range": rng,
-                        "current": cur,
+                        "current": cur_raw,
+                        "current_type": cur_type,
                         "applied_value": str(c["after"]),
-                        "pre_write_value": str(c["before"]),
+                        "applied_type": exp_after_type,
+                        "pre_write_value": orig_raw_val,
                         "pre_write_type": orig_type,
                     })
-                elif rb_type_supported and cur_type == orig_type:
-                    already_restored.append(rng)
-                else:
-                    to_restore.append({**c, "_restore_type": orig_type})
                 continue
             if cur == str(c["before"]):
                 already_restored.append(rng)
             elif cur == str(c["after"]):
-                to_restore.append({**c, "_restore_type": orig_type})
+                to_restore.append({**c, "_restore_type": orig_type, "_restore_raw_value": orig_raw_val})
             else:
                 manual_edits.append({
                     "range": rng,
                     "current": cur,
                     "applied_value": str(c["after"]),
-                    "pre_write_value": str(c["before"]),
+                    "pre_write_value": orig_raw_val,
                     "pre_write_type": orig_type,
                 })
 
@@ -2209,7 +2482,7 @@ def rollback_sheets_manifest(
         batch_restore = [
             {
                 "range": c["range"],
-                "values": [[_restore_payload(str(c["before"]), str(c.get("_restore_type") or "string"), str(c.get("field") or ""))]],
+                "values": [[_restore_payload(str(c.get("_restore_raw_value", c["before"])), str(c.get("_restore_type") or "string"), str(c.get("field") or ""))]],
             }
             for c in to_restore
         ] + [
@@ -2234,13 +2507,20 @@ def rollback_sheets_manifest(
             db.save_rollback_manifest(manifest_id, "rollback_failed", {**manifest, "rollback_error": error})
             raise RuntimeError(f"Sheets rollback failed while restoring cells: {error}") from exc
 
-        restored_values, verify_err = _read_cells_for_guard(controlled_sheets, spreadsheet_id, cells)
+        restored_values, restored_types, rb_verify_type_ok, verify_err = _read_single_cells_typed(
+            controlled_sheets, spreadsheet_id, [c["range"] for c in cells]
+        )
+        if restored_values is None and not has_type_repair:
+            restored_values, verify_err = _read_cells_for_guard(controlled_sheets, spreadsheet_id, cells)
+            restored_types = {}
+            rb_verify_type_ok = False
         if restored_values is None:
             verification = {
                 "status": "unavailable",
                 "error": verify_err,
                 "verified_cells": 0,
                 "mismatched_cells": [],
+                "type_verified": False,
             }
             _save_marker(APPLY_STATE_ROLLED_BACK_UNVERIFIED, verification=verification, rolled_back_utc=_utc_iso())
             db.save_rollback_manifest(manifest_id, "rolled_back_unverified", {**manifest, "verification": verification})
@@ -2254,16 +2534,84 @@ def rollback_sheets_manifest(
                 "note": "Cells were restored but could not be read back; verify them manually before re-applying.",
             }
 
-        mismatched = [
-            {"range": c["range"], "expected": str(c["before"]), "found": restored_values.get(c["range"], "")}
-            for c in cells
-            if restored_values.get(c["range"], "") != str(c["before"])
-        ]
+        mismatched: List[Dict[str, Any]] = []
+        type_mismatches: List[Dict[str, Any]] = []
+        for c in cells:
+            rng = c["range"]
+            orig_raw_val = str(saved_before_raw_values.get(rng, c["before"]))
+            orig_type = str(
+                saved_before_types.get(rng)
+                or c.get("before_value_type")
+                or ("empty" if orig_raw_val == "" else "string")
+            )
+            found_val = restored_values.get(rng, "")
+            found_type = restored_types.get(rng, "unknown") if rb_verify_type_ok else "unknown"
+            val_ok = found_val == orig_raw_val
+            if c.get("type_only_repair"):
+                type_ok = bool(rb_verify_type_ok) and found_type == orig_type
+            elif orig_type in ("string", "number", "empty") and rb_verify_type_ok:
+                type_ok = found_type == orig_type
+            else:
+                type_ok = True
+            if not val_ok or not type_ok:
+                reason = (
+                    "value_mismatch"
+                    if not val_ok
+                    else ("type_unverified" if (not rb_verify_type_ok or found_type in ("", "unknown")) else "type_mismatch")
+                )
+                entry = {
+                    "range": rng,
+                    "expected": orig_raw_val,
+                    "found": found_val,
+                    "expected_type": orig_type,
+                    "found_type": found_type,
+                    "reason": reason,
+                }
+                mismatched.append(entry)
+                if val_ok and not type_ok:
+                    type_mismatches.append(entry)
+
+        if manifest_rows:
+            rb_id_ok, rb_id_mismatches, rb_id_err = _verify_row_identities(
+                controlled_sheets, spreadsheet_id, manifest_rows, tab=rb_tab
+            )
+            if rb_id_err:
+                verification = {
+                    "status": "unavailable",
+                    "error": rb_id_err,
+                    "verified_cells": 0,
+                    "mismatched_cells": mismatched[:20],
+                    "type_verified": False,
+                }
+                _save_marker(APPLY_STATE_ROLLED_BACK_UNVERIFIED, verification=verification, rolled_back_utc=_utc_iso())
+                db.save_rollback_manifest(manifest_id, "rolled_back_unverified", {**manifest, "verification": verification})
+                return {
+                    "manifest_id": manifest_id,
+                    "kind": kind,
+                    "status": "rolled_back_unverified",
+                    "state": APPLY_STATE_ROLLED_BACK_UNVERIFIED,
+                    "cells_restored": len(batch_restore),
+                    "verification": verification,
+                }
+            if not rb_id_ok:
+                for mm in rb_id_mismatches:
+                    mismatched.append(
+                        {
+                            "range": f"{rb_tab}!row:{mm['row_num']}",
+                            "expected": mm["expected_file_id"],
+                            "found": mm["found_file_id"],
+                            "reason": "identity_mismatch",
+                        }
+                    )
+
         verification = {
             "status": "verified" if not mismatched else "mismatch",
-            "verified_cells": len(cells) - len(mismatched),
+            "verified_cells": max(0, len(cells) - len(mismatched)),
             "mismatched_count": len(mismatched),
             "mismatched_cells": mismatched[:20],
+            "type_verified": bool(rb_verify_type_ok and not type_mismatches and not any(m.get("reason") == "type_unverified" for m in mismatched)),
+            "type_mismatch_count": len(type_mismatches),
+            "type_mismatches": type_mismatches[:20],
         }
         if mismatched:
             _save_marker(APPLY_STATE_ROLLBACK_PARTIAL, verification=verification)
