@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 from ..config import Config
 from ..db import Database
 
-VERSION = "2.2.6.1"
+VERSION = "2.2.7"
 
 SHEET_BATCH_MAX_ROWS = 25
 
@@ -645,27 +645,133 @@ def run_parent_plan(
     live_folders: bool = True,
     verify_limit: int = 0,
     drive: Optional[Any] = None,
+    sheets_override: Optional[Any] = None,
+    file_ids: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
-    """Plan parent movements against the real configured roots and folder inventory."""
-    from ..core.library_authority import load_current_folders
-    from ..core.parent_planner import benchmark_planner, plan_parent_movements
+    """Canonical v2.2.7 Parent Routing preview (F-05/F-06/F-07 Option B consolidation).
 
-    loaded = _load(config, db, scope, limit=limit)
-    ids = [str(record.get("file_id")) for record in loaded["tracks"]]
-    folders = load_current_folders(db, ids)
+    When a live Drive service and Tracks sheet are available, delegates directly to
+    :func:`musicvault.core.parent_route_batch.build_parent_route_batch_plan` with
+    ``master=True, max_items=0, field_level_eligibility=True, enforce_licensing=True``,
+    guaranteeing exact preview-ready == executor-eligible parity without the >25 batch crash
+    and using the shared Vault-only alias contract (Pop -> Pop & Alternative, Hip-Hop -> Hip-Hop & Rap).
+
+    When run offline (``live_folders=False`` or no live auth), falls back cleanly to the read-only
+    local summary using canonical membership roles (``destination`` -> ``vault``) and never claims
+    any track is ready to move without live verification.
+    """
+    from ..core.library_authority import load_current_folders
+    from ..core.manual_state import build_manual_snapshot
+    from ..core.parent_planner import benchmark_planner, plan_parent_movements
+    from ..core.parent_route_batch import build_parent_route_batch_plan
+
     roots = {
         "source": config.source_folder_id,
         "vault": config.vault_folder_id,
     }
     inventory, service = _folder_inventory(config, live=live_folders, cache=drive)
+    gate_sheets = _resolve_sheets(config, sheets_override) if live_folders else sheets_override
+
+    # Canonical Option B path: single planner & executor via parent_route_batch (unbounded read-only preview)
+    if live_folders and service is not None and gate_sheets is not None and config.sheet_id:
+        ids_arg = list(file_ids) if file_ids else None
+        snapshot = build_manual_snapshot(
+            db,
+            sheets=gate_sheets,
+            spreadsheet_id=config.sheet_id,
+            file_ids=ids_arg,
+        )
+        canonical_plan = build_parent_route_batch_plan(
+            config,
+            db,
+            service,
+            scope=scope,
+            file_ids=ids_arg,
+            max_items=int(limit or 0),
+            manual_snapshot=snapshot,
+            master=True,
+            field_level_eligibility=True,
+            enforce_licensing=True,
+        )
+        c_counts = canonical_plan["counts"]
+        ready_items = list(canonical_plan.get("items") or [])
+        already_items = list(canonical_plan.get("already_correct") or [])
+        folder_props = list(canonical_plan.get("folder_proposals") or [])
+        holds = list(canonical_plan.get("holds") or [])
+        proposals = (
+            [{"file_id": i["file_id"], "outcome": "ready_to_move", **i} for i in ready_items]
+            + [{"file_id": a["file_id"], "outcome": "already_correctly_placed", **a} for a in already_items]
+            + [{"file_id": p["file_id"], "outcome": "missing_destination_folder", **p} for p in folder_props]
+            + [{"file_id": h["file_id"], "outcome": f"held:{h.get('reason')}", **h} for h in holds]
+        )
+        plan = {
+            "version": "v2.2.7_canonical_parent_route",
+            "canonical_engine": "parent_route_batch",
+            "tracks": c_counts["evaluated"],
+            "plan_sha256": canonical_plan["plan_sha256"],
+            "field_level_eligibility": True,
+            "enforce_licensing": True,
+            "vault_listing_complete": canonical_plan.get("vault_listing_complete", True),
+            "counts": {
+                "metadata_eligible": c_counts["eligible"] + c_counts["already_correct"] + c_counts["folder_proposals"],
+                "ready_to_move": len(ready_items),
+                "already_correctly_placed": len(already_items),
+                "missing_destination_folder": len(folder_props),
+                "destination_folder_unknown": sum(1 for h in holds if h.get("reason") == "destination_folder_unknown"),
+                "destination_folder_ambiguous": sum(1 for h in holds if h.get("reason") == "held_ambiguous_destination"),
+                "requires_live_verification": 0,
+                "held_for_genuine_conflict": sum(1 for h in holds if "conflict" in str(h.get("reason") or "")),
+                "held_for_manual_authority": sum(1 for h in holds if "manual" in str(h.get("reason") or "")),
+                "held_for_metadata": len(holds),
+                "held_for_authority_conflict": sum(1 for h in holds if h.get("reason") == "membership_conflict"),
+                "rejected": sum(1 for h in holds if h.get("reason") in ("trashed", "inspect_failed")),
+            },
+            "ready_file_ids": [i["file_id"] for i in ready_items],
+            "proposals": proposals,
+            "proposed_folders": canonical_plan.get("proposed_folders") or [],
+            "executable_plan": canonical_plan,
+            "reconciliation": {
+                "candidates": c_counts["evaluated"],
+                "proposals": len(proposals),
+                "accounted": len(ready_items) + len(already_items) + len(folder_props) + len(holds),
+                "balanced": c_counts["evaluated"] == (len(ready_items) + len(already_items) + len(folder_props) + len(holds)),
+            },
+        }
+        print("\n=== PARENT MOVEMENT PLAN (CANONICAL v2.2.7 PARITY ENGINE) ===")
+        print(f"  Scope:                      {scope}")
+        print(f"  Evaluated tracks:           {c_counts['evaluated']}")
+        print(f"  Vault root:                 {roots['vault'] or '(not configured)'}")
+        print(f"  Ready to move:              {len(ready_items)} (exact parity with executor)")
+        print(f"  Already correctly placed:   {len(already_items)}")
+        print(f"  Verified missing folders:   {len(folder_props)} ({len(plan['proposed_folders'])} distinct folder(s))")
+        print(f"  Held:                       {len(holds)}")
+        print(f"  Plan digest:                {canonical_plan['plan_sha256']}")
+        payload = {"version": VERSION, "plan": plan, "canonical_plan": canonical_plan}
+        if export:
+            written = _export("master_parent_plan", payload, rows=proposals, config=config)
+            print(f"[✓] JSON: {written['json_path']}")
+            if written["csv_path"]:
+                print(f"[✓] CSV:  {written['csv_path']}")
+        return payload
+
+    # Offline / local-only read-only fallback (no live Drive/Sheet auth)
+    loaded = _load(config, db, scope, limit=limit)
+    ids = [str(record.get("file_id")) for record in loaded["tracks"]]
+    folders = load_current_folders(db, ids)
     tracks = []
     for record in loaded["tracks"]:
         fid = str(record.get("file_id"))
         fields = record.get("fields") or {}
         genre = fields.get("genre") or {}
         membership = folders.get(fid) or {}
-        role = "vault" if membership.get("vault") else "source" if membership.get("source") else ""
-        current_id = membership.get(role) or membership.get("vault") or membership.get("source") or ""
+        role = str(membership.get("role") or "")
+        current_id = (
+            str(membership.get("vault") or "")
+            if role == "vault"
+            else str(membership.get("source") or "")
+            if role == "source"
+            else ""
+        )
         tracks.append(
             {
                 "file_id": fid,
@@ -698,18 +804,15 @@ def run_parent_plan(
         destination_root_path="",
         verify=verify,
     )
-    # The benchmark re-uses the same inventory so a cache hit stays a cache hit.
     benchmark = benchmark_planner(
         tracks,
         inventory=inventory,
         roots=roots,
         destination_root_id=roots["vault"],
-        # The preview verification budget is spent by the plan. The benchmark reuses the same
-        # inventory cache and never invents a successful verification.
         verify=None,
     )
     counts = plan["counts"]
-    print("\n=== PARENT MOVEMENT PLAN (REAL ROOTS AND FOLDER INVENTORY) ===")
+    print("\n=== PARENT MOVEMENT PLAN (OFFLINE / READ-ONLY SUMMARY) ===")
     print(f"  Scope:                      {loaded['scope']}")
     print(f"  Tracks:                     {plan['tracks']}")
     print(f"  Vault root:                 {roots['vault'] or '(not configured)'}")

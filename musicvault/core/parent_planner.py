@@ -172,26 +172,26 @@ def _destination_from_track(
             "root": _text(track.get("destination_root")),
         }
 
+    # v2.2.7 (F-06): Vault-only destination resolution with canonical parent-folder aliases
+    # (Pop -> Pop & Alternative, Hip-Hop -> Hip-Hop & Rap). Never search the source root for a
+    # destination folder!
+    target_root_id = destination_root_id or _text(track.get("destination_root_id"))
+    if not target_root_id and roots:
+        pref = _text(track.get("destination_root")) or "vault"
+        target_root_id = _text((roots or {}).get(pref) or (roots or {}).get("vault"))
+    if target_root_id:
+        resolved = inventory.resolve_vault_parent(target_root_id, path)
+        resolved["root"] = _text(track.get("destination_root")) or "vault"
+        return resolved
+
     if roots:
         resolved = inventory.resolve_in_roots(
             roots, path, preferred=_text(track.get("destination_root"))
         )
-        if resolved.get("state") == STATE_EXISTS:
-            return resolved
-        if not destination_root_id and not explicit_path:
-            return resolved
-        # A configured single root narrows the search to that root.
-        if destination_root_id:
-            single = inventory.resolve(destination_root_id, path)
-            return {**single, "root": _text(track.get("destination_root"))}
         return resolved
 
-    root_id = destination_root_id or _text(track.get("destination_root_id"))
-    resolved = inventory.resolve(root_id, path)
+    resolved = inventory.resolve("", path)
     resolved["root"] = _text(track.get("destination_root"))
-    if explicit_id and resolved.get("state") != STATE_AMBIGUOUS:
-        # An explicit ID is only usable when the inventory does not contradict it.
-        return resolved
     return resolved
 
 
@@ -411,7 +411,6 @@ def plan_parent_movements(
             )
             continue
 
-        counts["requires_live_verification"] += 1
         stage(STAGE_LIVE_VERIFICATION, {"file_id": fid})
         result = dict(verify(fid) or {})
         if result.get("missing") or result.get("trashed"):
@@ -430,6 +429,7 @@ def plan_parent_movements(
         if result.get("current_folder_path"):
             current_path = _text(result["current_folder_path"])
         if not verified:
+            counts["requires_live_verification"] += 1
             proposals.append(
                 {
                     **base,
@@ -465,6 +465,7 @@ def plan_parent_movements(
             )
             continue
         if not current_id:
+            counts["requires_live_verification"] += 1
             proposals.append(
                 {
                     **base,
@@ -491,9 +492,11 @@ def plan_parent_movements(
     for proposal in proposals:
         outcome_counts[proposal["outcome"]] = outcome_counts.get(proposal["outcome"], 0) + 1
     accounted = sum(outcome_counts.values())
+    from .library_scope import normalise_membership_role
+
     source_split = {"source": 0, "vault": 0, "unknown": 0}
     for proposal in proposals:
-        role = _text(proposal.get("source_root")).lower()
+        role = normalise_membership_role(proposal.get("source_root"))
         if role in ("source", "vault"):
             source_split[role] += 1
         else:

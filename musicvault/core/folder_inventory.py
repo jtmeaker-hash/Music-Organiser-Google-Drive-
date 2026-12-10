@@ -130,12 +130,26 @@ class FolderInventory:
         return listing
 
     # ------------------------------------------------------------------ resolve
-    def resolve(self, root_id: str, path: Any) -> Dict[str, Any]:
-        """Resolve a path below a root into one exact folder ID, with an explicit state."""
+    def resolve(
+        self,
+        root_id: str,
+        path: Any,
+        *,
+        key_fn: Optional[Callable[[str], str]] = None,
+        cache_tag: str = "exact",
+    ) -> Dict[str, Any]:
+        """Resolve a path below a root into one exact folder ID, with an explicit state.
+
+        ``key_fn`` defaults to case/whitespace-insensitive :func:`normalise_name`. Passing
+        :func:`musicvault.core.organizer._vault_parent_folder_key` enables alias-aware Vault parent
+        resolution (e.g. ``Pop`` -> ``Pop & Alternative``, ``Hip-Hop`` -> ``Hip-Hop & Rap``) while
+        still treating two matching folders as ``AMBIGUOUS`` and incomplete listings as ``UNKNOWN``/``ERROR``.
+        """
+        matcher = key_fn or normalise_name
         root = str(root_id or "").strip()
         segments = split_path(path)
         canonical = "/".join(segments)
-        key = (root, normalise_name(canonical))
+        key = (root, f"{cache_tag}:{normalise_name(canonical)}")
         if key in self._paths and root:
             self.cache_hits += 1
             return dict(self._paths[key])
@@ -182,10 +196,14 @@ class FolderInventory:
                 )
                 self._paths[key] = dict(result)
                 return result
+            # Only apply parent-genre alias matching on the top-level Vault segment; nested segments
+            # use exact normalised matching so subgenres are never collapsed onto parent aliases.
+            seg_matcher = matcher if index == 0 else normalise_name
+            wanted_key = seg_matcher(segment)
             matches = [
                 folder_id
                 for name, ids in listing.children.items()
-                if normalise_name(name) == normalise_name(segment)
+                if seg_matcher(name) == wanted_key
                 for folder_id in ids
                 if folder_id
             ]
@@ -209,7 +227,7 @@ class FolderInventory:
                         "parent_id": cursor,
                         "resolved_segments": resolved,
                         "missing_segment": segment,
-                        "detail": f"{len(matches)} folders are named {segment!r} under {cursor}",
+                        "detail": f"{len(matches)} folders match {segment!r} under {cursor}",
                         "ambiguous_ids": sorted(matches),
                     }
                 )
@@ -229,6 +247,17 @@ class FolderInventory:
         )
         self._paths[key] = dict(result)
         return result
+
+    def resolve_vault_parent(self, vault_root_id: str, parent_genre: Any) -> Dict[str, Any]:
+        """Resolve a Vault parent-genre folder using the canonical Vault alias contract (F-06)."""
+        from .organizer import _vault_parent_folder_key
+
+        return self.resolve(
+            vault_root_id,
+            parent_genre,
+            key_fn=_vault_parent_folder_key,
+            cache_tag="vault_parent_alias",
+        )
 
     def resolve_in_roots(
         self, roots: Mapping[str, str], path: Any, *, preferred: str = ""

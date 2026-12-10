@@ -50,6 +50,7 @@ NON_EVIDENCE_FAMILIES = frozenset({"embedded", "manual", "artist_rule"})
 # Stored candidate states that mean "do not use this candidate at all" in a route decision.
 _EXCLUSION_STALE = "stale_evidence"
 _EXCLUSION_DISABLED = "provider_disabled_by_policy"
+_EXCLUSION_TERMS = "provider_terms_not_cleared"
 _EXCLUSION_WIKIDATA = "wikidata_inferred_evidence"
 _EXCLUSION_VERSION = "content_version_mismatch"
 
@@ -79,6 +80,7 @@ def candidate_exclusions(
     candidates: Sequence[Any],
     *,
     disabled_families: Optional[Iterable[str]] = None,
+    cleared_families: Optional[Iterable[str]] = None,
 ) -> Tuple[List[Any], List[Dict[str, Any]]]:
     """Split stored candidates into usable evidence and explicitly excluded evidence.
 
@@ -87,6 +89,11 @@ def candidate_exclusions(
     reports them instead.
     """
     disabled = {str(f).strip().casefold() for f in (disabled_families or []) if str(f).strip()}
+    cleared = (
+        {str(f).strip().casefold() for f in cleared_families if str(f).strip()}
+        if cleared_families is not None
+        else None
+    )
     version = track_version(track)
     usable: List[Any] = []
     excluded: List[Dict[str, Any]] = []
@@ -99,6 +106,8 @@ def candidate_exclusions(
             reason = _EXCLUSION_DISABLED
         elif fam == "wikidata":
             reason = _EXCLUSION_WIKIDATA
+        elif cleared is not None and fam not in cleared:
+            reason = _EXCLUSION_TERMS
         else:
             stored_version = str(getattr(candidate, "content_version", "") or "")
             if stored_version and version and stored_version != version:
@@ -254,7 +263,7 @@ def _digest_payload(routing: Mapping[str, Any]) -> Dict[str, Any]:
     parent_route = routing.get("parent_route") or {}
     destination = routing.get("destination") or {}
     manual = routing.get("manual") or {}
-    return {
+    payload: Dict[str, Any] = {
         "contract": CONTRACT_VERSION,
         "file_id": str(routing.get("file_id") or ""),
         "version": str(routing.get("version") or ""),
@@ -274,9 +283,8 @@ def _digest_payload(routing: Mapping[str, Any]) -> Dict[str, Any]:
         "destination_nested": bool(destination.get("nested")),
         "excluded": (routing.get("evidence") or {}).get("excluded") or {},
     }
-    # The field-level contract is an approval-relevant mode: a plan approved under it must not be
-    # replayable under the legacy gate. Only the opted-in mode adds a payload key, so every existing
-    # decision digest stays byte-identical.
+    # v2.2.7 (F-11): fixed previously unreachable dead branch after ``return`` so the opted-in
+    # field-level contract is genuinely bound into ``decision_digest`` while keeping legacy digests identical.
     research = routing.get("research") or {}
     if research.get("field_level"):
         payload["research_field_level"] = {
@@ -287,6 +295,7 @@ def _digest_payload(routing: Mapping[str, Any]) -> Dict[str, Any]:
                 (research.get("field_level_detail") or {}).get("parent_evidence_complete")
             ),
         }
+    return payload
 
 
 def decision_digest(routing: Mapping[str, Any]) -> str:
@@ -300,6 +309,7 @@ def assess_route(
     candidates: Sequence[Any],
     *,
     disabled_families: Optional[Iterable[str]] = None,
+    cleared_families: Optional[Iterable[str]] = None,
     artist_rules: Optional[Iterable[Any]] = None,
     hdrr_policy: Optional[Dict[str, Any]] = None,
     manual: Optional[Dict[str, Any]] = None,
@@ -329,7 +339,10 @@ def assess_route(
     """
     version = track_version(track)
     usable, excluded = candidate_exclusions(
-        track, candidates, disabled_families=disabled_families
+        track,
+        candidates,
+        disabled_families=disabled_families,
+        cleared_families=cleared_families,
     )
     manual_gate = snapshot_gate(
         {"files": {str(getattr(track, "file_id", "") or ""): manual_state}}

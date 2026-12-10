@@ -139,6 +139,8 @@ def compute_parent_batch_sha256(plan: Mapping[str, Any]) -> str:
     }
     if plan.get("field_level_eligibility"):
         payload["field_level_eligibility"] = True
+    if plan.get("enforce_licensing"):
+        payload["enforce_licensing"] = True
     proposed = plan.get("proposed_folders") or []
     if proposed:
         payload["proposed_folders"] = [
@@ -268,6 +270,7 @@ def build_parent_route_batch_plan(
     folder_mapping: Optional[Mapping[str, Any]] = None,
     master: bool = False,
     field_level_eligibility: bool = False,
+    enforce_licensing: bool = False,
 ) -> Dict[str, Any]:
     """Build a read-only, digest-bound batch parent route plan. Never moves anything.
 
@@ -325,17 +328,39 @@ def build_parent_route_batch_plan(
         )
 
     from .artist_rules import load_artist_rules
+    from .library_authority import load_membership_contracts
+    from .licensing import resolve_cleared_families
 
     allowlist = {str(a).strip() for a in (allowlist_folder_ids or []) if str(a).strip()} or None
     mapping = normalize_folder_mapping(folder_mapping)
     artist_rules = load_artist_rules(db=db, config=config, active_only=True)
     hdrr_policy = hdrr_policy_from_config(config)
     disabled = _disabled_families(config)
-    vault_folders = drive.get_children_folders(vault_folder_id) or {}
-    # Bounded read of second-level folders so an existing Vault/<Parent>/<Subgenre> can be the
-    # destination. A missing/failed read falls back to the verified parent folder.
-    nested_folders = build_nested_folder_map(drive, vault_folders)
+    cleared_families: Optional[set] = None
+    if enforce_licensing:
+        with closing(db._get_connection()) as lic_conn:
+            cleared_families, _ = resolve_cleared_families(config, conn=lic_conn)
+
+    # Verified Vault-root listing: None or exception means UNKNOWN (never VERIFIED_MISSING!).
+    vault_listing_complete = True
+    vault_listing_error = ""
+    try:
+        raw_vault_folders = drive.get_children_folders(vault_folder_id)
+    except Exception as exc:  # noqa: BLE001
+        raw_vault_folders = None
+        vault_listing_complete = False
+        vault_listing_error = config.redact(exc)
+    if raw_vault_folders is None:
+        vault_listing_complete = False
+        vault_folders: Optional[Dict[str, List[str]]] = None
+        nested_folders: Dict[str, Dict[str, List[str]]] = {}
+    else:
+        vault_folders = dict(raw_vault_folders)
+        # Bounded read of second-level folders so an existing Vault/<Parent>/<Subgenre> can be the
+        # destination. A missing/failed read falls back to the verified parent folder.
+        nested_folders = build_nested_folder_map(drive, vault_folders)
     tracks = {t.file_id: t for t in db.get_all_tracks(live_only=False)}
+    memberships = load_membership_contracts(db, pool)
     ancestry_cache: Dict[str, List[str]] = {}
 
     # v2.2.2: every in-scope track is evaluated first. ``max_items`` selects the bounded execution
@@ -355,6 +380,17 @@ def build_parent_route_batch_plan(
         if track.quarantined or track.content_stale:
             holds.append(
                 _hold(fid, name, "stale_or_quarantined", "evidence is stale or the track is quarantined")
+            )
+            continue
+        m_contract = memberships.get(fid) or {}
+        if m_contract.get("conflict"):
+            holds.append(
+                _hold(
+                    fid,
+                    name,
+                    "membership_conflict",
+                    str(m_contract.get("detail") or "conflicting stored root membership"),
+                )
             )
             continue
         try:
@@ -414,6 +450,7 @@ def build_parent_route_batch_plan(
             track,
             db.get_candidates(fid),
             disabled_families=disabled,
+            cleared_families=cleared_families,
             artist_rules=artist_rules,
             hdrr_policy=hdrr_policy,
             manual_state=manual_record,
@@ -466,6 +503,16 @@ def build_parent_route_batch_plan(
             )
             continue
         if destination.get("status") != "resolved_existing_vault_folder":
+            if not vault_listing_complete:
+                holds.append(
+                    _hold(
+                        fid,
+                        name,
+                        "destination_folder_unknown",
+                        vault_listing_error or "Vault root listing was incomplete; never assumed missing",
+                    )
+                )
+                continue
             if (
                 master
                 and destination.get("status") == "held_missing_destination"
@@ -611,6 +658,8 @@ def build_parent_route_batch_plan(
         "execution_mode": MASTER_EXECUTION_MODE if master else BATCH_EXECUTION_MODE,
         "master": bool(master),
         "field_level_eligibility": bool(field_level_eligibility),
+        "enforce_licensing": bool(enforce_licensing),
+        "vault_listing_complete": bool(vault_listing_complete),
         "proposed_folders": proposed_folders,
         "folder_proposals": folder_proposals,
         "allowlist_folder_ids": sorted(allowlist) if allowlist else [],
@@ -787,12 +836,24 @@ def execute_parent_route_batch_plan(
         )
 
     from .artist_rules import load_artist_rules
+    from .licensing import resolve_cleared_families
 
+    effective_field_level = bool(field_level_eligibility or plan.get("field_level_eligibility"))
+    effective_licensing = bool(plan.get("enforce_licensing"))
     artist_rules = load_artist_rules(db=db, config=config, active_only=True)
     hdrr_policy = hdrr_policy_from_config(config)
     disabled = _disabled_families(config)
+    cleared_families: Optional[set] = None
+    if effective_licensing:
+        with closing(db._get_connection()) as lic_conn:
+            cleared_families, _ = resolve_cleared_families(config, conn=lic_conn)
     tracks = {t.file_id: t for t in db.get_all_tracks(live_only=False)}
-    vault_folders = drive.get_children_folders(str(plan["vault_folder_id"])) or {}
+    raw_vault_folders = drive.get_children_folders(str(plan["vault_folder_id"]))
+    if raw_vault_folders is None:
+        raise RuntimeError(
+            "Refusing parent-route batch: Vault folder listing was incomplete/unavailable at execution preflight."
+        )
+    vault_folders = dict(raw_vault_folders)
     nested_folders = build_nested_folder_map(drive, vault_folders)
     live_folder_ids = {str(fid) for ids in vault_folders.values() for fid in ids}
     for children in nested_folders.values():
@@ -946,13 +1007,14 @@ def execute_parent_route_batch_plan(
             track,
             db.get_candidates(fid),
             disabled_families=disabled,
+            cleared_families=cleared_families,
             artist_rules=artist_rules,
             hdrr_policy=hdrr_policy,
             manual_state=manual_record,
             manual_require_sheet=True,
             research_state=_research_state_and_reason(track)[0],
             research_reason=_research_state_and_reason(track)[1],
-            field_level_eligibility=bool(field_level_eligibility),
+            field_level_eligibility=effective_field_level,
             source_folder_id=str(item["source_parent_id"]),
             parents=parents,
             vault_folders=vault_folders,

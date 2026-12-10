@@ -168,6 +168,8 @@ def read_sheet_manual(
 
     try:
         header = list(sheets.fetch_header_row(spreadsheet_id, f"{tab}!1:1") or [])
+        if header and isinstance(header[0], (list, tuple)):
+            header = list(header[0])
         last_col = _col_letter(max(27, len(header)))
         raw_rows = list(sheets.fetch_master_rows(spreadsheet_id, f"{tab}!A2:{last_col}") or [])
     except Exception as exc:  # a failed read is a hold, never an empty manual state

@@ -719,41 +719,39 @@ def _sheet_batch_menu(config: Config, db: Database, choice: str) -> None:
             config,
         )
     elif choice == "61":
-        from .v225 import _export_root, load_sheet_queue
+        from .v225 import _export_root, discover_sheet_queues
 
-        files = [
-            path
-            for path in sorted(_export_root(config).glob("sheet_batch_queue_*.json"))
-            if not path.name.endswith(".approval.json")
-        ]
-        if not files:
-            print("[!] No queue file. Run option 60 first.")
+        discovered = discover_sheet_queues(_export_root(config))
+        for bad in discovered["skipped"]:
+            print(f"  [!] Skipped unreadable queue file {bad['name']}: {bad['error']}")
+        items = discovered["queues"]
+        if not items:
+            print("[!] No readable queue file. Run option 60 first.")
             print("[i] Nothing was written.")
             return
-        print("\n  Queue files (newest last):")
-        readable = []
-        for index, path in enumerate(files, start=1):
-            try:
-                probe = load_sheet_queue(path)
-            except Exception:
-                print(f"    {index}. {path.name}  [unreadable — skipped]")
-                return
-            readable.append((index, path, probe))
-            counts = probe.get("counts") or {}
+        print("\n  Queue files (chronological, newest last):")
+        default_pick = len(items)
+        for index, entry in enumerate(items, start=1):
+            counts = entry["counts"]
+            compat_tag = "" if entry["compatible"] else "  [LEGACY — RE-PREVIEW REQUIRED TO EXECUTE]"
+            if entry["compatible"]:
+                default_pick = index
             print(
-                f"    {index}. {path.name}  label={str(probe.get('label') or 'bulk').upper()} "
-                f"batches={counts.get('batches', 0)} rows={counts.get('rows', 0)} "
-                f"cells={counts.get('cells', 0)}"
+                f"    {index}. {entry['name']}  v{entry['version']}  {entry['generated_utc'][:19]}Z  "
+                f"label={entry['label'].upper()} batches={counts.get('batches', 0)} "
+                f"rows={counts.get('rows', 0)} cells={counts.get('cells', 0)} "
+                f"digest={entry['queue_sha256'][:12]}…{compat_tag}"
             )
-        pick = _ask("Queue number to review", str(len(files)))
-        match = next((item for item in readable if str(item[0]) == str(pick).strip()), None)
-        if match is None:
+        pick = _ask("Queue number to review", str(default_pick))
+        if not str(pick).strip().isdigit() or not (1 <= int(str(pick).strip()) <= len(items)):
             print("[!] That is not a listed queue number. Nothing was read or written.")
             return
-        queue_path, queue = match[1], match[2]
-        label = str(queue.get("label") or "bulk").lower()
-        counts = queue.get("counts") or {}
+        chosen = items[int(str(pick).strip()) - 1]
+        queue_path, queue = chosen["path"], chosen["queue"]
+        label = chosen["label"]
+        counts = chosen["counts"]
         print(f"\n  Queue:   {queue_path}")
+        print(f"  Version: {chosen['version']} ({'compatible v2.2.7' if chosen['compatible'] else 'LEGACY — held from live execution'})")
         print(f"  Digest:  {queue.get('queue_sha256', '')}")
         if label == "pilot":
             print(
@@ -780,6 +778,12 @@ def _sheet_batch_menu(config: Config, db: Database, choice: str) -> None:
         if not _confirm("Approve exactly this batch digest and run it once"):
             print("[i] Not approved. Nothing was written.")
             return
+        if not chosen["compatible"]:
+            print(
+                "[!] Held: this queue predates v2.2.7 policy enforcement (licensing, provenance, "
+                "and subgenre lock safety). Run option 60 to prepare a fresh v2.2.7 preview first."
+            )
+            return
 
         def _approve_and_run():
             run_sheet_batches(
@@ -800,24 +804,36 @@ def _sheet_batch_menu(config: Config, db: Database, choice: str) -> None:
 
         _safe("Approve and run one batch", _approve_and_run, config)
     elif choice == "62":
-        from .v225 import _export_root, load_sheet_queue
+        from .v225 import _export_root, discover_sheet_queues
 
-        files = [
-            path
-            for path in sorted(_export_root(config).glob("sheet_batch_queue_*.json"))
-            if not path.name.endswith(".approval.json")
-        ]
-        if not files:
-            print("[!] No queue file. Run option 60 first.")
+        discovered = discover_sheet_queues(_export_root(config))
+        for bad in discovered["skipped"]:
+            print(f"  [!] Skipped unreadable queue file {bad['name']}: {bad['error']}")
+        items = discovered["queues"]
+        if not items:
+            print("[!] No readable queue file. Run option 60 first.")
             return
-        queue_path = files[-1]
-        try:
-            queue = load_sheet_queue(queue_path)
-        except Exception as exc:
-            print(f"[!] That queue file cannot be read: {config.redact(exc)}")
-            return
-        print(f"\n  Queue:  {queue_path}")
-        print(f"  Digest: {queue.get('queue_sha256', '')}")
+        if len(items) == 1:
+            chosen = items[0]
+        else:
+            print("\n  Queue files (chronological, newest last):")
+            for index, entry in enumerate(items, start=1):
+                counts = entry["counts"]
+                compat_tag = "" if entry["compatible"] else "  [LEGACY — RECOVER ONLY]"
+                print(
+                    f"    {index}. {entry['name']}  v{entry['version']}  {entry['generated_utc'][:19]}Z  "
+                    f"label={entry['label'].upper()} rows={counts.get('rows', 0)} cells={counts.get('cells', 0)} "
+                    f"digest={entry['queue_sha256'][:12]}…{compat_tag}"
+                )
+            pick = _ask("Queue number to reconcile/recover", str(len(items)))
+            if not str(pick).strip().isdigit() or not (1 <= int(str(pick).strip()) <= len(items)):
+                print("[!] That is not a listed queue number. Nothing was written.")
+                return
+            chosen = items[int(str(pick).strip()) - 1]
+        queue_path, queue = chosen["path"], chosen["queue"]
+        print(f"\n  Queue:   {queue_path}")
+        print(f"  Version: {chosen['version']}")
+        print(f"  Digest:  {queue.get('queue_sha256', '')}")
         print("  Step 1 — reconcile the exact cells (read-only, writes nothing):")
         try:
             result = run_sheet_batches(config, db, action="reconcile", queue_path=queue_path)
@@ -834,7 +850,10 @@ def _sheet_batch_menu(config: Config, db: Database, choice: str) -> None:
                     ),
                     config,
                 )
-            print("[i] A held batch is not resumed. A retry needs a fresh prepare and approval.")
+            print("[i] A held batch is not resumed directly. Prepare a fresh v2.2.7 queue (option 60) after not_written recovery.")
+            return
+        if not chosen["compatible"]:
+            print("[i] Legacy queue cannot resume live writes. Run option 60 to prepare a fresh v2.2.7 queue.")
             return
         print("  Step 2 — resume:")
         if not _confirm("Resume the approved pending batches now"):
@@ -876,80 +895,30 @@ def main_menu(config: Config, db: Database) -> None:
             print("  Safety:     preview-first; every write needs an exact hash and a journal")
             print("              no automatic apply on menu launch")
             print("-" * width)
-            print("  LIBRARY PROCESSING")
-            print("   1. Full library pass (resumable)")
-            print("   2. Research the backlog (bounded)")
-            print("   3. Acoustic analysis (bounded)")
-            print("   4. Live progress monitor")
-            print("   5. Master execution progress / export")
-            print("   6. Targeted metadata recovery plan")
-            print("   7. Apply approved metadata recovery")
-            print("   8. Tempo accuracy audit (BPM)")
-            print("   9. Parent eligibility before/after")
-            print("  METADATA AND SHEETS")
-            print("  10. Tracks column setup + dropdowns")
-            print("  11. Manual genre/subgenre classification")
-            print("  12. Machine suggestions preview")
-            print("  13. Plan missing destination folders")
-            print("  14. Create approved folders")
-            print("  15. Whole-library audit")
-            print("  16. Source membership reconciliation")
-            print("  23. Metadata reconciliation (counts)")
-            print("  27. Master Sheet write preview (whole library)")
-            print("  28. Execute approved Master Sheet plan")
-            print("  29. Master Sheet rollback")
-            print("  30. Manual key override")
-            print("  31. Key sync — User Key → locks")
-            print("  32. Key recovery plan")
-            print("  33. Key recovery research")
-            print("  34. Key recovery apply")
-            print("  35. Key hold audit (why keys are held)")
-            print("  36. Key-only recovery (BPM preserved)")
-            print("  37. HDRR policy audit")
-            print("  40. Subgenre sync — plan movements")
-            print("  41. Subgenre sync — execute approved plan")
-            print("  42. Subgenre rollback")
-            print("  43. Editable subgenre dropdown")
-            print("  44. Unified completion dashboard")
-            print("  ADVANCEMENT (v2.2.4)")
-            print("  46. Guided advancement (assess → approve → apply → report)")
-            print("  47. Key provenance audit + reversible reason plan")
-            print("  48. Parent routing audit (resolved but not routable)")
-            print("  49. Suggested Subgenre workflow (HDRR)")
-            print("  ORGANISATION")
-            print("  24. Parent organisation preview (whole library)")
-            print("  25. Execute approved parent plan")
-            print("  26. Confirm a manual subgenre (genre untouched)")
-            print("  38. Resume / reconcile master execution")
-            print("  39. Roll back a master parent plan")
-            print("  45. Legacy bounded parent batch plan (≤25, one batch)")
-            print("  SYSTEM")
-            print("  17. Reliability diagnostics (stalls, phantom runs)")
-            print("  18. Provider registry & licensing")
-            print("  19. Status & diagnostics")
-            print("  20. Verified database backup")
-            print("  21. Credentials & Google authentication wizard")
-            print("  22. Run an isolated benchmark")
-            print("  v2.2.5 WORKSTREAMS")
-            print("  50. Acoustic operating mode + work plan")
-            print("  51. Catalogue BPM/key authority + provider permissions")
-            print("  52. Field-specific research plan (whole library)")
-            print("  53. HDRR specialist authority + parent reassessment")
-            print("  54. Unified authority report (all consumers)")
-            print("  55. Master Sheet field plan (independent eligibility)")
-            print("  56. Parent movement plan (local-first, measured)")
-            print("  57. Work report (count reconciliation)")
-            print("  58. Export directory & manifest")
-            print("  59. Guided workflow v2.2.5 (assess → plan → approve)")
-            print("  v2.2.6.1 EXECUTION (bounded, resumable)")
-            print("  60. Prepare Sheet write batches (pilot or bulk)")
-            print("  61. Review, approve & run ONE Sheet batch (verified read-back)")
-            print("  62. Reconcile / recover / resume the Sheet batch queue")
-            print("  63. Genre & HDRR quality diagnostics")
+            print("  CORE WORKFLOW (v2.2.7 — ONE POLICY, SQLITE-BACKED)")
+            print("  60. Sheets: Preview & prepare bounded batches (pilot or bulk)")
+            print("  61. Sheets: Review, approve & execute ONE metadata-only batch")
+            print("  62. Sheets: Verify, reconcile & recover queue (read-only)")
+            print("  56. Routing: Preview Vault parent moves (exact executor parity)")
+            print("  25. Routing: Execute approved parent batch (<=25 files, read-back)")
+            print("  20. Backup: Verified SQLite database backup (non-destructive)")
+            print("  19. Status, licensing & exports diagnostics")
+            print("   a. Advanced / legacy tools (options 1–63)")
             print("   0. Exit")
             print("=" * width)
 
-            choice = input("Select an option [0-63]: ").strip().lower()
+            choice = input("Select an option [60/61/62/56/25/20/19/a/0 or legacy 1-63]: ").strip().lower()
+            if choice == "a":
+                print("-" * width)
+                print("  ADVANCED / LEGACY TOOLS (all route through canonical v2.2.7 guards)")
+                print("   1-9.   Library processing, recovery, tempo audit, progress")
+                print("  10-16.  Sheet setup, manual locks, folder creation, library audit")
+                print("  17-23.  Reliability, licensing, status, backup, OAuth, benchmark")
+                print("  24-29.  Master Parent (24/25/38/39) | Legacy Master Sheets (27/28/29 -> use 60/61/62)")
+                print("  30-49.  Key recovery, subgenre sync, completion dashboard, guided advance")
+                print("  50-63.  Authority/export reports (50-59) | Canonical Sheet queue (60-62) | Quality (63)")
+                print("-" * width)
+                choice = input("Select legacy/advanced option [0-63]: ").strip().lower()
             if choice in ("0", "q", "exit"):
                 print("\nExiting MusicVault. Checkpoints are preserved.\n")
                 break
