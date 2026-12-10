@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 from ..config import Config
 from ..db import Database
 
-VERSION = "2.2.7"
+VERSION = "2.2.7.1"
 
 SHEET_BATCH_MAX_ROWS = 25
 
@@ -492,6 +492,46 @@ def _run_live_sheet_plan(
     export: bool,
 ) -> Dict[str, Any]:
     """Read the real Tracks tab, plan field-level writes, and optionally execute one approval."""
+    from ..db_lock import ensure_database_lock
+
+    if apply:
+        with ensure_database_lock(config.db_path):
+            return _run_live_sheet_plan_body(
+                config,
+                db,
+                loaded,
+                sheets_override=sheets_override,
+                apply=apply,
+                confirm_sha256=confirm_sha256,
+                max_rows=max_rows,
+                max_scan_rows=max_scan_rows,
+                export=export,
+            )
+    return _run_live_sheet_plan_body(
+        config,
+        db,
+        loaded,
+        sheets_override=sheets_override,
+        apply=apply,
+        confirm_sha256=confirm_sha256,
+        max_rows=max_rows,
+        max_scan_rows=max_scan_rows,
+        export=export,
+    )
+
+
+def _run_live_sheet_plan_body(
+    config: Config,
+    db: Database,
+    loaded: Mapping[str, Any],
+    *,
+    sheets_override: Optional[Any],
+    apply: bool,
+    confirm_sha256: str,
+    max_rows: int,
+    max_scan_rows: int,
+    export: bool,
+) -> Dict[str, Any]:
     from ..core.sheet_live import (
         CELL_STATES,
         build_live_field_plan,
@@ -1060,7 +1100,7 @@ def run_sheet_batches(
         snapshot_fingerprint,
     )
     from ..core.sheets_sync import PreWriteRefusalError, apply_marker_id
-    from ..db_lock import database_lock
+    from ..db_lock import ensure_database_lock
 
     action = str(action or "prepare").strip().lower()
     journal = Path(str(journal_path)) if journal_path else _export_root(config) / JOURNAL_NAME
@@ -1275,33 +1315,33 @@ def run_sheet_batches(
             raise RuntimeError("rollback needs the exact queue digest as explicit approval")
         from ..core.sheets_sync import rollback_sheets_manifest
 
-        records = _history()
-        scope = split_journal(records, queue)
-        verified = [
-            record
-            for record in scope["records"]
-            if str(record.get("state")) == "verified"
-            and record.get("manifest_id")
-            and str(record.get("spreadsheet_id") or queue.get("spreadsheet_id")) == str(queue.get("spreadsheet_id"))
-        ]
-        if batch_id:
-            verified = [record for record in verified if str(record.get("batch_id")) == str(batch_id)]
-        if scope["held_records"]:
-            print(
-                f"  [i] {len(scope['held_records'])} journal/operation record(s) belong to other "
-                "queues; they are left untouched."
-            )
-        if not verified:
-            print("  No verified batch with a rollback manifest was found in this queue's scope.")
-            return {
-                "version": VERSION,
-                "action": action,
-                "status": "nothing_to_rollback",
-                "held_legacy_records": len(scope["held_records"]),
-            }
-        controlled = _resolve_controlled_sheets(config, executor_override)
-        results = []
-        with database_lock(config.db_path):
+        with ensure_database_lock(config.db_path):
+            records = _history()
+            scope = split_journal(records, queue)
+            verified = [
+                record
+                for record in scope["records"]
+                if str(record.get("state")) == "verified"
+                and record.get("manifest_id")
+                and str(record.get("spreadsheet_id") or queue.get("spreadsheet_id")) == str(queue.get("spreadsheet_id"))
+            ]
+            if batch_id:
+                verified = [record for record in verified if str(record.get("batch_id")) == str(batch_id)]
+            if scope["held_records"]:
+                print(
+                    f"  [i] {len(scope['held_records'])} journal/operation record(s) belong to other "
+                    "queues; they are left untouched."
+                )
+            if not verified:
+                print("  No verified batch with a rollback manifest was found in this queue's scope.")
+                return {
+                    "version": VERSION,
+                    "action": action,
+                    "status": "nothing_to_rollback",
+                    "held_legacy_records": len(scope["held_records"]),
+                }
+            controlled = _resolve_controlled_sheets(config, executor_override)
+            results = []
             for record in reversed(verified):
                 try:
                     outcome = rollback_sheets_manifest(
@@ -1337,125 +1377,126 @@ def run_sheet_batches(
     if action == "recover":
         from ..core.sheet_batch_recovery import reconcile_batch_recovery
 
-        target_id = str(batch_id or "").strip()
-        history = _history()
-        scope = split_journal(history, queue)
-        if not target_id:
-            for record in reversed(scope["records"]):
-                if str(record.get("state")) in ("started", "uncertain"):
-                    target_id = str(record.get("batch_id") or "")
-                    break
-        if not target_id:
-            # Also check legacy/prior unresolved records overlapping any batch of this queue
-            for b in queue.get("batches") or []:
-                b_fids = set(b.get("file_ids") or [])
-                if any(
-                    str(r.get("state")) in ("started", "uncertain")
-                    and (str(r.get("digest")) == str(b.get("digest")) or bool(set(r.get("file_ids") or []) & b_fids))
-                    for r in history
-                ):
-                    target_id = str(b.get("batch_id") or "")
-                    break
-        if not target_id:
-            print("  No started or uncertain batch was found for this queue; nothing to recover.")
-            return {"version": VERSION, "action": action, "status": "nothing_to_recover"}
-        batch = next(
-            (b for b in queue.get("batches") or [] if str(b.get("batch_id")) == target_id), None
-        )
-        if batch is None:
-            raise RuntimeError(f"batch {target_id!r} is not in this queue")
-        sheets = _resolve_sheets(config, sheets_override)
-        if sheets is None:
-            raise RuntimeError("Google authentication is required for a live Sheet read.")
-        snapshot = read_sheet_snapshot(sheets, config.sheet_id, tab=tab)
-        observations = observations_from_snapshot(snapshot) if snapshot.status == "ok" else {}
-        manifest: Dict[str, Any] = {}
-        marker: Dict[str, Any] = {}
-        for record in reversed(scope["records"]):
-            if str(record.get("batch_id")) != target_id:
-                continue
-            manifest_id = str(record.get("manifest_id") or "")
-            if manifest_id:
-                manifest = dict(db.get_rollback_manifest(manifest_id) or {})
-            if manifest:
-                break
-        if manifest.get("apply_marker"):
-            marker = dict(db.get_rollback_manifest(str(manifest["apply_marker"])) or {})
-        else:
-            # Check SQLite apply_marker directly by batch digest even if legacy journal lacked manifest_id
-            direct_marker = db.get_rollback_manifest(apply_marker_id(str(batch.get("digest") or "")))
-            if direct_marker:
-                marker = dict(direct_marker)
-        evidence_manifest: Optional[Dict[str, Any]] = None
-        if manifest or marker:
-            evidence_manifest = {
-                **manifest,
-                "preview_sha256": manifest.get("preview_sha256") or marker.get("preview_sha256") or "",
-                "manifest_id": manifest.get("manifest_id") or marker.get("manifest_id") or "",
-                "state": marker.get("state") or manifest.get("state") or "",
-                "verification": manifest.get("verification") or marker.get("verification") or {},
-            }
-        recovery = reconcile_batch_recovery(
-            queue=queue,
-            batch=batch,
-            journal_records=history,
-            observations=observations,
-            snapshot_status=snapshot.status,
-            manifest=evidence_manifest,
-        )
-        print("\n=== PILOT RECOVERY (READ-ONLY EVIDENCE) ===")
-        print(f"  Queue digest:               {queue['queue_sha256']}")
-        print(f"  Batch:                      {target_id} ({batch['row_count']} rows, {batch['cell_count']} cells)")
-        print(f"  Live read status:           {snapshot.status}")
-        print(f"  Decision:                   {recovery['decision']}")
-        print(f"  Cells still at before:      {recovery['evidence']['cell_counts'].get('expected_before', 0)}")
-        print(f"  Cells already at after:     {recovery['evidence']['cell_counts'].get('expected_after', 0)}")
-        print(f"  Cells other/unknown:        {recovery['evidence']['cell_counts'].get('other', 0)} / {recovery['evidence']['cell_counts'].get('unknown', 0)}")
-        for cell in recovery["evidence"]["cells"]:
-            print(
-                f"    {cell['file_id']} {cell['field']:<9} {cell['range']:<12} "
-                f"before='{cell['expected_before']}' after='{cell['expected_after']}' "
-                f"now='{cell['actual']}' [{cell['status']}]"
+        with ensure_database_lock(config.db_path):
+            target_id = str(batch_id or "").strip()
+            history = _history()
+            scope = split_journal(history, queue)
+            if not target_id:
+                for record in reversed(scope["records"]):
+                    if str(record.get("state")) in ("started", "uncertain"):
+                        target_id = str(record.get("batch_id") or "")
+                        break
+            if not target_id:
+                # Also check legacy/prior unresolved records overlapping any batch of this queue
+                for b in queue.get("batches") or []:
+                    b_fids = set(b.get("file_ids") or [])
+                    if any(
+                        str(r.get("state")) in ("started", "uncertain")
+                        and (str(r.get("digest")) == str(b.get("digest")) or bool(set(r.get("file_ids") or []) & b_fids))
+                        for r in history
+                    ):
+                        target_id = str(b.get("batch_id") or "")
+                        break
+            if not target_id:
+                print("  No started or uncertain batch was found for this queue; nothing to recover.")
+                return {"version": VERSION, "action": action, "status": "nothing_to_recover"}
+            batch = next(
+                (b for b in queue.get("batches") or [] if str(b.get("batch_id")) == target_id), None
             )
-        print(f"  Journal evidence:           {recovery['evidence']['journal']}")
-        print(f"  Manifest evidence:          {recovery['evidence']['manifest']}")
-        print(f"  Detail:                     {recovery['detail']}")
-        target = _write_json_file(
-            config, "sheet_pilot_recovery", {"version": VERSION, "recovery": recovery}
-        )
-        # Persist recovery decision durably in SQLite (NEVER mutating legacy sheet_batch_journal.jsonl!)
-        reconciled_fps = list((recovery["evidence"].get("journal") or {}).get("reconciled_fingerprints") or [])
-        save_sqlite_sheet_record(
-            db,
-            scoped_record(
-                queue,
-                {
-                    "kind": KIND_RECOVERY,
-                    "batch_id": target_id,
-                    "digest": batch["digest"],
-                    "state": recovery["decision"],
-                    "retry_allowed": bool(recovery["retry_allowed"]),
-                    "decision_sha256": recovery["decision_sha256"],
-                    "reconciled_fingerprints": reconciled_fps,
-                    "detail": recovery["detail"][:300],
-                },
+            if batch is None:
+                raise RuntimeError(f"batch {target_id!r} is not in this queue")
+            sheets = _resolve_sheets(config, sheets_override)
+            if sheets is None:
+                raise RuntimeError("Google authentication is required for a live Sheet read.")
+            snapshot = read_sheet_snapshot(sheets, config.sheet_id, tab=tab)
+            observations = observations_from_snapshot(snapshot) if snapshot.status == "ok" else {}
+            manifest: Dict[str, Any] = {}
+            marker: Dict[str, Any] = {}
+            for record in reversed(scope["records"]):
+                if str(record.get("batch_id")) != target_id:
+                    continue
+                manifest_id = str(record.get("manifest_id") or "")
+                if manifest_id:
+                    manifest = dict(db.get_rollback_manifest(manifest_id) or {})
+                if manifest:
+                    break
+            if manifest.get("apply_marker"):
+                marker = dict(db.get_rollback_manifest(str(manifest["apply_marker"])) or {})
+            else:
+                # Check SQLite apply_marker directly by batch digest even if legacy journal lacked manifest_id
+                direct_marker = db.get_rollback_manifest(apply_marker_id(str(batch.get("digest") or "")))
+                if direct_marker:
+                    marker = dict(direct_marker)
+            evidence_manifest: Optional[Dict[str, Any]] = None
+            if manifest or marker:
+                evidence_manifest = {
+                    **manifest,
+                    "preview_sha256": manifest.get("preview_sha256") or marker.get("preview_sha256") or "",
+                    "manifest_id": manifest.get("manifest_id") or marker.get("manifest_id") or "",
+                    "state": marker.get("state") or manifest.get("state") or "",
+                    "verification": manifest.get("verification") or marker.get("verification") or {},
+                }
+            recovery = reconcile_batch_recovery(
+                queue=queue,
                 batch=batch,
-            ),
-            store_kind=SHEET_RECOVERY_KIND,
-        )
-        print(f"[✓] Recovery evidence: {target}")
-        print(f"  SQLite store:               durable recovery recorded (legacy {journal.name} untouched)")
-        if recovery["retry_allowed"]:
-            print("  No write was observed. A retry needs a fresh v2.2.7 prepare, review and approval.")
-        else:
-            print("  No replay is allowed. This batch is held for investigation.")
-        return {
-            "version": VERSION,
-            "action": action,
-            "status": recovery["decision"],
-            "recovery": recovery,
-            "recovery_path": str(target),
-        }
+                journal_records=history,
+                observations=observations,
+                snapshot_status=snapshot.status,
+                manifest=evidence_manifest,
+            )
+            print("\n=== PILOT RECOVERY (READ-ONLY EVIDENCE) ===")
+            print(f"  Queue digest:               {queue['queue_sha256']}")
+            print(f"  Batch:                      {target_id} ({batch['row_count']} rows, {batch['cell_count']} cells)")
+            print(f"  Live read status:           {snapshot.status}")
+            print(f"  Decision:                   {recovery['decision']}")
+            print(f"  Cells still at before:      {recovery['evidence']['cell_counts'].get('expected_before', 0)}")
+            print(f"  Cells already at after:     {recovery['evidence']['cell_counts'].get('expected_after', 0)}")
+            print(f"  Cells other/unknown:        {recovery['evidence']['cell_counts'].get('other', 0)} / {recovery['evidence']['cell_counts'].get('unknown', 0)}")
+            for cell in recovery["evidence"]["cells"]:
+                print(
+                    f"    {cell['file_id']} {cell['field']:<9} {cell['range']:<12} "
+                    f"before='{cell['expected_before']}' after='{cell['expected_after']}' "
+                    f"now='{cell['actual']}' [{cell['status']}]"
+                )
+            print(f"  Journal evidence:           {recovery['evidence']['journal']}")
+            print(f"  Manifest evidence:          {recovery['evidence']['manifest']}")
+            print(f"  Detail:                     {recovery['detail']}")
+            target = _write_json_file(
+                config, "sheet_pilot_recovery", {"version": VERSION, "recovery": recovery}
+            )
+            # Persist recovery decision durably in SQLite (NEVER mutating legacy sheet_batch_journal.jsonl!)
+            reconciled_fps = list((recovery["evidence"].get("journal") or {}).get("reconciled_fingerprints") or [])
+            save_sqlite_sheet_record(
+                db,
+                scoped_record(
+                    queue,
+                    {
+                        "kind": KIND_RECOVERY,
+                        "batch_id": target_id,
+                        "digest": batch["digest"],
+                        "state": recovery["decision"],
+                        "retry_allowed": bool(recovery["retry_allowed"]),
+                        "decision_sha256": recovery["decision_sha256"],
+                        "reconciled_fingerprints": reconciled_fps,
+                        "detail": recovery["detail"][:300],
+                    },
+                    batch=batch,
+                ),
+                store_kind=SHEET_RECOVERY_KIND,
+            )
+            print(f"[✓] Recovery evidence: {target}")
+            print(f"  SQLite store:               durable recovery recorded (legacy {journal.name} untouched)")
+            if recovery["retry_allowed"]:
+                print("  No write was observed. A retry needs a fresh v2.2.7 prepare, review and approval.")
+            else:
+                print("  No replay is allowed. This batch is held for investigation.")
+            return {
+                "version": VERSION,
+                "action": action,
+                "status": recovery["decision"],
+                "recovery": recovery,
+                "recovery_path": str(target),
+            }
 
     if action not in ("run", "resume"):
         raise RuntimeError(f"unknown batch action {action!r}")
@@ -1522,7 +1563,7 @@ def run_sheet_batches(
     held: List[Dict[str, Any]] = []
     refusal_path = ""
     rounds = 1 if action == "run" else max(1, int(max_batches or 1))
-    with database_lock(config.db_path):
+    with ensure_database_lock(config.db_path):
         for _ in range(rounds):
             snapshot = read_sheet_snapshot(sheets, config.sheet_id, tab=tab)
             if snapshot.status != "ok":
@@ -1742,53 +1783,54 @@ def run_sheet_batches(
                 )
                 break
 
-    final_snapshot = read_sheet_snapshot(sheets, config.sheet_id, tab=tab)
-    final_preconditions = (
-        {
-            str(batch.get("batch_id")): batch_precondition(
-                batch, observations=observations_from_snapshot(final_snapshot), tab=tab
-            )
-            for batch in queue.get("batches") or []
-        }
-        if final_snapshot.status == "ok"
-        else {}
-    )
-    final_history = _history()
-    resume = plan_resume(
-        queue,
-        final_history,
-        approval=approval,
-        batch_preconditions=final_preconditions,
-    )
-    reconciled = reconcile_queue(
-        queue,
-        final_history,
-        approval=approval,
-        batch_preconditions=final_preconditions,
-    )
-    print(f"\n  Queue totals: {resume['totals']}")
-    print(f"  Queued rows: {reconciled['counts']['queued_rows']} (verified {reconciled['counts']['verified_rows']}, uncertain {reconciled['counts']['uncertain_rows']}, not attempted {reconciled['counts']['not_attempted_rows']})")
-    print(f"  Totals reconcile: {reconciled['reconciled']}")
-    if reconciled.get("held_legacy_records"):
-        print(f"  [i] {reconciled['held_legacy_records']} record(s) belong to other queues/legacy history.")
-    print(f"  Durable store: SQLite rollback_manifests (legacy {journal.name} read-only)")
-    verified_count = sum(
-        1 for item in executions if item.get("status") in ("applied_verified", "applied_verified_recovered", "already_applied_verified")
-    )
-    status = "executed" if verified_count else "held" if held else "nothing_to_do"
-    if status == "held":
-        refusal_path = _export_refusal(
-            str((held[0] if held else {}).get("status") or "held"),
+        final_snapshot = read_sheet_snapshot(sheets, config.sheet_id, tab=tab)
+        final_preconditions = (
             {
-                "queue_path": str(queue_path),
-                "queue_sha256": queue.get("queue_sha256"),
-                "held": held,
-                "executions": executions,
-                "resume": resume,
-                "reconciled": reconciled,
-                "preconditions": final_preconditions,
-            },
+                str(batch.get("batch_id")): batch_precondition(
+                    batch, observations=observations_from_snapshot(final_snapshot), tab=tab
+                )
+                for batch in queue.get("batches") or []
+            }
+            if final_snapshot.status == "ok"
+            else {}
         )
+        final_history = _history()
+        resume = plan_resume(
+            queue,
+            final_history,
+            approval=approval,
+            batch_preconditions=final_preconditions,
+        )
+        reconciled = reconcile_queue(
+            queue,
+            final_history,
+            approval=approval,
+            batch_preconditions=final_preconditions,
+        )
+        print(f"\n  Queue totals: {resume['totals']}")
+        print(f"  Queued rows: {reconciled['counts']['queued_rows']} (verified {reconciled['counts']['verified_rows']}, uncertain {reconciled['counts']['uncertain_rows']}, not attempted {reconciled['counts']['not_attempted_rows']})")
+        print(f"  Totals reconcile: {reconciled['reconciled']}")
+        if reconciled.get("held_legacy_records"):
+            print(f"  [i] {reconciled['held_legacy_records']} record(s) belong to other queues/legacy history.")
+        print(f"  Durable store: SQLite rollback_manifests (legacy {journal.name} read-only)")
+        verified_count = sum(
+            1 for item in executions if item.get("status") in ("applied_verified", "applied_verified_recovered", "already_applied_verified")
+        )
+        status = "executed" if verified_count else "held" if held else "nothing_to_do"
+        if status == "held":
+            refusal_path = _export_refusal(
+                str((held[0] if held else {}).get("status") or "held"),
+                {
+                    "queue_path": str(queue_path),
+                    "queue_sha256": queue.get("queue_sha256"),
+                    "held": held,
+                    "executions": executions,
+                    "resume": resume,
+                    "reconciled": reconciled,
+                    "preconditions": final_preconditions,
+                },
+            )
+        sqlite_ops = len(load_sqlite_sheet_records(db))
     return {
         "version": VERSION,
         "action": action,
@@ -1800,7 +1842,7 @@ def run_sheet_batches(
         "preconditions": final_preconditions,
         "journal_path": str(journal),
         "refusal_path": refusal_path,
-        "sqlite_operations": len(load_sqlite_sheet_records(db)),
+        "sqlite_operations": sqlite_ops,
     }
 
 

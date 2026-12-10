@@ -1,5 +1,51 @@
 # Changelog
 
+## 2.2.7.1 — Surgical database self-lock hotfix
+
+Unblocks real production CLI and interactive-menu execution of the approved Gate 2 Sheet pilot
+(and sibling guarded CLI executors) by fixing a deterministic same-process `fcntl.flock` self-lock.
+Built directly on verified `origin/release/v2.2.7` (`b5ef263534d6494b256f68d0853995abcf9851f3`).
+No database schema change (`SCHEMA_VERSION = 4`), no eligibility/licensing/provenance policy change,
+no queue format change (`QUEUE_VERSION = "v2.2.7_sheet_batch_queue"` preserved so unchanged v2.2.7
+queues and approvals remain compatible after read-only reconciliation), and no live Google Drive or
+Sheets writes performed by this release build. See `docs/REPORT_v2.2.7.1.md` for root cause,
+red/green Termux PRoot reproduction, lock contract proof, test results, and owner-only deployment
+and Gate 2 recovery commands.
+
+### Fixed
+
+- **Database self-lock across CLI and interactive menu (`musicvault/db_lock.py`, `musicvault/__main__.py`, `musicvault/cli/v225.py`, `musicvault/cli/v223.py`, `musicvault/cli/commands.py`)**:
+  - Root cause: `musicvault/__main__.py:main()` acquires `database_lock(config.db_path)` around all
+    CLI dispatch and `main_menu()`, while `run_sheet_batches` (`run`/`resume` and `rollback`) and
+    the `v223` CLI wrappers (`run_master_parent_execute`, `run_master_sheet_execute`,
+    `run_subgenre_execute`, `run_subgenre_rollback`) re-acquired `database_lock(...)`. On Linux /
+    Termux PRoot, each `os.open()` creates an independent open file description, so the nested
+    `fcntl.flock(fd, LOCK_EX | LOCK_NB)` raised `BlockingIOError` ->
+    `RuntimeError("Another MusicVault process holds the database lock.")` before any journal record
+    or external mutation.
+  - Established a single lock-ownership contract in `musicvault/db_lock.py`:
+    - `database_lock(path)` remains strictly non-reentrant with real OS `fcntl.flock(LOCK_EX | LOCK_NB)`
+      and `O_CLOEXEC` (preserving all direct exclusion checks and existing lock-contention tests).
+    - `database_lock(path, register_owner=True)` (used by the outer CLI entrypoint in `__main__.py`
+      and outermost direct-call `ensure_database_lock`) records ownership keyed by
+      `(os.getpid(), threading.get_ident(), str(canonical_lock_path(path)))` while the OS lock fd
+      is open, with `os.register_at_fork(after_in_child=...)` clearing inherited ownership and
+      closing duplicated child fds without releasing the parent's flock.
+    - `ensure_database_lock(path)` reuses an active owned lock held by the same process and thread
+      for the exact canonical lock path, or acquires a real OS lock for direct Python callers. Lock
+      files are never unlinked.
+  - Updated `run_sheet_batches` (`run`/`resume`, `rollback`, `recover`), `run_sheet_field_plan`
+    (`live=True, apply=True`), `run_parent_route_batch_execute`, `run_parent_route_batch_rollback`,
+    `run_master_parent_execute`, `run_master_sheet_execute`, `run_subgenre_execute`, and
+    `run_subgenre_rollback` to use `ensure_database_lock(...)` continuously across preconditions,
+    execution, journal persistence, and read-back with zero lock gaps.
+- **Real entry-point & cross-process lock regressions (`tests/test_v2271_database_self_lock_hotfix.py`)**:
+  - Added 20 regression tests exercising the real installed `musicvault` console script,
+    `python -m musicvault`, `musicvault.__main__.main(...)`, interactive menu options `61`/`62`
+    under `main([])`, real cross-process `flock` exclusion and post-release recovery, thread and
+    forked-child rejection, canonical symlink/alias resolution, exception release, sibling CLI
+    executors, and unchanged synthetic v2.2.7 queue/approval compatibility under `2.2.7.1`.
+
 ## 2.2.7 — Architecture consolidation & production recovery (Option B)
 
 Consolidates MusicVault's competing policy, Sheet execution, and parent routing paths onto a single

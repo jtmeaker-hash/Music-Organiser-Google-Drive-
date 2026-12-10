@@ -1429,7 +1429,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.command == "preflight" and not Path(config.db_path).exists():
             # Preflight is strictly read-only: report a missing workspace instead of initialising a
             # new schema (opening a sqlite connection would create the file).
-            with database_lock(config.db_path):
+            with database_lock(config.db_path, register_owner=True):
                 return dispatch(args, config, Database(config.db_path, initialize=False))
         if args.command in ("process", "run") and args.dry_run:
             with TemporaryDirectory(prefix="musicvault-dry-run-") as directory:
@@ -1459,7 +1459,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 export_json=Path(args.export_json) if args.export_json else None,
                 live=bool(args.live),
             )
-        with database_lock(config.db_path):
+        with database_lock(config.db_path, register_owner=True):
             db = Database(config.db_path, initialize=False)
             version = db.get_schema_version()
             if version > SCHEMA_VERSION:

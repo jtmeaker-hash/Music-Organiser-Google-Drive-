@@ -4991,6 +4991,7 @@ def run_parent_route_batch_execute(
     """Execute exactly one approved bulk plan; one attempt per file, unknown never retried."""
     from ..core.manual_state import build_manual_snapshot
     from ..core.parent_route_batch import execute_parent_route_batch_plan
+    from ..db_lock import ensure_database_lock
 
     if plan_path is None or not Path(plan_path).is_file():
         raise RuntimeError("parent-route-batch-execute requires an existing --plan JSON file.")
@@ -5011,20 +5012,21 @@ def run_parent_route_batch_execute(
             "Google authentication is required to re-read the Tracks sheet before executing."
         )
     item_ids = [str(i.get("file_id")) for i in (plan.get("items") or [])]
-    manual_snapshot = build_manual_snapshot(
-        db, sheets=sheets, spreadsheet_id=config.sheet_id, file_ids=item_ids
-    )
-    result = execute_parent_route_batch_plan(
-        config,
-        db,
-        drive,
-        plan,
-        str(confirm_sha256).strip(),
-        approve_file_ids=list(approve_file_ids or []),
-        journal_path=journal_path,
-        sheets=sheets,
-        manual_snapshot=manual_snapshot,
-    )
+    with ensure_database_lock(config.db_path):
+        manual_snapshot = build_manual_snapshot(
+            db, sheets=sheets, spreadsheet_id=config.sheet_id, file_ids=item_ids
+        )
+        result = execute_parent_route_batch_plan(
+            config,
+            db,
+            drive,
+            plan,
+            str(confirm_sha256).strip(),
+            approve_file_ids=list(approve_file_ids or []),
+            journal_path=journal_path,
+            sheets=sheets,
+            manual_snapshot=manual_snapshot,
+        )
     counts = result.get("counts") or {}
     print("\n=== BULK PARENT ROUTE EXECUTION ===")
     print(f"  Journal manifest:           {result.get('manifest_id')}")
@@ -5064,17 +5066,20 @@ def run_parent_route_batch_rollback(
         )
     payload: Dict[str, Any] = plan
     if str(confirm_sha256 or "").strip():
+        from ..db_lock import ensure_database_lock
+
         drive = _resolve_drive_service(config, drive_override)
         if drive is None:
             raise RuntimeError("Google authentication is required to execute a rollback.")
-        result = execute_batch_rollback_plan(
-            config,
-            db,
-            drive,
-            plan,
-            str(confirm_sha256).strip(),
-            journal_path=journal_path,
-        )
+        with ensure_database_lock(config.db_path):
+            result = execute_batch_rollback_plan(
+                config,
+                db,
+                drive,
+                plan,
+                str(confirm_sha256).strip(),
+                journal_path=journal_path,
+            )
         payload = {"plan": plan, "apply": result}
         print("\n=== BULK PARENT ROUTE ROLLBACK (APPLY) ===")
         print(f"  Status:                     {result.get('status')}")

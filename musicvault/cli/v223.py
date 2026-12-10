@@ -14,6 +14,7 @@ from ..config import Config
 from ..core import live_progress
 from ..core.live_progress import progress_operation
 from ..db import Database
+from ..db_lock import ensure_database_lock
 from .formatting import export_safe_json
 
 
@@ -242,23 +243,25 @@ def run_master_parent_execute(
         )
     ids = [str(i.get("file_id") or "") for i in plan.get("items") or []]
     ids += [str(p.get("file_id") or "") for p in plan.get("folder_proposals") or []]
-    snapshot = build_manual_snapshot(
-        db, sheets=sheets, spreadsheet_id=config.sheet_id, file_ids=sorted(set(ids))
-    )
-    result = execute_master_parent_plan(
-        config,
-        db,
-        drive,
-        plan,
-        str(confirm_sha256).strip(),
-        approve_file_ids=list(approve_file_ids) if approve_file_ids else None,
-        approve_folder_keys=list(approve_folder_keys) if approve_folder_keys else None,
-        batch_size=int(batch_size),
-        journal_path=Path(journal_path),
-        sheets=sheets,
-        manual_snapshot=snapshot,
-        progress_callback=_progress_line if show_progress else None,
-    )
+    with ensure_database_lock(config.db_path):
+        snapshot = build_manual_snapshot(
+            db, sheets=sheets, spreadsheet_id=config.sheet_id, file_ids=sorted(set(ids))
+        )
+        result = execute_master_parent_plan(
+            config,
+            db,
+            drive,
+            plan,
+            str(confirm_sha256).strip(),
+            approve_file_ids=list(approve_file_ids) if approve_file_ids else None,
+            approve_folder_keys=list(approve_folder_keys) if approve_folder_keys else None,
+            batch_size=int(batch_size),
+            journal_path=Path(journal_path),
+            sheets=sheets,
+            manual_snapshot=snapshot,
+            use_database_lock=False,
+            progress_callback=_progress_line if show_progress else None,
+        )
     counts = result.get("counts") or {}
     print("\n=== MASTER PARENT ORGANISATION EXECUTION ===")
     print(f"  Journal / status:           {result.get('manifest_id')} / {result.get('status')}")
@@ -493,19 +496,21 @@ def run_master_sheet_execute(
             live.refuse("Google authentication is required to read the Tracks sheet before writing.", code="authentication_required")
         raise RuntimeError("Google authentication is required to read the Tracks sheet before writing.")
     controlled = _resolve_controlled_sheets(config, controlled_sheets_override)
-    read = _read_tracks_sheet(config, read_sheets)
-    result = execute_master_sheet_plan(
-        config,
-        db,
-        controlled,
-        plan,
-        str(confirm_sha256).strip(),
-        sheet_index=read["index"],
-        raw_rows_by_num=read["raw_by_num"],
-        batch_size=int(batch_size),
-        journal_path=Path(journal_path),
-        progress_callback=_progress_line if show_progress else None,
-    )
+    with ensure_database_lock(config.db_path):
+        read = _read_tracks_sheet(config, read_sheets)
+        result = execute_master_sheet_plan(
+            config,
+            db,
+            controlled,
+            plan,
+            str(confirm_sha256).strip(),
+            sheet_index=read["index"],
+            raw_rows_by_num=read["raw_by_num"],
+            batch_size=int(batch_size),
+            journal_path=Path(journal_path),
+            use_database_lock=False,
+            progress_callback=_progress_line if show_progress else None,
+        )
     counts = result.get("counts") or {}
     print("\n=== MASTER SHEET WRITE EXECUTION ===")
     print(f"  Journal / status:           {result.get('manifest_id')} / {result.get('status')}")
@@ -1080,18 +1085,21 @@ def run_subgenre_execute(
     sheets = _resolve_sheets(config, sheets_override)
     if sheets is None:
         raise RuntimeError("Google authentication is required to re-read the Tracks sheet.")
-    result = execute_subgenre_move_plan(
-        config,
-        db,
-        drive,
-        plan,
-        str(confirm_sha256 or "").strip(),
-        approve_file_ids=list(approve_file_ids) if approve_file_ids else None,
-        approve_folder_keys=list(approve_folder_keys) if approve_folder_keys else None,
-        journal_path=Path(journal_path),
-        batch_size=int(batch_size),
-        sheets=sheets,
-    )
+    lock_target = Path(getattr(db, "db_path", config.db_path))
+    with ensure_database_lock(lock_target):
+        result = execute_subgenre_move_plan(
+            config,
+            db,
+            drive,
+            plan,
+            str(confirm_sha256 or "").strip(),
+            approve_file_ids=list(approve_file_ids) if approve_file_ids else None,
+            approve_folder_keys=list(approve_folder_keys) if approve_folder_keys else None,
+            journal_path=Path(journal_path),
+            batch_size=int(batch_size),
+            sheets=sheets,
+            use_database_lock=False,
+        )
     print("\n=== SUBGENRE ORGANISATION EXECUTION ===")
     print(f"  Journal / status:           {result.get('manifest_id')} / {result.get('status')}")
     counts = result.get("counts") or {}
@@ -1126,14 +1134,17 @@ def run_subgenre_rollback(
         drive = _resolve_drive(config, drive_override)
         if drive is None:
             raise RuntimeError("Google authentication is required to execute a rollback.")
-        result = execute_subgenre_rollback_plan(
-            config,
-            db,
-            drive,
-            plan,
-            str(confirm_sha256).strip(),
-            journal_path=journal_path,
-        )
+        lock_target = Path(getattr(db, "db_path", config.db_path))
+        with ensure_database_lock(lock_target):
+            result = execute_subgenre_rollback_plan(
+                config,
+                db,
+                drive,
+                plan,
+                str(confirm_sha256).strip(),
+                journal_path=journal_path,
+                use_database_lock=False,
+            )
         print(f"  Status:                     {result.get('status')}")
         return {"plan": plan, "apply": result}
     print("  [!] Preview only. Pass --confirm-sha256 to execute exactly this digest.")
