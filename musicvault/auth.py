@@ -296,6 +296,14 @@ class GoogleAuthManager:
             except KeyboardInterrupt:
                 print("\n[!] OAuth login cancelled. The stored token was not changed.\n")
                 return None
+            except TimeoutError as exc:
+                # TimeoutError subclasses OSError in Python 3; classify timeouts BEFORE
+                # browser/port bind retries so google-auth-oauthlib 1.2.1 and 1.2.2+ both
+                # report a clean callback timeout without retrying on port 0.
+                kind, message = _classify_oauth_error(exc)
+                print(f"\n[!] {message} Raise MUSICVAULT_OAUTH_TIMEOUT if you need more time.\n")
+                logger.error("OAuth error (%s): %s", kind, self._clean(exc))
+                return None
             except (webbrowser.Error, OSError) as exc:
                 # A missing browser helper and an occupied port both arrive here. The first attempt
                 # may have failed before it printed anything, so retry once on a free port with the

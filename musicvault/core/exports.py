@@ -31,6 +31,15 @@ EXPORTS_VERSION = "v2.2.5_exports"
 DEFAULT_EXPORT_DIR = "/sdcard/Download/MusicVault/Exports/"
 FALLBACK_DIR_NAME = "MusicVault/Exports"
 MANIFEST_NAME = "export_manifest.json"
+_TEST_DEFAULT_EXPORT_ENV = "MUSICVAULT_DEFAULT_EXPORT_DIR"
+
+
+def _effective_default_export_dir() -> str:
+    """Return the active default export directory, honouring test-isolation override env."""
+    env_override = str(os.environ.get(_TEST_DEFAULT_EXPORT_ENV, "") or "").strip()
+    if env_override:
+        return env_override
+    return DEFAULT_EXPORT_DIR
 
 
 def version_tag(version: Any) -> str:
@@ -61,7 +70,7 @@ def candidate_dirs(config: Any = None, override: Any = None) -> List[Dict[str, s
         configured = str(getter("EXPORT_DIR", "") or "")
     if configured:
         out.append({"path": configured, "source": "configured"})
-    out.append({"path": DEFAULT_EXPORT_DIR, "source": "default"})
+    out.append({"path": _effective_default_export_dir(), "source": "default"})
     out.append({"path": str(Path.home() / FALLBACK_DIR_NAME), "source": "home_fallback"})
     if config is not None and getattr(config, "config_dir", None):
         out.append({"path": str(Path(config.config_dir) / "exports"), "source": "config_fallback"})
@@ -96,7 +105,7 @@ def resolve_export_dir(
                 "writable": True,
                 "created": create,
                 "tried": tried,
-                "default": DEFAULT_EXPORT_DIR,
+                "default": _effective_default_export_dir(),
             }
     raise RuntimeError(
         "no writable export directory was found; set EXPORT_DIR to a writable path "
@@ -256,7 +265,7 @@ def _update_manifest(folder: Path, entry: Mapping[str, Any], stamp: datetime) ->
         }
     )
     try:
-        path.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+        _atomic_write_text(path, json.dumps(data, indent=2, sort_keys=True))
         return True
     except OSError:
         return False

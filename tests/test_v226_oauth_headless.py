@@ -16,7 +16,11 @@ from types import SimpleNamespace
 
 import pytest
 from google.auth.exceptions import RefreshError
-from google_auth_oauthlib.flow import WSGITimeoutError
+try:
+    from google_auth_oauthlib.flow import WSGITimeoutError
+except ImportError:
+    class WSGITimeoutError(TimeoutError):
+        """Compatibility shim for google-auth-oauthlib 1.2.1 (Debian/Termux)."""
 
 from musicvault.auth import GoogleAuthManager
 from musicvault.config import Config
@@ -146,6 +150,20 @@ def test_callback_timeout_keeps_the_stored_token(
     manager.token_file.write_text('{"token": "keep-me"}', encoding="utf-8")
     before = manager.token_file.read_bytes()
     _install_flow(monkeypatch, FakeFlow(raises=WSGITimeoutError("Timed out waiting for response")))
+
+    assert manager.authenticate_interactive() is None
+    out = capsys.readouterr().out
+    assert "did not arrive before the timeout" in out
+    assert manager.token_file.read_bytes() == before
+
+
+def test_plain_timeout_error_keeps_the_stored_token(
+    manager: GoogleAuthManager, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+):
+    """google-auth-oauthlib 1.2.1 raises plain TimeoutError without WSGITimeoutError."""
+    manager.token_file.write_text('{"token": "keep-me"}', encoding="utf-8")
+    before = manager.token_file.read_bytes()
+    _install_flow(monkeypatch, FakeFlow(raises=TimeoutError("Timed out waiting for response")))
 
     assert manager.authenticate_interactive() is None
     out = capsys.readouterr().out

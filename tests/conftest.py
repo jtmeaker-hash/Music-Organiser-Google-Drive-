@@ -2,10 +2,35 @@
 Pytest safety fixtures for Music Vault Manager.
 Guarantees every test runs against an isolated temporary HOME/config/DB and blocks real network calls.
 """
+import atexit
+import os
+import shutil
 import socket
+import tempfile
 from pathlib import Path
 from typing import Dict, Any, List
 import pytest
+
+# Force process-wide isolation BEFORE test collection or import-time defaults run.
+_SESSION_ISOLATION_ROOT = Path(tempfile.mkdtemp(prefix="musicvault_pytest_session_"))
+_SESSION_HOME = _SESSION_ISOLATION_ROOT / "home"
+_SESSION_CONFIG = _SESSION_HOME / ".config" / "musicvault"
+_SESSION_EXPORTS = _SESSION_ISOLATION_ROOT / "exports"
+_SESSION_HOME.mkdir(parents=True, exist_ok=True)
+_SESSION_CONFIG.mkdir(parents=True, exist_ok=True)
+_SESSION_EXPORTS.mkdir(parents=True, exist_ok=True)
+
+
+def _cleanup_session_isolation() -> None:
+    shutil.rmtree(_SESSION_ISOLATION_ROOT, ignore_errors=True)
+
+
+atexit.register(_cleanup_session_isolation)
+
+os.environ["HOME"] = str(_SESSION_HOME)
+os.environ["XDG_CONFIG_HOME"] = str(_SESSION_HOME / ".config")
+os.environ["MUSICVAULT_CONFIG_DIR"] = str(_SESSION_CONFIG)
+os.environ["MUSICVAULT_DEFAULT_EXPORT_DIR"] = str(_SESSION_EXPORTS)
 
 
 _SENSITIVE_ENV_VARS = (
@@ -21,24 +46,48 @@ _SENSITIVE_ENV_VARS = (
     "DRY_RUN",
     "ALLOW_PROVISIONAL_MOVES",
     "PROVIDER_TERMS_CLEARED",
+    "TERMS_CLEARED_PROVIDERS",
+    "DISABLED_RESEARCH_PROVIDERS",
+    "SONOVAULT_PLAN_TIER",
+    "ALLOW_UNVERIFIED_TERMS_OVERRIDE",
     "SAVE_MEDIUM",
+    "EXPORT_DIR",
+    "MUSICVAULT_OAUTH_TIMEOUT",
 )
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Guarantee isolated paths before any test module is collected or imported."""
+    os.environ["HOME"] = str(_SESSION_HOME)
+    os.environ["XDG_CONFIG_HOME"] = str(_SESSION_HOME / ".config")
+    os.environ["MUSICVAULT_CONFIG_DIR"] = str(_SESSION_CONFIG)
+    os.environ["MUSICVAULT_DEFAULT_EXPORT_DIR"] = str(_SESSION_EXPORTS)
+    for env_key in _SENSITIVE_ENV_VARS:
+        os.environ.pop(env_key, None)
 
 
 @pytest.fixture(autouse=True)
 def isolated_musicvault_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Force isolated HOME and config dir and block real external network sockets."""
+    """Force isolated HOME, config, exports, and DB paths and block real external network sockets."""
     fake_home = tmp_path / "isolated_home"
     fake_config = fake_home / ".config" / "musicvault"
+    fake_exports = tmp_path / "isolated_exports"
     fake_home.mkdir(parents=True, exist_ok=True)
     fake_config.mkdir(parents=True, exist_ok=True)
+    fake_exports.mkdir(parents=True, exist_ok=True)
 
     monkeypatch.setenv("HOME", str(fake_home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(fake_home / ".config"))
     monkeypatch.setenv("MUSICVAULT_CONFIG_DIR", str(fake_config))
+    monkeypatch.setenv("MUSICVAULT_DEFAULT_EXPORT_DIR", str(fake_exports))
 
     for env_key in _SENSITIVE_ENV_VARS:
         monkeypatch.delenv(env_key, raising=False)
+
+    # Guard against any direct read of exports.DEFAULT_EXPORT_DIR during a test
+    # while still allowing explicit EXPORT_DIR config / override tests to pass.
+    from musicvault.core import exports as _mv_exports
+    monkeypatch.setattr(_mv_exports, "_effective_default_export_dir", lambda: str(fake_exports))
 
     real_connect = socket.socket.connect
     real_connect_ex = socket.socket.connect_ex
