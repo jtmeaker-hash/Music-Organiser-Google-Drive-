@@ -77,6 +77,15 @@ HOLD_SCHEMA = "schema_invalid"
 HOLD_READ_FAILED = "sheet_read_failed"
 HOLD_PLACEHOLDER_UNRESOLVED = "placeholder_without_resolved_value"
 HOLD_PLACEHOLDER_ORIGIN = "placeholder_origin_not_machine"
+HOLD_PROVENANCE_EMPTY = "empty_structured_provenance"
+HOLD_PROVIDER_DISABLED = "provider_disabled_by_policy"
+HOLD_PROVIDER_TERMS = "provider_terms_not_cleared"
+HOLD_PROVIDER_RESTRICTED = "provider_restricted"
+HOLD_STALE_ACOUSTIC = "stale_acoustic_evidence"
+HOLD_TEMPO_CONFLICT = "tempo_conflict"
+HOLD_IDENTITY = "stale_or_unverified_identity"
+HOLD_QUARANTINE = "quarantined_content"
+HOLD_AUTHORITY_UNREADABLE = "manual_authority_unreadable"
 
 _LEVEL_RANK = {"": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3}
 WRITE_FLOOR = "MEDIUM"
@@ -118,6 +127,7 @@ class SheetSnapshot:
     duplicates: Dict[str, List[int]] = field(default_factory=dict)
     missing_id_rows: List[int] = field(default_factory=list)
     protected_ranges: List[Dict[str, Any]] = field(default_factory=list)
+    protection_read_ok: bool = True
     coverage: Dict[str, Any] = field(default_factory=dict)
     errors: List[str] = field(default_factory=list)
 
@@ -165,46 +175,82 @@ def _read_range(
         return None, f"{type(exc).__name__}: {exc}"[:300]
 
 
-def _protected_ranges(reader: Any, spreadsheet_id: str, tab: str) -> List[Dict[str, Any]]:
-    """Read protected ranges for one tab. An unavailable read returns an empty list plus no claim."""
+def _parse_grid_range(rng: Mapping[str, Any]) -> Dict[str, int]:
+    return {
+        "start_row": int(rng.get("startRowIndex") or rng.get("start_row") or 0),
+        "end_row": int(rng.get("endRowIndex") or rng.get("end_row") or 0),
+        "start_col": int(rng.get("startColumnIndex") or rng.get("start_col") or 0),
+        "end_col": int(rng.get("endColumnIndex") or rng.get("end_col") or 0),
+    }
+
+
+def _protected_ranges(reader: Any, spreadsheet_id: str, tab: str) -> Tuple[List[Dict[str, Any]], bool, str]:
+    """Read protected ranges for one tab, returning ``(ranges, ok, error)``.
+
+    If the reader exposes ``get_spreadsheet_metadata`` and it raises, returns ``ok=False`` so
+    ``read_sheet_snapshot`` fails closed rather than silently treating protections as absent.
+    """
     getter = getattr(reader, "get_spreadsheet_metadata", None)
     if not callable(getter):
-        return []
+        return [], True, ""
     try:
-        meta = getter(spreadsheet_id) or {}
-    except Exception:  # noqa: BLE001
-        return []
+        meta = getter(spreadsheet_id)
+    except Exception as exc:  # noqa: BLE001
+        return [], False, f"protected range read failed: {type(exc).__name__}: {exc}"[:300]
+    if meta is None:
+        return [], False, "protected range metadata read returned None"
     out: List[Dict[str, Any]] = []
-    for sheet in meta.get("sheets") or []:
+    for sheet in (meta or {}).get("sheets") or []:
         props = sheet.get("properties") or {}
         if _text(props.get("title")) != tab:
             continue
         for protected in sheet.get("protectedRanges") or []:
             rng = protected.get("range") or {}
+            parsed = _parse_grid_range(rng)
+            unprotected = [
+                _parse_grid_range(u) for u in (protected.get("unprotectedRanges") or []) if isinstance(u, Mapping)
+            ]
             out.append(
                 {
-                    "start_row": int(rng.get("startRowIndex") or 0),
-                    "end_row": int(rng.get("endRowIndex") or 0),
-                    "start_col": int(rng.get("startColumnIndex") or 0),
-                    "end_col": int(rng.get("endColumnIndex") or 0),
+                    **parsed,
+                    "unprotected_ranges": unprotected,
+                    "warning_only": bool(protected.get("warningOnly", False)),
                     "description": _text(protected.get("description")),
                 }
             )
-    return out
+    return out, True, ""
+
+
+def _range_contains(row_index: int, col_index_0: int, rng: Mapping[str, Any]) -> bool:
+    """Google Sheets GridRange containment: omitted/0 end bounds mean unbounded (whole row/col/sheet)."""
+    start_row = int(rng.get("start_row") or 0)
+    end_row = int(rng.get("end_row") or 0)
+    start_col = int(rng.get("start_col") or 0)
+    end_col = int(rng.get("end_col") or 0)
+    if row_index < start_row:
+        return False
+    if end_row > 0 and row_index >= end_row:
+        return False
+    if col_index_0 < start_col:
+        return False
+    if end_col > 0 and col_index_0 >= end_col:
+        return False
+    return True
 
 
 def _is_protected(row_num: int, col_index_0: int, ranges: Sequence[Mapping[str, Any]]) -> bool:
     row_index = max(0, int(row_num) - 1)
+    col = int(col_index_0)
     for rng in ranges:
-        start_row = int(rng.get("start_row") or 0)
-        end_row = int(rng.get("end_row") or 0)
-        start_col = int(rng.get("start_col") or 0)
-        end_col = int(rng.get("end_col") or 0)
-        if end_row and not (start_row <= row_index < end_row):
+        if not _range_contains(row_index, col, rng):
             continue
-        if end_col and not (start_col <= int(col_index_0) < end_col):
-            continue
-        if end_row or end_col:
+        # Conservatively honour explicit unprotectedRanges only when both start/end bounds are explicit.
+        unprotected = rng.get("unprotected_ranges") or []
+        exempt = any(
+            (int(u.get("end_row") or 0) > 0 and int(u.get("end_col") or 0) > 0 and _range_contains(row_index, col, u))
+            for u in unprotected
+        )
+        if not exempt:
             return True
     return False
 
@@ -254,7 +300,11 @@ def read_sheet_snapshot(
             reader, spreadsheet_id, range_name, render="FORMULA"
         )
 
-    snapshot.protected_ranges = _protected_ranges(reader, spreadsheet_id, tab)
+    protected_ranges, prot_ok, prot_err = _protected_ranges(reader, spreadsheet_id, tab)
+    snapshot.protected_ranges = protected_ranges
+    snapshot.protection_read_ok = prot_ok
+    if not prot_ok:
+        snapshot.errors.append(prot_err)
     drive_col = snapshot.drive_id_col
     seen: Dict[str, List[int]] = {}
     for offset, raw in enumerate(rows):
@@ -280,6 +330,16 @@ def read_sheet_snapshot(
                 _text(formula_values[col]).strip() if col < len(formula_values) else ""
             )
             cell_range = f"{tab}!{_col_letter(col + 1)}{row_num}"
+            if not snapshot.protection_read_ok:
+                cells[name] = CellFact(
+                    value=raw_value,
+                    state=CELL_UNKNOWN,
+                    row_num=row_num,
+                    col_index_0=col,
+                    range=cell_range,
+                    detail=prot_err or "protected range metadata could not be read",
+                )
+                continue
             if _is_protected(row_num, col, snapshot.protected_ranges):
                 cells[name] = CellFact(
                     value=raw_value,
@@ -493,12 +553,26 @@ def build_live_field_plan(
                 holds.append({**base, "reason": HOLD_CELL_PROTECTED, "detail": cell.detail})
                 counts["hold"] += 1
                 continue
-            if entry.get("hold_reason") == "manual_lock":
+            auth_hold = _text(entry.get("hold_reason"))
+            if auth_hold == "manual_lock":
                 holds.append({**base, "reason": HOLD_MANUAL, "detail": "a manual lock owns this field"})
                 counts["hold"] += 1
                 continue
-            if entry.get("conflicts"):
+            if entry.get("conflicts") or auth_hold == "genuine_recording_conflict":
                 holds.append({**base, "reason": HOLD_CONFLICT, "detail": "an unresolved conflict holds this field"})
+                counts["hold"] += 1
+                continue
+            if auth_hold in (
+                HOLD_PROVIDER_DISABLED,
+                HOLD_PROVIDER_TERMS,
+                HOLD_PROVIDER_RESTRICTED,
+                HOLD_STALE_ACOUSTIC,
+                HOLD_TEMPO_CONFLICT,
+                HOLD_IDENTITY,
+                HOLD_QUARANTINE,
+                HOLD_AUTHORITY_UNREADABLE,
+            ):
+                holds.append({**base, "reason": auth_hold, "detail": f"held by shared authority policy: {auth_hold}"})
                 counts["hold"] += 1
                 continue
             if cell.value and is_placeholder_value(name, cell.value) and (
@@ -545,6 +619,16 @@ def build_live_field_plan(
             )
             if _LEVEL_RANK.get(confidence, 0) < floor:
                 holds.append({**base, "reason": HOLD_LOW_CONFIDENCE, "detail": f"confidence {confidence or 'unknown'}"})
+                counts["hold"] += 1
+                continue
+            if not base["provenance"]:
+                holds.append(
+                    {
+                        **base,
+                        "reason": HOLD_PROVENANCE_EMPTY,
+                        "detail": "no truthful structured provenance backs this proposed write",
+                    }
+                )
                 counts["hold"] += 1
                 continue
             if (
@@ -604,6 +688,7 @@ def build_live_field_plan(
                 {
                     "row_num": int(row["row_num"]),
                     "file_id": fid,
+                    "drive_id_col_0": int(snapshot.drive_id_col),
                     "name": _text(record.get("name")),
                     "cell_writes": cell_writes,
                     "field_changes": field_changes,
@@ -664,6 +749,7 @@ def build_live_field_plan(
         "selected_file_ids": scope["selected_file_ids"],
         "pilot_fields": scope["fields"],
         "catalogue_only": False,
+        "metadata_only": True,
         "max_row_updates": int(max_row_updates),
         "holds": holds,
         "proposals": proposals,

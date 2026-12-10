@@ -29,6 +29,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from .genre import canonical_subgenre
 from .rules import (
     canonical_genre,
     format_display_bpm,
@@ -171,7 +172,9 @@ def _norm_value(field: str, value: Any) -> str:
     if field == "genre":
         return canonical_genre(text) or text
     if field == "subgenre":
-        return canonical_genre(text) or text
+        # v2.2.7 (F-03): normalise subgenres strictly with canonical_subgenre, NEVER canonical_genre!
+        # Mapping subgenres to their parent genre collapsed Euphoric == Rawstyle and bypassed manual locks.
+        return canonical_subgenre(text) or " ".join(text.split()).casefold()
     return text
 
 

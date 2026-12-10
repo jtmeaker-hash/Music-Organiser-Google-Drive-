@@ -57,6 +57,10 @@ HOLD_QUARANTINE = "quarantined_content"
 HOLD_AUTHORITY_UNREADABLE = "manual_authority_unreadable"
 HOLD_NO_VALUE = "no_resolved_value"
 HOLD_PROVIDER_RESTRICTED = "provider_restricted"
+HOLD_PROVIDER_DISABLED = "provider_disabled_by_policy"
+HOLD_PROVIDER_TERMS = "provider_terms_not_cleared"
+HOLD_STALE_ACOUSTIC = "stale_acoustic_evidence"
+HOLD_TEMPO_CONFLICT = "tempo_conflict"
 HOLD_ALREADY_PERSISTED = "already_persisted"
 
 HOLD_REASONS: tuple = (
@@ -67,6 +71,10 @@ HOLD_REASONS: tuple = (
     HOLD_AUTHORITY_UNREADABLE,
     HOLD_NO_VALUE,
     HOLD_PROVIDER_RESTRICTED,
+    HOLD_PROVIDER_DISABLED,
+    HOLD_PROVIDER_TERMS,
+    HOLD_STALE_ACOUSTIC,
+    HOLD_TEMPO_CONFLICT,
     HOLD_ALREADY_PERSISTED,
 )
 
@@ -119,6 +127,7 @@ def field_authority(
     quarantined: bool = False,
     authority_read_ok: bool = True,
     provider_allowed: bool = True,
+    provider_block_reason: str = "",
     pending_research: bool = False,
 ) -> Dict[str, Any]:
     """Resolve one field's authority and its Sheet write eligibility.
@@ -159,7 +168,7 @@ def field_authority(
     elif not identity_verified:
         hold = HOLD_IDENTITY
     elif not provider_allowed:
-        hold = HOLD_PROVIDER_RESTRICTED
+        hold = _text(provider_block_reason) or HOLD_PROVIDER_RESTRICTED
     elif not value:
         hold = HOLD_NO_VALUE
 
@@ -207,6 +216,8 @@ def parent_authority(
     identity_verified: bool = True,
     quarantined: bool = False,
     authority_read_ok: bool = True,
+    provider_allowed: bool = True,
+    provider_block_reason: str = "",
     pending_genre_authority: Iterable[Any] = (),
     pending_unrelated_providers: Iterable[Any] = (),
     subgenre_resolved: bool = False,
@@ -228,6 +239,8 @@ def parent_authority(
         identity_verified=identity_verified,
         quarantined=quarantined,
         authority_read_ok=authority_read_ok,
+        provider_allowed=provider_allowed,
+        provider_block_reason=provider_block_reason,
     )
     pending_genre = sorted({_text(item).lower() for item in pending_genre_authority or [] if _text(item)})
     pending_other = sorted({_text(item).lower() for item in pending_unrelated_providers or [] if _text(item)})
@@ -274,6 +287,7 @@ def track_authority(
     quarantined = bool(record.get("quarantined", False))
     authority_read_ok = bool(record.get("authority_read_ok", True))
     provider_allowed = dict(record.get("provider_allowed") or {})
+    provider_block_reason = dict(record.get("provider_block_reason") or {})
     pending = dict(record.get("pending_research") or {})
 
     fields: Dict[str, Dict[str, Any]] = {}
@@ -293,6 +307,7 @@ def track_authority(
             quarantined=quarantined,
             authority_read_ok=authority_read_ok,
             provider_allowed=bool(provider_allowed.get(name, True)),
+            provider_block_reason=_text(provider_block_reason.get(name)),
             pending_research=bool(pending.get(name)),
         )
 
@@ -306,6 +321,8 @@ def track_authority(
         identity_verified=identity_verified,
         quarantined=quarantined,
         authority_read_ok=authority_read_ok,
+        provider_allowed=bool(provider_allowed.get("genre", True)),
+        provider_block_reason=_text(provider_block_reason.get("genre")),
         pending_genre_authority=record.get("pending_genre_authority") or (),
         pending_unrelated_providers=record.get("pending_unrelated_providers") or (),
         subgenre_resolved=bool(fields["subgenre"]["resolved_value"]),

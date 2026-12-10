@@ -110,6 +110,8 @@ def _track(
     genre: str = "Hardstyle",
     subgenre: str = "Rawstyle",
     evidence: bool = True,
+    provider: str = "MusicBrainz",
+    source_family: str = "musicbrainz",
 ) -> None:
     db.save_track(
         Track(
@@ -142,7 +144,7 @@ def _track(
             fid,
             [
                 Candidate(
-                    provider="SonoVault",
+                    provider=provider,
                     title=title,
                     artists=[artist],
                     duration=180.0,
@@ -151,7 +153,7 @@ def _track(
                     genre=[genre, subgenre],
                     verification="Duration supported",
                     match_confidence="exact",
-                    source_family="sonovault",
+                    source_family=source_family,
                     genre_evidence_kind="recording_specific",
                     content_version="v1",
                 )

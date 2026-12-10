@@ -123,15 +123,21 @@ def hydration_stall_report(
     now_utc: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """Read-only classification of every non-terminal hydration record in scope."""
-    from .library_scope import SCOPE_ALL, normalize_scope
+    from .library_scope import SCOPE_ALL, membership_sql_roles, normalize_scope
 
     canonical = normalize_scope(scope, default=SCOPE_ALL)
+    roles = membership_sql_roles(canonical)
+    quoted_roles = ", ".join(f"'{r}'" for r in roles)
     if canonical == "source":
-        scope_sql = "(t.is_live_source = 1 OR EXISTS (SELECT 1 FROM root_membership rm WHERE rm.file_id = t.file_id AND rm.role = 'source'))"
-    elif canonical == "vault":
-        scope_sql = "EXISTS (SELECT 1 FROM root_membership rm WHERE rm.file_id = t.file_id AND rm.role = 'vault')"
+        scope_sql = (
+            "(t.is_live_source = 1 OR EXISTS (SELECT 1 FROM root_membership rm "
+            f"WHERE rm.file_id = t.file_id AND LOWER(rm.role) IN ({quoted_roles})))"
+        )
     else:
-        scope_sql = "EXISTS (SELECT 1 FROM root_membership rm WHERE rm.file_id = t.file_id AND rm.role IN ('source','vault'))"
+        scope_sql = (
+            "EXISTS (SELECT 1 FROM root_membership rm "
+            f"WHERE rm.file_id = t.file_id AND LOWER(rm.role) IN ({quoted_roles}))"
+        )
     sql = f"""
         SELECT t.file_id, t.name, t.version, t.hydration_status, t.hydration_attempts,
                t.hydration_version, t.last_hydrated_utc, t.next_hydrate_retry_utc,

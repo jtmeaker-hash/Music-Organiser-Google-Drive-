@@ -1963,8 +1963,10 @@ def _authority_agrees(field: str, left: Any, right: Any) -> bool:
         return normalize_key_to_camelot(a) == normalize_key_to_camelot(b) and bool(
             normalize_key_to_camelot(a)
         )
-    if field in ("genre", "subgenre"):
+    if field == "genre":
         return (canonical_genre(a) or a.casefold()) == (canonical_genre(b) or b.casefold())
+    if field == "subgenre":
+        return (canonical_subgenre(a) or a.casefold()) == (canonical_subgenre(b) or b.casefold())
     return a == b
 
 
