@@ -1,5 +1,88 @@
 # Changelog
 
+## 2.2.7 — Architecture consolidation & production recovery (Option B)
+
+Consolidates MusicVault's competing policy, Sheet execution, and parent routing paths onto a single
+verified policy/provenance contract, a single SQLite-backed metadata-only Sheet execution lane, and a
+single parent routing engine (`parent_route_batch`). Built cleanly from verified `v2.2.6.1`
+(`531426e6`) — no database schema change (`SCHEMA_VERSION = 4`), no database reset, no journal
+deletion or truncation, no licensing policy override, and no live Google Drive/Sheets writes executed
+by this release build. See `docs/REPORT_v2.2.7.md` for the full `F-01`–`F-11` verification matrix,
+recalculated eligibility baseline, and explicit release gate status (Gate 1 offline/isolated vs
+Gates 2–4 NOT AUTHORIZED).
+
+### Consolidated & Fixed (`F-01`–`F-11`)
+
+- **`F-01` — Durable SQLite Sheet operation & recovery authority (`sheet_batch_queue.py`, `sheet_batch_recovery.py`, `sheets_sync.py`, `cli/v225.py`)**:
+  - Eliminated cross-queue legacy JSONL record adoption deadlock; Sheet execution and recovery
+    authority now lives in SQLite `rollback_manifests` (`SCHEMA_VERSION = 4`, zero migration) while
+    preserving legacy `sheet_batch_journal.jsonl` strictly byte-for-byte read-only.
+  - Read-only recovery (`action="recover"`) writes fingerprint-bound `not_written` clearance records
+    into SQLite so fresh approved queues can execute cleanly after verified zero-effect failures,
+    while verified `after_observed_unproven`, `partial_or_conflicting`, and unreadable states remain
+    strictly blocked (`retry_allowed=False`).
+  - Pre-write drift/refusal errors now raise `PreWriteRefusalError` and record `pre_write_refused`
+    (never tainting SQLite as `uncertain`), eliminate spurious `content_mismatch` on non-empty
+    manifests, export machine-readable refusal diagnostics on every hold/refusal, and enforce
+    SQLite `database_lock` concurrency protection.
+- **`F-02` — Shared licensing, truthful provenance, tempo & acoustic currency (`library_authority.py`, `sheet_live.py`, `authority_contract.py`)**:
+  - Enforced `licensing.resolve_cleared_families()`, `DISABLED_RESEARCH_PROVIDERS`, and
+    `is_provider_field_permitted()` across every Sheet and parent routing preview/executor;
+    disabled/uncleared sources (`SonoVault`, `Audiometa`) are blocked unless rescued by an
+    independent eligible source.
+  - Enforced per-field acoustic analyzer currency (`bpm >= 2.0.7`, `key >= 2.2.0`) and `MEDIUM`/`HIGH`
+    confidence floor; stale pre-2.2.0 keys and LOW acoustic rows are held (`stale_acoustic_evidence`)
+    instead of promoted as reliable `local_acoustic`.
+  - Wired `tempo_resolution.resolve_tempo()` directly into authority resolution (integer BPM only,
+    holding uncorroborated Hardstyle/Hardcore/DnB half-tempo proposals as `tempo_conflict`).
+  - Held proposals lacking truthful structured provenance (`empty_structured_provenance`, keeping
+    artist-derived HDRR hints advisory) instead of writing blank provenance.
+- **`F-03` — Subgenre normalization & manual lock enforcement (`field_contract.py`, `rules.py`)**:
+  - Fixed `_norm_value("subgenre")` and `_authority_agrees("subgenre")` to use `canonical_subgenre()`
+    instead of collapsing subgenres to parent genre via `canonical_genre()`. `Euphoric` and
+    `Rawstyle` are now strictly distinct; manual locks and populated user cells can no longer be
+    silently bypassed as false `already_correct`.
+- **`F-04` — Chronological/semver queue discovery & simplified core menu (`cli/v225.py`, `cli/menu.py`)**:
+  - Replaced lexicographic `files[-1]` filename sorting with `discover_sheet_queues()` sorted by
+    validated manifest timestamp and parsed semantic version; skips corrupt JSON files with per-file
+    diagnostics and holds pre-`v2.2.7` queues from live execution until re-previewed.
+  - Simplified the default menu landing screen to a concise 7-item Core Workflow (`60/61/62/56/25/20/19`)
+    with all legacy/advanced options (`1–63`) grouped cleanly behind `a` while preserving direct
+    numeric dispatch and Termux `<=76`-column readability.
+- **`F-05` / `F-06` / `F-07` — Unified parent routing lane (`parent_route_batch.py`, `folder_inventory.py`, `parent_planner.py`, `routing.py`, `cli/v225.py`)**:
+  - Consolidated `parent-plan` / menu `56` (when live Drive is connected) onto `parent_route_batch`
+    with `master=True, max_items=0, field_level_eligibility=True, enforce_licensing=True` for
+    unbounded read-only previews (`>25` tracks without crashing) and exact preview/executor parity,
+    while keeping execution bounded to `<=25` explicitly approved file IDs.
+  - Added Vault-only alias resolution (`Pop -> Pop & Alternative`, `Hip-Hop -> Hip-Hop & Rap`) via
+    `FolderInventory.resolve_vault_parent()`, verified listing completeness checks (incomplete
+    listings hold as `destination_folder_unknown`, never `verified_missing`), and `membership_conflict`
+    holds.
+  - Fixed unreachable post-`return` dead code in `routing.py:decision_digest()`, added licensing
+    enforcement to `routing.assess_route()`, and eliminated double-counted `requires_live_verification`
+    in `parent_planner.py`.
+- **`F-08` — Unique per-approval operation lifecycle (`sheet_batch_queue.py`, `cli/v225.py`)**:
+  - Issued unique `approval_id` values per approval (`approval-<utc>-<uuid8>`) so repeated execution
+    of the same approval stays idempotent while verified rollback followed by fresh approved reapply
+    of identical payload content succeeds cleanly with full audit lineage.
+- **`F-09` — Metadata-only Sheet writes & fail-closed protections (`sheets_sync.py`, `sheet_live.py`, `manual_state.py`)**:
+  - Reused `sheets_sync.execute_approved_tracks_writes(..., metadata_only=True)` so live Sheet
+    batches modify ONLY explicitly approved metadata cells (`Genre`/`Subgenre`/`BPM`/`Key`) — zero
+    `Q:AA` audit columns written.
+  - Fixed whole-sheet `protectedRanges` (omitted `endRowIndex`/`endColumnIndex`), conservative
+    `unprotectedRanges` exception semantics, fail-closed protection metadata read errors,
+    2D header unwrapping, and arbitrary `drive_id_col_0` (including column index `0`).
+- **`F-10` — Test isolation & OAuth 1.2.1 compatibility (`tests/conftest.py`, `core/exports.py`, `auth.py`)**:
+  - Isolated default export/config/DB/journal paths before pytest collection (including child
+    subprocesses via `MUSICVAULT_DEFAULT_EXPORT_DIR`) so tests never touch production exports.
+  - Added compatibility shim for `google-auth-oauthlib 1.2.1` (`WSGITimeoutError`) and fixed
+    `auth.py` catching `TimeoutError` inside `except OSError`.
+- **`F-11` — Canonical Vault membership contract (`library_scope.py`, `reliability.py`)**:
+  - Selectively ported `normalise_membership_role()` and `membership_role_contract()` (fixing blank
+    `parent_id` edge cases) so stored `destination` and `vault` both canonicalize to Vault while
+    conflicting dual-root rows hold explicitly. Fixed `reliability.py` SQL filter that dropped
+    1,453 `destination` Vault tracks.
+
 ## 2.2.6.1 — Sheet batch execution hotfix
 
 - Fix: the v2.2.6 batch entry point called `execute_live_field_plan` without importing it and raised
