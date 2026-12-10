@@ -125,18 +125,8 @@ def _seed_track(
                     "2026-12-09T00:00:00Z",
                 ),
             )
-        for lk in (manual_locks or []):
-            conn.execute(
-                "INSERT OR REPLACE INTO manual_field_locks(file_id, field_name, locked_value, lock_source, locked_utc) "
-                "VALUES (?,?,?,?,?)",
-                (
-                    fid,
-                    lk["field_name"],
-                    lk["value"],
-                    lk.get("source", "sheet"),
-                    "2026-12-09T00:00:00Z",
-                ),
-            )
+    for lk in (manual_locks or []):
+        db.set_manual_field_lock(fid, lk["field_name"], lk["value"], source=lk.get("source", "sheet"))
     if candidates:
         db.save_candidates(fid, list(candidates), "v1")
 
@@ -1083,3 +1073,116 @@ def test_gate1_routing_incomplete_listing_duplicate_folders_conflicts_and_cli_pa
     assert cli_res["plan"]["canonical_engine"] == "parent_route_batch"
     assert cli_res["plan"]["ready_file_ids"] == ["FID_INC"]
     assert cli_res["plan"]["counts"]["held_for_authority_conflict"] == 1
+
+
+def test_gate1_stale_foreign_approvals_col0_formula_unknown_readback_manual_lock_route_and_menu_e2e(tmp_path, monkeypatch):
+    import io
+    from contextlib import redirect_stdout
+    from musicvault.cli import menu
+    from musicvault.cli.v225 import run_sheet_batches
+    from musicvault.core.manual_state import build_manual_snapshot
+    from musicvault.core.parent_route_batch import build_parent_route_batch_plan
+    from musicvault.core.sheet_live import CELL_FORMULA, read_sheet_snapshot
+
+    config, db = _make_env(tmp_path)
+    _seed_track(
+        db, "FID_COL0", artist="Artist0", title="Track0",
+        candidates=[Candidate(
+            provider="MusicBrainz", title="Track0", artists=["Artist0"], duration=210.0,
+            bpm=150.0, key="8A", genre=["Hardstyle"], verification="ISRC supported",
+            match_confidence="exact", source_family="musicbrainz",
+            genre_evidence_kind="recording_specific", content_version="v1",
+        )],
+        manual_locks=[{"field_name": "genre", "value": "Hardcore", "source": "sheet"}],
+    )
+
+    # 1) Drive File ID literally in column index 0 (col A) + formula in Key cell ->
+    #    Key held as CELL_FORMULA, BPM writes cleanly via metadata-only col0 path!
+    col0_header = ["Drive File ID", "Title", "Artist", "Genre", "Subgenre", "BPM", "Key"]
+
+    class Col0FormulaSheets(FakeSheets):
+        def fetch_header_row(self, spreadsheet_id: str, range_name: str = "Tracks!1:1"):
+            return [list(col0_header)]
+
+    s0 = Col0FormulaSheets(width=10)
+    s0.grid[2] = ["FID_COL0", "Track0", "Artist0", "Hardcore", "", "", "=HYPERLINK(\"x\",\"8A\")"] + [""] * 3
+    snap0 = read_sheet_snapshot(s0, SHEET)
+    assert snap0.rows["FID_COL0"]["cells"]["key"].state == CELL_FORMULA
+
+    prep = run_sheet_batches(config, db, action="prepare", selected_file_ids=["FID_COL0"], label="pilot", sheets_override=s0)
+    assert prep["queue"]["batches"][0]["rows"][0]["drive_id_col_0"] == 0
+    # Stale / foreign approval digest MUST raise RuntimeError (fail closed, zero writes)
+    with pytest.raises(RuntimeError, match="digest"):
+        run_sheet_batches(
+            config, db, action="approve", queue_path=prep["queue_path"],
+            confirm_sha256="0" * 64, batch_id="pilot-b001",
+        )
+    # Run without approval MUST fail closed with RuntimeError and 0 writes
+    with pytest.raises(RuntimeError, match="approve"):
+        run_sheet_batches(
+            config, db, action="run", queue_path=prep["queue_path"],
+            batch_id="pilot-b001", sheets_override=s0, executor_override=s0,
+        )
+    assert s0.writes == []
+
+    # Foreign / tampered approval file referencing another queue MUST also be rejected
+    qp = Path(str(prep["queue_path"]))
+    foreign_app = qp.with_name(qp.stem + ".approval.json")
+    foreign_app.write_text(
+        json.dumps({"queue_sha256": "f" * 64, "batch_id": "pilot-b001", "approval_id": "foreign-1"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="different queue digest"):
+        run_sheet_batches(
+            config, db, action="run", queue_path=prep["queue_path"],
+            batch_id="pilot-b001", sheets_override=s0, executor_override=s0,
+        )
+    assert s0.writes == []
+    foreign_app.unlink(missing_ok=True)
+
+    # Approve properly and execute -> ONLY BPM (Tracks!F2) written, Key formula untouched!
+    run_sheet_batches(
+        config, db, action="approve", queue_path=prep["queue_path"],
+        confirm_sha256=prep["queue"]["queue_sha256"], batch_id="pilot-b001",
+    )
+    run_ok = run_sheet_batches(
+        config, db, action="run", queue_path=prep["queue_path"],
+        batch_id="pilot-b001", sheets_override=s0, executor_override=s0,
+    )
+    assert run_ok["status"] == "executed", run_ok
+    assert [item["range"] for b in s0.writes for item in b] == ["Tracks!F2"]
+    assert s0.get_cell(2, 6).startswith("=")
+
+    # 2) Unknown read-back during recovery (API error reading cells) MUST hold (retry_allowed=False)
+    class ReadFailSheets(Col0FormulaSheets):
+        def read_values(self, spreadsheet_id: str, range_name: str, value_render_option: str = "FORMATTED_VALUE"):
+            raise RuntimeError("503 service unavailable")
+
+    rec_unk = run_sheet_batches(
+        config, db, action="recover", queue_path=prep["queue_path"],
+        batch_id="pilot-b001", sheets_override=ReadFailSheets(width=10),
+    )
+    assert rec_unk["recovery"]["retry_allowed"] is False
+
+    # 3) Manual lock conflict on parent genre (locked=Hardcore vs candidate=Hardstyle) prevents routing to Hardstyle
+    drive = StatefulFakeDrive()
+    drive.add_folder("F_V_HS", "Hardstyle", "ROOT_VAULT")
+    drive.add_folder("F_V_HC", "Hardcore", "ROOT_VAULT")
+    drive.add_file("FID_COL0", "Artist0 - Track0.flac", "ROOT_SOURCE")
+    msnap = build_manual_snapshot(db, sheets=s0, spreadsheet_id=SHEET)
+    route_plan = build_parent_route_batch_plan(
+        config, db, drive, file_ids=["FID_COL0"], max_items=5, manual_snapshot=msnap, field_level_eligibility=True,
+    )
+    # Must NEVER route a Hardcore-locked track into Hardstyle!
+    assert all(item["destination_parent_id"] != "F_V_HS" for item in route_plan["items"])
+
+    # 4) Real interactive menu entrypoint: concise default landing -> 'a' advanced catalog -> '0' exit (zero writes)
+    answers = iter(["a", "0"])
+    monkeypatch.setattr("builtins.input", lambda _p="": next(answers))
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        menu.main_menu(config, db)
+    menu_out = buf.getvalue()
+    assert "CORE WORKFLOW (v2.2.7" in menu_out
+    assert "ADVANCED / LEGACY TOOLS" in menu_out
+    assert "60. Sheets: Preview & prepare bounded batches" in menu_out

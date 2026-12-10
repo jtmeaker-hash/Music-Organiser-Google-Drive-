@@ -159,15 +159,17 @@ def test_sheet_row_repair_apply_requires_hash_and_journal(tmp_path):
 
 def test_menu_shows_the_new_read_only_entries_and_does_not_scan(tmp_path, monkeypatch):
     config, db = _seeded(tmp_path)
+    answers = iter(["a", "0"])
 
-    def _exit(_prompt=""):
-        return "0"
+    def _inputs(_prompt=""):
+        return next(answers)
 
-    monkeypatch.setattr("builtins.input", _exit)
+    monkeypatch.setattr("builtins.input", _inputs)
     buffer = io.StringIO()
     with redirect_stdout(buffer):
         main_menu(config, db)
     text = buffer.getvalue()
+    assert "CORE WORKFLOW" in text
     assert "Whole-library audit" in text
     assert "Reliability diagnostics" in text
     assert "Provider registry & licensing" in text

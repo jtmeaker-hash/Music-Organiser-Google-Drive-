@@ -179,11 +179,12 @@ def test_menu_option_dispatches_to_its_command(tmp_path, monkeypatch, option, ex
 def test_menu_keeps_backwards_compatible_numbers_and_new_grouping(tmp_path, monkeypatch):
     """Options 24/25 stay parent organisation and 26 stays the manual subgenre confirmation."""
     config, db, _drive = _setup(tmp_path, {})
+    answers = iter(["a", "0"])
 
-    def _exit(prompt: str = "") -> str:
-        return "0"
+    def _inputs(prompt: str = "") -> str:
+        return next(answers)
 
-    monkeypatch.setattr("builtins.input", _exit)
+    monkeypatch.setattr("builtins.input", _inputs)
     import io
     from contextlib import redirect_stdout
 
@@ -192,6 +193,7 @@ def test_menu_keeps_backwards_compatible_numbers_and_new_grouping(tmp_path, monk
         menu.main_menu(config, db)
     text = buffer.getvalue()
 
+    assert "CORE WORKFLOW" in text
     for heading in ("LIBRARY PROCESSING", "METADATA AND SHEETS", "ORGANISATION", "SYSTEM"):
         assert heading in text
     assert "24. Parent organisation preview (whole library)" in text
