@@ -96,6 +96,12 @@ APPLY_STATE_ROLLED_BACK_UNVERIFIED = "rolled_back_unverified"
 APPLY_STATE_ROLLBACK_PARTIAL = "rollback_partial"
 APPLY_STATE_ROLLBACK_FAILED = "rollback_failed"
 
+METADATA_ONLY_FIELDS = frozenset({"bpm", "key", "genre", "subgenre"})
+
+
+class PreWriteRefusalError(RuntimeError):
+    """Raised when a live Sheet write is refused strictly BEFORE any remote mutation or in_progress intent."""
+
 _APPLY_HISTORY_LIMIT = 20
 
 
@@ -1408,14 +1414,14 @@ def execute_approved_tracks_writes(
     expected_sha = str(preview_payload.get("preview_sha256") or "").strip()
     given_sha = str(confirm_preview_sha256 or "").strip()
     if not expected_sha or given_sha != expected_sha:
-        raise RuntimeError(
+        raise PreWriteRefusalError(
             "Refusing live Tracks write: --confirm-sha256 does not match the approved write preview SHA-256."
         )
     if not preview_payload.get("schema_valid"):
-        raise RuntimeError("Refusing live Tracks write: preview schema_valid is False.")
+        raise PreWriteRefusalError("Refusing live Tracks write: preview schema_valid is False.")
     spreadsheet_id = str(preview_payload.get("spreadsheet_id") or "")
     if spreadsheet_id != config.sheet_id:
-        raise RuntimeError("Refusing live Tracks write: preview spreadsheet_id does not match configured SHEET_ID.")
+        raise PreWriteRefusalError("Refusing live Tracks write: preview spreadsheet_id does not match configured SHEET_ID.")
 
     row_updates = list(preview_payload.get("proposed_row_updates") or [])
     header_writes = list(preview_payload.get("header_writes") or [])
@@ -1423,22 +1429,46 @@ def execute_approved_tracks_writes(
         spreadsheet_id, row_updates, header_writes, scope=_preview_scope(preview_payload)
     )
     if recomputed_sha != expected_sha:
-        raise RuntimeError("Refusing live Tracks write: preview payload failed integrity SHA-256 verification.")
+        raise PreWriteRefusalError("Refusing live Tracks write: preview payload failed integrity SHA-256 verification.")
+
+    metadata_only = bool(preview_payload.get("metadata_only", False))
+    if metadata_only:
+        if header_writes:
+            raise PreWriteRefusalError(
+                "Refusing live Tracks write: metadata-only mode forbids header writes or column creation."
+            )
+        for item in row_updates:
+            fc_list = list(item.get("field_changes") or [])
+            approved_ranges = set()
+            for fc in fc_list:
+                fname = str(fc.get("field") or "").strip().lower()
+                if fname not in METADATA_ONLY_FIELDS:
+                    raise PreWriteRefusalError(
+                        f"Refusing live Tracks write: metadata-only mode forbids non-metadata field {fname!r}."
+                    )
+                if fc.get("range"):
+                    approved_ranges.add(str(fc["range"]))
+            for cw in item.get("cell_writes") or []:
+                rng = str(cw.get("range") or "")
+                if not approved_ranges or rng not in approved_ranges:
+                    raise PreWriteRefusalError(
+                        f"Refusing live Tracks write: metadata-only mode forbids unapproved/audit range {rng!r}."
+                    )
 
     # A scoped preview can only ever write the exact rows and fields it was generated for. There is
     # deliberately no execution-time flag that widens this scope.
     selected_scope = preview_payload.get("selected_file_ids")
     if selected_scope is not None:
         if not isinstance(selected_scope, list):
-            raise RuntimeError("Refusing live Tracks write: selected_file_ids in the preview is malformed.")
+            raise PreWriteRefusalError("Refusing live Tracks write: selected_file_ids in the preview is malformed.")
         scope_ids = [str(x) for x in selected_scope]
         if len(set(scope_ids)) != len(scope_ids) or any(not x for x in scope_ids):
-            raise RuntimeError("Refusing live Tracks write: selected_file_ids is empty, blank or duplicated.")
+            raise PreWriteRefusalError("Refusing live Tracks write: selected_file_ids is empty, blank or duplicated.")
         planned_outside_scope = sorted(
             {str(item.get("file_id") or "") for item in row_updates} - set(scope_ids)
         )
         if planned_outside_scope:
-            raise RuntimeError(
+            raise PreWriteRefusalError(
                 "Refusing live Tracks write: the preview contains row(s) outside its approved --file-id "
                 f"scope: {', '.join(planned_outside_scope)}"
             )
@@ -1454,7 +1484,7 @@ def execute_approved_tracks_writes(
             }
         )
         if fields_outside_scope:
-            raise RuntimeError(
+            raise PreWriteRefusalError(
                 "Refusing live Tracks write: the preview writes field(s) outside its approved pilot scope: "
                 f"{', '.join(fields_outside_scope)}"
             )
@@ -1466,7 +1496,7 @@ def execute_approved_tracks_writes(
             if "local_acoustic" in {str(p) for p in (fc.get("provenance") or [])}
         ]
         if acoustic_provenance:
-            raise RuntimeError(
+            raise PreWriteRefusalError(
                 "Refusing live Tracks write: a catalogue-only preview contains acoustic-derived field "
                 f"change(s): {', '.join(acoustic_provenance)}"
             )
@@ -1484,7 +1514,7 @@ def execute_approved_tracks_writes(
         ),
     )
     if len(row_updates) > row_limit:
-        raise RuntimeError(
+        raise PreWriteRefusalError(
             f"Refusing live Tracks write: approved preview has {len(row_updates)} rows, limit is {row_limit}."
         )
 
@@ -1527,12 +1557,12 @@ def execute_approved_tracks_writes(
         db.save_rollback_manifest(apply_marker, new_state, payload)
 
     if state in (APPLY_STATE_ROLLBACK_IN_PROGRESS, APPLY_STATE_ROLLBACK_FAILED, APPLY_STATE_ROLLBACK_PARTIAL):
-        raise RuntimeError(
+        raise PreWriteRefusalError(
             f"Refusing live Tracks write: the rollback for this exact content is in state '{state}'. "
             "Finish or reconcile that rollback before applying again."
         )
     if state == APPLY_STATE_ROLLED_BACK_UNVERIFIED:
-        raise RuntimeError(
+        raise PreWriteRefusalError(
             "Refusing live Tracks write: this content was rolled back but the rollback could not be verified. "
             "Verify the affected cells manually (or re-run the rollback) before applying again."
         )
@@ -1560,7 +1590,7 @@ def execute_approved_tracks_writes(
                 "approval_id": approval_id,
                 "apply_state": state,
             }
-        raise RuntimeError(
+        raise PreWriteRefusalError(
             "Refusing live Tracks write: this exact content was already applied under a different approval "
             f"({current_approval or 'legacy marker'}). A regenerated preview cannot replay it; roll back that "
             "apply first, then approve a fresh preview."
@@ -1569,24 +1599,24 @@ def execute_approved_tracks_writes(
     if state == APPLY_STATE_ROLLED_BACK:
         prior_verification_status = str((record.get("verification") or {}).get("status") or "")
         if prior_verification_status != "verified":
-            raise RuntimeError(
+            raise PreWriteRefusalError(
                 "Refusing live Tracks write: the rollback of this content was not verified; reconcile the sheet manually."
             )
         if current_approval == approval_id:
-            raise RuntimeError(
+            raise PreWriteRefusalError(
                 "Refusing live Tracks write: this approval was already applied and rolled back. "
                 "Generate a fresh preview (new approval id) and approve it explicitly."
             )
         # A fresh approval of identical content after a verified rollback is a legitimate re-apply.
     elif state == APPLY_STATE_IN_PROGRESS:
         if current_approval != approval_id:
-            raise RuntimeError(
+            raise PreWriteRefusalError(
                 "Refusing live Tracks write: an earlier attempt for this exact content is unresolved "
                 f"({current_approval or 'unknown approval'}). Re-run with that original approval to reconcile it."
             )
         reconciled = _reconcile_apply_cells(controlled_sheets, spreadsheet_id, all_cells)
         if reconciled["status"] == "unknown":
-            raise RuntimeError(
+            raise PreWriteRefusalError(
                 "Refusing live Tracks write: the earlier attempt cannot be reconciled "
                 f"({reconciled['detail']}). Inspect the sheet and roll back that apply before retrying."
             )
@@ -1682,7 +1712,7 @@ def execute_approved_tracks_writes(
         live_r = fetched[0] if fetched else []
         live_fid = str(live_r[drv_col]).strip() if drv_col < len(live_r) else ""
         if live_fid != fid:
-            raise RuntimeError(
+            raise PreWriteRefusalError(
                 f"Pre-flight Drift Detected on Tracks row {r_num}: expected Drive ID '{fid}', found '{live_fid}'. Aborting."
             )
         for cw in item["cell_writes"]:
@@ -1690,7 +1720,7 @@ def execute_approved_tracks_writes(
             cur_cell = str(live_r[c_idx]) if c_idx < len(live_r) else ""
             if pending_ranges is not None and cw["range"] not in pending_ranges:
                 if cur_cell != str(cw["after"]):
-                    raise RuntimeError(
+                    raise PreWriteRefusalError(
                         f"Pre-flight Drift Detected at {cw['range']}: expected resumed value "
                         f"'{cw['after']}', found '{cur_cell}'"
                     )
@@ -1698,7 +1728,7 @@ def execute_approved_tracks_writes(
             if cur_cell != str(cw["before"]):
                 if cur_cell == str(cw["after"]):
                     continue
-                raise RuntimeError(
+                raise PreWriteRefusalError(
                     f"Pre-flight Drift Detected at {cw['range']}: expected '{cw['before']}', found '{cur_cell}'. Aborting."
                 )
             batch_data.append({"range": cw["range"], "values": [[str(cw["after"])]]})
@@ -1736,7 +1766,7 @@ def execute_approved_tracks_writes(
         default=16,
     )
     prior_col_count = None
-    if hasattr(controlled_sheets, "ensure_tab_min_columns") and max_col_1_based > 16:
+    if not metadata_only and hasattr(controlled_sheets, "ensure_tab_min_columns") and max_col_1_based > 16:
         prior_col_count = controlled_sheets.ensure_tab_min_columns(spreadsheet_id, "Tracks", max_col_1_based)
         if prior_col_count is not None:
             manifest_payload["prior_column_count"] = prior_col_count

@@ -33,10 +33,11 @@ from .sheet_batch_queue import (
     PRECONDITION_PARTIAL,
     batch_precondition,
     queue_scope,
+    record_fingerprint,
     record_in_scope,
 )
 
-RECOVERY_VERSION = "v2.2.6.1_sheet_batch_recovery"
+RECOVERY_VERSION = "v2.2.7_sheet_batch_recovery"
 
 DECISION_NOT_WRITTEN = "not_written"
 DECISION_WRITTEN_VERIFIED = "written_verified"
@@ -57,7 +58,18 @@ def _sha256(payload: Any) -> str:
 
 def _manifest_summary(manifest: Optional[Mapping[str, Any]], batch_digest: str) -> Dict[str, Any]:
     record = dict(manifest or {})
-    if not record:
+    # Treat an empty placeholder dict (no manifest_id, no preview_sha256, no state, no verification)
+    # as not_available rather than a spurious content_mismatch (F-01).
+    if not record or not any(
+        (
+            _text(record.get("manifest_id")),
+            _text(record.get("preview_sha256")),
+            _text(record.get("state")),
+            _text(record.get("apply_state")),
+            dict(record.get("verification") or {}),
+            list(record.get("row_updates") or []),
+        )
+    ):
         return {"status": "not_available", "proof": "none"}
     verification = dict(record.get("verification") or {})
     same_content = _text(record.get("preview_sha256")) == _text(batch_digest)
@@ -106,6 +118,28 @@ def reconcile_batch_recovery(
         and _text(record.get("kind")) != KIND_RECOVERY
         and _text(record.get("batch_id")) == batch_id
     ]
+    unresolved_fingerprints = sorted(
+        {
+            record_fingerprint(record)
+            for record in records
+            if _text(record.get("kind")) != KIND_RECOVERY
+            and _text(record.get("state")) in ("started", "uncertain")
+            and (
+                record_in_scope(queue, record)
+                or (
+                    _text(record.get("digest")) == batch_digest
+                    and (
+                        not _text(record.get("spreadsheet_id"))
+                        or _text(record.get("spreadsheet_id")) == _text(queue.get("spreadsheet_id"))
+                    )
+                )
+                or bool(
+                    set(_text(fid) for fid in record.get("file_ids") or [])
+                    & set(_text(fid) for fid in batch.get("file_ids") or [])
+                )
+            )
+        }
+    )
     latest = (latest_states(scoped) or [{}])[-1]
     verified_scoped = [record for record in scoped if _text(record.get("state")) == "verified" and _text(record.get("digest")) == batch_digest]
     foreign = [
@@ -194,6 +228,7 @@ def reconcile_batch_recovery(
             "verified_records": len(verified_scoped),
             "foreign_verified_records": len(foreign),
             "foreign_queue_digests": sorted({_text(record.get("queue_sha256")) for record in foreign}),
+            "reconciled_fingerprints": unresolved_fingerprints,
         },
         "manifest": manifest_summary,
         "protected_cells": [cell["range"] for cell in protected],
@@ -212,8 +247,8 @@ def reconcile_batch_recovery(
         "evidence": evidence,
         "decision_sha256": _sha256({"decision": decision, "retry_allowed": retry_allowed, **evidence}),
         "notes": [
-            "This report is read-only: no Sheet cell was written and no journal line was changed.",
-            "The original journal, queue, approval and manifest files are kept unchanged.",
-            "A retry never reuses the old approval: prepare the pilot again and approve the new digest.",
+            "This report is read-only on the Sheet and preserves the legacy journal file byte-for-byte.",
+            "The verified recovery decision is persisted durably in SQLite (rollback_manifests).",
+            "A retry never reuses the old approval: prepare a fresh v2.2.7 queue and approve the new digest.",
         ],
     }

@@ -274,6 +274,8 @@ def read_sheet_snapshot(
         snapshot.status = "read_failed"
         snapshot.errors.append(f"header read failed: {type(exc).__name__}: {exc}"[:300])
         return snapshot
+    if isinstance(header_row, (list, tuple)) and header_row and isinstance(header_row[0], (list, tuple)):
+        header_row = list(header_row[0])
     index = resolve_tracks_headers(list(header_row or []))
     snapshot.headers = list(index.headers)
     snapshot.columns = dict(index.columns)

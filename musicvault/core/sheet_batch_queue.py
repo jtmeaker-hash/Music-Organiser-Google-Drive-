@@ -22,13 +22,22 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+import uuid
 
-QUEUE_VERSION = "v2.2.6_sheet_batch_queue"
+QUEUE_VERSION = "v2.2.7_sheet_batch_queue"
+COMPATIBLE_QUEUE_VERSIONS = frozenset({QUEUE_VERSION})
+LEGACY_QUEUE_VERSIONS = frozenset({"v2.2.6_sheet_batch_queue", "v2.2.6.1_sheet_batch_queue"})
 BATCH_MAX_ROWS = 25
 JOURNAL_NAME = "sheet_batch_journal.jsonl"
+
+SHEET_OP_KIND = "sheet_batch_operation"
+SHEET_OP_PREFIX = "sheet_op_"
+SHEET_RECOVERY_KIND = "sheet_batch_recovery"
+SHEET_RECOVERY_PREFIX = "sheet_rec_"
 
 STATE_PENDING = "pending"
 STATE_STARTED = "started"
@@ -37,6 +46,8 @@ STATE_FAILED = "failed"
 STATE_UNCERTAIN = "uncertain"
 STATE_STALE = "stale"
 STATE_SKIPPED = "skipped_already_verified"
+STATE_PRE_WRITE_REFUSED = "pre_write_refused"
+STATE_ROLLED_BACK = "rolled_back"
 
 # v2.2.6.1: one exact cell can be classified against the queued expectation on its own.
 CLASS_BEFORE = "expected_before"
@@ -58,7 +69,90 @@ def _text(value: Any) -> str:
 
 
 def _utc_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def is_queue_compatible(queue: Mapping[str, Any]) -> bool:
+    """Only queues generated under the current v2.2.7 policy contract may execute live writes."""
+    return _text(queue.get("version")) in COMPATIBLE_QUEUE_VERSIONS
+
+
+def record_fingerprint(record: Mapping[str, Any]) -> str:
+    """Stable content fingerprint of one operation/journal record for explicit recovery binding."""
+    canonical = {
+        "kind": _text(record.get("kind")),
+        "state": _text(record.get("state")),
+        "batch_id": _text(record.get("batch_id")),
+        "digest": _text(record.get("digest")),
+        "queue_sha256": _text(record.get("queue_sha256")),
+        "spreadsheet_id": _text(record.get("spreadsheet_id")),
+        "tab": _text(record.get("tab")),
+        "approval_id": _text(record.get("approval_id")),
+        "file_ids": sorted(_text(fid) for fid in (record.get("file_ids") or []) if _text(fid)),
+        "utc": _text(record.get("utc")),
+        "detail": _text(record.get("detail")),
+    }
+    return _sha256(canonical)
+
+
+def load_sqlite_sheet_records(db: Any) -> List[Dict[str, Any]]:
+    """Read durable v2.2.7 Sheet operation & recovery records from SQLite (schema v4 rollback_manifests)."""
+    if db is None:
+        return []
+    out: List[Dict[str, Any]] = []
+    try:
+        with closing(db._get_connection()) as conn:
+            rows = conn.execute(
+                "SELECT manifest_id, status, created_utc, manifest_json FROM rollback_manifests "
+                "WHERE manifest_id LIKE ? OR manifest_id LIKE ? ORDER BY rowid ASC",
+                (f"{SHEET_OP_PREFIX}%", f"{SHEET_RECOVERY_PREFIX}%"),
+            ).fetchall()
+        for row in rows:
+            try:
+                payload = json.loads(row["manifest_json"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            if isinstance(payload, dict) and payload.get("_store_kind") in (
+                SHEET_OP_KIND,
+                SHEET_RECOVERY_KIND,
+            ):
+                out.append({**payload, "_source": "sqlite", "_manifest_id": str(row["manifest_id"])})
+    except Exception:  # noqa: BLE001
+        return []
+    return out
+
+
+def save_sqlite_sheet_record(
+    db: Any,
+    record: Mapping[str, Any],
+    *,
+    store_kind: str = SHEET_OP_KIND,
+) -> Dict[str, Any]:
+    """Persist one durable Sheet operation or recovery record atomically in SQLite (zero schema change)."""
+    entry: Dict[str, Any] = {
+        "utc": _utc_iso(),
+        **dict(record),
+        "_store_kind": store_kind,
+    }
+    if store_kind == SHEET_RECOVERY_KIND:
+        key_seed = _text(entry.get("decision_sha256")) or record_fingerprint(entry)
+        manifest_id = f"{SHEET_RECOVERY_PREFIX}{key_seed[:24]}"
+    else:
+        op_id = _text(entry.get("operation_id")) or uuid.uuid4().hex[:16]
+        entry["operation_id"] = op_id
+        manifest_id = f"{SHEET_OP_PREFIX}{op_id}_{_text(entry.get('state')) or 'event'}_{uuid.uuid4().hex[:6]}"
+    db.save_rollback_manifest(manifest_id, _text(entry.get("state")) or "recorded", entry)
+    return {**entry, "_source": "sqlite", "_manifest_id": manifest_id}
+
+
+def load_combined_sheet_history(db: Any, legacy_journal: Any = None) -> List[Dict[str, Any]]:
+    """Combine read-only legacy JSONL evidence with authoritative SQLite operation/recovery records.
+
+    The legacy JSONL file is NEVER modified or truncated.
+    """
+    legacy = [{**rec, "_source": "legacy_jsonl"} for rec in _journal_records(legacy_journal)]
+    durable = load_sqlite_sheet_records(db)
+    return legacy + durable
 
 
 def _sha256(payload: Any) -> str:
@@ -123,11 +217,11 @@ def scoped_record(
 
 
 def record_in_scope(queue: Mapping[str, Any], record: Mapping[str, Any]) -> bool:
-    """Whether a journal record provably belongs to this queue.
+    """Whether a journal/operation record provably belongs to this exact queue.
 
-    A record with a queue digest belongs only to that digest. A legacy record without one is adopted
-    only when its exact batch ID *and* payload digest match a batch of this queue; ambiguous legacy
-    ownership is held, never assigned by guess.
+    A record with ``queue_sha256`` belongs strictly to that queue digest.
+    Legacy records lacking ``queue_sha256`` are matched ONLY for read-only reconciliation/recovery
+    when exact ``(batch_id, digest)`` and spreadsheet match; they are never silently discarded.
     """
     scope_sha = _text(queue.get("queue_sha256"))
     rec_sha = _text(record.get("queue_sha256"))
@@ -144,6 +238,70 @@ def record_in_scope(queue: Mapping[str, Any], record: Mapping[str, Any]) -> bool
         _text(batch.get("batch_id")) == batch_id and _text(batch.get("digest")) == digest
         for batch in queue.get("batches") or []
     )
+
+
+def _record_touches_batch(
+    queue: Mapping[str, Any], batch: Mapping[str, Any], record: Mapping[str, Any]
+) -> bool:
+    """Whether an operation record targets the same spreadsheet/tab and content or overlapping file IDs."""
+    q_sheet = _text(queue.get("spreadsheet_id"))
+    r_sheet = _text(record.get("spreadsheet_id"))
+    if r_sheet and q_sheet and r_sheet != q_sheet:
+        return False
+    q_tab = _text(queue.get("tab")) or "Tracks"
+    r_tab = _text(record.get("tab"))
+    if r_tab and r_tab != q_tab:
+        return False
+    b_digest = _text(batch.get("digest"))
+    r_digest = _text(record.get("digest"))
+    if b_digest and r_digest and r_digest == b_digest:
+        return True
+    b_fids = {_text(f) for f in (batch.get("file_ids") or []) if _text(f)}
+    r_fids = {_text(f) for f in (record.get("file_ids") or []) if _text(f)}
+    return bool(b_fids and r_fids and (b_fids & r_fids))
+
+
+def _clearance_covers_record(
+    queue: Mapping[str, Any],
+    batch: Mapping[str, Any],
+    unresolved: Mapping[str, Any],
+    clearances: Sequence[Mapping[str, Any]],
+) -> bool:
+    """Whether a verified SQLite ``not_written`` recovery clearance explicitly resolves ``unresolved``."""
+    fp = record_fingerprint(unresolved)
+    q_sheet = _text(queue.get("spreadsheet_id"))
+    q_tab = _text(queue.get("tab")) or "Tracks"
+    b_digest = _text(batch.get("digest"))
+    b_fids = {_text(f) for f in (batch.get("file_ids") or []) if _text(f)}
+    u_utc = _text(unresolved.get("utc"))
+    for clr in clearances:
+        if _text(clr.get("kind")) != KIND_RECOVERY:
+            continue
+        if _text(clr.get("state")) != "not_written" or not bool(clr.get("retry_allowed")):
+            continue
+        if not _text(clr.get("decision_sha256")):
+            continue
+        c_sheet = _text(clr.get("spreadsheet_id"))
+        if c_sheet and q_sheet and c_sheet != q_sheet:
+            continue
+        c_tab = _text(clr.get("tab")) or "Tracks"
+        if c_tab != q_tab:
+            continue
+        reconciled_fps = set(_text(x) for x in (clr.get("reconciled_fingerprints") or []) if _text(x))
+        if fp in reconciled_fps:
+            return True
+        # Backward-compatible match when clearance binds exact digest & all file_ids at or after unresolved UTC
+        c_digest = _text(clr.get("digest"))
+        c_fids = {_text(f) for f in (clr.get("file_ids") or []) if _text(f)}
+        c_utc = _text(clr.get("utc"))
+        if (
+            b_digest
+            and c_digest == b_digest
+            and (not b_fids or b_fids.issubset(c_fids))
+            and (not u_utc or not c_utc or c_utc >= u_utc)
+        ):
+            return True
+    return False
 
 
 def split_journal(journal: Any, queue: Mapping[str, Any]) -> Dict[str, Any]:
@@ -383,8 +541,18 @@ def _preview_counts(previews: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     return counts
 
 
-def batch_payload(queue: Mapping[str, Any], batch: Mapping[str, Any]) -> Dict[str, Any]:
-    """Build the exact executable payload for one batch, shaped for the production executor."""
+def batch_payload(
+    queue: Mapping[str, Any],
+    batch: Mapping[str, Any],
+    *,
+    approval: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build the exact executable metadata-only payload for one batch, shaped for sheets_sync.
+
+    ``approval`` binds a unique per-approval execution identity (F-08) so a verified rollback
+    followed by a fresh approval of identical content succeeds cleanly without colliding on
+    a content-only approval_id.
+    """
     rows = [dict(row) for row in (batch.get("rows") or [])]
     digest = compute_batch_digest(_text(queue.get("spreadsheet_id")), rows)
     if digest != _text(batch.get("digest")):
@@ -392,6 +560,15 @@ def batch_payload(queue: Mapping[str, Any], batch: Mapping[str, Any]) -> Dict[st
             f"batch {batch.get('batch_id')} changed after it was queued: digest mismatch"
         )
     scope = _batch_scope(rows)
+    batch_id = _text(batch.get("batch_id"))
+    queue_sha = _text(queue.get("queue_sha256"))
+    explicit_appr = _text((approval or {}).get("approval_id"))
+    if explicit_appr:
+        approval_id = f"{explicit_appr}:{batch_id}"
+    elif queue_sha:
+        approval_id = f"q-{queue_sha[:12]}-{batch_id}-{digest[:12]}"
+    else:
+        approval_id = f"{batch_id}-{digest[:12]}"
     return {
         "version": QUEUE_VERSION,
         "status": "ok",
@@ -400,19 +577,20 @@ def batch_payload(queue: Mapping[str, Any], batch: Mapping[str, Any]) -> Dict[st
         "proposed_row_updates": rows,
         "header_writes": [],
         "preview_sha256": digest,
-        "approval_id": f"{_text(batch.get('batch_id'))}-{digest[:12]}",
+        "approval_id": approval_id,
         "selected_file_ids": scope["selected_file_ids"],
         "pilot_fields": scope["fields"],
         "catalogue_only": False,
+        "metadata_only": True,
         "max_row_updates": int(queue.get("max_rows_per_batch") or BATCH_MAX_ROWS),
         "holds": list(batch.get("holds") or []),
         "proposals": [
-                            {
-                    "file_id": item["file_id"],
-                    "field": change["field"],
-                    "outcome": "write",
-                    "reason": change.get("category") or ("correction" if change.get("correction") else "fill"),
-                }
+            {
+                "file_id": item["file_id"],
+                "field": change["field"],
+                "outcome": "write",
+                "reason": change.get("category") or ("correction" if change.get("correction") else "fill"),
+            }
             for item in (batch.get("preview") or [])
             for change in item["changes"]
         ],
@@ -453,12 +631,15 @@ def approve_queue(
         )
     if not approved:
         raise RuntimeError("the approval selects no batch in this queue")
+    nonce = uuid.uuid4().hex[:10]
     payload = {
         "version": QUEUE_VERSION,
+        "spreadsheet_id": _text(queue.get("spreadsheet_id")),
+        "tab": _text(queue.get("tab")) or "Tracks",
         "queue_sha256": expected,
         "batches": approved,
         "approved_file_ids": sorted(chosen_files or []),
-        "approval_id": f"queue-{expected[:16]}",
+        "approval_id": f"appr-{expected[:10]}-{nonce}",
         "approved_utc": _utc_iso(),
     }
     return {**payload, "approval_sha256": _sha256(payload)}
@@ -596,51 +777,124 @@ def classify_batches(
     current_snapshot_fingerprint: str = "",
     batch_preconditions: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    """Return every batch with its resumable state and why that state applies."""
-    records = [
-        record
-        for record in _journal_records(journal)
-        if record_in_scope(queue, record) and _text(record.get("kind")) != KIND_RECOVERY
+    """Return every batch with its resumable state and why that state applies (F-01).
+
+    Replaces the deadlocked v2.2.6.1 legacy-adoption / ignored-recovery logic:
+    * Unresolved ``started``/``uncertain`` records touching this batch (including legacy JSONL
+      records lacking ``queue_sha256`` or prior queues) ALWAYS block execution unless explicitly
+      superseded by a verified ``not_written`` recovery clearance AND the current attempt uses a
+      fresh queue/approval while live preconditions are ``ready``.
+    * A ``started``/``uncertain`` attempt on THIS exact queue cannot be replayed directly even
+      after ``not_written`` recovery: a retry always requires a fresh queue and fresh approval.
+    * ``pre_write_refused`` never taints a batch as ``uncertain``.
+    """
+    all_records = _journal_records(journal)
+    scope_sha = _text(queue.get("queue_sha256"))
+    clearances = [r for r in all_records if _text(r.get("kind")) == KIND_RECOVERY]
+    op_records = [r for r in all_records if _text(r.get("kind")) != KIND_RECOVERY]
+
+    # Separate records strictly owned by THIS queue vs legacy/prior-queue records
+    own_records = [
+        r for r in op_records if scope_sha and _text(r.get("queue_sha256")) == scope_sha
     ]
+    # Pure unit tests may supply synthetic in-memory records without queue_sha256 for this queue
+    # when verifying direct classification (e.g. verified/failed/uncertain).
+    legacy_or_foreign = [
+        r for r in op_records if not (scope_sha and _text(r.get("queue_sha256")) == scope_sha)
+    ]
+
     approved_ids = {
         _text(item.get("batch_id")) for item in (approval or {}).get("batches") or []
     } if approval else None
-    latest: Dict[str, Dict[str, Any]] = {}
-    for record in records:
-        batch_id = _text(record.get("batch_id"))
-        if batch_id:
-            latest[batch_id] = record
+
+    own_latest: Dict[str, Dict[str, Any]] = {}
+    for record in own_records:
+        bid = _text(record.get("batch_id"))
+        if bid:
+            own_latest[bid] = record
+
     fingerprint = _text(current_snapshot_fingerprint) or _text(queue.get("snapshot_fingerprint"))
     out: List[Dict[str, Any]] = []
+
     for batch in queue.get("batches") or []:
         batch_id = _text(batch.get("batch_id"))
-        record = latest.get(batch_id) or {}
-        recorded_state = _text(record.get("state"))
+        batch_digest = _text(batch.get("digest"))
+        own_rec = own_latest.get(batch_id) or {}
+        own_state = _text(own_rec.get("state"))
         precondition = (batch_preconditions or {}).get(batch_id)
         precond_status = _text((precondition or {}).get("status"))
         stale = bool(fingerprint) and bool(batch.get("snapshot_fingerprint")) and (
             fingerprint != _text(batch.get("snapshot_fingerprint"))
         )
-        if record.get("digest") and _text(record.get("digest")) != _text(batch.get("digest")):
+
+        # Evaluate legacy/prior-queue unresolved or matching records touching this batch.
+        # Group by prior attempt key (queue_sha256 or approval_id or legacy batch_id) so a
+        # later terminal verified/rolled_back/pre_write_refused supersedes an earlier started.
+        prior_by_attempt: Dict[str, Dict[str, Any]] = {}
+        for rec in legacy_or_foreign:
+            if not _record_touches_batch(queue, batch, rec):
+                continue
+            r_qsha = _text(rec.get("queue_sha256"))
+            r_bid = _text(rec.get("batch_id"))
+            attempt_key = f"q:{r_qsha}:{r_bid}" if r_qsha else f"legacy:{r_bid}:{_text(rec.get('digest'))}"
+            prior_by_attempt[attempt_key] = rec
+
+        # Any legacy record directly matching (batch_id, digest) without queue_sha256
+        direct_legacy_latest: Dict[str, Any] = {}
+        for rec in legacy_or_foreign:
+            if not _text(rec.get("queue_sha256")) and record_in_scope(queue, rec) and _text(rec.get("batch_id")) == batch_id:
+                direct_legacy_latest = rec
+
+        unresolved_prior = [
+            rec
+            for rec in prior_by_attempt.values()
+            if _text(rec.get("state")) in (STATE_STARTED, STATE_UNCERTAIN)
+            and not _clearance_covers_record(queue, batch, rec, clearances)
+        ]
+
+        # Resolve effective state cleanly
+        if own_rec.get("digest") and _text(own_rec.get("digest")) != batch_digest:
             state = STATE_STALE
-            reason = "the journal digest differs from this batch digest"
-        elif recorded_state == STATE_VERIFIED:
+            reason = "the operation digest differs from this batch digest"
+        elif own_state == STATE_VERIFIED:
             if precond_status == PRECONDITION_READY:
-                # A verified record and untouched before values cannot both be true.
                 state = STATE_UNCERTAIN
                 reason = (
-                    "the journal says this batch was verified, but every target cell still holds "
+                    "the operation log says this batch was verified, but every target cell still holds "
                     "its before value; inspect before any retry"
                 )
             else:
                 state = STATE_SKIPPED
                 reason = "already verified; never replayed"
-        elif recorded_state in (STATE_STARTED, STATE_UNCERTAIN):
+        elif own_state in (STATE_STARTED, STATE_UNCERTAIN):
+            # An uncertain attempt on THIS exact queue is NEVER replayed on the same queue/approval.
             state = STATE_UNCERTAIN
-            reason = "a previous attempt did not record a verified outcome; recheck before any retry"
-        elif recorded_state == STATE_FAILED:
+            reason = "a previous attempt on this queue did not record a verified outcome; recover and prepare a fresh queue/approval"
+        elif own_state == STATE_ROLLED_BACK:
+            state = STATE_STALE
+            reason = "this queue batch was rolled back; prepare a fresh queue and fresh approval to re-apply"
+        elif own_state == STATE_FAILED:
             state = STATE_FAILED
-            reason = _text(record.get("detail")) or "a previous attempt failed; a retry needs approval"
+            reason = _text(own_rec.get("detail")) or "a previous attempt failed; a retry needs fresh approval"
+        elif unresolved_prior:
+            state = STATE_UNCERTAIN
+            reason = (
+                "a previous/legacy attempt touching these cells did not record a verified outcome; "
+                "run read-only recovery before retrying with a fresh approval"
+            )
+        elif not own_rec and _text(direct_legacy_latest.get("state")) == STATE_VERIFIED:
+            if precond_status == PRECONDITION_READY:
+                state = STATE_UNCERTAIN
+                reason = (
+                    "a legacy record says this batch was verified, but every target cell still holds "
+                    "its before value; inspect before any retry"
+                )
+            else:
+                state = STATE_SKIPPED
+                reason = "already verified; never replayed"
+        elif not own_rec and _text(direct_legacy_latest.get("state")) == STATE_FAILED:
+            state = STATE_FAILED
+            reason = _text(direct_legacy_latest.get("detail")) or "a previous attempt failed; a retry needs approval"
         elif precondition is not None and precond_status != PRECONDITION_READY:
             if precond_status in (PRECONDITION_APPLIED, PRECONDITION_PARTIAL):
                 state = STATE_UNCERTAIN
@@ -656,15 +910,17 @@ def classify_batches(
         else:
             state = STATE_PENDING
             reason = ""
+
         out.append(
             {
                 "sequence": int(batch.get("sequence") or 0),
                 "batch_id": batch_id,
-                "digest": _text(batch.get("digest")),
+                "digest": batch_digest,
                 "row_count": int(batch.get("row_count") or 0),
                 "state": state,
                 "reason": reason,
                 "approved": approved_ids is None or batch_id in approved_ids,
+                "unresolved_prior_count": len(unresolved_prior),
             }
         )
     return out
@@ -783,24 +1039,14 @@ def reconcile_queue(
     approval: Optional[Mapping[str, Any]] = None,
     batch_preconditions: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Reconcile every queued row into one mutually exclusive outcome.
-
-    Only records that provably belong to this queue are counted. Verified file IDs in another queue
-    never make a row of this queue look verified, and ambiguous legacy records are held.
-    """
+    """Reconcile every queued row into one mutually exclusive outcome aligned with ``classify_batches``."""
     scope = split_journal(journal, queue)
     records = scope["records"]
-    verified_files = {
-        _text(fid)
-        for record in records
-        if _text(record.get("state")) == STATE_VERIFIED
-        for fid in (record.get("file_ids") or [])
-    }
-    attempted_files = {
-        _text(fid)
-        for record in records
-        if _text(record.get("state")) in (STATE_STARTED, STATE_VERIFIED, STATE_FAILED, STATE_UNCERTAIN)
-        for fid in (record.get("file_ids") or [])
+    classified = {
+        item["batch_id"]: item
+        for item in classify_batches(
+            queue, journal, approval=approval, batch_preconditions=batch_preconditions
+        )
     }
     counts = {
         "queued_rows": 0,
@@ -812,13 +1058,18 @@ def reconcile_queue(
     }
     details: List[Dict[str, Any]] = []
     for batch in queue.get("batches") or []:
-        precondition = (batch_preconditions or {}).get(_text(batch.get("batch_id"))) or {}
+        bid = _text(batch.get("batch_id"))
+        b_state = _text((classified.get(bid) or {}).get("state"))
+        precondition = (batch_preconditions or {}).get(bid) or {}
         for fid in batch.get("file_ids") or []:
             counts["queued_rows"] += 1
-            if fid in verified_files:
+            if b_state in (STATE_VERIFIED, STATE_SKIPPED):
                 counts["verified_rows"] += 1
                 outcome = "verified"
-            elif fid in attempted_files:
+            elif b_state == STATE_FAILED:
+                counts["failed_rows"] += 1
+                outcome = "failed"
+            elif b_state == STATE_UNCERTAIN:
                 counts["uncertain_rows"] += 1
                 outcome = "uncertain"
             else:
@@ -827,7 +1078,7 @@ def reconcile_queue(
             details.append(
                 {
                     "file_id": fid,
-                    "batch_id": batch.get("batch_id"),
+                    "batch_id": bid,
                     "outcome": outcome,
                     "precondition": _text(precondition.get("status")),
                 }

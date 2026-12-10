@@ -75,14 +75,13 @@ def _run(config, db, sheets, queue_path, batch_id="", action="run"):
     )
 
 
-def _journal(config):
-    from musicvault.core.sheet_batch_queue import JOURNAL_NAME
+def _journal(config, db=None):
+    """Read durable operation/recovery records (v2.2.7 stores them in SQLite; legacy JSONL is read-only)."""
+    from musicvault.core.sheet_batch_queue import JOURNAL_NAME, load_combined_sheet_history
     from musicvault.cli.v225 import _export_root
 
     path = _export_root(config) / JOURNAL_NAME
-    if not path.exists():
-        return []
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return load_combined_sheet_history(db, path)
 
 
 def _two_row_library(db):
@@ -119,7 +118,7 @@ def test_approved_pilot_runs_through_the_real_entry_point(tmp_path):
     assert sheets.get_cell(2, 5) == "9A"
     assert sheets.get_cell(3, 4) == "158"
     assert result["reconciled"]["counts"]["verified_rows"] == 2
-    states = [record["state"] for record in _journal(config)]
+    states = [record["state"] for record in _journal(config, db)]
     assert states == ["started", "verified"]
 
 
@@ -139,7 +138,7 @@ def test_second_invocation_never_replays_a_verified_batch(tmp_path):
     again = _run(config, db, sheets, prepared["queue_path"], batch_id)
     assert again["status"] == "nothing_to_do"
     assert len(sheets.writes) == writes_after_first
-    assert [record["state"] for record in _journal(config)].count("verified") == 1
+    assert [record["state"] for record in _journal(config, db)].count("verified") == 1
 
 
 def test_approval_needs_the_exact_digest_and_one_named_batch(tmp_path):
@@ -241,7 +240,7 @@ def test_an_independent_edit_holds_only_the_affected_batch(tmp_path):
     assert held["status"] == "held"
     assert held["held"][0]["status"] == "changed"
     assert sheets.get_cell(27, 4) == "999"
-    assert [record["state"] for record in _journal(config)] == []
+    assert [record["state"] for record in _journal(config, db)] == []
 
     # Batch 1 is unaffected by that edit and still runs (re-approved for the restart).
     _approve(config, db, prepared["queue_path"], queue, first["batch_id"])
@@ -267,7 +266,7 @@ def test_uncertain_write_is_recovered_read_only_and_never_replayed(tmp_path):
     failed = _run(config, db, sheets, prepared["queue_path"], batch_id)
     assert failed["status"] == "held"
     assert failed["executions"][0]["status"] == "uncertain"
-    assert [record["state"] for record in _journal(config)] == ["started", "uncertain"]
+    assert [record["state"] for record in _journal(config, db)] == ["started", "uncertain"]
 
     # The cells are at their after values but no verified record proves who wrote them.
     recovery = run_sheet_batches(
@@ -283,8 +282,8 @@ def test_uncertain_write_is_recovered_read_only_and_never_replayed(tmp_path):
     assert recovery["recovery"]["replay_allowed"] is False
     assert recovery["recovery"]["evidence"]["cell_counts"]["expected_after"] == 7
     assert Path(recovery["recovery_path"]).exists()
-    # The original journal lines are kept; the recovery adds one decision line.
-    states = [record["state"] for record in _journal(config)]
+    # The original durable records are kept; recovery persists one SQLite decision record.
+    states = [record["state"] for record in _journal(config, db)]
     assert states[:2] == ["started", "uncertain"]
     assert states[2] == "after_observed_unproven"
 
@@ -387,11 +386,11 @@ def test_preview_exposes_before_after_field_confidence_and_provenance(tmp_path):
     assert by_field[("FID1", "bpm")]["after"] == "170"
     assert by_field[("FID1", "bpm")]["category"] == "fill"
     assert by_field[("FID1", "bpm")]["confidence"] in ("MEDIUM", "HIGH")
-    # The seeded library carries no provider provenance: the preview says so instead of guessing.
-    assert by_field[("FID1", "bpm")]["evidence_source"] == ""
-    assert by_field[("FID1", "bpm")]["missing_provenance"] is True
+    # v2.2.7 (F-02): truthful provenance from the seeded cleared MusicBrainz candidate is preserved.
+    assert by_field[("FID1", "bpm")]["evidence_source"] == "musicbrainz"
+    assert by_field[("FID1", "bpm")]["missing_provenance"] is False
     assert queue["preview_counts"]["cells"] == 7
-    assert queue["preview_counts"]["missing_provenance"] == 7
+    assert queue["preview_counts"]["missing_provenance"] == 0
 
     reviewed = run_sheet_batches(
         config, db, action="preview", queue_path=prepared["queue_path"], batch_id=batch["batch_id"]
