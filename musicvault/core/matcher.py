@@ -147,7 +147,7 @@ def extract_version_tokens(title: str) -> Tuple[str, Set[str], str]:
             elif eq_norm:
                 version_tokens.add(f"edit:{eq_norm}")
             matched_any = True
-        elif re.search(r"\b(?:radio|short|club|clean|vocal|original)\s+edit\b", lower_q) or lower_q == "edit":
+        elif re.search(r"\b(?:radio|short|clean)\s+(?:edit|mix)\b|\b(?:club|vocal|original)\s+edit\b", lower_q) or lower_q == "edit":
             version_tokens.add("radioedit")
             matched_any = True
         if re.search(r"\boriginal(?:\s+(?:mix|version))?\b", lower_q):
@@ -494,8 +494,10 @@ def normalize_key_to_camelot(raw_key: Any) -> str:
         cam_num = ((num + 7 - 1) % 12) + 1
         return f"{cam_num}{'A' if kind == 'm' else 'B'}"
 
-    # 3. Standard musical key (e.g. 'Am', 'A minor', 'F# major', 'Dbm', 'C# min', 'G')
+    # 3. Standard musical key (e.g. 'Am', 'A minor', 'F# major', 'Dbm', 'C# min', 'C sharp minor', 'G')
     s_clean = s.replace("♯", "#").replace("♭", "b")
+    s_clean = re.sub(r"(?i)\b([A-G])\s*[- ]?\s*sharp\b", r"\1#", s_clean)
+    s_clean = re.sub(r"(?i)\b([A-G])\s*[- ]?\s*flat\b", r"\1b", s_clean)
     m_mus = re.fullmatch(
         r"([A-Ga-g][#b]?)\s*(maj(?:or)?|min(?:or)?|m)?",
         s_clean,

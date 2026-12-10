@@ -1779,8 +1779,18 @@ def _resolve_tempo_and_octave(
                 octave_note = f"2x full-time tempo vs half-time reference ({ref_b:g} BPM)"
             break
 
-    # 2. Acoustic double-time pulse-density check (respecting Slowtempo; never auto-halving high-tempo tracks!)
-    if not octave_corrected and subgenre != "Slowtempo" and 70.0 <= chosen_bpm <= 96.0:
+    # 2. Acoustic double-time pulse-density check (respecting Slowtempo & slow non-DJ genres;
+    # never auto-doubling Pop/Country/Rock/Hip-Hop/R&B/etc. without independent 2x corroboration!)
+    _non_doubling_parents = frozenset({
+        "Pop", "Country", "Rock", "Hip-Hop", "R&B", "Folk", "Jazz",
+        "Classical", "Ambient", "Reggae", "Soul", "Funk",
+    })
+    if (
+        not octave_corrected
+        and subgenre != "Slowtempo"
+        and parent_genre not in _non_doubling_parents
+        and 70.0 <= chosen_bpm <= 96.0
+    ):
         dbl_b, dbl_sc = _score_near(chosen_bpm * 2.0)
         if dbl_sc >= combined_scores[chosen_bpm] * 0.80:
             chosen_bpm = dbl_b

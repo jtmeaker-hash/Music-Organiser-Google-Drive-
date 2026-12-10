@@ -239,10 +239,18 @@ def _parent_evidence(
     reason_text = str(getattr(genre, "reason", "") or "").lower()
 
     verified_parents = _candidate_parent_genres(list(candidates), version)
+    # Never conflate a legacy empty-evidence reason ('missing or conflicting') with an actual
+    # parent-genre dispute; conversely, catch explicit multi-parent release conflicts reliably.
+    legacy_missing_phrase = reason_text.strip() == "missing or conflicting"
+    reason_indicates_dispute = (not legacy_missing_phrase) and (
+        "multiple parent genres" in reason_text
+        or "parent_conflict" in reason_text
+        or "disputed" in reason_text
+        or "conflict" in reason_text
+    )
     disputed = bool(
         state == STATE_CONFLICT
-        or "conflict" in reason_text
-        or "disputed" in reason_text
+        or reason_indicates_dispute
         or len(verified_parents) > 1
     )
     supported = ""

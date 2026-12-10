@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 from ..config import Config
 from ..db import Database
 
-VERSION = "2.2.7.1"
+VERSION = "2.2.8"
 
 SHEET_BATCH_MAX_ROWS = 25
 
@@ -1037,6 +1037,25 @@ def discover_sheet_queues(export_dir: Any) -> Dict[str, Any]:
     return {"queues": queues, "skipped": skipped}
 
 
+def _parse_allowed_fields(fields: Optional[Sequence[str]]) -> Tuple[str, ...]:
+    valid = ("bpm", "key", "genre", "subgenre")
+    if not fields:
+        return valid
+    parsed: List[str] = []
+    for raw in fields:
+        for part in str(raw or "").split(","):
+            tok = part.strip().lower()
+            if not tok:
+                continue
+            if tok not in valid:
+                raise RuntimeError(f"Unsupported --field value {tok!r}; expected one of {', '.join(valid)}")
+            if tok not in parsed:
+                parsed.append(tok)
+    if not parsed:
+        return valid
+    return tuple(parsed)
+
+
 def run_sheet_batches(
     config: Config,
     db: Database,
@@ -1045,6 +1064,8 @@ def run_sheet_batches(
     scope: str = "all",
     max_rows: int = SHEET_BATCH_MAX_ROWS,
     selected_file_ids: Optional[Sequence[str]] = None,
+    fields: Optional[Sequence[str]] = None,
+    fill_only: bool = False,
     queue_path: Optional[Any] = None,
     journal_path: Optional[Any] = None,
     confirm_sha256: str = "",
@@ -1092,6 +1113,7 @@ def run_sheet_batches(
         scoped_record,
         split_journal,
         verify_approval,
+        verify_queue_integrity,
     )
     from ..core.sheet_live import (
         build_live_field_plan,
@@ -1131,10 +1153,13 @@ def run_sheet_batches(
             raise RuntimeError("Google authentication is required for a live Sheet read.")
         snapshot = read_sheet_snapshot(sheets, config.sheet_id)
         loaded = _load(config, db, scope)
+        allowed_fields = _parse_allowed_fields(fields)
         plan = build_live_field_plan(
             snapshot,
             loaded["tracks"],
-            approval_id=f"v226-{snapshot.spreadsheet_id[:8]}",
+            fields=allowed_fields,
+            fill_only=bool(fill_only),
+            approval_id=f"v228-{snapshot.spreadsheet_id[:8]}",
             max_row_updates=max_rows,
         )
         queue = build_batch_queue(
@@ -1146,9 +1171,13 @@ def run_sheet_batches(
         )
         print("\n=== SHEET WRITE QUEUE (FULL LEDGER, BOUNDED BATCHES) ===")
         print(f"  Scope label:                {str(label).upper()}")
+        print(f"  Allowed fields:             {', '.join(allowed_fields)}{' (fill-only)' if fill_only else ''}")
         print(f"  Spreadsheet:                {snapshot.spreadsheet_id}")
         print(f"  Read status:                {snapshot.status}")
         print(f"  Write rows in ledger:       {plan.get('counts', {}).get('write', 0)}")
+        full_w = (plan.get("full_counts") or {}).get("write")
+        if full_w is not None and full_w != plan.get("counts", {}).get("write", 0):
+            print(f"  Full 4-field ledger writes: {full_w} (filtered out: {len(plan.get('filtered_out_writes') or [])})")
         counts = plan.get("counts") or {}
         print(f"  Fill / correction / placeholder: {counts.get('fill_write', 0)} / {counts.get('correction_write', 0)} / {counts.get('placeholder_write', 0)}")
         if queue.get("status") != "queued":
@@ -1198,6 +1227,13 @@ def run_sheet_batches(
     queue = dict(payload.get("queue") or payload)
     if not queue.get("queue_sha256"):
         raise RuntimeError("the queue file has no queue digest")
+    if action in ("approve", "run", "resume"):
+        q_integrity = verify_queue_integrity(queue)
+        if not q_integrity.get("valid"):
+            raise RuntimeError(
+                f"the queue file failed SHA-256 integrity verification ({q_integrity.get('reason')}); "
+                "prepare a fresh queue"
+            )
 
     if action == "approve":
         given_digest = str(confirm_sha256 or "").strip()
@@ -1251,11 +1287,12 @@ def run_sheet_batches(
                 print(f"    {item['file_id']} row {item['row_num']} {item.get('name') or ''}")
                 for change in item.get("changes") or []:
                     source = change.get("evidence_source") or "none"
+                    vtype = change.get("value_type") or ("legacy_string" if change.get("field") == "bpm" else "string")
                     flag = " [!] no provenance" if change.get("missing_provenance") else ""
                     print(
                         f"      {change['field']:<9} {change['range']:<12} "
                         f"'{change['before']}' -> '{change['after']}'  "
-                        f"category={change.get('category')} confidence={change.get('confidence') or '-'} "
+                        f"type={vtype} category={change.get('category')} confidence={change.get('confidence') or '-'} "
                         f"evidence={source}{flag}"
                     )
         return {"version": VERSION, "action": action, "queue": queue, "batches": chosen}
@@ -1770,8 +1807,19 @@ def run_sheet_batches(
                 store_kind=SHEET_OP_KIND,
             )
             print(f"  Status: {execution.get('status')}  rows={execution.get('rows_updated')} cells={execution.get('cells_updated')}")
-            print(f"  Read-back: {verification.get('status')} verified={verification.get('verified_cells')} mismatched={verification.get('mismatched_count')}")
-            executions.append({"batch_id": target_batch["batch_id"], "status": execution.get("status"), "execution": execution})
+            print(
+                f"  Read-back: {verification.get('status')} verified={verification.get('verified_cells')} "
+                f"mismatched={verification.get('mismatched_count')} "
+                f"type_verified={verification.get('type_verified', False)}"
+            )
+            executions.append(
+                {
+                    "batch_id": target_batch["batch_id"],
+                    "status": execution.get("status"),
+                    "verification": verification,
+                    "execution": execution,
+                }
+            )
             if not verified:
                 print("  [!] The read-back did not verify this batch. It is not replayed automatically.")
                 held.append(
@@ -2048,3 +2096,104 @@ def run_guided_workflow(
         written = _export("guided_advancement_run", result, config=config)
         print(f"[✓] JSON: {written['json_path']}")
     return result
+
+
+def run_bpm_type_audit(
+    config: Config,
+    db: Database,
+    *,
+    tab: str = "Tracks",
+    propose_repair: bool = False,
+    selected_file_ids: Optional[Sequence[str]] = None,
+    max_rows: int = SHEET_BATCH_MAX_ROWS,
+    label: str = "bpm_type_repair",
+    export: bool = False,
+    sheets_override: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Read-only audit of Google Sheets BPM raw cell types, with optional digest-bound repair proposal."""
+    from ..core.bpm_type_audit import audit_bpm_cell_types, build_bpm_type_repair_queue
+
+    sheets = _resolve_sheets(config, sheets_override)
+    if sheets is None:
+        raise RuntimeError("Google authentication is required for a live Sheet read.")
+    audit = audit_bpm_cell_types(sheets, config.sheet_id, tab=tab)
+    counts = audit.get("counts") or {}
+    print("\n=== BPM RAW CELL TYPE AUDIT (READ-ONLY) ===")
+    print(f"  Spreadsheet:                {config.sheet_id}")
+    print(f"  Inspection method:          {audit.get('type_inspection_method')}")
+    print(f"  Rows audited:               {audit.get('rows_audited', 0)}")
+    print(f"  Numeric integer BPM:        {counts.get('numeric_integer', 0)}")
+    print(f"  String-typed integer BPM:   {counts.get('string_integer', 0)}")
+    print(f"  Empty BPM cells:            {counts.get('empty', 0)}")
+    print(f"  Formula / protected / other: {counts.get('formula', 0)} / {counts.get('protected', 0)} / {counts.get('numeric_float', 0) + counts.get('string_non_integer', 0) + counts.get('other', 0)}")
+    print("  No Sheet cells were modified.")
+
+    result: Dict[str, Any] = {"version": VERSION, "audit": audit, "repair_queue": None, "repair_queue_path": ""}
+    if propose_repair:
+        queue = build_bpm_type_repair_queue(
+            audit,
+            selected_file_ids=selected_file_ids,
+            max_rows=max_rows,
+            label=label,
+        )
+        result["repair_queue"] = queue
+        if queue.get("status") == "queued":
+            qpath = _write_json_file(config, "bpm_type_repair_queue", {"version": VERSION, "queue": queue})
+            result["repair_queue_path"] = str(qpath)
+            qcounts = queue.get("counts") or {}
+            print(f"\n  [Proposal] Type-only repair queue: {qcounts.get('rows', 0)} rows in {qcounts.get('batches', 0)} batch(es)")
+            print(f"  [Proposal] Queue digest:           {queue.get('queue_sha256')}")
+            print(f"  [Proposal] Queue file:             {qpath}")
+            print("  Not executed. Review, preview, and explicitly approve one batch before any write.")
+        else:
+            print(f"  [Proposal] {queue.get('detail') or 'No repairable string-typed integer BPM cells found.'}")
+    if export:
+        written = _export(
+            "bpm_type_audit",
+            result,
+            rows=list(audit.get("string_integer_cells") or []),
+            config=config,
+        )
+        print(f"[✓] JSON: {written['json_path']}")
+    return result
+
+
+def run_trust_benchmark(
+    config: Config,
+    db: Database,
+    *,
+    reference_path: Optional[Any] = None,
+    scope: str = "all",
+    export: bool = False,
+) -> Dict[str, Any]:
+    """Read-only, zero-network trust benchmark and confidence calibration report."""
+    from ..core.trust_benchmark import (
+        format_trust_benchmark_summary,
+        load_reference_dataset,
+        score_trust_benchmark,
+    )
+
+    ref_file = Path(str(reference_path)) if reference_path else (
+        Path(__file__).resolve().parents[2] / "docs" / "benchmark_v228_reference.csv"
+    )
+    if not ref_file.exists():
+        raise RuntimeError(f"Reference benchmark dataset not found: {ref_file}")
+    refs = load_reference_dataset(ref_file)
+    loaded = _load(config, db, scope)
+    report = score_trust_benchmark(
+        refs,
+        loaded["tracks"],
+        label=f"v{VERSION}_cached_replay",
+    )
+    print("\n" + format_trust_benchmark_summary(report))
+    if export:
+        flat_rows = [
+            {"field": f, **t}
+            for f in ("bpm", "key", "genre", "subgenre")
+            for t in (report.get("independent_metrics", {}).get(f, {}).get("tracks") or [])
+        ]
+        written = _export("trust_benchmark", report, rows=flat_rows, config=config)
+        print(f"[✓] JSON: {written['json_path']}")
+        if written.get("csv_path"):
+            print(f"[✓] CSV:  {written['csv_path']}")
+    return {"version": VERSION, "report": report, "reference_path": str(ref_file)}

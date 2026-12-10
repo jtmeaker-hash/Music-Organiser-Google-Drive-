@@ -689,6 +689,8 @@ def _execute_locked(
                     )
             journal.setdefault("folder_creation", {}).update(folder_report)
 
+    prior_totals = totals_from_journal(journal)
+    folder_items_attempted = 0
     selection = select_resumable(journal, pending_items)
     for entry in selection["needs_reconcile"]:
         merge_item_states(
@@ -720,6 +722,19 @@ def _execute_locked(
         )
 
     totals = totals_from_journal(journal)
+    invocation_counts = {
+        "attempted_this_run": len(runnable) + folder_items_attempted,
+        "moved_this_run": max(0, int(totals.get("moved", 0)) - int(prior_totals.get("moved", 0))),
+        "skipped_already_moved": int(prior_totals.get("moved", 0)),
+        "already_correct_this_run": max(
+            0, int(totals.get("already_correct", 0)) - int(prior_totals.get("already_correct", 0))
+        ),
+        "held_or_failed_this_run": max(
+            0,
+            (int(totals.get("held", 0)) + int(totals.get("failed", 0)) + int(totals.get("unknown", 0)))
+            - (int(prior_totals.get("held", 0)) + int(prior_totals.get("failed", 0)) + int(prior_totals.get("unknown", 0))),
+        ),
+    }
     executed = totals["moved"] + totals["applied"] + totals["already_correct"]
     unresolved = totals["held"] + totals["failed"] + totals["unknown"] + totals["pending"]
     status = journal_status_for_counts({}, executed=executed, unresolved=unresolved)
@@ -737,6 +752,8 @@ def _execute_locked(
         "plan_sha256": plan_sha,
         "status": status,
         "counts": totals,
+        "historical_cumulative_counts": dict(totals),
+        "invocation_counts": invocation_counts,
         "state_counts": journal["state_counts"],
         "batches": len(journal.get("batches") or []),
         "folder_creation": folder_report,

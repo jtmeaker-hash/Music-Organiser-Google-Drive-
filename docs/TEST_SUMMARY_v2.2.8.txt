@@ -1,0 +1,30 @@
+MusicVault v2.2.8 — Isolated Verification & Regression Test Summary
+Date: 2026-12-10
+Base commit: 4f86d43f90917e81446f8109295736699cabd77d (origin/release/v2.2.7.1)
+Environment: Isolated git clone (/tmp/mv_v228/repo), isolated virtualenv (/tmp/mv_v228/venv, Python 3.13.5, pytest 9.2.0), isolated TMPDIR / MUSICVAULT_CONFIG_DIR / MUSICVAULT_DEFAULT_EXPORT_DIR, zero live Google Sheets/Drive writes, zero network calls during cached replay.
+
+1. Focused v2.2.7.1 OS-Lock + v2.2.8 Suites
+   Command: python -m pytest -q --tb=short tests/test_v2271_database_self_lock_hotfix.py tests/test_v228_metadata_intelligence_and_benchmark.py tests/test_v228_bpm_filter_numeric_writes_and_drive_counts.py
+   Result:  40 passed, 0 failed, 0 skipped, 0 xfailed in 102.60s (20 OS-lock/entry-point + 20 new v2.2.8 tests)
+
+2. Full Isolated Regression Suite (All 111 Test Files, 1,549 Collected Tests)
+   Collected: 1549 tests across 111 test files (1,529 preserved + 20 new v2.2.8 tests)
+   Shard 1/5 (23 files, rc=0): 290 passed in 398.00s (0:06:38)
+   Shard 2/5 (22 files, rc=0): 269 passed in 242.74s (0:04:02)
+   Shard 3/5 (22 files, rc=0): 302 passed in 190.22s (0:03:10)
+   Shard 4/5 (22 files, rc=0): 304 passed in 203.49s (0:03:23)
+   Shard 5/5 (22 files, rc=0): 384 passed in 155.11s (0:02:35)
+   FULL SUITE TOTAL: 1549 passed, 0 failed, 0 skipped, 0 xfailed, 0 errors (collected=1549) across 111 files in 388.76s (5 strictly disjoint isolated shards)
+
+3. Real CLI Entry Point Smoke Verification (Isolated Snapshot DB, CWD=/tmp)
+   - /tmp/mv_v228/venv/bin/musicvault --version -> musicvault 2.2.8 (rc=0)
+   - /tmp/mv_v228/venv/bin/musicvault sheet-batches --help -> confirms repeatable --field & --fill-only (rc=0)
+   - /tmp/mv_v228/venv/bin/musicvault bpm-type-audit --help -> confirms --propose-repair, --file-id, --max-rows, --export (rc=0)
+   - /tmp/mv_v228/venv/bin/musicvault trust-benchmark --export -> auto-discovers docs/benchmark_v228_reference.json, prints honest BLOCKED/SUPERVISED_ONLY gates, writes versioned JSON+CSV+export_manifest.json (rc=0)
+
+4. Zero-Network Baseline vs Candidate Comparison (socket.create_connection disabled)
+   - Evaluated full 2,295-track consistent DB snapshot + 142-track reference benchmark + post-Gate-3 Sheet plan + post-Gate-4 837-track Source routing: 0 network calls attempted, 0 regressions, +2 independent BPM improvements, 38 false 10ms-tag tempo_conflict holds resolved (50 -> 12), 6 wrong-recording ISRC-conflict HDRR subgenre promotions eliminated, 200 false parent_genre_disputed holds eliminated (251 -> 51).
+
+5. Intentional Test Evolution (2 Files, Zero Weakened Assertions or Skips)
+   - tests/test_stage1_installer.py: updated version expectation 2.2.7.1 -> 2.2.8.
+   - tests/test_v225_rc2_integration.py: extended FakeSheets test helper to track self.raw_grid (UNFORMATTED_VALUE) alongside self.grid (FORMATTED_VALUE), matching Google Sheets API v4 semantics with zero assertion changes.

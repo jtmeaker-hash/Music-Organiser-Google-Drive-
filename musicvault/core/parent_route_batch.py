@@ -893,11 +893,21 @@ def execute_parent_route_batch_plan(
     _write_journal(db, manifest_id, journal, journal_path)
 
     ancestry_cache: Dict[str, List[str]] = {}
+    invocation_counts = {
+        "attempted_this_run": 0,
+        "moved_this_run": 0,
+        "skipped_already_moved": 0,
+        "already_correct_this_run": 0,
+        "held_or_failed_this_run": 0,
+    }
+    touched_this_run: List[str] = []
     for item in items:
         fid = str(item["file_id"])
         prior = journal["items"].get(fid) or {}
         if prior.get("state") in _MOVED_STATES:
+            invocation_counts["skipped_already_moved"] += 1
             continue
+        touched_this_run.append(fid)
         record: Dict[str, Any] = {
             "file_id": fid,
             "name": str(item.get("name") or ""),
@@ -1046,6 +1056,7 @@ def execute_parent_route_batch_plan(
         record["updated_utc"] = _utc_iso()
         _write_journal(db, manifest_id, journal, journal_path)
 
+        invocation_counts["attempted_this_run"] += 1
         try:
             drive.move_file(
                 fid,
@@ -1154,12 +1165,23 @@ def execute_parent_route_batch_plan(
     journal["counts"] = counts
     journal["updated_utc"] = _utc_iso()
     _write_journal(db, manifest_id, journal, journal_path)
+    for fid in touched_this_run:
+        st = str((journal["items"].get(fid) or {}).get("state") or "")
+        if st == "moved":
+            invocation_counts["moved_this_run"] += 1
+        elif st == "already_correct":
+            invocation_counts["already_correct_this_run"] += 1
+        elif st in ("conflict", "failed", "stale_plan", "held_recheck", "unknown_needs_reconcile"):
+            invocation_counts["held_or_failed_this_run"] += 1
+
     moved_records = [rec for fid, rec in journal["items"].items() if rec.get("state") == "moved"]
     return {
         "manifest_id": manifest_id,
         "status": status,
         "plan_sha256": expected,
         "counts": counts,
+        "historical_cumulative_counts": dict(counts),
+        "invocation_counts": invocation_counts,
         "needs_local_repair": sorted(
             str(rec.get("file_id")) for rec in moved_records if rec.get("needs_local_repair")
         ),

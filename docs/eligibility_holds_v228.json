@@ -1,0 +1,158 @@
+{
+  "version": "2.2.8",
+  "generated_utc": "20261210T092526Z",
+  "baseline_sheet_post_g3": {
+    "counts": {
+      "write": 691,
+      "noop": 4795,
+      "hold": 3694,
+      "rows": 2295,
+      "placeholder_write": 12,
+      "correction_write": 0,
+      "fill_write": 679,
+      "by_category": {
+        "fill": 679,
+        "correction": 0,
+        "placeholder_replacement": 12
+      }
+    },
+    "writes_by_field": {
+      "bpm": 648,
+      "key": 31,
+      "subgenre": 12
+    },
+    "holds_by_reason": {
+      "provider_disabled_by_policy": 1874,
+      "placeholder_without_resolved_value": 1022,
+      "tempo_conflict": 50,
+      "provider_terms_not_cleared": 559,
+      "unknown_origin_populated_value": 78,
+      "stale_acoustic_evidence": 82,
+      "empty_structured_provenance": 21,
+      "stale_or_unverified_identity": 8
+    }
+  },
+  "candidate_sheet_post_g3_all_fields": {
+    "counts": {
+      "write": 722,
+      "noop": 4811,
+      "hold": 3647,
+      "rows": 2295,
+      "placeholder_write": 11,
+      "correction_write": 0,
+      "fill_write": 711,
+      "by_category": {
+        "fill": 711,
+        "correction": 0,
+        "placeholder_replacement": 11
+      }
+    },
+    "writes_by_field": {
+      "bpm": 680,
+      "key": 31,
+      "subgenre": 11
+    },
+    "holds_by_reason": {
+      "provider_disabled_by_policy": 1874,
+      "placeholder_without_resolved_value": 1023,
+      "tempo_conflict": 12,
+      "provider_terms_not_cleared": 553,
+      "unknown_origin_populated_value": 74,
+      "stale_acoustic_evidence": 82,
+      "empty_structured_provenance": 21,
+      "stale_or_unverified_identity": 8
+    }
+  },
+  "candidate_sheet_post_g3_bpm_only_fill_only": {
+    "counts": {
+      "write": 680,
+      "noop": 1113,
+      "hold": 502,
+      "rows": 2295,
+      "placeholder_write": 0,
+      "correction_write": 0,
+      "fill_write": 680,
+      "by_category": {
+        "fill": 680,
+        "correction": 0,
+        "placeholder_replacement": 0
+      }
+    },
+    "full_counts": {
+      "write": 722,
+      "noop": 4811,
+      "hold": 3647,
+      "rows": 2295,
+      "placeholder_write": 11,
+      "correction_write": 0,
+      "fill_write": 711,
+      "by_category": {
+        "fill": 711,
+        "correction": 0,
+        "placeholder_replacement": 11
+      }
+    },
+    "filtered_out_write_count": 42,
+    "queue_batches": 28,
+    "queue_rows": 680,
+    "queue_cells": 680
+  },
+  "baseline_routing_post_g4": {
+    "candidates": 837,
+    "candidate_pool_total": 837,
+    "candidate_pool_truncated": false,
+    "evaluated": 837,
+    "eligible": 34,
+    "items": 34,
+    "source_to_vault": 34,
+    "vault_correction": 0,
+    "already_correct": 0,
+    "nested_already_correct": 0,
+    "holds": 782,
+    "holds_by_reason": {
+      "held_ambiguous_destination": 1,
+      "parent_evidence_excluded": 134,
+      "parent_evidence_pending_provider": 7,
+      "parent_genre_confidence_low": 94,
+      "parent_genre_disputed": 251,
+      "parent_genre_unresolved": 94,
+      "recording_identity_not_verified": 201
+    },
+    "deferred": 0,
+    "folder_proposals": 21,
+    "proposed_folders": 2,
+    "explicit_review_required": 34
+  },
+  "candidate_routing_post_g4": {
+    "candidates": 837,
+    "candidate_pool_total": 837,
+    "candidate_pool_truncated": false,
+    "evaluated": 837,
+    "eligible": 34,
+    "items": 34,
+    "source_to_vault": 34,
+    "vault_correction": 0,
+    "already_correct": 0,
+    "nested_already_correct": 0,
+    "holds": 782,
+    "holds_by_reason": {
+      "held_ambiguous_destination": 1,
+      "parent_evidence_excluded": 134,
+      "parent_evidence_pending_provider": 13,
+      "parent_genre_confidence_low": 94,
+      "parent_genre_disputed": 51,
+      "parent_genre_unresolved": 288,
+      "recording_identity_not_verified": 201
+    },
+    "deferred": 0,
+    "folder_proposals": 21,
+    "proposed_folders": 2,
+    "explicit_review_required": 34
+  },
+  "full_library_decision_diff_counts": {
+    "bpm:tempo_conflict -> VAL": 38,
+    "subgenre:VAL -> UNRES": 6,
+    "genre:provider_terms_not_cleared -> UNRES": 6,
+    "genre:UNRES -> VAL": 1
+  }
+}

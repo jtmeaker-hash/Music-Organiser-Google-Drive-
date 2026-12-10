@@ -5028,10 +5028,18 @@ def run_parent_route_batch_execute(
             manual_snapshot=manual_snapshot,
         )
     counts = result.get("counts") or {}
+    inv = result.get("invocation_counts") or {}
     print("\n=== BULK PARENT ROUTE EXECUTION ===")
     print(f"  Journal manifest:           {result.get('manifest_id')}")
     print(f"  Status:                     {result.get('status')}")
-    print(f"  Moved / already correct:    {counts.get('moved', 0)} / {counts.get('already_correct', 0)}")
+    if inv:
+        print(
+            f"  This invocation:            moved={inv.get('moved_this_run', 0)}, "
+            f"attempted={inv.get('attempted_this_run', 0)}, "
+            f"skipped_already_moved={inv.get('skipped_already_moved', 0)}, "
+            f"already_correct={inv.get('already_correct_this_run', 0)}"
+        )
+    print(f"  Historical/cumulative moved / already correct: {counts.get('moved', 0)} / {counts.get('already_correct', 0)}")
     print(f"  Stale / recheck-held:       {counts.get('stale_plan', 0)} / {counts.get('held_recheck', 0)}")
     print(f"  Conflicts / failed:         {counts.get('conflict', 0)} / {counts.get('failed', 0)}")
     print(f"  Needs local repair:         {counts.get('needs_local_repair', 0)}")

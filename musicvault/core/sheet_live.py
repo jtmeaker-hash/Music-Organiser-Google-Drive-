@@ -101,6 +101,7 @@ class CellFact:
     col_index_0: int = 0
     range: str = ""
     detail: str = ""
+    raw_type: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -110,6 +111,7 @@ class CellFact:
             "col_index_0": self.col_index_0,
             "range": self.range,
             "detail": self.detail,
+            "raw_type": self.raw_type,
         }
 
 
@@ -302,6 +304,23 @@ def read_sheet_snapshot(
             reader, spreadsheet_id, range_name, render="FORMULA"
         )
 
+    # Best-effort UNFORMATTED_VALUE read to capture raw cell types (number vs string) without ever
+    # failing legacy readers that don't expose UNFORMATTED_VALUE.
+    unformatted_rows: Optional[List[List[Any]]] = None
+    if hasattr(reader, "read_values"):
+        try:
+            import inspect
+
+            sig_params = inspect.signature(reader.read_values).parameters
+            if "value_render_option" in sig_params:
+                u_rows, _u_err = _read_range(
+                    reader, spreadsheet_id, range_name, render="UNFORMATTED_VALUE"
+                )
+                if isinstance(u_rows, list):
+                    unformatted_rows = u_rows
+        except Exception:  # noqa: BLE001 - raw type inspection is optional during snapshot
+            unformatted_rows = None
+
     protected_ranges, prot_ok, prot_err = _protected_ranges(reader, spreadsheet_id, tab)
     snapshot.protected_ranges = protected_ranges
     snapshot.protection_read_ok = prot_ok
@@ -324,6 +343,11 @@ def read_sheet_snapshot(
             if formula_rows is not None and offset < len(formula_rows)
             else []
         )
+        unformatted_values = (
+            list(unformatted_rows[offset] or [])
+            if unformatted_rows is not None and offset < len(unformatted_rows)
+            else []
+        )
         cells: Dict[str, CellFact] = {}
         for name, slot in FIELD_COLUMNS.items():
             col = int(snapshot.columns.get(slot, slot))
@@ -331,6 +355,19 @@ def read_sheet_snapshot(
             formula_value = (
                 _text(formula_values[col]).strip() if col < len(formula_values) else ""
             )
+            unfmt_cell = unformatted_values[col] if col < len(unformatted_values) else None
+            if not raw_value:
+                cell_raw_type = "empty"
+            elif formula_value.startswith("="):
+                cell_raw_type = "formula"
+            elif isinstance(unfmt_cell, bool):
+                cell_raw_type = "bool"
+            elif isinstance(unfmt_cell, (int, float)):
+                cell_raw_type = "number"
+            elif unformatted_rows is not None and isinstance(unfmt_cell, str) and unfmt_cell != "":
+                cell_raw_type = "string"
+            else:
+                cell_raw_type = "unknown"
             cell_range = f"{tab}!{_col_letter(col + 1)}{row_num}"
             if not snapshot.protection_read_ok:
                 cells[name] = CellFact(
@@ -340,6 +377,7 @@ def read_sheet_snapshot(
                     col_index_0=col,
                     range=cell_range,
                     detail=prot_err or "protected range metadata could not be read",
+                    raw_type=cell_raw_type,
                 )
                 continue
             if _is_protected(row_num, col, snapshot.protected_ranges):
@@ -350,6 +388,7 @@ def read_sheet_snapshot(
                     col_index_0=col,
                     range=cell_range,
                     detail="the cell is inside a protected range",
+                    raw_type=cell_raw_type,
                 )
                 continue
             if formula_value.startswith("="):
@@ -360,6 +399,7 @@ def read_sheet_snapshot(
                     col_index_0=col,
                     range=cell_range,
                     detail="the cell holds a formula",
+                    raw_type="formula",
                 )
                 continue
             if formula_rows is None and raw_value:
@@ -371,6 +411,7 @@ def read_sheet_snapshot(
                     col_index_0=col,
                     range=cell_range,
                     detail=formula_error or "the formula render read was unavailable",
+                    raw_type=cell_raw_type,
                 )
                 continue
             cells[name] = CellFact(
@@ -380,6 +421,7 @@ def read_sheet_snapshot(
                 col_index_0=col,
                 range=cell_range,
                 detail="" if raw_value else "a successful bounded read returned no value",
+                raw_type=cell_raw_type,
             )
         snapshot.rows[fid] = {"row_num": row_num, "cells": cells}
 
@@ -458,13 +500,24 @@ def build_live_field_plan(
     records: Iterable[Mapping[str, Any]],
     *,
     fields: Sequence[str] = ("bpm", "key", "genre", "subgenre"),
+    fill_only: bool = False,
     approval_id: str = "",
     max_row_updates: int = 25,
 ) -> Dict[str, Any]:
     """Build the production write payload from a live snapshot and the authority contract.
 
     ``records`` are the loader records from :func:`musicvault.core.library_authority.load_authority_records`.
+    When ``fields`` is narrowed (e.g. ``("bpm",)``) or ``fill_only=True``, executable cell writes
+    and digests are filtered BEFORE batching while the complete 4-field audit is preserved in
+    ``full_ledger`` / ``full_counts``.
     """
+    valid_fields = ("bpm", "key", "genre", "subgenre")
+    allowed_fields = tuple(
+        f for f in dict.fromkeys(str(x).strip().lower() for x in (fields or valid_fields)) if f in valid_fields
+    )
+    if not allowed_fields:
+        raise ValueError(f"fields must select at least one of {valid_fields}")
+    allowed_set = set(allowed_fields)
     if snapshot.status != "ok":
         return {
             "version": SHEET_LIVE_VERSION,
@@ -475,6 +528,8 @@ def build_live_field_plan(
             "header_writes": [],
             "preview_sha256": "",
             "approval_id": approval_id,
+            "allowed_fields": list(allowed_fields),
+            "fill_only": bool(fill_only),
             "holds": [{"reason": HOLD_SCHEMA if snapshot.status == "schema_invalid" else HOLD_READ_FAILED,
                        "detail": "; ".join(snapshot.errors)}],
             "counts": {"write": 0, "noop": 0, "hold": 1, "rows": 0},
@@ -482,9 +537,22 @@ def build_live_field_plan(
         }
 
     proposals: List[Dict[str, Any]] = []
+    full_ledger: List[Dict[str, Any]] = []
+    filtered_out_writes: List[Dict[str, Any]] = []
     holds: List[Dict[str, Any]] = []
+    full_holds: List[Dict[str, Any]] = []
     row_updates: List[Dict[str, Any]] = []
     counts = {
+        "write": 0,
+        "noop": 0,
+        "hold": 0,
+        "rows": 0,
+        "placeholder_write": 0,
+        "correction_write": 0,
+        "fill_write": 0,
+        "by_category": {CATEGORY_FILL: 0, CATEGORY_CORRECTION: 0, CATEGORY_PLACEHOLDER: 0},
+    }
+    full_counts = {
         "write": 0,
         "noop": 0,
         "hold": 0,
@@ -501,32 +569,36 @@ def build_live_field_plan(
         if not fid:
             continue
         counts["rows"] += 1
+        full_counts["rows"] += 1
         authority = track_authority(record)
         if fid in snapshot.duplicates:
-            holds.append(
-                {
-                    "file_id": fid,
-                    "reason": HOLD_ROW_DUPLICATE,
-                    "rows": snapshot.duplicates[fid],
-                    "detail": "the exact file ID appears on more than one row",
-                }
-            )
+            dup_hold = {
+                "file_id": fid,
+                "reason": HOLD_ROW_DUPLICATE,
+                "rows": snapshot.duplicates[fid],
+                "detail": "the exact file ID appears on more than one row",
+            }
+            holds.append(dup_hold)
+            full_holds.append(dup_hold)
             counts["hold"] += 1
+            full_counts["hold"] += 1
             continue
         row = snapshot.rows.get(fid)
         if row is None:
-            holds.append(
-                {
-                    "file_id": fid,
-                    "reason": HOLD_ROW_MISSING,
-                    "detail": "no Tracks row carries this exact file ID",
-                }
-            )
+            miss_hold = {
+                "file_id": fid,
+                "reason": HOLD_ROW_MISSING,
+                "detail": "no Tracks row carries this exact file ID",
+            }
+            holds.append(miss_hold)
+            full_holds.append(miss_hold)
             counts["hold"] += 1
+            full_counts["hold"] += 1
             continue
         cell_writes: List[Dict[str, Any]] = []
         field_changes: List[Dict[str, Any]] = []
-        for name in fields:
+        for name in valid_fields:
+            in_scope = name in allowed_set
             entry = authority["fields"].get(name) or {}
             cell: CellFact = row["cells"].get(name) or CellFact()
             resolved = _text(entry.get("resolved_value"))
@@ -538,31 +610,44 @@ def build_live_field_plan(
                 "row_num": int(row["row_num"]),
                 "cell_state": cell.state,
                 "current_value": cell.value,
+                "current_raw_type": cell.raw_type,
                 "proposed_value": resolved,
                 "confidence": confidence,
                 "provenance": list(entry.get("provenance") or []),
                 "range": cell.range,
             }
+
+            def _record_hold(reason: str, detail: str) -> None:
+                h = {**base, "reason": reason, "detail": detail}
+                full_holds.append(h)
+                full_counts["hold"] += 1
+                if in_scope:
+                    holds.append(h)
+                    counts["hold"] += 1
+
+            def _record_noop(reason: str) -> None:
+                p = {**base, "outcome": OUTCOME_NOOP, "reason": reason}
+                full_ledger.append(p)
+                full_counts["noop"] += 1
+                if in_scope:
+                    proposals.append(p)
+                    counts["noop"] += 1
+
             if cell.state == CELL_UNKNOWN:
-                holds.append({**base, "reason": HOLD_CELL_UNKNOWN, "detail": cell.detail})
-                counts["hold"] += 1
+                _record_hold(HOLD_CELL_UNKNOWN, cell.detail)
                 continue
             if cell.state == CELL_FORMULA:
-                holds.append({**base, "reason": HOLD_CELL_FORMULA, "detail": cell.detail})
-                counts["hold"] += 1
+                _record_hold(HOLD_CELL_FORMULA, cell.detail)
                 continue
             if cell.state == CELL_PROTECTED:
-                holds.append({**base, "reason": HOLD_CELL_PROTECTED, "detail": cell.detail})
-                counts["hold"] += 1
+                _record_hold(HOLD_CELL_PROTECTED, cell.detail)
                 continue
             auth_hold = _text(entry.get("hold_reason"))
             if auth_hold == "manual_lock":
-                holds.append({**base, "reason": HOLD_MANUAL, "detail": "a manual lock owns this field"})
-                counts["hold"] += 1
+                _record_hold(HOLD_MANUAL, "a manual lock owns this field")
                 continue
             if entry.get("conflicts") or auth_hold == "genuine_recording_conflict":
-                holds.append({**base, "reason": HOLD_CONFLICT, "detail": "an unresolved conflict holds this field"})
-                counts["hold"] += 1
+                _record_hold(HOLD_CONFLICT, "an unresolved conflict holds this field")
                 continue
             if auth_hold in (
                 HOLD_PROVIDER_DISABLED,
@@ -574,43 +659,22 @@ def build_live_field_plan(
                 HOLD_QUARANTINE,
                 HOLD_AUTHORITY_UNREADABLE,
             ):
-                holds.append({**base, "reason": auth_hold, "detail": f"held by shared authority policy: {auth_hold}"})
-                counts["hold"] += 1
+                _record_hold(auth_hold, f"held by shared authority policy: {auth_hold}")
                 continue
             if cell.value and is_placeholder_value(name, cell.value) and (
                 not resolved or is_placeholder_value(name, resolved)
             ):
-                # A placeholder with no real replacement stays visible as a hold, not as a no-op.
-                holds.append(
-                    {
-                        **base,
-                        "reason": HOLD_PLACEHOLDER_UNRESOLVED,
-                        "detail": "no non-placeholder resolved value is available",
-                    }
-                )
-                counts["hold"] += 1
+                _record_hold(HOLD_PLACEHOLDER_UNRESOLVED, "no non-placeholder resolved value is available")
                 continue
             if not resolved:
-                proposals.append({**base, "outcome": OUTCOME_NOOP, "reason": HOLD_NO_VALUE})
-                counts["noop"] += 1
+                _record_noop(HOLD_NO_VALUE)
                 continue
             if cell.value and values_agree(name, cell.value, resolved):
-                proposals.append({**base, "outcome": OUTCOME_NOOP, "reason": "already_correct"})
-                counts["noop"] += 1
+                _record_noop("already_correct")
                 continue
-            # The three exact field placeholders are unfinished metadata. They are a separate,
-            # reviewable category. A placeholder is never a blanket permission to overwrite, and a
-            # manual lock or conflict above still holds it.
             placeholder = bool(cell.value) and is_placeholder_value(name, cell.value)
             if placeholder and is_placeholder_value(name, resolved):
-                holds.append(
-                    {
-                        **base,
-                        "reason": HOLD_PLACEHOLDER_UNRESOLVED,
-                        "detail": "the resolved value is also a placeholder",
-                    }
-                )
-                counts["hold"] += 1
+                _record_hold(HOLD_PLACEHOLDER_UNRESOLVED, "the resolved value is also a placeholder")
                 continue
             category = (
                 CATEGORY_PLACEHOLDER
@@ -620,39 +684,58 @@ def build_live_field_plan(
                 else CATEGORY_FILL
             )
             if _LEVEL_RANK.get(confidence, 0) < floor:
-                holds.append({**base, "reason": HOLD_LOW_CONFIDENCE, "detail": f"confidence {confidence or 'unknown'}"})
-                counts["hold"] += 1
+                _record_hold(HOLD_LOW_CONFIDENCE, f"confidence {confidence or 'unknown'}")
                 continue
             if not base["provenance"]:
-                holds.append(
-                    {
-                        **base,
-                        "reason": HOLD_PROVENANCE_EMPTY,
-                        "detail": "no truthful structured provenance backs this proposed write",
-                    }
-                )
-                counts["hold"] += 1
+                _record_hold(HOLD_PROVENANCE_EMPTY, "no truthful structured provenance backs this proposed write")
                 continue
             if (
                 cell.value
                 and not placeholder
                 and not _machine_owned(name, cell.value, resolved=resolved, durable=durable)
             ):
-                holds.append(
-                    {
-                        **base,
-                        "reason": HOLD_UNKNOWN_ORIGIN,
-                        "detail": "the populated value is not demonstrably machine-written",
-                    }
-                )
-                counts["hold"] += 1
+                _record_hold(HOLD_UNKNOWN_ORIGIN, "the populated value is not demonstrably machine-written")
                 continue
+
+            # Record on the complete 4-field ledger regardless of field/fill filter.
+            value_type = "number" if name == "bpm" else "string"
+            full_prop = {
+                **base,
+                "outcome": OUTCOME_WRITE,
+                "reason": category,
+                "category": category,
+                "placeholder": placeholder,
+                "value_type": value_type,
+            }
+            full_ledger.append(full_prop)
+            full_counts["write"] += 1
+            full_counts["by_category"][category] += 1
+            if placeholder:
+                full_counts["placeholder_write"] += 1
+            elif cell.value:
+                full_counts["correction_write"] += 1
+            else:
+                full_counts["fill_write"] += 1
+
+            # Apply explicit field allowlist and fill-only filter BEFORE executable batch/digest!
+            if not in_scope:
+                filtered_out_writes.append({**full_prop, "filtered_reason": "field_not_in_allowlist"})
+                continue
+            if fill_only and category != CATEGORY_FILL:
+                filtered_out_writes.append({**full_prop, "filtered_reason": "fill_only_policy"})
+                proposals.append({**base, "outcome": OUTCOME_NOOP, "reason": "filtered_by_fill_only_policy"})
+                counts["noop"] += 1
+                continue
+
             cell_writes.append(
                 {
                     "range": cell.range,
                     "col_index_0": int(cell.col_index_0),
                     "before": cell.value,
                     "after": resolved,
+                    "field": name,
+                    "value_type": value_type,
+                    "before_value_type": cell.raw_type or ("empty" if not cell.value else "unknown"),
                 }
             )
             field_changes.append(
@@ -661,6 +744,7 @@ def build_live_field_plan(
                     "range": cell.range,
                     "before": cell.value,
                     "after": resolved,
+                    "value_type": value_type,
                     "confidence": confidence,
                     "provenance": list(entry.get("provenance") or []),
                     "correction": bool(cell.value),
@@ -668,15 +752,7 @@ def build_live_field_plan(
                     "placeholder": placeholder,
                 }
             )
-            proposals.append(
-                {
-                    **base,
-                    "outcome": OUTCOME_WRITE,
-                    "reason": category,
-                    "category": category,
-                    "placeholder": placeholder,
-                }
-            )
+            proposals.append(full_prop)
             counts["write"] += 1
             counts["by_category"][category] += 1
             if placeholder:
@@ -699,11 +775,13 @@ def build_live_field_plan(
 
     from .sheets_sync import _compute_preview_sha256
 
-    scope = {
+    scope: Dict[str, Any] = {
         "selected_file_ids": sorted({item["file_id"] for item in row_updates}),
-        "fields": sorted({str(name) for name in fields}),
+        "fields": sorted(allowed_fields),
         "catalogue_only": False,
     }
+    if fill_only:
+        scope["fill_only"] = True
     digest = _compute_preview_sha256(snapshot.spreadsheet_id, row_updates, [], scope=scope)
     fingerprint = snapshot_fingerprint(snapshot)
     # The full ledger is always returned. A bounded plan never truncates or omits a proposal; the
@@ -711,6 +789,12 @@ def build_live_field_plan(
     ledger = {
         "write_rows": row_updates,
         "ledger": proposals,
+        "full_ledger": full_ledger,
+        "full_holds": full_holds,
+        "full_counts": full_counts,
+        "filtered_out_writes": filtered_out_writes,
+        "allowed_fields": list(allowed_fields),
+        "fill_only": bool(fill_only),
         "eligible_row_count": len(row_updates),
         "snapshot_fingerprint": fingerprint,
     }
@@ -750,6 +834,7 @@ def build_live_field_plan(
         "approval_id": approval_id or f"v225-{digest[:16]}",
         "selected_file_ids": scope["selected_file_ids"],
         "pilot_fields": scope["fields"],
+        "fill_only": bool(fill_only),
         "catalogue_only": False,
         "metadata_only": True,
         "max_row_updates": int(max_row_updates),

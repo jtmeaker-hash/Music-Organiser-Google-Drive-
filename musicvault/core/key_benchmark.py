@@ -34,6 +34,7 @@ _CAMELOT_MAJOR_PC = {
 RELATION_EXACT = "exact"
 RELATION_RELATIVE = "relative_major_minor"
 RELATION_PARALLEL = "parallel_major_minor"
+RELATION_ADJACENT = "adjacent_camelot"
 RELATION_OTHER = "other"
 
 
@@ -84,6 +85,10 @@ def key_relation(predicted: Any, expected: Any) -> str:
         return RELATION_RELATIVE
     if p_tonic == e_tonic and p_mode != e_mode:
         return RELATION_PARALLEL
+    if p_mode == e_mode:
+        p_num, e_num = int(pred[:-1]), int(exp[:-1])
+        if min((p_num - e_num) % 12, (e_num - p_num) % 12) == 1:
+            return RELATION_ADJACENT
     return RELATION_OTHER
 
 
@@ -203,7 +208,13 @@ def score_benchmark(
             continue
         by_id[fid] = row
 
-    relation_counts = {RELATION_EXACT: 0, RELATION_RELATIVE: 0, RELATION_PARALLEL: 0, RELATION_OTHER: 0}
+    relation_counts = {
+        RELATION_EXACT: 0,
+        RELATION_RELATIVE: 0,
+        RELATION_PARALLEL: 0,
+        RELATION_ADJACENT: 0,
+        RELATION_OTHER: 0,
+    }
     bpm_exact = bpm_within_1 = bpm_octave_error = 0
     key_rows: List[Dict[str, Any]] = []
     measured = 0

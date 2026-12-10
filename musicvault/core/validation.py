@@ -383,10 +383,16 @@ def parent_route_eligibility(
 
     genre = fields["genre"]
     reason_text = (genre.reason or "").lower()
+    legacy_missing_phrase = reason_text.strip() == "missing or conflicting"
+    reason_indicates_dispute = (not legacy_missing_phrase) and (
+        "multiple parent genres" in reason_text
+        or "parent_conflict" in reason_text
+        or "disputed" in reason_text
+        or "conflict" in reason_text
+    )
     if (
         genre.state == STATE_CONFLICT
-        or "conflict" in reason_text
-        or "disputed" in reason_text
+        or reason_indicates_dispute
         or len(_candidate_parent_genres(candidates, version)) > 1
     ):
         return False, "parent_genre_disputed"

@@ -66,6 +66,7 @@ from .cli.menu import main_menu
 from .cli.v225 import (
     run_acoustic_modes,
     run_authority_report,
+    run_bpm_type_audit,
     run_catalogue_authority,
     run_export_status,
     run_genre_quality,
@@ -75,6 +76,7 @@ from .cli.v225 import (
     run_research_plan,
     run_sheet_batches,
     run_sheet_field_plan,
+    run_trust_benchmark,
     run_work_report,
 )
 from .cli.wizard import run_setup_wizard
@@ -1120,6 +1122,17 @@ def build_parser() -> argparse.ArgumentParser:
     sb_p.add_argument("--max-rows", type=int, default=25, help="Changed rows per batch (1-25)")
     sb_p.add_argument("--max-batches", type=int, default=1)
     sb_p.add_argument("--file-id", action="append", default=[], help="Exact IDs for a pilot batch (repeatable)")
+    sb_p.add_argument(
+        "--field",
+        action="append",
+        default=[],
+        help="Allowlist field(s) to queue before digest generation (repeatable: bpm, key, genre, subgenre)",
+    )
+    sb_p.add_argument(
+        "--fill-only",
+        action="store_true",
+        help="Allow empty-cell fills only (refuse corrections and placeholder replacements)",
+    )
     sb_p.add_argument("--queue-path", type=str, default="", help="Saved queue file for approve/run/resume")
     sb_p.add_argument("--journal", type=str, default="", help="Journal file (default: export directory)")
     sb_p.add_argument("--confirm-sha256", type=str, default="", help="Exact queue digest printed by prepare")
@@ -1133,6 +1146,29 @@ def build_parser() -> argparse.ArgumentParser:
     )
     gq_p.add_argument("--scope", choices=("source", "vault", "all"), default="all")
     gq_p.add_argument("--export", action="store_true")
+
+    bta_p = subparsers.add_parser(
+        "bpm-type-audit",
+        help="Read-only audit of raw Google Sheets BPM cell types (with optional digest-bound type-only repair proposal)",
+    )
+    bta_p.add_argument("--tab", type=str, default="Tracks", help="Tracks tab name")
+    bta_p.add_argument(
+        "--propose-repair",
+        action="store_true",
+        help="Generate an optional digest-bound type-only repair queue (never executed automatically)",
+    )
+    bta_p.add_argument("--file-id", action="append", default=[], help="Exact file IDs to include in repair proposal")
+    bta_p.add_argument("--max-rows", type=int, default=25, help="Rows per repair batch (1-25)")
+    bta_p.add_argument("--label", type=str, default="bpm_type_repair")
+    bta_p.add_argument("--export", action="store_true")
+
+    tb_p = subparsers.add_parser(
+        "trust-benchmark",
+        help="Score cached metadata decisions against the frozen v2.2.8 trust benchmark (read-only, zero network)",
+    )
+    tb_p.add_argument("--reference", type=str, default="", help="Path to CSV/JSON reference dataset")
+    tb_p.add_argument("--scope", choices=("source", "vault", "all"), default="all")
+    tb_p.add_argument("--export", action="store_true")
 
     wr_p = subparsers.add_parser("work-report", help="Reconcile the latest run's counts (read-only)")
     wr_p.add_argument("--export", action="store_true")
@@ -2356,12 +2392,35 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 max_rows=args.max_rows,
                 max_batches=args.max_batches,
                 selected_file_ids=args.file_id or None,
+                fields=args.field or None,
+                fill_only=bool(args.fill_only),
                 queue_path=Path(args.queue_path) if args.queue_path else None,
                 journal_path=Path(args.journal) if args.journal else None,
                 confirm_sha256=args.confirm_sha256,
                 batch_id=args.batch_id,
                 label=args.label,
                 tab=args.tab,
+                export=args.export,
+            )
+            return 0
+        elif args.command == "bpm-type-audit":
+            run_bpm_type_audit(
+                config,
+                db,
+                tab=args.tab,
+                propose_repair=bool(args.propose_repair),
+                selected_file_ids=args.file_id or None,
+                max_rows=args.max_rows,
+                label=args.label,
+                export=args.export,
+            )
+            return 0
+        elif args.command == "trust-benchmark":
+            run_trust_benchmark(
+                config,
+                db,
+                reference_path=Path(args.reference) if args.reference else None,
+                scope=args.scope,
                 export=args.export,
             )
             return 0

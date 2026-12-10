@@ -1,5 +1,90 @@
 # Changelog
 
+## 2.2.8 — Metadata Intelligence, Trust Calibration & Typed BPM Sheet Writes
+
+Quality-focused release built directly on verified `origin/release/v2.2.7.1`
+(`4f86d43f90917e81446f8109295736699cabd77d`), preserving the operationally validated
+v2.2.7.1 execution architecture, single lock-ownership contract, SQLite schema
+(`SCHEMA_VERSION = 4`), `QUEUE_VERSION = "v2.2.7_sheet_batch_queue"` legacy compatibility,
+and provider licensing/disabled-provider boundaries. No live Google Drive/Sheets writes,
+folder creations, moves, deletes, tag rewrites, or broad scans were executed by this build.
+See `docs/REPORT_v2.2.8.md`, `docs/benchmark_v228_reference.csv`, and
+`docs/benchmark_v228_reference.json` for frozen baseline vs candidate metrics, Wilson 95%
+calibration intervals, decision diffs, and owner handoff instructions.
+
+### Added
+
+- **Independent Trust Benchmark & Confidence Calibration (`musicvault/core/trust_benchmark.py`, `docs/benchmark_v228_reference.csv`, `docs/benchmark_v228_reference.json`, CLI `trust-benchmark`, menu option `65`)**:
+  - Frozen, exact-file-ID 142-track reference dataset separating `held_out_acceptance` (21),
+    `dev_calibration` (17), `diagnostic_adversarial` (15), `routing_regression` (5 Gate 4 live moves,
+    excluded from independent genre truth), `provisional_user_crosscheck` (24 Gate 3 user cross-checks,
+    excluded from independent ground truth), and `stratified_library_sample` (60 fixed-seed `20261210`
+    Source/Vault tracks).
+  - Read-only, zero-network scoring per field, split, and confidence tier with Wilson 95% confidence
+    intervals, leakage guard (refusing same-family predictor/truth overlap), confusion matrices,
+    BPM exact / `±1` / half-double breakdowns, Key exact / relative / parallel / adjacent Camelot
+    mismatch diagnostics, and honest acceptance gates (`BLOCKED` for unattended BPM when `<100`
+    independent labels or `<98%` exact; `BLOCKED / SUPERVISED_ONLY` for key/genre/subgenre).
+- **Explicit BPM-Only Field Filter & Fill-Only Policy (`musicvault/core/sheet_live.py`, `musicvault/core/sheet_batch_queue.py`, `musicvault/cli/v225.py`, `musicvault/__main__.py`, `musicvault/cli/menu.py`)**:
+  - Added repeatable `--field` (`bpm`, `key`, `genre`, `subgenre`) and `--fill-only` to `sheet-batches`
+    and made BPM-only fill-only the recommended default path in menu option `60`.
+  - Filtering runs strictly before batching and SHA-256 digest generation while preserving the
+    complete 4-field ledger in `full_ledger` / `full_counts`. Mixed-field rows contribute ONLY
+    allowed field cells.
+  - Added `verify_queue_integrity()` and batch-digest approval binding in `classify_batches` and
+    `run_sheet_batches` to reject tampered queues or batch digests before any write.
+- **True Integer Numeric BPM Serialization & Raw Cell Type Verification (`musicvault/services/sheets.py`, `musicvault/core/sheets_sync.py`, `musicvault/core/sheet_live.py`)**:
+  - v2.2.8 BPM cell writes carry `value_type="number"` and serialize as true Python `int` under
+    `valueInputOption="RAW"`, so Google Sheets stores `userEnteredValue.numberValue` instead of
+    `stringValue`. Camelot keys, genres, subgenres, headers, and empty cells remain text `str`.
+  - Added `read_cells_user_entered` (`spreadsheets.get(includeGridData=True)`) and
+    `UNFORMATTED_VALUE` support on `SheetsService` / `ControlledSheetsService`; post-write read-back
+    verifies BOTH canonical value and raw `numberValue` type (reporting `type_mismatch` on string
+    storage). Rollback preserves original raw cell types (`empty` / `number` / `string`).
+  - Legacy v2.2.7 string-BPM queues and rollback manifests remain compatible without mutating
+    legacy queue/approval bytes.
+- **Read-Only BPM Raw Cell Type Audit & Optional Digest-Bound Type-Only Repair Proposal (`musicvault/core/bpm_type_audit.py`, CLI `bpm-type-audit`, menu option `64`)**:
+  - Read-only audit classifying every Tracks BPM cell (`numeric_integer`, `string_integer`,
+    `numeric_float`, `string_non_integer`, `empty`, `formula`, `protected`, `other`).
+  - Optional `--propose-repair` generates a bounded (`<=25` rows/batch), digest-bound type-only
+    repair queue targeting ONLY unprotected non-formula `string_integer` cells while preserving
+    exact integer values and restoring original `stringValue` on rollback. Never auto-executed.
+- **Drive Per-Invocation vs Historical/Cumulative Move Counts (`musicvault/core/parent_route_batch.py`, `musicvault/core/master_parent.py`, `musicvault/cli/commands.py`, `musicvault/cli/v223.py`)**:
+  - Explicitly labels cumulative journal totals as `Historical/cumulative` and reports safe
+    per-invocation `invocation_counts` (`moved_this_run`, `attempted_this_run`,
+    `skipped_already_moved`, `already_correct_this_run`, `held_or_failed_this_run`) without
+    altering journal semantics or resetting progress.
+
+### Fixed
+
+- **Parent Genre Disputed vs Unresolved Misattribution (`musicvault/core/rules.py`, `musicvault/core/eligibility.py`, `musicvault/core/validation.py`)**:
+  - Separated empty-evidence reason `"no recording-supported evidence"` from `"conflicting evidence"`
+    and replaced naive `"conflict" in reason_text` matching on `"missing or conflicting"`.
+  - Reduced false `parent_genre_disputed` Source routing holds from `251` to `51` (`200` tracks
+    with broad/empty tags honestly reclassified to `parent_genre_unresolved` / `parent_evidence_pending_provider`),
+    while ensuring genuine multi-parent Discogs releases (`Happy Hardcore + Hardcore`) remain
+    accurately classified as `parent_genre_disputed`.
+- **Wrong-Recording HDRR `ISRC conflict` Subgenre Leakage (`musicvault/core/rules.py`)**:
+  - Enforced `candidate_identity_rejected(c)` inside both `candidate_field_values()` and
+    `evaluate_hdrr_subgenre_policy()`, eliminating 6 wrong-recording HDRR subgenre promotions
+    (including `Hyperverb & Bumloco - Is This A Dream (Bumloco Remix)`).
+- **Local Acoustic Self-Identity & Cleared MusicBrainz ISRC Reuse (`musicvault/core/rules.py`, `musicvault/core/library_authority.py`)**:
+  - Prevented non-stale `Local Acoustic DSP` candidates from being rejected by legacy filename-in-title
+    `Identity mismatch` stamps while keeping stale (`is_stale=True`) and external mismatches rejected.
+  - Added cleared-provider-only `MusicBrainz` verified ISRC cross-verification for `HDRR` `Text only`
+    candidates without ever promoting disabled `SonoVault` or uncleared `Audiometa` ISRCs.
+- **Tempo Resolution 10ms-Quantized Tag False Holds & Non-DJ Octave Doubling Guards (`musicvault/core/tempo_resolution.py`, `musicvault/core/library_authority.py`, `musicvault/core/acoustic.py`)**:
+  - Recognized exact 10ms beat-period quantization exclusively on `embedded_tag` BPMs (e.g. `153.8`
+    for `155 BPM`, `171.4` for `170 BPM`), reducing false `tempo_conflict` holds from `50` to `12`
+    (`+2` benchmark improvements, `0` regressions) without weakening real or catalogue disagreements.
+  - Passed `octave_corrected` into `resolve_tempo()` so uncorroborated Pop/Country octave jumps
+    (`77 -> 154`, `80 -> 160`) hold honestly as `half_double_ambiguity` rather than `rounding_only`,
+    and guarded `acoustic.py` 2x pulse-subdivision doubling for slow/non-DJ parent genres.
+- **Key Diagnostics, Enharmonics & Version Matching (`musicvault/core/key_benchmark.py`, `musicvault/core/matcher.py`)**:
+  - Added `adjacent_camelot` diagnostic mismatch class (never counted as correct), spelled-out
+    sharp/flat normalization (`C sharp minor`, `F-sharp major`), and `Radio Mix` edition matching
+    without breaking `Extended Club Mix`.
+
 ## 2.2.7.1 — Surgical database self-lock hotfix
 
 Unblocks real production CLI and interactive-menu execution of the approved Gate 2 Sheet pilot

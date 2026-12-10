@@ -160,7 +160,7 @@ def _sha256(payload: Any) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
-def _batch_scope(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+def _batch_scope(rows: Sequence[Mapping[str, Any]], *, fill_only: bool = False) -> Dict[str, Any]:
     """The exact execution scope. Field names come from ``field_changes``.
 
     The production executor validates ``field_changes`` against ``pilot_fields``. A ``cell_writes``
@@ -173,20 +173,89 @@ def _batch_scope(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
         for change in (row.get("field_changes") or [])
         if _text(change.get("field"))
     }
-    return {
+    scope: Dict[str, Any] = {
         "selected_file_ids": sorted({_text(row.get("file_id")) for row in rows}),
         "fields": sorted(fields),
         "catalogue_only": False,
     }
+    if fill_only:
+        scope["fill_only"] = True
+    return scope
 
 
-def compute_batch_digest(spreadsheet_id: str, rows: Sequence[Mapping[str, Any]]) -> str:
+def compute_batch_digest(
+    spreadsheet_id: str, rows: Sequence[Mapping[str, Any]], *, fill_only: bool = False
+) -> str:
     """Digest one batch exactly as the production executor recomputes it."""
     from .sheets_sync import _compute_preview_sha256
 
     return _compute_preview_sha256(
-        str(spreadsheet_id or ""), list(rows), [], scope=_batch_scope(rows)
+        str(spreadsheet_id or ""), list(rows), [], scope=_batch_scope(rows, fill_only=fill_only)
     )
+
+
+def verify_queue_integrity(queue: Mapping[str, Any]) -> Dict[str, Any]:
+    """Verify a saved queue file's manifest SHA-256 and every batch digest (tamper detection)."""
+    recorded_sha = _text(queue.get("queue_sha256"))
+    manifest = queue.get("manifest")
+    if not recorded_sha:
+        return {"valid": False, "reason": "missing queue_sha256"}
+    if not isinstance(manifest, Mapping):
+        # Legacy synthetic queues in unit tests without manifest dict
+        return {"valid": True, "reason": "no_manifest_legacy"}
+    recomputed_sha = _sha256(manifest)
+    if recomputed_sha != recorded_sha:
+        return {
+            "valid": False,
+            "reason": "queue manifest SHA-256 mismatch (queue file was modified after prepare)",
+            "recorded": recorded_sha,
+            "recomputed": recomputed_sha,
+        }
+    manifest_batches = {
+        _text(b.get("batch_id")): _text(b.get("digest"))
+        for b in (manifest.get("batches") or [])
+        if isinstance(b, Mapping)
+    }
+    fill_only = bool(queue.get("fill_only", False))
+    allowed_fields = set(queue.get("allowed_fields") or [])
+    spreadsheet_id = _text(queue.get("spreadsheet_id"))
+    for batch in queue.get("batches") or []:
+        bid = _text(batch.get("batch_id"))
+        bdigest = _text(batch.get("digest"))
+        if manifest_batches and manifest_batches.get(bid) != bdigest:
+            return {"valid": False, "reason": f"batch {bid!r} digest disagrees with queue manifest"}
+        rows = list(batch.get("rows") or [])
+        if rows:
+            recomp_batch = compute_batch_digest(spreadsheet_id, rows, fill_only=fill_only)
+            if recomp_batch != bdigest:
+                return {"valid": False, "reason": f"batch {bid!r} payload failed SHA-256 verification"}
+            if allowed_fields:
+                bad_fields = sorted(
+                    {
+                        _text(fc.get("field"))
+                        for r in rows
+                        for fc in (r.get("field_changes") or [])
+                        if _text(fc.get("field")) and _text(fc.get("field")) not in allowed_fields
+                    }
+                )
+                if bad_fields:
+                    return {
+                        "valid": False,
+                        "reason": f"batch {bid!r} carries field(s) outside allowed_fields: {', '.join(bad_fields)}",
+                    }
+            if fill_only:
+                non_fill = [
+                    _text(fc.get("range"))
+                    for r in rows
+                    for fc in (r.get("field_changes") or [])
+                    if _text(fc.get("category")) != "fill" or _text(fc.get("before")).strip() != ""
+                ]
+                if non_fill:
+                    return {
+                        "valid": False,
+                        "reason": f"batch {bid!r} violates fill_only policy at {non_fill[0]}",
+                    }
+    return {"valid": True, "reason": "ok", "recorded": recorded_sha, "recomputed": recomputed_sha}
 
 
 def queue_scope(queue: Mapping[str, Any]) -> Dict[str, str]:
@@ -328,14 +397,21 @@ def build_batch_queue(
     limit = max(1, min(int(max_rows or BATCH_MAX_ROWS), BATCH_MAX_ROWS))
     spreadsheet_id = _text(plan.get("spreadsheet_id"))
     status = _text(plan.get("status")) or "unknown"
+    allowed_fields = list(plan.get("allowed_fields") or [])
+    fill_only = bool(plan.get("fill_only", False))
+    type_only_repair = bool(plan.get("type_only_repair", False))
     base: Dict[str, Any] = {
         "version": QUEUE_VERSION,
+        "serialization_contract": "v2.2.8_typed_bpm",
         "label": label,
         "tab": _text(tab) or "Tracks",
         "status": status,
         "spreadsheet_id": spreadsheet_id,
         "snapshot_fingerprint": _text(plan.get("snapshot_fingerprint")),
         "max_rows_per_batch": limit,
+        "allowed_fields": allowed_fields,
+        "fill_only": fill_only,
+        "type_only_repair": type_only_repair,
         "batches": [],
         "queue_sha256": "",
         "counts": {"batches": 0, "rows": 0, "cells": 0, "hold": 0, "noop": 0},
@@ -383,7 +459,7 @@ def build_batch_queue(
     for index in range(0, len(ordered), limit):
         chunk = ordered[index : index + limit]
         file_ids = [_text(row.get("file_id")) for row in chunk]
-        digest = compute_batch_digest(spreadsheet_id, chunk)
+        digest = compute_batch_digest(spreadsheet_id, chunk, fill_only=fill_only)
         batch_holds = [hold for hold in holds_all if _text(hold.get("file_id")) in set(file_ids)]
         batch_noops = [
             proposal
@@ -430,8 +506,9 @@ def build_batch_queue(
         {"changes": [change for item in batch["preview"] for change in item["changes"]]}
         for batch in batches
     ])
-    manifest = {
+    manifest: Dict[str, Any] = {
         "version": QUEUE_VERSION,
+        "serialization_contract": "v2.2.8_typed_bpm",
         "label": label,
         "spreadsheet_id": spreadsheet_id,
         "snapshot_fingerprint": _text(plan.get("snapshot_fingerprint")),
@@ -450,6 +527,12 @@ def build_batch_queue(
         ],
         "generated_utc": _utc_iso(),
     }
+    if allowed_fields:
+        manifest["allowed_fields"] = list(allowed_fields)
+    if fill_only:
+        manifest["fill_only"] = True
+    if type_only_repair:
+        manifest["type_only_repair"] = True
     queue_sha256 = _sha256(manifest)
     return {
         **base,
@@ -503,6 +586,9 @@ def _preview_row_changes(row: Mapping[str, Any]) -> List[Dict[str, Any]]:
                 "range": range_name,
                 "before": _text(change.get("before", write.get("before"))),
                 "after": _text(change.get("after", write.get("after"))),
+                "value_type": _text(write.get("value_type") or change.get("value_type")),
+                "before_value_type": _text(write.get("before_value_type") or change.get("before_value_type")),
+                "type_only_repair": bool(write.get("type_only_repair", change.get("type_only_repair", False))),
                 "confidence": confidence,
                 "provenance": provenance,
                 "evidence_source": _text(provenance[0]) if provenance else "",
@@ -554,12 +640,13 @@ def batch_payload(
     a content-only approval_id.
     """
     rows = [dict(row) for row in (batch.get("rows") or [])]
-    digest = compute_batch_digest(_text(queue.get("spreadsheet_id")), rows)
+    fill_only = bool(queue.get("fill_only", False))
+    digest = compute_batch_digest(_text(queue.get("spreadsheet_id")), rows, fill_only=fill_only)
     if digest != _text(batch.get("digest")):
         raise RuntimeError(
             f"batch {batch.get('batch_id')} changed after it was queued: digest mismatch"
         )
-    scope = _batch_scope(rows)
+    scope = _batch_scope(rows, fill_only=fill_only)
     batch_id = _text(batch.get("batch_id"))
     queue_sha = _text(queue.get("queue_sha256"))
     explicit_appr = _text((approval or {}).get("approval_id"))
@@ -580,6 +667,7 @@ def batch_payload(
         "approval_id": approval_id,
         "selected_file_ids": scope["selected_file_ids"],
         "pilot_fields": scope["fields"],
+        "fill_only": fill_only,
         "catalogue_only": False,
         "metadata_only": True,
         "max_row_updates": int(queue.get("max_rows_per_batch") or BATCH_MAX_ROWS),
@@ -684,18 +772,22 @@ def batch_cells(batch: Mapping[str, Any], *, tab: str = "Tracks") -> List[Dict[s
                     "category": _text(change.get("category")) or ("correction" if write.get("before") else "fill"),
                     "expected_before": _text(write.get("before")),
                     "expected_after": _text(write.get("after")),
+                    "expected_before_type": _text(write.get("before_value_type")),
+                    "expected_after_type": _text(write.get("value_type")),
+                    "type_only_repair": bool(write.get("type_only_repair", False)),
                 }
             )
     return cells
 
 
 def observations_from_snapshot(snapshot: Any) -> Dict[str, Dict[str, Any]]:
-    """Map every read cell range to its value and protection fact."""
+    """Map every read cell range to its value, raw type and protection fact."""
     out: Dict[str, Dict[str, Any]] = {}
     for row in (getattr(snapshot, "rows", {}) or {}).values():
         for cell in (row.get("cells") or {}).values():
             out[_text(cell.range)] = {
                 "value": _text(cell.value),
+                "raw_type": _text(getattr(cell, "raw_type", "")),
                 "state": _text(cell.state),
                 "protected": _text(cell.state) == "protected",
             }
@@ -719,12 +811,23 @@ def batch_precondition(
     for cell in batch_cells(batch, tab=tab):
         observed = observations.get(cell["range"])
         actual = ""
+        actual_type = ""
         if observed is None or observed.get("value") is None:
             status = CLASS_UNKNOWN
         else:
             actual = _text(observed.get("value"))
+            actual_type = _text(observed.get("raw_type"))
             if observed.get("protected"):
                 status = CLASS_UNKNOWN
+            elif cell.get("type_only_repair"):
+                if actual != cell["expected_before"]:
+                    status = CLASS_OTHER
+                elif actual_type == (cell.get("expected_before_type") or "string"):
+                    status = CLASS_BEFORE
+                elif actual_type == (cell.get("expected_after_type") or "number"):
+                    status = CLASS_AFTER
+                else:
+                    status = CLASS_UNKNOWN
             elif actual == cell["expected_before"]:
                 status = CLASS_BEFORE
             elif actual == cell["expected_after"]:
@@ -732,7 +835,7 @@ def batch_precondition(
             else:
                 status = CLASS_OTHER
         counts[status] += 1
-        cells.append({**cell, "actual": actual, "status": status})
+        cells.append({**cell, "actual": actual, "actual_type": actual_type, "status": status})
     if counts[CLASS_UNKNOWN]:
         status = PRECONDITION_UNREADABLE
     elif counts[CLASS_OTHER]:
@@ -803,9 +906,11 @@ def classify_batches(
         r for r in op_records if not (scope_sha and _text(r.get("queue_sha256")) == scope_sha)
     ]
 
-    approved_ids = {
-        _text(item.get("batch_id")) for item in (approval or {}).get("batches") or []
+    approved_digests = {
+        _text(item.get("batch_id")): _text(item.get("digest"))
+        for item in (approval or {}).get("batches") or []
     } if approval else None
+    approved_ids = set(approved_digests) if approved_digests is not None else None
 
     own_latest: Dict[str, Dict[str, Any]] = {}
     for record in own_records:
@@ -904,13 +1009,28 @@ def classify_batches(
         elif precondition is None and stale:
             state = STATE_STALE
             reason = "the live Sheet changed after this batch was planned"
-        elif approved_ids is not None and batch_id not in approved_ids:
+        elif approved_ids is not None and (
+            batch_id not in approved_ids
+            or (
+                approved_digests is not None
+                and approved_digests.get(batch_id)
+                and approved_digests.get(batch_id) != batch_digest
+            )
+        ):
             state = STATE_PENDING
-            reason = "not in the approved set"
+            reason = "not in the approved set (or batch digest mismatch)"
         else:
             state = STATE_PENDING
             reason = ""
 
+        is_approved = approved_ids is None or (
+            batch_id in approved_ids
+            and (
+                approved_digests is None
+                or not approved_digests.get(batch_id)
+                or approved_digests.get(batch_id) == batch_digest
+            )
+        )
         out.append(
             {
                 "sequence": int(batch.get("sequence") or 0),
@@ -919,7 +1039,7 @@ def classify_batches(
                 "row_count": int(batch.get("row_count") or 0),
                 "state": state,
                 "reason": reason,
-                "approved": approved_ids is None or batch_id in approved_ids,
+                "approved": is_approved,
                 "unresolved_prior_count": len(unresolved_prior),
             }
         )

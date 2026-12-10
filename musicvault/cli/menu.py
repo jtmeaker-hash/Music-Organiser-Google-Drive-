@@ -73,6 +73,7 @@ from .v223 import (
 from .v225 import (
     run_acoustic_modes,
     run_authority_report,
+    run_bpm_type_audit,
     run_catalogue_authority,
     run_export_status,
     run_genre_quality,
@@ -82,6 +83,7 @@ from .v225 import (
     run_research_plan,
     run_sheet_batches,
     run_sheet_field_plan,
+    run_trust_benchmark,
     run_work_report,
 )
 from .wizard import run_setup_wizard
@@ -694,8 +696,16 @@ def _sheet_batch_menu(config: Config, db: Database, choice: str) -> None:
     """Options 60/61/62: prepare, review/approve ONE batch, reconcile/recover/resume."""
     if choice == "60":
         print("\n  This option only prepares a queue. It writes nothing to the Sheet.")
-        mode = _ask("Scope: pilot (exact IDs) or bulk (whole ledger)", "pilot").strip().lower()
-        pilot = mode not in ("bulk", "b", "all")
+        print("  Recommended safe path: bpm-pilot / bpm-bulk (BPM-only fill-only, numeric integer BPMs, <=25 rows/batch).")
+        mode = _ask(
+            "Mode: bpm-pilot (recommended) / bpm-bulk / pilot / bulk",
+            "bpm-pilot",
+        ).strip().lower()
+        bpm_only = mode in ("bpm-pilot", "bpm_pilot", "bpm-bulk", "bpm_bulk", "bpm")
+        pilot = mode not in ("bulk", "b", "all", "bpm-bulk", "bpm_bulk")
+        chosen_fields = ["bpm"] if bpm_only else None
+        fill_only_choice = bool(bpm_only)
+        label = ("bpm_pilot" if pilot else "bpm_bulk") if bpm_only else ("pilot" if pilot else "bulk")
         selected = None
         if pilot:
             raw = _ask("Exact file IDs, comma separated (max 25)", "") or ""
@@ -714,7 +724,9 @@ def _sheet_batch_menu(config: Config, db: Database, choice: str) -> None:
                 action="prepare",
                 scope=_ask("Library scope: all / source / vault", "all").lower(),
                 selected_file_ids=selected,
-                label="pilot" if pilot else "bulk",
+                fields=chosen_fields,
+                fill_only=fill_only_choice,
+                label=label,
             ),
             config,
         )
@@ -941,11 +953,13 @@ def _print_advanced_menu(width: int) -> None:
     print("  57. Work report (count reconciliation)")
     print("  58. Export directory & manifest")
     print("  59. Guided workflow v2.2.5 (assess -> plan -> approve)")
-    print("  v2.2.7 CANONICAL EXECUTION")
-    print("  60. Prepare Sheet write batches (pilot or bulk)")
-    print("  61. Review, approve & run ONE Sheet batch (verified read-back)")
+    print("  v2.2.8 CANONICAL EXECUTION & TRUST CALIBRATION")
+    print("  60. Prepare Sheet write batches (recommended: BPM-only fill-only)")
+    print("  61. Review, approve & run ONE Sheet batch (typed read-back)")
     print("  62. Reconcile / recover / resume the Sheet batch queue")
     print("  63. Genre & HDRR quality diagnostics")
+    print("  64. BPM cell type audit & optional type-only repair (read-only)")
+    print("  65. Field-level trust benchmark & calibration (read-only)")
     print("-" * width)
 
 
@@ -973,21 +987,21 @@ def main_menu(config: Config, db: Database) -> None:
             print("              no automatic apply on menu launch")
             print("-" * width)
             print("  CORE WORKFLOW (v2.2.7 — ONE POLICY, SQLITE-BACKED)")
-            print("  60. Sheets: Preview & prepare bounded batches (pilot or bulk)")
+            print("  60. Sheets: Preview & prepare bounded batches (BPM-only default)")
             print("  61. Sheets: Review, approve & execute ONE metadata-only batch")
             print("  62. Sheets: Verify, reconcile & recover queue (read-only)")
             print("  56. Routing: Preview Vault parent moves (exact executor parity)")
             print("  25. Routing: Execute approved parent batch (<=25 files, read-back)")
             print("  20. Backup: Verified SQLite database backup (non-destructive)")
             print("  19. Status, licensing & exports diagnostics")
-            print("   a. Advanced / legacy tools (options 1-63)")
+            print("   a. Advanced / legacy tools (1-65: 64 BPM type audit, 65 benchmark)")
             print("   0. Exit")
             print("=" * width)
 
-            choice = input("Select an option [60/61/62/56/25/20/19/a/0 or legacy 1-63]: ").strip().lower()
+            choice = input("Select an option [60/61/62/56/25/20/19/a/0 or legacy 1-65]: ").strip().lower()
             if choice == "a":
                 _print_advanced_menu(width)
-                choice = input("Select legacy/advanced option [0-63]: ").strip().lower()
+                choice = input("Select legacy/advanced option [0-65]: ").strip().lower()
             if choice in ("0", "q", "exit"):
                 print("\nExiting MusicVault. Checkpoints are preserved.\n")
                 break
@@ -1330,8 +1344,32 @@ def main_menu(config: Config, db: Database) -> None:
                     config,
                 )
                 _pause()
+            elif choice == "64":
+                _safe(
+                    "BPM raw cell type audit",
+                    lambda: run_bpm_type_audit(
+                        config,
+                        db,
+                        propose_repair=_confirm("Also generate an optional digest-bound type-only repair queue (not executed)"),
+                        export=_yes("Export the BPM type audit"),
+                    ),
+                    config,
+                )
+                _pause()
+            elif choice == "65":
+                _safe(
+                    "Trust benchmark & calibration",
+                    lambda: run_trust_benchmark(
+                        config,
+                        db,
+                        scope=_ask("Scope: all / source / vault", "all").lower(),
+                        export=_yes("Export the trust benchmark report"),
+                    ),
+                    config,
+                )
+                _pause()
             else:
-                print("[!] Enter a number from 0 to 63.")
+                print("[!] Enter a number from 0 to 65.")
         except (KeyboardInterrupt, EOFError):
             print("\n[i] Interrupted cleanly. Checkpoints preserved.\n")
             break

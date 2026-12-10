@@ -263,10 +263,17 @@ def run_master_parent_execute(
             progress_callback=_progress_line if show_progress else None,
         )
     counts = result.get("counts") or {}
+    inv = result.get("invocation_counts") or {}
     print("\n=== MASTER PARENT ORGANISATION EXECUTION ===")
     print(f"  Journal / status:           {result.get('manifest_id')} / {result.get('status')}")
     print(f"  Batches:                    {result.get('batches')} (internal, ≤25 files)")
-    print(f"  Moved / already correct:    {counts.get('moved', 0)} / {counts.get('already_correct', 0)}")
+    if inv:
+        print(
+            f"  This invocation:            moved={inv.get('moved_this_run', 0)}, "
+            f"attempted={inv.get('attempted_this_run', 0)}, "
+            f"skipped_already_moved={inv.get('skipped_already_moved', 0)}"
+        )
+    print(f"  Historical/cumulative moved / already correct: {counts.get('moved', 0)} / {counts.get('already_correct', 0)}")
     print(f"  Held / failed / unknown:    {counts.get('held', 0)} / {counts.get('failed', 0)} / {counts.get('unknown', 0)}")
     print(f"  Pending (resume):           {counts.get('pending', 0)}")
     folder_report = result.get("folder_creation") or {}

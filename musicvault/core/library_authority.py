@@ -157,6 +157,45 @@ def filter_eligible_candidates(
 
         eligible.append(cand)
 
+    # Cleared-provider ISRC cross-verification (zero network, strictly post-policy filtering):
+    # If the track has no embedded ISRC, a single unambiguous cleared MusicBrainz verified ISRC
+    # can corroborate or flag a conflict on a cleared HDRR Text-only candidate carrying an ISRC.
+    # Disabled/uncleared providers (SonoVault, Audiometa) are already excluded above.
+    local_isrc = str(getattr(getattr(track, "metadata", None), "isrc", "") or "").strip().upper()
+    if not local_isrc and eligible:
+        mb_isrcs = {
+            str(getattr(c, "isrc", "") or "").strip().upper()
+            for c in eligible
+            if _cand_family(c) == "musicbrainz"
+            and str(getattr(c, "verification", "") or "") in ("Duration supported", "ISRC supported")
+            and str(getattr(c, "isrc", "") or "").strip()
+        }
+        if len(mb_isrcs) == 1:
+            mb_isrc = next(iter(mb_isrcs))
+            updated: List[Any] = []
+            for c in eligible:
+                if (
+                    _cand_family(c) == "hdrr"
+                    and str(getattr(c, "verification", "") or "") == "Text only"
+                    and str(getattr(c, "isrc", "") or "").strip()
+                ):
+                    c_isrc = str(getattr(c, "isrc", "") or "").strip().upper()
+                    cloned = copy.copy(c)
+                    meta_copy = dict(getattr(c, "source_metadata", None) or {})
+                    if c_isrc == mb_isrc:
+                        cloned.verification = "ISRC supported"
+                        meta_copy["isrc_cross_verified_via"] = "musicbrainz"
+                    else:
+                        # Local file has no embedded ISRC; sequential release ISRCs are common across
+                        # editions (e.g. Single vs Extended), so surface the discrepancy visibly
+                        # without fabricating a local-file ISRC conflict.
+                        meta_copy["isrc_cross_provider_mismatch"] = f"hdrr:{c_isrc}!=musicbrainz:{mb_isrc}"
+                    cloned.source_metadata = meta_copy
+                    updated.append(cloned)
+                else:
+                    updated.append(c)
+            eligible = updated
+
     return eligible, excluded_by_field
 
 
@@ -457,6 +496,7 @@ def load_authority_records(
                         "prominence": acoustic.get("bpm_prominence") if primary_fam == "local_acoustic" else None,
                         "window_spread": acoustic.get("bpm_window_spread") if primary_fam == "local_acoustic" else None,
                         "raw_bpm": acoustic.get("raw_bpm") if primary_fam == "local_acoustic" else None,
+                        "octave_corrected": bool(acoustic.get("octave_corrected")) if primary_fam == "local_acoustic" else False,
                         "analyser_current": ac_current,
                     },
                 )

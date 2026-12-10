@@ -174,8 +174,34 @@ def _explained_octave(measurement: float, others: Sequence[Mapping[str, Any]]) -
     return False
 
 
+def _is_10ms_quantized_tag_agreement(measurement: float, item: Mapping[str, Any]) -> bool:
+    """True when an embedded DJ/WAV tag matches the exact 10ms beat-period bin of ``measurement``.
+
+    Legacy WAV/DJ taggers quantize beat intervals to 10ms steps (e.g. 390ms -> 153.8 BPM for
+    155 BPM, 350ms -> 171.4 BPM for 170 BPM). Strictly scoped to ``embedded_tag`` sources and
+    exact 10ms period quantization so genuine catalogue or real tempo disagreements never pass.
+    """
+    if str(item.get("source") or "") != "embedded_tag" or measurement <= 0:
+        return False
+    tag_bpm = float(item["bpm"])
+    if abs(tag_bpm - measurement) > 1.5:
+        return False
+    period_ms = round((60000.0 / measurement) / 10.0) * 10.0
+    if period_ms <= 0:
+        return False
+    quantized_bpm = round(60000.0 / period_ms, 1)
+    return abs(tag_bpm - quantized_bpm) <= 0.15
+
+
+def _item_agrees(measurement: float, item: Mapping[str, Any]) -> bool:
+    return (
+        abs(float(item["bpm"]) - measurement) <= 1.0
+        or _is_10ms_quantized_tag_agreement(measurement, item)
+    )
+
+
 def _agrees(measurement: float, others: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
-    return [dict(item) for item in others if abs(float(item["bpm"]) - measurement) <= 1.0]
+    return [dict(item) for item in others if _item_agrees(measurement, item)]
 
 
 def _round_or_none(value: float) -> int:
@@ -227,9 +253,15 @@ def _analyse(measurement: Any, evidence: Mapping[str, Any]) -> Dict[str, Any]:
     agreement = _agrees(raw, others)
 
     analyser_current = evidence.get("analyser_current")
+    octave_corrected = bool(evidence.get("octave_corrected"))
+    is_octave_shift = bool(
+        octave_corrected
+        and raw_bpm is not None
+        and (abs(raw_bpm * 2.0 - raw) <= 1.5 or abs(raw_bpm / 2.0 - raw) <= 1.5)
+    )
     if analyser_current is False:
         classes.append(AMBIGUITY_ANALYZER)
-    if raw_bpm is not None and _round_or_none(raw_bpm) != integer:
+    if raw_bpm is not None and _round_or_none(raw_bpm) != integer and not is_octave_shift:
         classes.append(AMBIGUITY_ROUNDING)
     weak = (
         (prominence is not None and prominence < _WEAK_PROMINENCE)
@@ -239,7 +271,7 @@ def _analyse(measurement: Any, evidence: Mapping[str, Any]) -> Dict[str, Any]:
         classes.append(AMBIGUITY_WEAK)
     if spread is not None and spread >= _VARIABLE_SPREAD:
         classes.append(AMBIGUITY_VARIABLE)
-    disagreeing = [item for item in others if abs(float(item["bpm"]) - raw) > 1.0]
+    disagreeing = [item for item in others if not _item_agrees(raw, item)]
     source_disagreement = bool(disagreeing) and not agreement and not _explained_octave(raw, others)
     if source_disagreement:
         classes.append(AMBIGUITY_SOURCE_DISAGREEMENT)
@@ -254,6 +286,15 @@ def _analyse(measurement: Any, evidence: Mapping[str, Any]) -> Dict[str, Any]:
         or (band_max <= 135 and raw > 140.0)
         or (band_max <= 190 and raw > 205.0)
     )
+    # An octave shift from raw_bpm -> raw (e.g. acoustic 77 -> 154 on Country/Pop or unclassified)
+    # requires either independent/tag corroboration or an authoritative fast-genre band covering
+    # the shifted tempo; otherwise hold explicitly as half/double ambiguity rather than rounding.
+    uncorroborated_octave_shift = bool(
+        is_octave_shift
+        and not agreement
+        and not _explained_octave(raw, others)
+        and not (judged and band_min and band_max and band_min <= raw <= band_max)
+    )
     # A value that is far outside its band but whose octave lands inside it is an open octave
     # question, not a reason to distrust the measurement.
     octave_inside = False
@@ -262,8 +303,11 @@ def _analyse(measurement: Any, evidence: Mapping[str, Any]) -> Dict[str, Any]:
             if band_min - _BAND_TOLERANCE <= candidate <= band_max + _BAND_TOLERANCE:
                 octave_inside = True
                 break
-    if slow_suspect or (fast_suspect and not source_disagreement) or (
-        octave_inside and not (band_min <= raw <= band_max)
+    if (
+        uncorroborated_octave_shift
+        or slow_suspect
+        or (fast_suspect and not source_disagreement)
+        or (octave_inside and not (band_min <= raw <= band_max))
     ):
         classes.append(AMBIGUITY_HALF_DOUBLE)
 
@@ -385,6 +429,16 @@ def _analyse(measurement: Any, evidence: Mapping[str, Any]) -> Dict[str, Any]:
                 (
                     f"{integer} BPM is about double the {band['family']} band and no independent source "
                     f"corroborates {inside} BPM; {integer} is preserved for review, not forced or halved"
+                ),
+            )
+        if uncorroborated_octave_shift:
+            return finish(
+                AMBIGUITY_HALF_DOUBLE,
+                "review",
+                integer,
+                (
+                    f"octave-shifted BPM {integer} from raw {raw_bpm:g} lacks independent or "
+                    f"authoritative genre corroboration; held for review"
                 ),
             )
         return finish(

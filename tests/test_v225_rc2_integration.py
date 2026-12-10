@@ -187,6 +187,7 @@ class FakeSheets:
     def __init__(self, width: int = 27) -> None:
         self.width = width
         self.grid: Dict[int, List[str]] = {}
+        self.raw_grid: Dict[int, List[Any]] = {}
         self.formula: Dict[int, List[str]] = {}
         self.protected: List[Dict[str, Any]] = []
         self.reads: List[tuple] = []
@@ -196,15 +197,20 @@ class FakeSheets:
         self.fail_writes: Optional[str] = None
 
     # grid helpers -----------------------------------------------------------------------
-    def set_cell(self, row: int, col_0: int, value: str, *, formula: str = "") -> None:
+    def set_cell(self, row: int, col_0: int, value: Any, *, formula: str = "") -> None:
         cells = self.grid.setdefault(row, [""] * self.width)
-        cells[col_0] = value
+        raw_cells = self.raw_grid.setdefault(row, [""] * self.width)
+        raw_cells[col_0] = "" if value is None else value
+        cells[col_0] = "" if value is None else str(value)
         if formula:
             formula_cells = self.formula.setdefault(row, [""] * self.width)
             formula_cells[col_0] = formula
 
     def get_cell(self, row: int, col_0: int) -> str:
         return (self.grid.get(row) or [""] * self.width)[col_0]
+
+    def get_raw_cell(self, row: int, col_0: int) -> Any:
+        return (self.raw_grid.get(row) or [""] * self.width)[col_0]
 
     def row(self, row: int, **values: Any) -> None:
         for name, value in values.items():
@@ -252,7 +258,12 @@ class FakeSheets:
         row_start, row_end, col_start, col_end = self._parse(range_name)
         out: List[List[str]] = []
         for row in range(row_start, row_end + 1):
-            source = self.formula if value_render_option == "FORMULA" else self.grid
+            if value_render_option == "FORMULA":
+                source = self.formula
+            elif value_render_option == "UNFORMATTED_VALUE":
+                source = self.raw_grid
+            else:
+                source = self.grid
             cells = source.get(row) or self.grid.get(row) or [""] * self.width
             padded = list(cells) + [""] * (self.width - len(cells))
             if col_start == col_end and row_start == row_end:
@@ -260,8 +271,10 @@ class FakeSheets:
             out.append(padded[col_start : col_end + 1])
         return out
 
-    def batch_read_values(self, spreadsheet_id: str, ranges: List[str]) -> List[List[List[str]]]:
-        return [self.read_values(spreadsheet_id, rng) for rng in ranges]
+    def batch_read_values(
+        self, spreadsheet_id: str, ranges: List[str], value_render_option: str = ""
+    ) -> List[List[List[Any]]]:
+        return [self.read_values(spreadsheet_id, rng, value_render_option=value_render_option) for rng in ranges]
 
     def get_spreadsheet_metadata(self, spreadsheet_id: str) -> Dict[str, Any]:
         return {

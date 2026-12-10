@@ -295,6 +295,91 @@ def _col_letter(index_1_based: int) -> str:
 
 
 VALIDATION_SPAN_FIELDS = "sheets(data(startRow,startColumn,rowData(values(dataValidation))))"
+USER_ENTERED_CELL_FIELDS = "sheets(data(startRow,startColumn,rowData(values(userEnteredValue,formattedValue))))"
+
+
+def parse_user_entered_value(cell_data: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Classify one Google Sheets ``CellData`` dict by raw ``userEnteredValue`` type.
+
+    Distinguishes true numeric ``numberValue`` from string-typed ``stringValue`` (e.g. ``170`` vs
+    ``"170"``), formulas (``formulaValue``), booleans (``boolValue``) and empty cells.
+    """
+    cell = dict(cell_data or {})
+    uev = cell.get("userEnteredValue")
+    fmt = "" if cell.get("formattedValue") is None else str(cell.get("formattedValue"))
+    if not isinstance(uev, dict) or not uev:
+        return {
+            "raw_type": "empty",
+            "raw_value": "",
+            "formatted_value": fmt,
+            "user_entered_value": {},
+        }
+    if "formulaValue" in uev:
+        return {
+            "raw_type": "formula",
+            "raw_value": str(uev["formulaValue"]),
+            "formatted_value": fmt,
+            "user_entered_value": dict(uev),
+        }
+    if "numberValue" in uev:
+        num = uev["numberValue"]
+        if isinstance(num, float) and num.is_integer():
+            num = int(num)
+        return {
+            "raw_type": "number",
+            "raw_value": num,
+            "formatted_value": fmt or str(num),
+            "user_entered_value": dict(uev),
+        }
+    if "stringValue" in uev:
+        sval = str(uev["stringValue"])
+        return {
+            "raw_type": "string" if sval != "" else "empty",
+            "raw_value": sval,
+            "formatted_value": fmt if fmt != "" else sval,
+            "user_entered_value": dict(uev),
+        }
+    if "boolValue" in uev:
+        return {
+            "raw_type": "bool",
+            "raw_value": bool(uev["boolValue"]),
+            "formatted_value": fmt or str(uev["boolValue"]),
+            "user_entered_value": dict(uev),
+        }
+    return {
+        "raw_type": "other",
+        "raw_value": fmt,
+        "formatted_value": fmt,
+        "user_entered_value": dict(uev),
+    }
+
+
+def read_cells_user_entered_grid(
+    service: Any,
+    spreadsheet_id: str,
+    ranges: List[str],
+    chunk_size: int = 100,
+) -> Dict[str, Dict[str, Any]]:
+    """Read raw ``userEnteredValue`` + ``formattedValue`` for exact single-cell A1 ranges."""
+    out: Dict[str, Dict[str, Any]] = {}
+    clean_ranges = [str(r) for r in ranges if str(r).strip()]
+    for start in range(0, len(clean_ranges), max(1, int(chunk_size))):
+        chunk = clean_ranges[start : start + max(1, int(chunk_size))]
+        resp = service.spreadsheets().get(
+            spreadsheetId=spreadsheet_id,
+            ranges=chunk,
+            includeGridData=True,
+            fields=USER_ENTERED_CELL_FIELDS,
+        ).execute(num_retries=3)
+        sheets = resp.get("sheets") or []
+        data_blocks = (sheets[0].get("data") if sheets else None) or []
+        for idx, rng in enumerate(chunk):
+            block = data_blocks[idx] if idx < len(data_blocks) else {}
+            row_data = block.get("rowData") or []
+            values = (row_data[0].get("values") if row_data else None) or []
+            cell = values[0] if values else {}
+            out[rng] = parse_user_entered_value(cell)
+    return out
 
 
 def read_validation_span(
@@ -354,6 +439,12 @@ class SheetsService:
     ) -> Dict[str, Any]:
         """Per-row validation rules for one bounded range (read-only)."""
         return read_validation_span(self.service, spreadsheet_id, sheet_title, a1_range)
+
+    def read_cells_user_entered(
+        self, spreadsheet_id: str, ranges: List[str], chunk_size: int = 100
+    ) -> Dict[str, Dict[str, Any]]:
+        """Read exact raw ``userEnteredValue`` metadata for single-cell ranges (read-only)."""
+        return read_cells_user_entered_grid(self.service, spreadsheet_id, ranges, chunk_size=chunk_size)
 
     def fetch_header_row(self, spreadsheet_id: str, range_name: str = "Tracks!1:1") -> List[Any]:
         """Fetch header row from master spreadsheet (read-only)."""
@@ -523,6 +614,12 @@ class ControlledSheetsService:
         """Per-row validation rules for one bounded range (read-only)."""
         return read_validation_span(self.service, spreadsheet_id, sheet_title, a1_range)
 
+    def read_cells_user_entered(
+        self, spreadsheet_id: str, ranges: List[str], chunk_size: int = 100
+    ) -> Dict[str, Dict[str, Any]]:
+        """Read exact raw ``userEnteredValue`` metadata for single-cell ranges (read-only)."""
+        return read_cells_user_entered_grid(self.service, spreadsheet_id, ranges, chunk_size=chunk_size)
+
     def read_data_validations(
         self, spreadsheet_id: str, sheet_title: str, a1_range: str
     ) -> Dict[str, Any]:
@@ -532,21 +629,31 @@ class ControlledSheetsService:
         return {"rule": rows[0]["rule"] if rows else None, "rows_read": len(rows)}
 
     def batch_read_values(
-        self, spreadsheet_id: str, ranges: List[str], chunk_size: int = 100
+        self,
+        spreadsheet_id: str,
+        ranges: List[str],
+        chunk_size: int = 100,
+        value_render_option: Optional[str] = None,
     ) -> List[List[List[Any]]]:
         """Fetch multiple row ranges efficiently via `values().batchGet` (2 API reads for 157 rows vs 157 reads)."""
         out: List[List[List[Any]]] = []
         for start in range(0, len(ranges), max(1, int(chunk_size))):
             chunk = ranges[start : start + max(1, int(chunk_size))]
-            resp = self.service.spreadsheets().values().batchGet(
-                spreadsheetId=spreadsheet_id,
-                ranges=chunk,
-            ).execute(num_retries=3)
+            params: Dict[str, Any] = {"spreadsheetId": spreadsheet_id, "ranges": chunk}
+            if value_render_option:
+                params["valueRenderOption"] = value_render_option
+            resp = self.service.spreadsheets().values().batchGet(**params).execute(num_retries=3)
             v_ranges = resp.get("valueRanges", [])
             for idx in range(len(chunk)):
                 vr = v_ranges[idx] if idx < len(v_ranges) else {}
                 out.append(vr.get("values", []))
         return out
+
+    def read_cells_user_entered(
+        self, spreadsheet_id: str, ranges: List[str], chunk_size: int = 100
+    ) -> Dict[str, Dict[str, Any]]:
+        """Read exact raw ``userEnteredValue`` metadata for single-cell ranges (read-only)."""
+        return read_cells_user_entered_grid(self.service, spreadsheet_id, ranges, chunk_size=chunk_size)
 
     def ensure_tab_exists(self, spreadsheet_id: str, tab_name: str, rows: int = 100, cols: int = 18) -> None:
         meta = self.get_spreadsheet_metadata(spreadsheet_id)

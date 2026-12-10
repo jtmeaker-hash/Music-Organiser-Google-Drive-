@@ -240,11 +240,14 @@ def _preview_scope(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         and "catalogue_only" not in payload
     ):
         return None
-    return {
+    scope: Dict[str, Any] = {
         "selected_file_ids": sorted(str(x) for x in (payload.get("selected_file_ids") or [])),
         "fields": sorted(str(x) for x in (payload.get("pilot_fields") or [])),
         "catalogue_only": bool(payload.get("catalogue_only")),
     }
+    if payload.get("fill_only"):
+        scope["fill_only"] = True
+    return scope
 
 
 def _field_provenance_sources(
@@ -1219,6 +1222,61 @@ def apply_record_state(record: Optional[Dict[str, Any]]) -> str:
     return str(record.get("state") or "").strip() or APPLY_STATE_APPLIED
 
 
+def serialize_cell_value(value: Any, *, field: str = "", value_type: str = "") -> Any:
+    """Serialize one cell value for Google Sheets ``valueInputOption='RAW'``.
+
+    * ``value_type == 'number'`` (v2.2.8 integer BPM writes & type-only repairs) returns a true
+      Python ``int`` so Google Sheets stores ``userEnteredValue.numberValue``.
+    * ``value_type == 'string'`` (Camelot keys, genres, subgenres, or restoring a string-typed
+      cell during rollback) returns ``str``.
+    * Empty values always return ``""``.
+    * Legacy untyped v2.2.7 queues (``value_type == ''``) preserve exact legacy string semantics
+      without silently mutating historical payloads.
+    """
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if text == "":
+        return ""
+    vtype = str(value_type or "").strip().lower()
+    if vtype == "number":
+        try:
+            fval = float(text)
+        except ValueError as exc:
+            raise PreWriteRefusalError(
+                f"Refusing numeric serialization for field {field!r}: value {value!r} is not numeric."
+            ) from exc
+        if not fval.is_integer():
+            raise PreWriteRefusalError(
+                f"Refusing integer BPM serialization for field {field!r}: value {value!r} is not an integer."
+            )
+        return int(fval)
+    if vtype == "float":
+        try:
+            return float(text)
+        except ValueError:
+            return str(value)
+    return str(value)
+
+
+def _classify_raw_cell_value(cell: Any) -> Tuple[str, str]:
+    """Return ``(canonical_text, raw_type)`` from an ``UNFORMATTED_VALUE`` cell."""
+    if cell is None or cell == "":
+        return "", "empty"
+    if isinstance(cell, bool):
+        return str(cell), "bool"
+    if isinstance(cell, int):
+        return str(cell), "number"
+    if isinstance(cell, float):
+        if cell.is_integer():
+            return str(int(cell)), "number"
+        return str(cell), "number"
+    s = str(cell)
+    if s.startswith("="):
+        return s, "formula"
+    return s, "string" if s != "" else "empty"
+
+
 def _apply_cells(
     row_updates: Iterable[Dict[str, Any]], header_writes: Optional[Iterable[Dict[str, Any]]]
 ) -> List[Dict[str, Any]]:
@@ -1231,19 +1289,107 @@ def _apply_cells(
             "col_index_0": int(hw["col_index_0"]),
             "before": str(hw.get("before", "")),
             "after": str(hw.get("after", "")),
+            "value_type": "string",
+            "before_value_type": "string" if str(hw.get("before", "")) else "empty",
+            "field": "",
+            "type_only_repair": False,
             "kind": "header",
         })
     for item in row_updates or []:
+        fc_by_range = {
+            str(fc.get("range") or ""): fc for fc in (item.get("field_changes") or [])
+        }
         for cw in item.get("cell_writes") or []:
+            rng = str(cw["range"])
+            fc = fc_by_range.get(rng) or {}
+            before_str = str(cw.get("before", ""))
             cells.append({
-                "range": str(cw["range"]),
+                "range": rng,
                 "row_num": int(item["row_num"]),
                 "col_index_0": int(cw["col_index_0"]),
-                "before": str(cw.get("before", "")),
+                "before": before_str,
                 "after": str(cw.get("after", "")),
+                "value_type": str(cw.get("value_type") or ""),
+                "before_value_type": str(
+                    cw.get("before_value_type") or ("empty" if before_str == "" else "")
+                ),
+                "field": str(cw.get("field") or fc.get("field") or ""),
+                "type_only_repair": bool(cw.get("type_only_repair", False)),
                 "kind": "cell",
             })
     return cells
+
+
+def _read_single_cells_typed(
+    controlled_sheets: Any, spreadsheet_id: str, ranges: Iterable[str]
+) -> Tuple[Optional[Dict[str, str]], Dict[str, str], bool, str]:
+    """Read exact canonical values AND raw entered cell types when the transport supports it.
+
+    Returns ``(values_by_range, types_by_range, type_check_supported, error)``.
+    Uses ``read_cells_user_entered`` (Google Sheets ``userEnteredValue``) when available,
+    falling back to ``batch_read_values(..., value_render_option='UNFORMATTED_VALUE')``, and
+    finally to legacy string-only ``_read_single_cells`` (``type_check_supported=False``).
+    """
+    range_list = list(ranges)
+    if not range_list:
+        return {}, {}, True, ""
+    if callable(getattr(controlled_sheets, "read_cells_user_entered", None)):
+        try:
+            uev_map = controlled_sheets.read_cells_user_entered(spreadsheet_id, range_list)
+            if isinstance(uev_map, dict):
+                values: Dict[str, str] = {}
+                types: Dict[str, str] = {}
+                for rng in range_list:
+                    info = uev_map.get(rng) or {}
+                    raw_type = str(info.get("raw_type") or "empty")
+                    raw_val = info.get("raw_value", "")
+                    if raw_type == "empty":
+                        values[rng] = ""
+                    elif raw_type == "number":
+                        if isinstance(raw_val, float) and raw_val.is_integer():
+                            values[rng] = str(int(raw_val))
+                        else:
+                            values[rng] = str(raw_val)
+                    else:
+                        values[rng] = "" if raw_val is None else str(raw_val)
+                    types[rng] = raw_type
+                return values, types, True, ""
+        except Exception as exc:  # pragma: no cover - transport failure path
+            return None, {}, False, str(exc)
+
+    # Check if batch_read_values accepts value_render_option explicitly (e.g. ControlledSheetsService)
+    brv = getattr(controlled_sheets, "batch_read_values", None)
+    if callable(brv):
+        import inspect
+
+        try:
+            params = inspect.signature(brv).parameters
+            if "value_render_option" in params:
+                raw = brv(spreadsheet_id, range_list, value_render_option="UNFORMATTED_VALUE")
+                if not isinstance(raw, list) or len(raw) != len(range_list):
+                    return None, {}, False, "read-back returned an unexpected number of ranges"
+                values = {}
+                types = {}
+                for rng, chunk in zip(range_list, raw):
+                    if not isinstance(chunk, list):
+                        return None, {}, False, f"read-back for {rng} was not a list"
+                    if not chunk:
+                        values[rng] = ""
+                        types[rng] = "empty"
+                    elif len(chunk) == 1 and isinstance(chunk[0], list) and len(chunk[0]) == 1:
+                        c_val, c_type = _classify_raw_cell_value(chunk[0][0])
+                        values[rng] = c_val
+                        types[rng] = c_type
+                    else:
+                        return None, {}, False, f"read-back for {rng} did not return exactly one cell"
+                return values, types, True, ""
+        except Exception as exc:  # pragma: no cover
+            return None, {}, False, str(exc)
+
+    vals, err = _read_single_cells(controlled_sheets, spreadsheet_id, range_list)
+    if vals is None:
+        return None, {}, False, err
+    return vals, {rng: ("empty" if v == "" else "unknown") for rng, v in vals.items()}, False, ""
 
 
 def _read_single_cells(
@@ -1377,20 +1523,47 @@ def _reconcile_apply_cells(
 def _verify_applied_cells(
     controlled_sheets: Any, spreadsheet_id: str, cells: List[Dict[str, Any]]
 ) -> Dict[str, Any]:
-    """Before/after verification of every approved cell (single-cell reads only)."""
-    values, err = _read_single_cells(controlled_sheets, spreadsheet_id, [c["range"] for c in cells])
+    """Before/after verification of every approved cell (single-cell reads + raw type check)."""
+    values, types, type_supported, err = _read_single_cells_typed(
+        controlled_sheets, spreadsheet_id, [c["range"] for c in cells]
+    )
     if values is None:
         return {"status": "unavailable", "error": err, "verified_cells": 0, "mismatched_cells": []}
-    mismatched = [
-        {"range": c["range"], "expected": str(c["after"]), "found": values.get(c["range"], "")}
-        for c in cells
-        if values.get(c["range"], "") != str(c["after"])
-    ]
+    mismatched: List[Dict[str, Any]] = []
+    type_mismatches: List[Dict[str, Any]] = []
+    for c in cells:
+        rng = c["range"]
+        found_val = values.get(rng, "")
+        found_type = types.get(rng, "unknown")
+        exp_val = str(c["after"])
+        exp_type = str(c.get("value_type") or "")
+        val_ok = found_val == exp_val
+        type_ok = (
+            not type_supported
+            or not exp_type
+            or exp_val == ""
+            or found_type == exp_type
+        )
+        if not val_ok or not type_ok:
+            entry = {
+                "range": rng,
+                "expected": exp_val,
+                "found": found_val,
+                "expected_type": exp_type or "any",
+                "found_type": found_type,
+                "reason": "value_mismatch" if not val_ok else "type_mismatch",
+            }
+            mismatched.append(entry)
+            if val_ok and not type_ok:
+                type_mismatches.append(entry)
     return {
         "status": "verified" if not mismatched else "mismatch",
         "verified_cells": len(cells) - len(mismatched),
         "mismatched_count": len(mismatched),
         "mismatched_cells": mismatched[:20],
+        "type_verified": bool(type_supported),
+        "type_mismatch_count": len(type_mismatches),
+        "type_mismatches": type_mismatches[:20],
     }
 
 
@@ -1487,6 +1660,18 @@ def execute_approved_tracks_writes(
             raise PreWriteRefusalError(
                 "Refusing live Tracks write: the preview writes field(s) outside its approved pilot scope: "
                 f"{', '.join(fields_outside_scope)}"
+            )
+    if preview_payload.get("fill_only"):
+        non_fills = [
+            str(fc.get("range") or "")
+            for item in row_updates
+            for fc in (item.get("field_changes") or [])
+            if str(fc.get("category") or "") != "fill" or str(fc.get("before") or "").strip() != ""
+        ]
+        if non_fills:
+            raise PreWriteRefusalError(
+                "Refusing live Tracks write: fill_only scope forbids non-fill / populated-cell updates: "
+                f"{', '.join(non_fills[:10])}"
             )
     if preview_payload.get("catalogue_only"):
         acoustic_provenance = [
@@ -1705,6 +1890,16 @@ def execute_approved_tracks_writes(
     else:
         fetched_all = [controlled_sheets.read_values(spreadsheet_id, rng) for rng in range_specs]
 
+    # Optional raw cell type pre-flight read when transport exposes userEnteredValue/UNFORMATTED_VALUE
+    target_cell_ranges = [str(cw["range"]) for it in row_updates for cw in (it.get("cell_writes") or [])]
+    live_typed_vals, live_typed_types, preflight_type_supported, _type_err = _read_single_cells_typed(
+        controlled_sheets, spreadsheet_id, target_cell_ranges
+    )
+    if live_typed_vals is None:
+        live_typed_types = {}
+        preflight_type_supported = False
+    live_before_types: Dict[str, str] = {}
+
     for item, fetched in zip(row_updates, fetched_all):
         r_num = int(item["row_num"])
         fid = str(item["file_id"])
@@ -1715,23 +1910,61 @@ def execute_approved_tracks_writes(
             raise PreWriteRefusalError(
                 f"Pre-flight Drift Detected on Tracks row {r_num}: expected Drive ID '{fid}', found '{live_fid}'. Aborting."
             )
+        fc_by_range = {str(fc.get("range") or ""): fc for fc in (item.get("field_changes") or [])}
         for cw in item["cell_writes"]:
             c_idx = int(cw["col_index_0"])
-            cur_cell = str(live_r[c_idx]) if c_idx < len(live_r) else ""
-            if pending_ranges is not None and cw["range"] not in pending_ranges:
+            rng = str(cw["range"])
+            cur_raw = live_r[c_idx] if c_idx < len(live_r) else ""
+            cur_cell, fallback_type = _classify_raw_cell_value(cur_raw)
+            cur_type = live_typed_types.get(rng) if preflight_type_supported else (
+                "empty" if cur_cell == "" else fallback_type
+            )
+            live_before_types[rng] = cur_type or ("empty" if cur_cell == "" else "unknown")
+            fc = fc_by_range.get(rng) or {}
+            fc_field = str(cw.get("field") or fc.get("field") or "")
+            expected_type = str(cw.get("value_type") or "")
+            is_type_repair = bool(cw.get("type_only_repair", False))
+
+            if is_type_repair:
+                if not preflight_type_supported:
+                    raise PreWriteRefusalError(
+                        f"Refusing type-only repair at {rng}: transport does not expose raw entered cell types."
+                    )
+                if cur_cell != str(cw["before"]):
+                    raise PreWriteRefusalError(
+                        f"Pre-flight Drift Detected at {rng}: type-only repair requires exact value "
+                        f"'{cw['before']}', found '{cur_cell}'. Aborting."
+                    )
+                if cur_type == (expected_type or "number"):
+                    continue
+                if cur_type != str(cw.get("before_value_type") or "string"):
+                    raise PreWriteRefusalError(
+                        f"Pre-flight Type Drift Detected at {rng}: expected raw type "
+                        f"'{cw.get('before_value_type') or 'string'}', found '{cur_type}'. Aborting."
+                    )
+                serialized = serialize_cell_value(
+                    cw["after"], field=fc_field, value_type=expected_type or "number"
+                )
+                batch_data.append({"range": rng, "values": [[serialized]]})
+                continue
+
+            if pending_ranges is not None and rng not in pending_ranges:
                 if cur_cell != str(cw["after"]):
                     raise PreWriteRefusalError(
-                        f"Pre-flight Drift Detected at {cw['range']}: expected resumed value "
+                        f"Pre-flight Drift Detected at {rng}: expected resumed value "
                         f"'{cw['after']}', found '{cur_cell}'"
                     )
                 continue
             if cur_cell != str(cw["before"]):
-                if cur_cell == str(cw["after"]):
+                if cur_cell == str(cw["after"]) and (
+                    not expected_type or not preflight_type_supported or cur_type == expected_type
+                ):
                     continue
                 raise PreWriteRefusalError(
-                    f"Pre-flight Drift Detected at {cw['range']}: expected '{cw['before']}', found '{cur_cell}'. Aborting."
+                    f"Pre-flight Drift Detected at {rng}: expected '{cw['before']}', found '{cur_cell}'. Aborting."
                 )
-            batch_data.append({"range": cw["range"], "values": [[str(cw["after"])]]})
+            serialized = serialize_cell_value(cw["after"], field=fc_field, value_type=expected_type)
+            batch_data.append({"range": rng, "values": [[serialized]]})
         live_before_rows.append({"row_num": r_num, "file_id": fid, "values": live_r})
 
     b_dir = backup_dir or (config.config_dir / "sheets_write_backups")
@@ -1751,6 +1984,7 @@ def execute_approved_tracks_writes(
         "header_writes": header_writes,
         "row_updates": row_updates,
         "live_before_rows": live_before_rows,
+        "live_before_types": live_before_types,
         "created_utc": _utc_iso(),
     }
     backup_file.write_text(json.dumps(manifest_payload, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -1909,22 +2143,48 @@ def rollback_sheets_manifest(
                 "Refusing Sheets rollback: the current cell values cannot be read, so intervening manual "
                 f"edits cannot be ruled out ({read_err}). Nothing was written."
             )
+        _typed_vals, current_types, rb_type_supported, _ = _read_single_cells_typed(
+            controlled_sheets, spreadsheet_id, [c["range"] for c in cells]
+        )
+        saved_before_types = dict(manifest.get("live_before_types") or {})
 
         to_restore: List[Dict[str, Any]] = []
         already_restored: List[str] = []
         manual_edits: List[Dict[str, Any]] = []
         for c in cells:
-            cur = current.get(c["range"], "")
+            rng = c["range"]
+            cur = current.get(rng, "")
+            cur_type = current_types.get(rng, "unknown") if rb_type_supported else "unknown"
+            orig_type = str(
+                saved_before_types.get(rng)
+                or c.get("before_value_type")
+                or ("empty" if str(c["before"]) == "" else "string")
+            )
+            if c.get("type_only_repair"):
+                if cur != str(c["after"]):
+                    manual_edits.append({
+                        "range": rng,
+                        "current": cur,
+                        "applied_value": str(c["after"]),
+                        "pre_write_value": str(c["before"]),
+                        "pre_write_type": orig_type,
+                    })
+                elif rb_type_supported and cur_type == orig_type:
+                    already_restored.append(rng)
+                else:
+                    to_restore.append({**c, "_restore_type": orig_type})
+                continue
             if cur == str(c["before"]):
-                already_restored.append(c["range"])
+                already_restored.append(rng)
             elif cur == str(c["after"]):
-                to_restore.append(c)
+                to_restore.append({**c, "_restore_type": orig_type})
             else:
                 manual_edits.append({
-                    "range": c["range"],
+                    "range": rng,
                     "current": cur,
                     "applied_value": str(c["after"]),
                     "pre_write_value": str(c["before"]),
+                    "pre_write_type": orig_type,
                 })
 
         if manual_edits and not allow_manual_edit_overwrite:
@@ -1935,10 +2195,29 @@ def rollback_sheets_manifest(
                 "--accept-manual-edit-overwrite. Nothing was written."
             )
 
+        def _restore_payload(val: str, restore_type: str, field_name: str) -> Any:
+            if val == "" or restore_type == "empty":
+                return ""
+            if restore_type == "number":
+                try:
+                    fv = float(val)
+                    return int(fv) if fv.is_integer() else fv
+                except ValueError:
+                    return str(val)
+            return str(val)
+
         batch_restore = [
-            {"range": c["range"], "values": [[str(c["before"])]]} for c in to_restore
+            {
+                "range": c["range"],
+                "values": [[_restore_payload(str(c["before"]), str(c.get("_restore_type") or "string"), str(c.get("field") or ""))]],
+            }
+            for c in to_restore
         ] + [
-            {"range": m["range"], "values": [[m["pre_write_value"]]]} for m in manual_edits
+            {
+                "range": m["range"],
+                "values": [[_restore_payload(str(m["pre_write_value"]), str(m.get("pre_write_type") or "string"), "")]],
+            }
+            for m in manual_edits
         ]
 
         _save_marker(

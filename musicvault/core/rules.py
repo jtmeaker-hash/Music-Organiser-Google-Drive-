@@ -95,11 +95,17 @@ def candidate_identity_rejected(candidate: Candidate) -> bool:
     """
     status = str(getattr(candidate, "verification", "") or "").strip()
     low = status.casefold()
+    fam = candidate.source_family or canonical_provider_family(candidate.provider)
+    # Local Acoustic DSP is derived directly from the local file's own audio stream (bound to
+    # file_id and content_version), so a legacy filename-in-title 'Identity mismatch' tag on a
+    # non-stale local acoustic row is not an external-recording mismatch.
+    if fam == "local_acoustic" and not bool(getattr(candidate, "is_stale", False)):
+        if low == "identity mismatch":
+            return False
     if not status:
         return True
     if "conflict" in low or "mismatch" in low or "review" in low:
         return True
-    fam = candidate.source_family or canonical_provider_family(candidate.provider)
     metadata = candidate.source_metadata or {}
     # HDRR never supplies ISRC or duration. An exact track page whose genre is HDRR's own
     # track-level catalogue genre is recording identity evidence even though the stored
@@ -438,9 +444,13 @@ def evaluate_hdrr_subgenre_policy(
     chosen_sub = ""
     suggestion_sub = ""
     suggestion_candidate: Optional[Candidate] = None
+    identity_rejected_count = 0
     for candidate in exact:
         metadata = candidate.source_metadata or {}
         if str(metadata.get("genre_provenance_status") or "") == "track_level_fuzzy_match_hold":
+            continue
+        if candidate_identity_rejected(candidate):
+            identity_rejected_count += 1
             continue
         if not _candidate_version_compatible(query_meta, candidate):
             continue
@@ -483,6 +493,12 @@ def evaluate_hdrr_subgenre_policy(
         )
         return result
     if chosen is None:
+        if not suggestion_sub and identity_rejected_count > 0:
+            result["identity_provenance"] = "identity_rejected"
+            result["reason"] = (
+                "HDRR candidate rejected due to recording identity/ISRC conflict; held for review"
+            )
+            return result
         result["identity_provenance"] = "exact_track_page"
         if suggestion_sub:
             result["provenance"] = result["suggested_provenance"]
@@ -837,9 +853,10 @@ def candidate_field_values(
     for c in candidates:
         v_status = c.verification or ""
         family = c.source_family or canonical_provider_family(c.provider)
-        # HDRR publishes a per-track catalogue genre. Where that item is an exact recording match it
-        # is genuine track-level evidence even though HDRR never supplies duration or ISRC, so it is
-        # admissible for genre/subgenre only. Artist-profile genres stay artist_derived and excluded.
+        if candidate_identity_rejected(c):
+            continue
+        # HDRR publishes a per-track catalogue genre. Where that item is an exact recording match
+        # without an ISRC/version/identity conflict, it is admissible for genre/subgenre only.
         track_level_hdrr_genre = (
             family == "hdrr"
             and field in ("genre", "subgenre")
@@ -847,7 +864,17 @@ def candidate_field_values(
             and (c.source_metadata or {}).get("genre_provenance_status") == "track_level_catalogue_genre"
             and (c.match_confidence or "") == "exact"
         )
-        if v_status not in ("ISRC supported", "Duration supported") and not track_level_hdrr_genre:
+        local_acoustic_self = (
+            family == "local_acoustic"
+            and field in ("bpm", "key")
+            and not bool(getattr(c, "is_stale", False))
+            and v_status.casefold() == "identity mismatch"
+        )
+        if (
+            v_status not in ("ISRC supported", "Duration supported")
+            and not track_level_hdrr_genre
+            and not local_acoustic_self
+        ):
             continue
         if family == "wikidata":
             continue
@@ -1600,7 +1627,9 @@ def field_decision(candidates: List[Candidate], field: str, proposed_value: Any)
         return ("LOW", "; ".join(rule_eval.get("conflict_reasons") or ["HDRR artist-rule conflict; review required"]))
 
     if val in ("", "CONFLICT", None):
-        if field in ("genre", "subgenre") and val != "CONFLICT":
+        if val == "CONFLICT":
+            return ("LOW", "conflicting evidence")
+        if field in ("genre", "subgenre"):
             resolution = (
                 proposed_value.get("genre_resolution") if isinstance(proposed_value, dict) else None
             )
@@ -1613,7 +1642,7 @@ def field_decision(candidates: List[Candidate], field: str, proposed_value: Any)
             np_rsn = _non_promoted_genre_reason(candidates, query_meta)
             if np_rsn:
                 return ("LOW", np_rsn)
-        return ("LOW", "missing or conflicting")
+        return ("LOW", "no recording-supported evidence")
 
     if field == "bpm":
         parent_g_bpm = canonical_genre(str(proposed_value.get("genre", ""))) if isinstance(proposed_value, dict) else ""
