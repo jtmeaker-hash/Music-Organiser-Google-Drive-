@@ -62,6 +62,11 @@ from .cli.commands import (
     run_suggestion_sync,
     run_validate,
 )
+from .cli.legacy_review import (
+    run_legacy_audit,
+    run_legacy_reconcile_preview,
+    run_legacy_review,
+)
 from .cli.menu import main_menu
 from .cli.v225 import (
     run_acoustic_modes,
@@ -1421,6 +1426,64 @@ def build_parser() -> argparse.ArgumentParser:
     # setup
     subparsers.add_parser("setup", help="Run credential & Google OAuth setup wizard")
 
+    # v2.2.9 candidate: Legacy Metadata Reconciliation & Library Integrity (read-only first)
+    laud_p = subparsers.add_parser(
+        "legacy-audit",
+        help="Read-only legacy metadata inventory, field reconciliation, and folder integrity audit",
+        description=(
+            "Audit every existing metadata field and folder placement written by earlier versions, "
+            "including tracks already inside the Vault. Strictly read-only and offline by default "
+            "(zero DB mutations, zero Sheet writes, zero Drive moves, zero network calls). "
+            "Opt into read-only live Sheet/Drive inspection via --live-sheet / --live-drive."
+        ),
+    )
+    laud_p.add_argument("--scope", choices=("source", "vault", "all"), default="all")
+    laud_p.add_argument("--file-id", action="append", default=[], help="Exact Drive file ID (repeatable)")
+    laud_p.add_argument("--ids-file", type=str, default="", help="UTF-8 file with one exact file ID per line")
+    laud_p.add_argument("--run-id", type=str, default="", help="Stable run ID for atomic checkpoint/resume")
+    laud_p.add_argument("--previous-audit", type=str, default="", help="Prior field_reconciliation.json for delta/regression tracking")
+    laud_p.add_argument("--live-sheet", action="store_true", help="Read-only live Master Sheet + auxiliary tabs + typed BPM audit")
+    laud_p.add_argument("--live-drive", action="store_true", help="Read-only live Drive Source & Vault ancestry walk")
+    laud_p.add_argument("--tab", type=str, default="Tracks", help="Primary Tracks tab name (default: Tracks)")
+    laud_p.add_argument("--max-sheet-rows", type=int, default=0, help="Optional row cap for sheet reads (0 = all)")
+    laud_p.add_argument("--pilot-sample", type=int, default=40, help="Stratified pilot selection target size (default: 40)")
+    laud_p.add_argument("--redact-public", action="store_true", help="Redact Drive/Sheet IDs in exported reports")
+    laud_p.add_argument("--export-dir", type=str, default="", help="Override export root directory")
+    laud_p.add_argument("--no-export", action="store_true", help="Skip writing exported JSON/CSV bundle")
+
+    lrev_p = subparsers.add_parser(
+        "legacy-review",
+        help="Inspect latest (or specified) legacy reconciliation audit findings & tracker (read-only)",
+    )
+    lrev_p.add_argument("--audit-dir", type=str, default="", help="Specific legacy_reconciliation_* directory (default: latest)")
+    lrev_p.add_argument("--export-dir", type=str, default="", help="Override export root for discovery")
+    lrev_p.add_argument("--disposition", type=str, default="", help="Filter by disposition (e.g. PROPOSE_CORRECTION, REVIEW_CONFLICT)")
+    lrev_p.add_argument("--field", type=str, default="", help="Filter by field (genre, subgenre, bpm, key)")
+    lrev_p.add_argument("--flag", type=str, default="", help="Filter by substring match on flags")
+    lrev_p.add_argument("--limit", type=int, default=25, help="Maximum items to display (default: 25)")
+
+    lpre_p = subparsers.add_parser(
+        "legacy-reconcile-preview",
+        help="Generate separate, digest-bound read-only reconciliation proposal queues (never executes)",
+    )
+    lpre_p.add_argument(
+        "--surface",
+        choices=("state-registration", "metadata-corrections", "bpm-type-repair", "folder-integrity"),
+        default="state-registration",
+        help="Strictly separated proposal surface (default: state-registration)",
+    )
+    lpre_p.add_argument("--scope", choices=("source", "vault", "all"), default="all")
+    lpre_p.add_argument("--file-id", action="append", default=[], help="Exact Drive file ID (repeatable)")
+    lpre_p.add_argument("--ids-file", type=str, default="", help="UTF-8 file with one exact file ID per line")
+    lpre_p.add_argument("--field", action="append", default=[], help="Allowlist field(s) for metadata-corrections")
+    lpre_p.add_argument("--no-aliases", action="store_true", help="Exclude alias normalizations from metadata-corrections")
+    lpre_p.add_argument("--max-rows", type=int, default=25, help="Batch/proposal cap (1-25, default: 25)")
+    lpre_p.add_argument("--label", type=str, default="legacy_reconcile")
+    lpre_p.add_argument("--tab", type=str, default="Tracks")
+    lpre_p.add_argument("--live-sheet", action="store_true", help="Read-only live Tracks Sheet snapshot")
+    lpre_p.add_argument("--live-drive", action="store_true", help="Read-only live Drive walk")
+    lpre_p.add_argument("--export-dir", type=str, default="", help="Override export root directory")
+
     return parser
 
 
@@ -1461,6 +1524,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         run_setup_wizard(config)
         return 0
 
+    if args.command == "legacy-review":
+        res = run_legacy_review(
+            config,
+            audit_dir=Path(args.audit_dir) if args.audit_dir else None,
+            export_dir=Path(args.export_dir) if args.export_dir else None,
+            disposition=args.disposition,
+            field=args.field,
+            flag=args.flag,
+            limit=args.limit,
+        )
+        return 0 if res.get("status") == "ok" else 1
+
     try:
         if args.command == "preflight" and not Path(config.db_path).exists():
             # Preflight is strictly read-only: report a missing workspace instead of initialising a
@@ -1495,6 +1570,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 export_json=Path(args.export_json) if args.export_json else None,
                 live=bool(args.live),
             )
+        if args.command in ("legacy-audit", "legacy-reconcile-preview") and Path(config.db_path).exists():
+            # Strictly read-only: open SQLite mode=ro and skip database_lock so active jobs are never disrupted.
+            ro_db = Database(config.db_path, initialize=False, read_only=True)
+            return dispatch(args, config, ro_db)
         with database_lock(config.db_path, register_owner=True):
             db = Database(config.db_path, initialize=False)
             version = db.get_schema_version()
@@ -2559,6 +2638,43 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 max_folders=args.max_folders,
             )
             return 1 if vfe_res.get("status") in ("refused", "failed", "partial") else 0
+        elif args.command == "legacy-audit":
+            run_legacy_audit(
+                config,
+                db,
+                scope=args.scope,
+                file_ids=args.file_id or None,
+                ids_file=Path(args.ids_file) if args.ids_file else None,
+                run_id=args.run_id or None,
+                previous_audit=Path(args.previous_audit) if args.previous_audit else None,
+                live_sheet=bool(args.live_sheet),
+                live_drive=bool(args.live_drive),
+                tab=args.tab,
+                max_sheet_rows=args.max_sheet_rows,
+                pilot_sample_size=args.pilot_sample,
+                redact_public=bool(args.redact_public),
+                export=not bool(args.no_export),
+                export_dir=Path(args.export_dir) if args.export_dir else None,
+            )
+            return 0
+        elif args.command == "legacy-reconcile-preview":
+            run_legacy_reconcile_preview(
+                config,
+                db,
+                surface=args.surface,
+                scope=args.scope,
+                file_ids=args.file_id or None,
+                ids_file=Path(args.ids_file) if args.ids_file else None,
+                fields=args.field or None,
+                include_aliases=not bool(args.no_aliases),
+                max_rows=args.max_rows,
+                label=args.label,
+                tab=args.tab,
+                live_sheet=bool(args.live_sheet),
+                live_drive=bool(args.live_drive),
+                export_dir=Path(args.export_dir) if args.export_dir else None,
+            )
+            return 0
     except KeyboardInterrupt:
         print("\n[i] Interrupted cleanly (Ctrl+C). Saved checkpoints preserved.")
         return 130

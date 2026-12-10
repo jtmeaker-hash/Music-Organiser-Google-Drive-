@@ -1,0 +1,142 @@
+{
+  "available_per_stratum": {
+    "bpm_key_disagreement": 1,
+    "bpm_string_type_repair": 0,
+    "dance_club_hardstyle": 99,
+    "hardcore_frenchcore_hybrids": 80,
+    "hardstyle_variants": 37,
+    "integrity_or_id_conflicts": 0,
+    "legacy_notes_uncertainty": 51,
+    "manual_locks": 0,
+    "missing_state_legacy": 1426,
+    "provisional_classifications": 593,
+    "source_tracks": 837,
+    "supported_controls": 431,
+    "vault_tracks": 1458,
+    "wrong_folder_vault": 70
+  },
+  "selected_count": 40,
+  "selected_file_ids": [
+    "REDACTED_ID_aafe4761",
+    "REDACTED_ID_17353728",
+    "REDACTED_ID_d8aacbc6",
+    "REDACTED_ID_7d385907",
+    "REDACTED_ID_8547c31c",
+    "REDACTED_ID_6ec8aacc",
+    "REDACTED_ID_97352f06",
+    "REDACTED_ID_adfad375",
+    "REDACTED_ID_3e6b1cdc",
+    "REDACTED_ID_18777910",
+    "REDACTED_ID_36322a58",
+    "REDACTED_ID_667e14dd",
+    "REDACTED_ID_674aca71",
+    "REDACTED_ID_021bf25b",
+    "REDACTED_ID_efe2669e",
+    "REDACTED_ID_c65d8049",
+    "REDACTED_ID_99723792",
+    "REDACTED_ID_75140e93",
+    "REDACTED_ID_457ef22e",
+    "REDACTED_ID_ad0d2f49",
+    "REDACTED_ID_9b899584",
+    "REDACTED_ID_09e1ff25",
+    "REDACTED_ID_df38a3d2",
+    "REDACTED_ID_d57f1669",
+    "REDACTED_ID_0fdbe0fd",
+    "REDACTED_ID_49f204ba",
+    "REDACTED_ID_67e405eb",
+    "REDACTED_ID_635ac971",
+    "REDACTED_ID_d88f643a",
+    "REDACTED_ID_0bc0b457",
+    "REDACTED_ID_35185075",
+    "REDACTED_ID_88e35f40",
+    "REDACTED_ID_163e613a",
+    "REDACTED_ID_ff2b3008",
+    "REDACTED_ID_909f35da",
+    "REDACTED_ID_a67ac5ca",
+    "REDACTED_ID_a0c1b5dc",
+    "REDACTED_ID_ff0b121b",
+    "REDACTED_ID_6b1ae8fb",
+    "REDACTED_ID_624b5f99"
+  ],
+  "selected_per_stratum": {
+    "bpm_key_disagreement": 1,
+    "bpm_string_type_repair": 0,
+    "dance_club_hardstyle": 4,
+    "hardcore_frenchcore_hybrids": 4,
+    "hardstyle_variants": 4,
+    "integrity_or_id_conflicts": 0,
+    "legacy_notes_uncertainty": 4,
+    "manual_locks": 0,
+    "missing_state_legacy": 4,
+    "provisional_classifications": 4,
+    "source_tracks": 3,
+    "supported_controls": 4,
+    "vault_tracks": 4,
+    "wrong_folder_vault": 4
+  },
+  "strata_file_ids": {
+    "bpm_key_disagreement": [
+      "REDACTED_ID_8547c31c"
+    ],
+    "dance_club_hardstyle": [
+      "REDACTED_ID_aafe4761",
+      "REDACTED_ID_667e14dd",
+      "REDACTED_ID_09e1ff25",
+      "REDACTED_ID_88e35f40"
+    ],
+    "hardcore_frenchcore_hybrids": [
+      "REDACTED_ID_d8aacbc6",
+      "REDACTED_ID_021bf25b",
+      "REDACTED_ID_d57f1669",
+      "REDACTED_ID_ff2b3008"
+    ],
+    "hardstyle_variants": [
+      "REDACTED_ID_17353728",
+      "REDACTED_ID_674aca71",
+      "REDACTED_ID_df38a3d2",
+      "REDACTED_ID_163e613a"
+    ],
+    "legacy_notes_uncertainty": [
+      "REDACTED_ID_6ec8aacc",
+      "REDACTED_ID_c65d8049",
+      "REDACTED_ID_49f204ba",
+      "REDACTED_ID_a67ac5ca"
+    ],
+    "missing_state_legacy": [
+      "REDACTED_ID_97352f06",
+      "REDACTED_ID_99723792",
+      "REDACTED_ID_67e405eb",
+      "REDACTED_ID_a0c1b5dc"
+    ],
+    "provisional_classifications": [
+      "REDACTED_ID_3e6b1cdc",
+      "REDACTED_ID_457ef22e",
+      "REDACTED_ID_d88f643a",
+      "REDACTED_ID_6b1ae8fb"
+    ],
+    "source_tracks": [
+      "REDACTED_ID_36322a58",
+      "REDACTED_ID_9b899584",
+      "REDACTED_ID_35185075"
+    ],
+    "supported_controls": [
+      "REDACTED_ID_adfad375",
+      "REDACTED_ID_75140e93",
+      "REDACTED_ID_635ac971",
+      "REDACTED_ID_ff0b121b"
+    ],
+    "vault_tracks": [
+      "REDACTED_ID_18777910",
+      "REDACTED_ID_ad0d2f49",
+      "REDACTED_ID_0bc0b457",
+      "REDACTED_ID_624b5f99"
+    ],
+    "wrong_folder_vault": [
+      "REDACTED_ID_7d385907",
+      "REDACTED_ID_efe2669e",
+      "REDACTED_ID_0fdbe0fd",
+      "REDACTED_ID_909f35da"
+    ]
+  },
+  "target_size": 40
+}
