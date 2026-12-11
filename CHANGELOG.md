@@ -1,5 +1,23 @@
 # Changelog
 
+## v2.2.9 Combined Integration RC1 (`integration/v229-combined-rc1`) — Integration Candidate Only
+
+Isolated integration candidate built on verified `origin/release/v2.2.8.1`
+(`5b3f10f631d4d7c42e17c70fc23b158fc2705f27`) that merges both reviewed v2.2.9 candidates:
+`freebuff/v229-ai-key-recovery` (`1150676`) and `reconciliation/v229-legacy` (`55961ed`).
+Both workstreams are retained unchanged; shared files (`musicvault/__main__.py`,
+`musicvault/cli/menu.py`, `CHANGELOG.md`) were resolved by hand. Menu options `1–65` are preserved,
+legacy options `66–68` and optional AI options `69–70` coexist in one CLI. Package version remains
+`2.2.8.1` until the owner authorizes a release bump. `SCHEMA_VERSION = 4`,
+`QUEUE_VERSION = "v2.2.7_sheet_batch_queue"`, and `serialization_contract = "v2.2.8_typed_bpm"` are
+unchanged. Zero live provider calls and zero production mutations. This is **RC1, not a published
+release**; `release/v2.2.9` remains unpublished. See `docs/REPORT_v2.2.9_COMBINED_RC1.md`.
+
+### Added
+
+- Combined offline acceptance coverage for both command families in one installed CLI, unique menu
+  options, legacy/AI evidence isolation, export namespace separation, and zero side effects.
+
 ## v2.2.9 Candidate (`freebuff/v229-ai-key-recovery`) — Optional OpenRouter AI Key Recovery
 
 Separable read-only-first candidate branch built on verified `origin/release/v2.2.8.1`
@@ -31,6 +49,48 @@ Zero live OpenRouter calls or production mutations were performed. See `docs/REP
     options `69–70`.
 - **Mandatory Offline Acceptance & Security Tests (`tests/test_v229_ai_key_recovery.py`)**:
   - Added 10 offline acceptance/security tests (`1,571 passed, 0 failed` across all 113 test files).
+## v2.2.9 Candidate (`reconciliation/v229-legacy`) — Legacy Metadata Reconciliation & Library Integrity
+
+Separable read-only-first candidate branch built on verified `origin/release/v2.2.8.1`
+(`5b3f10f631d4d7c42e17c70fc23b158fc2705f27`). Package version intentionally remains `2.2.8.1`
+until release ownership with the parallel `freebuff/v229-ai-key-recovery` workstream is resolved.
+Preserves `SCHEMA_VERSION = 4`, `QUEUE_VERSION = "v2.2.7_sheet_batch_queue"`,
+`serialization_contract = "v2.2.8_typed_bpm"`, and all existing CLI/menu/executor contracts.
+Zero live mutations were performed. See `docs/REPORT_v2.2.9_LEGACY_RECONCILIATION.md`.
+
+### Added
+
+- **Read-Only Multi-Source Inventory & Provenance (`musicvault/core/legacy_inventory.py`)**:
+  - SQLite URI read-only (`?mode=ro`) online backup snapshot helper (`create_readonly_sqlite_snapshot`).
+  - Full-field `Tracks` reader capturing all metadata, identity, subjective, review, state, lock, and
+    user/suggested/sync columns plus formulas, `protectedRanges`, and v2.2.8.1 raw `userEnteredValue`
+    BPM types.
+  - Read-only discovery and non-authoritative parsing of auxiliary/historical tabs (`Rules`, `Summary`,
+    `Move Log`, `Vault Audit*`, `Artist_Rules`) using exact Drive File ID joins only.
+  - Complete recursive live Drive walker (supporting real `DriveService.get_children_folders()`
+    `Dict[str, List[str]]` maps) and exact-ID union reconciliation with explicit listing completeness,
+    orphan, unindexed, stale-path, and duplicate-recording awareness.
+- **Field-Level Legacy Reconciliation Engine (`musicvault/core/legacy_reconciliation.py`)**:
+  - Deterministic primary dispositions (`PRESERVE_MANUAL`, `RETAIN_SUPPORTED`, `RETAIN_PROVISIONAL`,
+    `PROPOSE_CORRECTION`, `REVIEW_CONFLICT`, `REVIEW_UNSUPPORTED`, `HOLD_INTEGRITY`, plus separate
+    `MISSING` backlog) and separated change kinds (`none`, `state_registration_only`,
+    `type_only_repair`, `alias_normalization`, `substantive_correction`).
+  - Same-lineage deduplication, AI-only assertion rejection, manual lock precedence with disagreement
+    tracking, HDRR recording vs artist provenance separation, remix identity conflict checks, Camelot
+    mode strictness, acoustic disagreement detection, and read-only subjective field retention.
+- **Read-Only Folder Integrity Auditor (`musicvault/core/legacy_folder_integrity.py`)**:
+  - Verifies exact root IDs and Drive ancestry across Source and Vault (covering all Vault tracks),
+    preserving correct nested subgenre folders as no-ops, distinguishing `verified_missing` vs
+    `unknown` destinations, and separating observed placements from executable move candidates.
+- **Coherent Legacy Review Workflow, CLI & Menu (`musicvault/core/legacy_workflow.py`, `musicvault/cli/legacy_review.py`, `musicvault/__main__.py`, `musicvault/cli/menu.py`)**:
+  - Added `musicvault legacy-audit`, `musicvault legacy-review`, and `musicvault legacy-reconcile-preview`
+    plus Termux-width-safe menu options `66–68` (options `1–65` preserved unchanged).
+  - Atomic checkpoint/resume (`durable_decision = false`), cross-run delta/regression tracking,
+    auto-exported JSON+CSV bundles, stratified pilot selector & blind gate evaluator, public ID/secret
+    redaction, standard `v2.2.7_sheet_batch_queue` correction builder, and digest-bound metadata-only
+    DB state registration apply + rollback helpers.
+- **Mandatory Acceptance & Regression Tests (`tests/test_v229_legacy_reconciliation.py`)**:
+  - Added 15 offline acceptance tests (`1,576 passed, 0 failed` across all 113 test files).
 
 ## 2.2.8.1 — Typed BPM Repair Preflight Hotfix
 

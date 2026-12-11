@@ -87,6 +87,11 @@ from .v225 import (
     run_work_report,
 )
 from .ai_verify import run_ai_status, run_ai_verify
+from .legacy_review import (
+    run_legacy_audit,
+    run_legacy_reconcile_preview,
+    run_legacy_review,
+)
 from .wizard import run_setup_wizard
 
 PARENT_PLAN_FILE = "master_parent_plan_223.json"
@@ -961,6 +966,10 @@ def _print_advanced_menu(width: int) -> None:
     print("  63. Genre & HDRR quality diagnostics")
     print("  64. BPM cell type audit & optional type-only repair (read-only)")
     print("  65. Field-level trust benchmark & calibration (read-only)")
+    print("  LEGACY RECONCILIATION (read-only audit & review)")
+    print("  66. Legacy audit: baseline, field reconciliation & folder check")
+    print("  67. Legacy review: inspect findings, tracker & human review list")
+    print("  68. Legacy reconcile preview: scoped proposals (never executes)")
     print("  AI KEY VERIFICATION (optional, free-only, read-only)")
     print("  69. AI status: OpenRouter key/quota diagnostics & cache stats")
     print("  70. AI verify: key-first offline preview / bounded free-only run")
@@ -998,7 +1007,7 @@ def main_menu(config: Config, db: Database) -> None:
             print("  25. Routing: Execute approved parent batch (<=25 files, read-back)")
             print("  20. Backup: Verified SQLite database backup (non-destructive)")
             print("  19. Status, licensing & exports diagnostics")
-            print("   a. Advanced / legacy tools (1-65; 69-70 optional AI Verify)")
+            print("   a. Advanced / legacy tools (1-70: 66-68 Legacy, 69-70 AI Verify)")
             print("   0. Exit")
             print("=" * width)
 
@@ -1379,6 +1388,60 @@ def main_menu(config: Config, db: Database) -> None:
                     config,
                 )
                 _pause()
+            elif choice == "66":
+                scope = _ask("Scope: all / source / vault", "all").lower()
+                live_s = _ask("Read live Tracks Sheet & tabs (yes/no)", "no").lower() in ("yes", "y")
+                live_d = _ask("Read live Drive ancestry (yes/no)", "no").lower() in ("yes", "y")
+                run_id = _ask("Optional run ID for resume (blank = new timestamp)", "") or None
+                _safe(
+                    "Legacy metadata audit",
+                    lambda: run_legacy_audit(
+                        config,
+                        db,
+                        scope=scope,
+                        run_id=run_id,
+                        live_sheet=live_s,
+                        live_drive=live_d,
+                        export=True,
+                    ),
+                    config,
+                )
+                _pause()
+            elif choice == "67":
+                disp = _ask("Filter disposition (blank = review queue)", "") or ""
+                fld = _ask("Filter field (genre/subgenre/bpm/key or blank)", "") or ""
+                lim = int(_ask("Rows to display", "25") or "25")
+                _safe(
+                    "Legacy reconciliation review",
+                    lambda: run_legacy_review(
+                        config,
+                        disposition=disp,
+                        field=fld,
+                        limit=lim,
+                    ),
+                    config,
+                )
+                _pause()
+            elif choice == "68":
+                surf = _ask(
+                    "Surface: state-registration / metadata-corrections / bpm-type-repair / folder-integrity",
+                    "state-registration",
+                ).lower()
+                raw_ids = _ask("Optional exact file IDs, comma separated (blank = all eligible)", "") or ""
+                sel_ids = [item.strip() for item in raw_ids.split(",") if item.strip()] or None
+                max_r = int(_ask("Cap rows/items (1-25)", "5") or "5")
+                _safe(
+                    "Legacy reconcile preview",
+                    lambda: run_legacy_reconcile_preview(
+                        config,
+                        db,
+                        surface=surf,
+                        file_ids=sel_ids,
+                        max_rows=max_r,
+                    ),
+                    config,
+                )
+                _pause()
             elif choice == "69":
                 chk = _ask("Query live OpenRouter /api/v1/key quota (yes/no)", "no").lower() in ("yes", "y")
                 _safe("AI key status", lambda: run_ai_status(config, check_quota=chk), config)
@@ -1403,7 +1466,7 @@ def main_menu(config: Config, db: Database) -> None:
                 )
                 _pause()
             else:
-                print("[!] Enter a valid option number (0-65, 69, or 70).")
+                print("[!] Enter a valid option number (0-70).")
         except (KeyboardInterrupt, EOFError):
             print("\n[i] Interrupted cleanly. Checkpoints preserved.\n")
             break
