@@ -237,7 +237,16 @@ they are compared with audit figures.
 ## 9. Next action
 
 1. Owner runs `bash OWNER_STAGE_A_v2.2.9_RC2.sh` on the device and sends the artifacts in §6.
-2. Owner runs `tools/count_bridge.py --field-reconciliation <export>/field_reconciliation.json
-   --manifest <export>/audit_manifest.json` and sends `count_bridge.json` so the 2-field gap is named.
+2. Owner runs the bridge with the Stage A venv (it imports the `musicvault` package):
+
+   ```
+   "$HOME/mv229_rc2_validation/.venv/bin/python" \
+     "$HOME/mv229_rc2_validation/tools/count_bridge.py" \
+     --field-reconciliation <export>/field_reconciliation.json \
+     --manifest <export>/audit_manifest.json \
+     --out-json <export>/count_bridge.json
+   ```
+
+   Send `count_bridge.json` and `count_bridge_dropped.csv` so the 2-field gap is named.
 3. Decide the replacement of the placeholder-tag `verified_embedded` rows after a read-only audit
    (no migration in this candidate).
