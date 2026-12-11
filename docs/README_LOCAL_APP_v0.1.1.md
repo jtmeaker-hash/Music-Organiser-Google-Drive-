@@ -3,6 +3,7 @@
 > **Candidate release:** `0.1.1-alpha.1` (engine baseline preserved at `2.2.8.1`, `SCHEMA_VERSION = 4`).
 > **Mode:** strictly **read-only**, localhost-only (`127.0.0.1`), zero cloud writes, zero live Google Sheets/Drive calls, zero DB mutations.
 > **Status:** new isolated candidate branch. v0.1.0 remains the owner's running install. Nothing is merged, tagged or installed by this hotfix.
+> **Published branch:** `app/local-v0.1.1-candidate` (head docs commit `docs(local-app): correct branch name…`). The local work branch in the build environment is `app/local-v0.1.1`. An empty branch named `app/local-v0.1.1` also exists on the remote because of a push-tool mistake; it contains only main's README commit and no app work. Delete it in GitHub if you prefer one clear name.
 
 v0.1.0 showed a blank dashboard on the owner's Android/Termux device because every dashboard load recomputed the whole canonical library **twice** (overview and coverage each rebuilt state, authority and views) and then repeated that work for every other screen. v0.1.1 builds the canonical library **once per database generation**, shares it with every read-only endpoint, and shows an explicit loading/stale/error state in the browser instead of an empty panel.
 
@@ -16,7 +17,7 @@ Do **not** install into the owner's running `/root/mv_local_v010` or `/root/Musi
 # 1. Fresh isolated checkout of the candidate branch
 git clone https://github.com/jtmeaker-hash/Music-Organiser-Google-Drive-.git ~/mv_local_v011
 cd ~/mv_local_v011
-git checkout app/local-v0.1.1
+git checkout app/local-v0.1.1-candidate
 
 # 2. Isolated virtualenv (does not touch the CLI or v0.1.0 venv)
 python3 -m venv .venv

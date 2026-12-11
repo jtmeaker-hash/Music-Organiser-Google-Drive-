@@ -1,9 +1,11 @@
 # MusicVault Local v0.1.1 — Performance & Reliability Hotfix Report
 
-**Date:** 2026-12-11 · **Agent:** Freebuff · **Candidate branch:** `app/local-v0.1.1`
+**Date:** 2026-12-11 · **Agent:** Freebuff · **Published candidate branch:** `app/local-v0.1.1-candidate`
 **App:** `0.1.1-alpha.1` · **Engine:** `2.2.8.1` (unchanged) · **Schema:** `4` (unchanged) · **Mode:** strictly read-only, `127.0.0.1` only.
 **Base:** `app/local-v0.1.0` @ `5701eeddeb4ac38135ff8d7f30911d4d4c72ab6d` (verified remote SHA, `merge-base --is-ancestor` OK).
 **Candidate code commit:** `02a4765de5d71e3fe4bb3dca8b2cde4d75452f1e`. This report is the docs commit on top of it.
+
+> **Branch-name note:** the work branch in the build environment is `app/local-v0.1.1`. A push-tool limitation published that name with the wrong commit (main's README, `1c94990`); the real candidate was therefore published as **`app/local-v0.1.1-candidate`** with no force push. The `app/local-v0.1.1` remote branch holds no app work and can be deleted in GitHub.
 
 ---
 
@@ -156,7 +158,7 @@ Artifacts: `docs/benchmark_local_app_v0.1.1.json` and `docs/benchmark_local_app_
 1. **Install (new directory, no effect on v0.1.0):**
    ```bash
    git clone https://github.com/jtmeaker-hash/Music-Organiser-Google-Drive-.git ~/mv_local_v011
-   cd ~/mv_local_v011 && git checkout app/local-v0.1.1
+   cd ~/mv_local_v011 && git checkout app/local-v0.1.1-candidate
    python3 -m venv .venv && source .venv/bin/activate
    pip install --upgrade pip && pip install -e . && pip install -r musicvault/local_app/requirements-local-app.txt
    ```
