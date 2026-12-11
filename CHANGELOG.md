@@ -1,5 +1,38 @@
 # Changelog
 
+## Local App 0.1.0-alpha.1 — Read-Only Mobile-First Local Visual Foundation (Candidate)
+
+Independent local web UI candidate built on verified `origin/release/v2.2.8.1`
+(`5b3f10f631d4d7c42e17c70fc23b158fc2705f27`). Engine version (`2.2.8.1`), SQLite schema
+(`SCHEMA_VERSION = 4`), queue format (`QUEUE_VERSION = "v2.2.7_sheet_batch_queue"`), typed BPM
+serialization contract, and existing `musicvault` CLI behavior remain untouched. Strictly read-only,
+localhost-only (`127.0.0.1`), zero cloud writes, zero live Google Sheets/Drive calls, and zero DB
+mutations. See `docs/README_LOCAL_APP_v0.1.0.md` and `docs/REPORT_LOCAL_APP_v0.1.0.md`.
+
+### Added
+
+- **Read-Only Local Engine Adapter (`musicvault/local_app/adapter.py`)**:
+  - Opens explicit owner-supplied SQLite DB via `?mode=ro` + `PRAGMA query_only = ON` (never creates
+    missing DBs, never uses `immutable=1`, WAL-safe concurrent reads, fail-closed schema checks).
+  - Delegates authority evaluation to canonical read-only engine contracts (`load_authority_records`,
+    `track_authority`, `compute_completion_metrics`, `values_agree`, `canonical_camelot`) with manual
+    lock precedence for intended Vault parent placement.
+- **Hardened Localhost Web Server & Versioned API (`musicvault/local_app/server.py`)**:
+  - FastAPI + Uvicorn server bound exclusively to `127.0.0.1` (`musicvault-local` CLI entrypoint,
+    default port `8765`) with Host/Origin validation, `405` on all mutating HTTP methods, CSP and
+    security headers, `SameSite=Strict` `HttpOnly` session cookie, `Cache-Control: no-store` on
+    `/api/*`, and allowlisted static asset serving.
+  - Exposes read-only `/api/v1/{health,overview,coverage,tracks,tracks/{stable_id},reconciliation,reconciliation/{stable_id},routing,sheet-status,history,activity,glossary}` endpoints distinguishing unavailable live capabilities (`null`/`false`) from `0`.
+- **Mobile-First Offline PWA Shell (`musicvault/local_app/static/`)**:
+  - Zero-build dark UI (`index.html`, `styles.css`, `app.js`, `manifest.webmanifest`, `sw.js`,
+    `icon.svg`) with locally bundled pinned Chart.js `4.4.7` (`vendor/chart.umd.min.js`, MIT
+    license), zero external CDNs, zero `innerHTML`, and static-shell-only service worker caching.
+- **Isolated Optional Packaging & Tests (`setup.py`, `musicvault/local_app/requirements-local-app.txt`, `tests/test_local_app_v010.py`)**:
+  - Added `extras_require["local-app"]`, static `package_data`, and `musicvault-local` entrypoint
+    without adding web dependencies to CLI `install_requires`.
+  - Added 7 offline read-only, parity, WAL, security, live Uvicorn, and packaging tests (`1,568`
+    total passed across all 113 test files).
+
 ## 2.2.8.1 — Typed BPM Repair Preflight Hotfix
 
 Narrowly scoped hotfix built directly on verified `origin/release/v2.2.8`

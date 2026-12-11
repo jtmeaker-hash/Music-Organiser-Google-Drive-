@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0d1117">
+  <title>MusicVault Local — Read-Only Library Workbench</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-row">
+      <div class="brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span class="brand-title">MusicVault Local</span>
+        <span id="badge-version" class="pill pill-muted">v0.1.0-alpha</span>
+      </div>
+      <div class="topbar-badges">
+        <span id="badge-readonly" class="pill pill-green">READ-ONLY</span>
+        <span id="badge-demo" class="pill pill-amber hidden">DEMO FIXTURE</span>
+        <button id="btn-refresh" class="btn-icon" type="button" aria-label="Refresh data">↻</button>
+      </div>
+    </div>
+    <div id="meta-strip" class="meta-strip">Loading database identity…</div>
+    <nav class="subnav" aria-label="Secondary views">
+      <button type="button" class="subnav-btn" data-view="sheet">Sheet</button>
+      <button type="button" class="subnav-btn" data-view="organisation">Organisation</button>
+      <button type="button" class="subnav-btn" data-view="settings">Info &amp; Glossary</button>
+    </nav>
+  </header>
+
+  <main id="app-main" class="main-container">
+    <div id="global-error" class="alert alert-red hidden" role="alert"></div>
+
+    <!-- DASHBOARD VIEW -->
+    <section id="view-dashboard" class="view active" aria-label="Dashboard">
+      <div class="section-head">
+        <h1>Library Dashboard</h1>
+        <select id="dash-scope" class="select-sm" aria-label="Scope filter">
+          <option value="all">Scope: All (Source + Vault)</option>
+          <option value="source">Scope: Source Only</option>
+          <option value="vault">Scope: Vault Only</option>
+        </select>
+      </div>
+      <div id="dash-kpis" class="kpi-grid"></div>
+      <div class="card">
+        <h2>Per-Field Coverage (Counts &amp; Denominators)</h2>
+        <p class="card-sub">Usable/accepted engine values vs durable DB decisions vs conflicts. Live Sheet sync is unavailable in read-only v0.1.0 alpha.</p>
+        <div class="chart-wrap"><canvas id="chart-coverage"></canvas></div>
+        <div id="dash-field-table" class="field-list"></div>
+      </div>
+      <div class="card">
+        <h2>Source + Vault Membership Union</h2>
+        <div class="chart-wrap chart-sm"><canvas id="chart-membership"></canvas></div>
+        <div id="dash-membership-links" class="chip-row"></div>
+      </div>
+    </section>
+
+    <!-- LIBRARY VIEW -->
+    <section id="view-library" class="view" aria-label="Library Browser">
+      <div class="section-head">
+        <h1>Library Tracks</h1>
+        <span id="lib-count" class="pill pill-muted">0 tracks</span>
+      </div>
+      <div class="filter-bar">
+        <input id="lib-search" type="search" placeholder="Search artist, title, filename, or exact ID…" aria-label="Search tracks">
+        <div class="filter-row">
+          <select id="lib-membership" aria-label="Membership filter">
+            <option value="">All locations</option>
+            <option value="source">Source</option>
+            <option value="vault">Vault</option>
+            <option value="conflict">Conflict</option>
+            <option value="unknown">Unknown</option>
+          </select>
+          <select id="lib-state" aria-label="Metadata state filter">
+            <option value="">All states</option>
+            <option value="missing_key">Missing Key</option>
+            <option value="missing_bpm">Missing BPM</option>
+            <option value="missing_genre">Missing Genre</option>
+            <option value="locked">Manual Locked</option>
+          </select>
+          <select id="lib-recon" aria-label="Reconciliation filter">
+            <option value="">All reconciliation</option>
+            <option value="conflicts_review">Conflicts</option>
+            <option value="eligible_upgrades_preview_only">Upgrades (Preview)</option>
+            <option value="fill_gaps">Fill Gaps</option>
+            <option value="same_value_provenance_improvements">Same-Value Provenance</option>
+            <option value="protected_manual">Protected Manual</option>
+            <option value="unknown_legacy_provenance">Unknown Legacy</option>
+          </select>
+          <select id="lib-sort" aria-label="Sort tracks">
+            <option value="name">Sort: Name</option>
+            <option value="artist">Sort: Artist</option>
+            <option value="genre">Sort: Genre</option>
+            <option value="bpm">Sort: BPM</option>
+            <option value="key">Sort: Key</option>
+            <option value="role">Sort: Role</option>
+          </select>
+        </div>
+      </div>
+      <div id="lib-list" class="track-list"></div>
+      <div class="pager">
+        <button id="lib-prev" type="button" class="btn-secondary">Previous</button>
+        <span id="lib-page-info" class="muted">Page 1</span>
+        <button id="lib-next" type="button" class="btn-secondary">Next</button>
+      </div>
+    </section>
+
+    <!-- RECONCILIATION VIEW -->
+    <section id="view-reconciliation" class="view" aria-label="Reconciliation">
+      <div class="section-head">
+        <h1>Reconciliation</h1>
+        <span class="pill pill-amber">LOCAL DB PREVIEW</span>
+      </div>
+      <div id="recon-notice" class="alert alert-amber"></div>
+      <div id="recon-buckets" class="chip-row"></div>
+      <div id="recon-list" class="track-list"></div>
+    </section>
+
+    <!-- ENGINE VIEW -->
+    <section id="view-engine" class="view" aria-label="Engine & History">
+      <div class="section-head">
+        <h1>Engine &amp; History</h1>
+        <span id="engine-status-pill" class="pill pill-green">READ-ONLY</span>
+      </div>
+      <div id="engine-health-card" class="card"></div>
+      <div class="card">
+        <h2>Recorded Run History</h2>
+        <p class="card-sub">Built strictly from persisted timestamped database runs. Never shows invented demo points.</p>
+        <div id="history-empty" class="empty-state hidden">No persisted historical runs recorded in this database.</div>
+        <div id="history-chart-wrap" class="chart-wrap hidden"><canvas id="chart-history"></canvas></div>
+      </div>
+      <div id="engine-providers-card" class="card"></div>
+    </section>
+
+    <!-- ACTIVITY VIEW -->
+    <section id="view-activity" class="view" aria-label="Activity">
+      <div class="section-head">
+        <h1>Live &amp; Persisted Activity</h1>
+        <span class="pill pill-muted">Polls every 8s when visible</span>
+      </div>
+      <div id="activity-live" class="card"></div>
+      <div id="activity-runs" class="card"></div>
+    </section>
+
+    <!-- SHEET SECONDARY VIEW -->
+    <section id="view-sheet" class="view" aria-label="Sheet Status">
+      <div class="section-head">
+        <h1>Sheet Status</h1>
+        <span class="pill pill-amber">NO LIVE PREFLIGHT</span>
+      </div>
+      <div id="sheet-content" class="card"></div>
+    </section>
+
+    <!-- ORGANISATION SECONDARY VIEW -->
+    <section id="view-organisation" class="view" aria-label="Organisation & Routing">
+      <div class="section-head">
+        <h1>Organisation &amp; Routing</h1>
+        <span class="pill pill-amber">OBSERVED SNAPSHOT</span>
+      </div>
+      <div id="org-content" class="card"></div>
+    </section>
+
+    <!-- SETTINGS / INFO / GLOSSARY SECONDARY VIEW -->
+    <section id="view-settings" class="view" aria-label="Settings and Glossary">
+      <div class="section-head">
+        <h1>Runtime Info &amp; Glossary</h1>
+        <span class="pill pill-green">NO CONFIG EDITS</span>
+      </div>
+      <div id="settings-runtime" class="card"></div>
+      <div id="settings-glossary" class="card"></div>
+    </section>
+  </main>
+
+  <!-- TRACK DETAIL MODAL -->
+  <div id="detail-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="detail-title">
+    <div class="modal-sheet">
+      <div class="modal-head">
+        <h2 id="detail-title">Track Detail</h2>
+        <button id="detail-close" type="button" class="btn-icon" aria-label="Close detail">✕</button>
+      </div>
+      <div id="detail-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- BOTTOM NAVIGATION -->
+  <nav class="bottom-nav" aria-label="Primary navigation">
+    <button type="button" class="nav-btn active" data-view="dashboard"><span>Dashboard</span></button>
+    <button type="button" class="nav-btn" data-view="library"><span>Library</span></button>
+    <button type="button" class="nav-btn" data-view="reconciliation"><span>Reconcile</span></button>
+    <button type="button" class="nav-btn" data-view="engine"><span>Engine</span></button>
+    <button type="button" class="nav-btn" data-view="activity"><span>Activity</span></button>
+  </nav>
+
+  <script src="/static/vendor/chart.umd.min.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

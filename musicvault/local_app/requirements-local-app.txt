@@ -1,0 +1,11 @@
+# Optional isolated web dependencies for MusicVault Local v0.1.0 Alpha
+# Keep strictly separate from production CLI requirements.txt.
+# Verified on Termux Debian PRoot Python 3.13.5 aarch64 (2026-12-11).
+fastapi==0.167.0
+uvicorn==0.56.0
+starlette==1.10.0
+pydantic==2.14.4
+anyio==4.16.0
+h11==0.16.0
+click==8.5.1
+httpx==0.29.0

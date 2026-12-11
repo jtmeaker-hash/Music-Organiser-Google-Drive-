@@ -1,0 +1,17 @@
+{
+  "name": "MusicVault Local (Read-Only)",
+  "short_name": "MusicVault",
+  "description": "Mobile-first read-only local library workbench for MusicVault on Termux.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0d1117",
+  "theme_color": "#0d1117",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

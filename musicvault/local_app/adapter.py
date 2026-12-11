@@ -1,0 +1,1035 @@
+"""Strictly read-only SQLite & canonical MusicVault engine adapter for MusicVault Local v0.1.0.
+
+Read-only invariants:
+- Opens ONLY an explicit existing SQLite database via URI ``?mode=ro`` + ``PRAGMA query_only = ON``.
+- NEVER creates a missing DB, NEVER runs migrations/DDL/DML, NEVER uses ``immutable=1`` on a WAL DB.
+- Uses short bounded read transactions (``timeout=3.0``, ``busy_timeout=3000``) and closes handles
+  immediately so concurrent engine writers are never blocked.
+- Delegates policy/authority/completion calculations to canonical MusicVault read-only modules
+  (``library_authority``, ``authority_contract``, ``completion``, ``live_progress``, ``exports``)
+  without duplicating resolver, confidence, eligibility, or routing rules.
+- Explicitly distinguishes ``unavailable`` (``None``) from ``0``, and separates observed/cached
+  evidence from live preflight verification.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import pathlib
+import sqlite3
+from collections import Counter, defaultdict
+from contextlib import closing
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+
+from .. import __version__ as ENGINE_VERSION
+from ..config import Config
+from ..core.authority_contract import (
+    HOLD_ALREADY_PERSISTED,
+    HOLD_AUTHORITY_UNREADABLE,
+    HOLD_CONFLICT,
+    HOLD_IDENTITY,
+    HOLD_MANUAL_LOCK,
+    HOLD_NO_VALUE,
+    HOLD_PROVIDER_DISABLED,
+    HOLD_PROVIDER_RESTRICTED,
+    HOLD_PROVIDER_TERMS,
+    HOLD_QUARANTINE,
+    HOLD_STALE_ACOUSTIC,
+    HOLD_TEMPO_CONFLICT,
+    track_authority,
+)
+from ..core.camelot import canonical_camelot
+from ..core.completion import build_completion_report
+from ..core.exports import read_manifest as read_export_manifest, resolve_export_dir
+from ..core.field_contract import MANUAL_STATES, values_agree
+from ..core.genre import canonical_genre, canonical_subgenre, is_genre_placeholder, is_subgenre_placeholder
+from ..core.library_authority import load_authority_records
+from ..core.library_scope import (
+    MEMBERSHIP_CONFLICT,
+    MEMBERSHIP_SOURCE,
+    MEMBERSHIP_UNKNOWN,
+    MEMBERSHIP_VAULT,
+)
+from ..core.live_progress import read_live_operations
+from ..core.organizer import _vault_parent_folder_key
+from ..db import SCHEMA_VERSION, Database
+from . import API_VERSION, APP_NAME, APP_VERSION
+
+SUPPORTED_SCHEMA_VERSIONS: Tuple[int, ...] = (SCHEMA_VERSION,)
+SQLITE_TIMEOUT_SECONDS = 3.0
+SQLITE_BUSY_TIMEOUT_MS = 3000
+MAX_PAGE_SIZE = 100
+
+REASON_EXPLANATIONS: Dict[str, str] = {
+    HOLD_MANUAL_LOCK: "Protected by an explicit user manual lock; never overwritten automatically.",
+    HOLD_CONFLICT: "Multiple credible sources disagree; manual review required.",
+    HOLD_IDENTITY: "Track identity (artist/title) is missing or file content changed since last scan.",
+    HOLD_QUARANTINE: "Track is quarantined due to content or integrity defect.",
+    HOLD_AUTHORITY_UNREADABLE: "Authority tables could not be read cleanly; held fail-closed.",
+    HOLD_NO_VALUE: "No eligible cleared evidence has resolved a value for this field yet.",
+    HOLD_PROVIDER_DISABLED: "Evidence came from a provider currently disabled by policy (e.g. SonoVault).",
+    HOLD_PROVIDER_TERMS: "Evidence came from a provider not cleared for durable persistence.",
+    HOLD_PROVIDER_RESTRICTED: "Provider is restricted for this field under current licensing rules.",
+    HOLD_STALE_ACOUSTIC: "Cached acoustic reading is from an older analyzer version or failed decode.",
+    HOLD_TEMPO_CONFLICT: "Half/double-tempo or weak rhythmic evidence conflict; requires corroboration.",
+    HOLD_ALREADY_PERSISTED: "Sheet already matches the canonical resolved value (no write needed).",
+    "parent_genre_low_confidence": "Parent genre confidence is below the routing threshold.",
+    "genre_authority_pending": "Genre authority research is still pending for this track.",
+    "membership_conflict": "File appears in both Source and Vault (or multiple parents); held for safety.",
+    "membership_unknown": "Drive membership is unverified or absent from root_membership.",
+}
+
+ALLOWLISTED_TRACK_SORTS: Dict[str, str] = {
+    "name": "name",
+    "artist": "artist",
+    "title": "title",
+    "genre": "genre",
+    "bpm": "bpm",
+    "key": "key",
+    "role": "role",
+    "file_id": "file_id",
+}
+
+METRIC_GLOSSARY: List[Dict[str, str]] = [
+    {
+        "term": "Unique Track IDs (Union)",
+        "definition": "Exact distinct Google Drive File IDs across Source + Vault in SQLite (never merged by filename or duration).",
+    },
+    {
+        "term": "Populated vs Usable/Accepted",
+        "definition": "Populated means a value exists in embedded tags or a historical Sheet snapshot; Usable/Accepted means the canonical engine resolved a MEDIUM/HIGH value from policy-cleared sources or an explicit manual lock.",
+    },
+    {
+        "term": "Verified vs Written/Synced",
+        "definition": "Verified requires corroborating eligible evidence (or explicit user lock); Written/Synced requires a verified live Google Sheets read-back (unavailable without live preflight in v0.1.0 alpha).",
+    },
+    {
+        "term": "Parent Routing Eligibility",
+        "definition": "Independent of optional subgenre, BPM, key, acoustic DSP, or AI. Live move readiness still requires fresh Drive preflight outside this read-only alpha.",
+    },
+    {
+        "term": "Same-Value Provenance Improvement",
+        "definition": "New stronger eligible evidence agrees with an existing value — internal DB/provenance registration only, no Sheet display rewrite.",
+    },
+    {
+        "term": "Unknown Legacy Provenance",
+        "definition": "A historical value without recorded modern state or source lineage. NOT treated as low confidence or wrong without stronger contradicting evidence.",
+    },
+]
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _text(value: Any) -> str:
+    return "" if value is None else str(value)
+
+
+def _db_identity_label(db_path: pathlib.Path) -> str:
+    """Return a non-secret DB identity label (basename + short content/stat fingerprint, never raw path)."""
+    try:
+        st = db_path.stat()
+        sig = hashlib.sha256(f"{db_path.name}:{st.st_size}:{int(st.st_mtime)}".encode("utf-8")).hexdigest()[:10]
+        return f"{db_path.name} ({sig})"
+    except OSError:
+        return db_path.name
+
+
+def open_readonly_sqlite(db_path: pathlib.Path) -> sqlite3.Connection:
+    """Open an existing SQLite DB strictly read-only (mode=ro + query_only=ON, no create-on-missing, no immutable=1)."""
+    p = pathlib.Path(db_path)
+    if not p.exists() or not p.is_file():
+        raise FileNotFoundError(f"Configured SQLite database not found (create-on-missing refused): {p.name}")
+    uri = f"file:{p.as_posix()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=SQLITE_TIMEOUT_SECONDS)
+    conn.row_factory = sqlite3.Row
+    conn.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
+    conn.execute("PRAGMA query_only = ON")
+    return conn
+
+
+class ReadOnlyEngineAdapter:
+    """Thin, strictly read-only adapter over an existing MusicVault SQLite DB and optional local exports."""
+
+    def __init__(
+        self,
+        *,
+        db_path: pathlib.Path | str,
+        config_dir: Optional[pathlib.Path | str] = None,
+        export_dir: Optional[pathlib.Path | str] = None,
+        demo_mode: bool = False,
+    ) -> None:
+        self.db_path = pathlib.Path(db_path)
+        self.config_dir = pathlib.Path(config_dir) if config_dir else self.db_path.parent
+        self.export_dir = pathlib.Path(export_dir) if export_dir else None
+        self.demo_mode = bool(demo_mode)
+
+    def _build_ro_config(self) -> Config:
+        # Construct Config pointing at config_dir WITHOUT calling save or writing .env
+        cfg = Config(config_dir=self.config_dir)
+        return cfg
+
+    def _build_ro_db(self) -> Database:
+        if not self.db_path.exists() or not self.db_path.is_file():
+            raise FileNotFoundError(f"Database file does not exist: {self.db_path.name}")
+        return Database(self.db_path, initialize=False, read_only=True)
+
+    def _inspect_schema(self) -> Dict[str, Any]:
+        with closing(open_readonly_sqlite(self.db_path)) as conn:
+            tables = {
+                str(r[0])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            schema_ver = 0
+            if "schema_migrations" in tables:
+                row = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()
+                if row and row[0] is not None:
+                    schema_ver = int(row[0])
+            st = self.db_path.stat()
+            source_mtime = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat()
+            return {
+                "schema_version": schema_ver,
+                "schema_supported": schema_ver in SUPPORTED_SCHEMA_VERSIONS,
+                "tables": sorted(tables),
+                "source_mtime_utc": source_mtime,
+                "size_bytes": int(st.st_size),
+            }
+
+    def _check_ready(self) -> Dict[str, Any]:
+        info = self._inspect_schema()
+        if not info["schema_supported"]:
+            raise ValueError(
+                f"Unsupported SQLite schema version {info['schema_version']} (expected {SUPPORTED_SCHEMA_VERSIONS})"
+            )
+        return info
+
+    def _load_canonical_state(self, scope: str = "all") -> Dict[str, Any]:
+        schema_info = self._check_ready()
+        cfg = self._build_ro_config()
+        ro_db = self._build_ro_db()
+        auth_bundle = load_authority_records(ro_db, cfg, scope=scope)
+        comp = build_completion_report(ro_db, cfg, scope="library", include_records=False)
+
+        with closing(open_readonly_sqlite(self.db_path)) as conn:
+            tracks_raw: Dict[str, Dict[str, Any]] = {}
+            for r in conn.execute(
+                "SELECT file_id, name, size, parent_id, observed_parent_id, artist, title, duration, isrc, "
+                "embedded_bpm, embedded_key, embedded_genre, identity_confidence, audio_format, "
+                "hydration_status, research_status, quarantined, content_stale, version, last_scanned_utc "
+                "FROM tracks"
+            ).fetchall():
+                tracks_raw[str(r["file_id"])] = dict(r)
+
+            membership_raw: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+            if "root_membership" in schema_info["tables"]:
+                for r in conn.execute(
+                    "SELECT role, root_id, file_id, parent_id, path_json, scan_id, ambiguous FROM root_membership"
+                ).fetchall():
+                    membership_raw[str(r["file_id"])].append(dict(r))
+
+            candidates_raw: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+            if "candidates" in schema_info["tables"]:
+                for r in conn.execute(
+                    "SELECT c.id, c.file_id, c.provider, c.source_family, c.title, c.artists_json, c.duration, "
+                    "c.isrc, c.bpm, c.key, c.genre_json, c.verification, c.is_stale, c.match_confidence, "
+                    "c.created_utc, cp.genre_evidence_kind "
+                    "FROM candidates c LEFT JOIN candidate_provenance cp ON cp.candidate_id = c.id"
+                ).fetchall():
+                    candidates_raw[str(r["file_id"])].append(dict(r))
+
+        return {
+            "schema_info": schema_info,
+            "config": cfg,
+            "auth_bundle": auth_bundle,
+            "completion": comp,
+            "tracks_raw": tracks_raw,
+            "membership_raw": membership_raw,
+            "candidates_raw": candidates_raw,
+            "observed_utc": _utc_now(),
+        }
+
+    def get_health(self) -> Dict[str, Any]:
+        db_label = _db_identity_label(self.db_path)
+        try:
+            info = self._inspect_schema()
+            status = "ok" if info["schema_supported"] else "schema_unsupported"
+            err = "" if info["schema_supported"] else f"Schema v{info['schema_version']} unsupported"
+        except FileNotFoundError as exc:
+            return {
+                "status": "database_missing",
+                "app_name": APP_NAME,
+                "app_version": APP_VERSION,
+                "api_version": API_VERSION,
+                "engine_version": ENGINE_VERSION,
+                "db_identity": db_label,
+                "read_only": True,
+                "demo_mode": self.demo_mode,
+                "checked_utc": _utc_now(),
+                "error": str(exc),
+                "capabilities": self._capabilities(db_ok=False),
+            }
+        except sqlite3.OperationalError as exc:
+            return {
+                "status": "database_busy_or_unreadable",
+                "app_name": APP_NAME,
+                "app_version": APP_VERSION,
+                "api_version": API_VERSION,
+                "engine_version": ENGINE_VERSION,
+                "db_identity": db_label,
+                "read_only": True,
+                "demo_mode": self.demo_mode,
+                "checked_utc": _utc_now(),
+                "error": f"SQLite read error: {exc}",
+                "capabilities": self._capabilities(db_ok=False),
+            }
+
+        return {
+            "status": status,
+            "app_name": APP_NAME,
+            "app_version": APP_VERSION,
+            "api_version": API_VERSION,
+            "engine_version": ENGINE_VERSION,
+            "db_identity": db_label,
+            "schema_version": info["schema_version"],
+            "schema_supported": info["schema_supported"],
+            "source_timestamp_utc": info["source_mtime_utc"],
+            "checked_utc": _utc_now(),
+            "read_only": True,
+            "demo_mode": self.demo_mode,
+            "error": err,
+            "capabilities": self._capabilities(db_ok=info["schema_supported"]),
+        }
+
+    def _capabilities(self, *, db_ok: bool) -> Dict[str, Any]:
+        return {
+            "db_read_only": db_ok,
+            "dashboard_overview": db_ok,
+            "track_browser_and_detail": db_ok,
+            "db_reconciliation_view": db_ok,
+            "live_sheet_preflight": False,
+            "live_drive_preflight": False,
+            "canonical_v229_legacy_reconciliation": False,
+            "mutations_or_approvals": False,
+            "reason_live_unavailable": "Alpha v0.1.0 is strictly local DB read-only; live Google Sheets/Drive preflight and mutations are disabled.",
+        }
+
+    def _build_track_views(self, state: Mapping[str, Any]) -> List[Dict[str, Any]]:
+        auth_tracks = list((state["auth_bundle"] or {}).get("tracks") or [])
+        tracks_raw = state["tracks_raw"]
+        membership_raw = state["membership_raw"]
+        candidates_raw = state["candidates_raw"]
+
+        views: List[Dict[str, Any]] = []
+        for rec in auth_tracks:
+            fid = str(rec.get("file_id") or "")
+            if not fid:
+                continue
+            ta = track_authority(rec)
+            tr = tracks_raw.get(fid) or {}
+            mem = rec.get("membership") or {}
+            role = str(mem.get("role") or MEMBERSHIP_UNKNOWN)
+            mem_rows = membership_raw.get(fid) or []
+            path_segs: List[str] = []
+            if mem_rows:
+                try:
+                    parsed = json.loads(str(mem_rows[0].get("path_json") or "[]"))
+                    if isinstance(parsed, list):
+                        path_segs = [str(p) for p in parsed]
+                except ValueError:
+                    path_segs = []
+
+            fields_auth = ta.get("fields") or {}
+            f_summary: Dict[str, Dict[str, Any]] = {}
+            holds: List[str] = []
+            for fname in ("genre", "subgenre", "bpm", "key"):
+                fa = fields_auth.get(fname) or {}
+                raw_f = (rec.get("fields") or {}).get(fname) or {}
+                hold = _text(fa.get("hold_reason"))
+                if hold:
+                    holds.append(f"{fname}:{hold}")
+                val = _text(fa.get("resolved_value"))
+                if fname == "bpm" and val:
+                    try:
+                        val = str(int(round(float(val))))
+                    except ValueError:
+                        pass
+                elif fname == "key" and val:
+                    val = canonical_camelot(val) or val
+                dur = fa.get("durable_decision") or {}
+                mlock = fa.get("manual_lock")
+                f_summary[fname] = {
+                    "accepted_value": val,
+                    "confidence": _text(fa.get("confidence")),
+                    "provenance": list(fa.get("provenance") or []),
+                    "durable_value": _text(dur.get("value")),
+                    "durable_state": _text(dur.get("state")),
+                    "manual_locked": bool(mlock or _text(dur.get("state")).upper() in MANUAL_STATES),
+                    "manual_lock_value": _text(mlock.get("value")) if isinstance(mlock, Mapping) else "",
+                    "sheet_observed_value": _text(raw_f.get("sheet_value")),
+                    "hold_reason": hold,
+                    "hold_explanation": REASON_EXPLANATIONS.get(hold, hold.replace("_", " ")) if hold else "",
+                    "has_conflict": bool(fa.get("conflicts")),
+                    "sheet_update_eligible_local_only": bool(fa.get("sheet_update_eligible")),
+                    "excluded_candidates": list(raw_f.get("excluded_candidates") or []),
+                }
+
+            # Embedded tags (populated raw facts, strictly separated from accepted decisions!)
+            emb = {
+                "bpm": _text(tr.get("embedded_bpm")),
+                "key": _text(tr.get("embedded_key")),
+                "genre": _text(tr.get("embedded_genre")),
+            }
+
+            # Parent routing & placement (observed from DB membership snapshot, NOT live Drive preflight!)
+            # Honor explicit manual lock value for intended parent folder when present.
+            parent_genre = (
+                f_summary["genre"]["manual_lock_value"]
+                if (f_summary["genre"]["manual_locked"] and f_summary["genre"]["manual_lock_value"])
+                else f_summary["genre"]["accepted_value"]
+            )
+            parent_ready = bool(ta.get("parent_routing_eligible"))
+            parent_hold = _text((ta.get("parent") or {}).get("hold_reason"))
+            actual_folder = path_segs[0] if path_segs else ""
+            actual_subfolder = path_segs[1] if len(path_segs) > 1 else ""
+            placement = "unknown"
+            if role == MEMBERSHIP_CONFLICT:
+                placement = "membership_conflict"
+            elif role == MEMBERSHIP_UNKNOWN:
+                placement = "membership_unknown"
+            elif role == MEMBERSHIP_SOURCE:
+                placement = "source_pending"
+            elif role == MEMBERSHIP_VAULT:
+                if not parent_genre:
+                    placement = "vault_unclassified_parent"
+                elif actual_folder and _vault_parent_folder_key(actual_folder) == _vault_parent_folder_key(parent_genre):
+                    placement = "vault_correct_nested" if actual_subfolder else "vault_correct_parent"
+                else:
+                    placement = "vault_wrong_parent"
+
+            # Reconciliation status for this track across its 4 fields
+            recon_fields = self._reconcile_track_fields(fid, f_summary, emb, candidates_raw.get(fid) or [], rec.get("acoustic") or {})
+            recon_buckets = sorted({rf["bucket"] for rf in recon_fields})
+            primary_recon = _pick_primary_recon_bucket(recon_buckets)
+
+            views.append(
+                {
+                    "file_id": fid,
+                    "name": _text(tr.get("name") or rec.get("name") or fid),
+                    "artist": _text(tr.get("artist")),
+                    "title": _text(tr.get("title")),
+                    "duration_seconds": tr.get("duration"),
+                    "isrc": _text(tr.get("isrc")),
+                    "version": _text(tr.get("version")),
+                    "audio_format": _text(tr.get("audio_format")),
+                    "identity_verified": bool(rec.get("identity_verified")),
+                    "quarantined": bool(rec.get("quarantined")),
+                    "content_stale": bool(tr.get("content_stale")),
+                    "membership_role": role,
+                    "actual_path_segments": path_segs,
+                    "actual_folder": actual_folder,
+                    "actual_subfolder": actual_subfolder,
+                    "intended_parent_folder": parent_genre,
+                    "observed_placement": placement,
+                    "parent_routing_eligible_local": parent_ready,
+                    "parent_routing_hold": parent_hold,
+                    "parent_routing_hold_explanation": REASON_EXPLANATIONS.get(parent_hold, parent_hold.replace("_", " ")) if parent_hold else "",
+                    "fields": f_summary,
+                    "embedded_tags": emb,
+                    "reconciliation_status": primary_recon,
+                    "reconciliation_fields": recon_fields,
+                    "holds": holds,
+                    "has_discrepancy": any(
+                        rf["bucket"] in ("conflicts_review", "eligible_upgrades_preview_only")
+                        for rf in recon_fields
+                    )
+                    or placement == "vault_wrong_parent",
+                    "hydration_status": _text(tr.get("hydration_status")),
+                    "research_status": _text(tr.get("research_status")),
+                    "last_scanned_utc": _text(tr.get("last_scanned_utc")),
+                }
+            )
+        return views
+
+    def _reconcile_track_fields(
+        self,
+        file_id: str,
+        f_summary: Mapping[str, Mapping[str, Any]],
+        embedded: Mapping[str, str],
+        raw_candidates: Sequence[Mapping[str, Any]],
+        acoustic: Mapping[str, Any],
+    ) -> List[Dict[str, Any]]:
+        """Derive truthful local DB reconciliation view per field without faking live Sheet state."""
+        out: List[Dict[str, Any]] = []
+        for fname in ("genre", "subgenre", "bpm", "key"):
+            fs = f_summary[fname]
+            acc = _text(fs["accepted_value"])
+            dur = _text(fs["durable_value"])
+            conf = _text(fs["confidence"])
+            prov = list(fs["provenance"])
+            locked = bool(fs["manual_locked"])
+            hold = _text(fs["hold_reason"])
+            has_conf = bool(fs["has_conflict"])
+            emb_val = _text(embedded.get(fname if fname != "subgenre" else "genre"))
+            if fname == "subgenre":
+                emb_val = canonical_subgenre(emb_val) if emb_val and not is_subgenre_placeholder(emb_val) else ""
+            elif fname == "genre":
+                emb_val = canonical_genre(emb_val) if emb_val and not is_genre_placeholder(emb_val) else ""
+
+            if locked:
+                bucket = "protected_manual"
+                reason = "Explicit manual lock protects this field."
+            elif has_conf or hold in (HOLD_CONFLICT, HOLD_TEMPO_CONFLICT):
+                bucket = "conflicts_review"
+                reason = REASON_EXPLANATIONS.get(hold, "Conflicting evidence requires manual review.")
+            elif dur and acc and values_agree(fname, dur, acc):
+                bucket = "same_value_provenance_improvements" if prov else "weaker_retained"
+                reason = "Accepted internal value matches current eligible evidence (no display rewrite needed)."
+            elif dur and acc and not values_agree(fname, dur, acc):
+                if conf == "HIGH" and prov:
+                    bucket = "eligible_upgrades_preview_only"
+                    reason = "Stronger eligible evidence differs from durable DB value (preview only; live Sheet preflight unavailable in v0.1.0)."
+                else:
+                    bucket = "conflicts_review"
+                    reason = "Candidate disagrees with durable value without HIGH corroborated proof."
+            elif not dur and acc:
+                if emb_val and values_agree(fname, emb_val, acc):
+                    bucket = "same_value_provenance_improvements"
+                    reason = "Eligible evidence supports embedded value; internal durable registration pending."
+                else:
+                    bucket = "fill_gaps"
+                    reason = "Eligible canonical value available to fill missing durable decision (read-only preview)."
+            elif not acc and (dur or emb_val):
+                bucket = "unknown_legacy_provenance"
+                reason = "Existing embedded/legacy value lacks current cleared provenance (not treated as wrong or low confidence)."
+            else:
+                bucket = "unavailable_or_missing"
+                reason = REASON_EXPLANATIONS.get(hold, "No eligible resolved value in local DB yet.")
+
+            out.append(
+                {
+                    "file_id": file_id,
+                    "field": fname,
+                    "observed_sheet_value": None,  # Live Sheet read is NOT executed in v0.1.0 alpha!
+                    "observed_sheet_status": "unavailable_live_sheet_not_read",
+                    "embedded_value": emb_val,
+                    "durable_decision_value": dur,
+                    "durable_decision_state": _text(fs["durable_state"]),
+                    "candidate_value": acc,
+                    "provenance": prov,
+                    "confidence": conf,
+                    "manual_locked": locked,
+                    "hold_reason": hold,
+                    "bucket": bucket,
+                    "reason": reason,
+                    "executable_in_alpha": False,
+                }
+            )
+        return out
+
+    def get_overview(self, scope: str = "all") -> Dict[str, Any]:
+        state = self._load_canonical_state(scope="all")
+        views = self._build_track_views(state)
+        schema_info = state["schema_info"]
+
+        # Exact Source + Vault union counts
+        role_counts = Counter(v["membership_role"] for v in views)
+        total_unique = len(views)
+        scoped_views = [
+            v for v in views
+            if scope == "all"
+            or (scope == "source" and v["membership_role"] == MEMBERSHIP_SOURCE)
+            or (scope in ("vault", "destination") and v["membership_role"] == MEMBERSHIP_VAULT)
+        ]
+        denom = len(scoped_views)
+
+        per_field: Dict[str, Dict[str, Any]] = {}
+        for fname in ("genre", "subgenre", "bpm", "key"):
+            populated_emb = sum(1 for v in scoped_views if bool(v["embedded_tags"].get(fname if fname != "subgenre" else "genre")))
+            accepted = sum(1 for v in scoped_views if bool(v["fields"][fname]["accepted_value"]))
+            high_conf = sum(1 for v in scoped_views if v["fields"][fname]["accepted_value"] and v["fields"][fname]["confidence"] == "HIGH")
+            med_conf = sum(1 for v in scoped_views if v["fields"][fname]["accepted_value"] and v["fields"][fname]["confidence"] == "MEDIUM")
+            durable_n = sum(1 for v in scoped_views if bool(v["fields"][fname]["durable_value"]))
+            locked_n = sum(1 for v in scoped_views if v["fields"][fname]["manual_locked"])
+            conflict_n = sum(1 for v in scoped_views if v["fields"][fname]["has_conflict"] or v["fields"][fname]["hold_reason"] in (HOLD_CONFLICT, HOLD_TEMPO_CONFLICT))
+            per_field[fname] = {
+                "denominator": denom,
+                "populated_embedded_count": populated_emb if fname != "subgenre" else None,
+                "accepted_usable_count": accepted,
+                "accepted_usable_pct": round((accepted / denom) * 100.0, 1) if denom else 0.0,
+                "high_confidence_count": high_conf,
+                "medium_confidence_count": med_conf,
+                "durable_decision_count": durable_n,
+                "manual_locked_count": locked_n,
+                "conflict_count": conflict_n,
+                "sheet_synced_count": None,  # Unavailable without live Sheet read!
+                "sheet_synced_status": "unavailable_live_sheet_not_read",
+            }
+
+        identity_verified_n = sum(1 for v in scoped_views if v["identity_verified"])
+        parent_ready_n = sum(1 for v in scoped_views if v["parent_routing_eligible_local"])
+        placement_counts = Counter(v["observed_placement"] for v in scoped_views)
+        recon_counts = Counter(v["reconciliation_status"] for v in scoped_views)
+
+        return {
+            "app_version": APP_VERSION,
+            "engine_version": ENGINE_VERSION,
+            "db_identity": _db_identity_label(self.db_path),
+            "schema_version": schema_info["schema_version"],
+            "source_timestamp_utc": schema_info["source_mtime_utc"],
+            "observed_utc": state["observed_utc"],
+            "read_only": True,
+            "demo_mode": self.demo_mode,
+            "scope": scope,
+            "union_membership": {
+                "total_unique_track_ids": total_unique,
+                "source_only": int(role_counts[MEMBERSHIP_SOURCE]),
+                "vault_only": int(role_counts[MEMBERSHIP_VAULT]),
+                "overlap_conflict": int(role_counts[MEMBERSHIP_CONFLICT]),
+                "unknown_or_missing": int(role_counts[MEMBERSHIP_UNKNOWN]),
+            },
+            "scoped_denominator": denom,
+            "identity_coverage": {
+                "verified_count": identity_verified_n,
+                "denominator": denom,
+                "pct": round((identity_verified_n / denom) * 100.0, 1) if denom else 0.0,
+            },
+            "per_field_coverage": per_field,
+            "parent_routing": {
+                "eligible_local_count": parent_ready_n,
+                "denominator": denom,
+                "live_executable_ready_count": None,
+                "live_preflight_status": "unavailable_read_only_alpha",
+                "observed_placements": dict(placement_counts),
+            },
+            "reconciliation_summary": {
+                "by_track_status": dict(recon_counts),
+                "canonical_v229_legacy_reconciliation_available": False,
+                "live_sheet_observed": False,
+            },
+            "canonical_completion": {
+                "version": (state["completion"] or {}).get("version"),
+                "denominator": (state["completion"] or {}).get("denominator"),
+                "core_completion": (state["completion"] or {}).get("core_completion"),
+            },
+            "capabilities": self._capabilities(db_ok=True),
+        }
+
+    def get_coverage(self, scope: str = "all") -> Dict[str, Any]:
+        ov = self.get_overview(scope=scope)
+        pf = ov["per_field_coverage"]
+        return {
+            "scope": scope,
+            "denominator": ov["scoped_denominator"],
+            "source_timestamp_utc": ov["source_timestamp_utc"],
+            "fields": pf,
+            "chart_series": {
+                "labels": ["Parent Genre", "Subgenre (Opt.)", "BPM (Int)", "Camelot Key"],
+                "accepted_counts": [pf[f]["accepted_usable_count"] for f in ("genre", "subgenre", "bpm", "key")],
+                "durable_counts": [pf[f]["durable_decision_count"] for f in ("genre", "subgenre", "bpm", "key")],
+                "conflict_counts": [pf[f]["conflict_count"] for f in ("genre", "subgenre", "bpm", "key")],
+                "locked_counts": [pf[f]["manual_locked_count"] for f in ("genre", "subgenre", "bpm", "key")],
+            },
+        }
+
+    def list_tracks(
+        self,
+        *,
+        q: str = "",
+        membership: str = "",
+        genre: str = "",
+        subgenre: str = "",
+        field_state: str = "",
+        confidence: str = "",
+        routing_ready: Optional[bool] = None,
+        hold_reason: str = "",
+        discrepancy_only: bool = False,
+        reconciliation_status: str = "",
+        sort: str = "name",
+        order: str = "asc",
+        page: int = 1,
+        page_size: int = 25,
+    ) -> Dict[str, Any]:
+        state = self._load_canonical_state(scope="all")
+        views = self._build_track_views(state)
+
+        q_low = q.strip().lower()
+        mem_f = membership.strip().lower()
+        gen_f = genre.strip().lower()
+        sub_f = subgenre.strip().lower()
+        st_f = field_state.strip().lower()
+        conf_f = confidence.strip().upper()
+        hold_f = hold_reason.strip().lower()
+        recon_f = reconciliation_status.strip().lower()
+
+        filtered: List[Dict[str, Any]] = []
+        for v in views:
+            if q_low and not (
+                q_low in v["name"].lower()
+                or q_low in v["artist"].lower()
+                or q_low in v["title"].lower()
+                or q_low in v["file_id"].lower()
+            ):
+                continue
+            if mem_f and v["membership_role"].lower() != mem_f:
+                continue
+            if gen_f and v["fields"]["genre"]["accepted_value"].lower() != gen_f:
+                continue
+            if sub_f and v["fields"]["subgenre"]["accepted_value"].lower() != sub_f:
+                continue
+            if conf_f and not any(v["fields"][f]["confidence"] == conf_f for f in ("genre", "subgenre", "bpm", "key")):
+                continue
+            if st_f == "locked" and not any(v["fields"][f]["manual_locked"] for f in ("genre", "subgenre", "bpm", "key")):
+                continue
+            if st_f == "missing_key" and bool(v["fields"]["key"]["accepted_value"]):
+                continue
+            if st_f == "missing_bpm" and bool(v["fields"]["bpm"]["accepted_value"]):
+                continue
+            if st_f == "missing_genre" and bool(v["fields"]["genre"]["accepted_value"]):
+                continue
+            if routing_ready is not None and bool(v["parent_routing_eligible_local"]) != bool(routing_ready):
+                continue
+            if hold_f and not any(hold_f in h.lower() for h in v["holds"]) and hold_f not in v["parent_routing_hold"].lower():
+                continue
+            if discrepancy_only and not v["has_discrepancy"]:
+                continue
+            if recon_f and v["reconciliation_status"].lower() != recon_f:
+                continue
+            filtered.append(v)
+
+        sort_key = ALLOWLISTED_TRACK_SORTS.get(sort.strip().lower(), "name")
+        reverse = order.strip().lower() == "desc"
+
+        def _sort_val(item: Mapping[str, Any]) -> Any:
+            if sort_key == "genre":
+                return item["fields"]["genre"]["accepted_value"].lower()
+            if sort_key == "bpm":
+                raw = item["fields"]["bpm"]["accepted_value"]
+                return int(raw) if raw.isdigit() else -1
+            if sort_key == "key":
+                return item["fields"]["key"]["accepted_value"]
+            if sort_key == "role":
+                return item["membership_role"]
+            return str(item.get(sort_key) or "").lower()
+
+        filtered.sort(key=_sort_val, reverse=reverse)
+
+        p_size = min(max(1, int(page_size)), MAX_PAGE_SIZE)
+        p_num = max(1, int(page))
+        total = len(filtered)
+        start = (p_num - 1) * p_size
+        page_items = filtered[start : start + p_size]
+
+        return {
+            "total": total,
+            "page": p_num,
+            "page_size": p_size,
+            "total_pages": max(1, (total + p_size - 1) // p_size),
+            "sort": sort_key,
+            "order": "desc" if reverse else "asc",
+            "source_timestamp_utc": state["schema_info"]["source_mtime_utc"],
+            "items": [
+                {
+                    "file_id": it["file_id"],
+                    "name": it["name"],
+                    "artist": it["artist"],
+                    "title": it["title"],
+                    "membership_role": it["membership_role"],
+                    "observed_placement": it["observed_placement"],
+                    "genre": it["fields"]["genre"]["accepted_value"],
+                    "subgenre": it["fields"]["subgenre"]["accepted_value"],
+                    "bpm": int(it["fields"]["bpm"]["accepted_value"]) if it["fields"]["bpm"]["accepted_value"].isdigit() else None,
+                    "key": it["fields"]["key"]["accepted_value"],
+                    "parent_routing_eligible_local": it["parent_routing_eligible_local"],
+                    "reconciliation_status": it["reconciliation_status"],
+                    "has_discrepancy": it["has_discrepancy"],
+                    "holds": it["holds"],
+                }
+                for it in page_items
+            ],
+        }
+
+    def get_track_detail(self, stable_id: str) -> Optional[Dict[str, Any]]:
+        state = self._load_canonical_state(scope="all")
+        views = self._build_track_views(state)
+        match = next((v for v in views if v["file_id"] == stable_id), None)
+        if match is None:
+            return None
+
+        cands = state["candidates_raw"].get(stable_id) or []
+        formatted_cands: List[Dict[str, Any]] = []
+        for c in cands:
+            try:
+                genres = json.loads(c.get("genre_json") or "[]")
+            except ValueError:
+                genres = []
+            try:
+                artists = json.loads(c.get("artists_json") or "[]")
+            except ValueError:
+                artists = []
+            formatted_cands.append(
+                {
+                    "provider": _text(c.get("provider")),
+                    "source_family": _text(c.get("source_family")),
+                    "title": _text(c.get("title")),
+                    "artists": artists,
+                    "duration": c.get("duration"),
+                    "isrc": _text(c.get("isrc")),
+                    "bpm": c.get("bpm"),
+                    "key": _text(c.get("key")),
+                    "genres": genres,
+                    "verification": _text(c.get("verification")),
+                    "genre_evidence_kind": _text(c.get("genre_evidence_kind")),
+                    "is_stale": bool(c.get("is_stale")),
+                    "created_utc": _text(c.get("created_utc")),
+                }
+            )
+
+        with closing(open_readonly_sqlite(self.db_path)) as conn:
+            ac_row = conn.execute(
+                "SELECT status, bpm, bpm_confidence, key, key_confidence, analyzer_version, analyzed_utc "
+                "FROM acoustic_analyses WHERE file_id = ?",
+                (stable_id,),
+            ).fetchone()
+            audit_rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT event_type, created_utc FROM audit_log WHERE file_id = ? ORDER BY id DESC LIMIT 20",
+                    (stable_id,),
+                ).fetchall()
+            ]
+
+        return {
+            **match,
+            "candidates": formatted_cands,
+            "acoustic_analysis": dict(ac_row) if ac_row else None,
+            "processing_history": audit_rows,
+            "source_timestamp_utc": state["schema_info"]["source_mtime_utc"],
+        }
+
+    def get_reconciliation(self, *, bucket: str = "", page: int = 1, page_size: int = 25) -> Dict[str, Any]:
+        state = self._load_canonical_state(scope="all")
+        views = self._build_track_views(state)
+        all_field_rows: List[Dict[str, Any]] = []
+        bucket_counts: Counter = Counter()
+        for v in views:
+            for rf in v["reconciliation_fields"]:
+                bucket_counts[rf["bucket"]] += 1
+                row = {
+                    **rf,
+                    "name": v["name"],
+                    "artist": v["artist"],
+                    "title": v["title"],
+                    "membership_role": v["membership_role"],
+                    "observed_placement": v["observed_placement"],
+                }
+                if not bucket or rf["bucket"] == bucket:
+                    all_field_rows.append(row)
+
+        p_size = min(max(1, int(page_size)), MAX_PAGE_SIZE)
+        p_num = max(1, int(page))
+        total = len(all_field_rows)
+        start = (p_num - 1) * p_size
+
+        return {
+            "source_timestamp_utc": state["schema_info"]["source_mtime_utc"],
+            "canonical_v229_legacy_reconciliation_available": False,
+            "live_sheet_observed": False,
+            "availability_note": (
+                "Showing local DB reconciliation (durable decisions vs eligible candidates vs manual locks vs embedded tags) "
+                "across all Source and Vault tracks. Live Google Sheets cell comparison requires live Sheet preflight, which is "
+                "disabled in v0.1.0 alpha."
+            ),
+            "bucket_counts": dict(bucket_counts),
+            "total": total,
+            "page": p_num,
+            "page_size": p_size,
+            "items": all_field_rows[start : start + p_size],
+        }
+
+    def get_reconciliation_track(self, stable_id: str) -> Optional[Dict[str, Any]]:
+        detail = self.get_track_detail(stable_id)
+        if detail is None:
+            return None
+        return {
+            "file_id": detail["file_id"],
+            "name": detail["name"],
+            "membership_role": detail["membership_role"],
+            "observed_placement": detail["observed_placement"],
+            "canonical_v229_legacy_reconciliation_available": False,
+            "live_sheet_observed": False,
+            "fields": detail["reconciliation_fields"],
+            "source_timestamp_utc": detail["source_timestamp_utc"],
+        }
+
+    def get_routing(self) -> Dict[str, Any]:
+        state = self._load_canonical_state(scope="all")
+        views = self._build_track_views(state)
+        by_placement = Counter(v["observed_placement"] for v in views)
+        initial_source_ready = [
+            v["file_id"]
+            for v in views
+            if v["membership_role"] == MEMBERSHIP_SOURCE and v["parent_routing_eligible_local"]
+        ]
+        corrective_vault_ready = [
+            v["file_id"]
+            for v in views
+            if v["observed_placement"] == "vault_wrong_parent" and v["parent_routing_eligible_local"]
+        ]
+        return {
+            "source_timestamp_utc": state["schema_info"]["source_mtime_utc"],
+            "live_drive_preflight_available": False,
+            "destination_folder_verification": "unknown_incomplete_evidence_offline_alpha",
+            "observed_placements": dict(by_placement),
+            "initial_source_moves_local_eligible_count": len(initial_source_ready),
+            "corrective_vault_moves_local_eligible_count": len(corrective_vault_ready),
+            "initial_sample_ids": initial_source_ready[:50],
+            "corrective_sample_ids": corrective_vault_ready[:50],
+            "executable_in_alpha": False,
+        }
+
+    def get_sheet_status(self) -> Dict[str, Any]:
+        schema_info = self._check_ready()
+        export_entries: List[Dict[str, Any]] = []
+        if self.export_dir and self.export_dir.exists():
+            try:
+                man = read_export_manifest(self.export_dir)
+                export_entries = list(man.get("exports") or [])[-10:]
+            except Exception:  # noqa: BLE001
+                export_entries = []
+
+        with closing(open_readonly_sqlite(self.db_path)) as conn:
+            manifest_counts = {
+                str(r["status"]): int(r["n"])
+                for r in conn.execute(
+                    "SELECT status, COUNT(*) AS n FROM rollback_manifests WHERE manifest_id LIKE 'sheet%' GROUP BY status"
+                ).fetchall()
+            } if "rollback_manifests" in schema_info["tables"] else {}
+
+        return {
+            "source_timestamp_utc": schema_info["source_mtime_utc"],
+            "live_sheet_read_available": False,
+            "availability_note": "Live Google Sheets cells are not fetched in read-only alpha v0.1.0. Run CLI `bpm-type-audit` / `sheet-batches --action reconcile` for live preflight.",
+            "recorded_sheet_manifest_counts": manifest_counts,
+            "recent_local_exports_count": len(export_entries),
+            "executable_in_alpha": False,
+        }
+
+    def get_history(self) -> Dict[str, Any]:
+        schema_info = self._check_ready()
+        snapshots: List[Dict[str, Any]] = []
+        with closing(open_readonly_sqlite(self.db_path)) as conn:
+            if "scan_runs" in schema_info["tables"]:
+                for r in conn.execute(
+                    "SELECT scan_id, started_utc, completed_utc, status, seen_count FROM scan_runs ORDER BY rowid ASC LIMIT 100"
+                ).fetchall():
+                    snapshots.append(
+                        {
+                            "kind": "scan_run",
+                            "run_id": _text(r["scan_id"]),
+                            "timestamp_utc": _text(r["completed_utc"] or r["started_utc"]),
+                            "status": _text(r["status"]),
+                            "metric_label": "seen_files",
+                            "value": int(r["seen_count"] or 0),
+                        }
+                    )
+            if "replay_runs" in schema_info["tables"]:
+                for r in conn.execute(
+                    "SELECT run_id, started_utc, updated_utc, status, total_selected, processed_count FROM replay_runs ORDER BY rowid ASC LIMIT 100"
+                ).fetchall():
+                    snapshots.append(
+                        {
+                            "kind": "replay_run",
+                            "run_id": _text(r["run_id"]),
+                            "timestamp_utc": _text(r["updated_utc"] or r["started_utc"]),
+                            "status": _text(r["status"]),
+                            "metric_label": "processed_tracks",
+                            "value": int(r["processed_count"] or 0),
+                            "denominator": int(r["total_selected"] or 0),
+                        }
+                    )
+        snapshots.sort(key=lambda s: s["timestamp_utc"])
+        return {
+            "source_timestamp_utc": schema_info["source_mtime_utc"],
+            "has_history": len(snapshots) > 0,
+            "snapshots": snapshots,
+        }
+
+    def get_activity(self) -> Dict[str, Any]:
+        schema_info = self._check_ready()
+        live_ops = []
+        try:
+            live_ops = list(read_live_operations(config_dir=self.config_dir) or [])
+        except Exception:  # noqa: BLE001
+            live_ops = []
+
+        runs: List[Dict[str, Any]] = []
+        provider_stats: Dict[str, Dict[str, int]] = defaultdict(dict)
+        with closing(open_readonly_sqlite(self.db_path)) as conn:
+            for tbl, id_c, st_c, ts_c in (
+                ("process_runs", "id", "phase", "updated_utc"),
+                ("validation_runs", "run_id", "status", "updated_utc"),
+                ("key_research_runs", "run_id", "status", "updated_utc"),
+                ("scan_runs", "scan_id", "status", "completed_utc"),
+            ):
+                if tbl not in schema_info["tables"]:
+                    continue
+                for r in conn.execute(
+                    f"SELECT {id_c} AS rid, {st_c} AS st, {ts_c} AS ts FROM {tbl} ORDER BY rowid DESC LIMIT 15"
+                ).fetchall():
+                    raw_st = _text(r["st"]).lower()
+                    norm_st = "finished" if raw_st in ("completed", "done", "finished", "success") else (
+                        "interrupted" if raw_st in ("interrupted", "cancelled", "failed") else "recorded_historical"
+                    )
+                    runs.append(
+                        {
+                            "table": tbl,
+                            "run_id": _text(r["rid"]),
+                            "raw_status": _text(r["st"]),
+                            "normalized_state": norm_st,
+                            "timestamp_utc": _text(r["ts"]),
+                        }
+                    )
+            if "provider_metrics" in schema_info["tables"]:
+                for r in conn.execute("SELECT provider, metric, value FROM provider_metrics").fetchall():
+                    provider_stats[_text(r["provider"])][_text(r["metric"])] = int(r["value"] or 0)
+
+        return {
+            "source_timestamp_utc": schema_info["source_mtime_utc"],
+            "live_operations": live_ops,
+            "persisted_runs": runs,
+            "provider_metrics": dict(provider_stats),
+            "note": "Old completed runs are never marked active; live state reflects active live_progress files only.",
+        }
+
+    def get_glossary(self) -> Dict[str, Any]:
+        return {
+            "app_version": APP_VERSION,
+            "engine_version": ENGINE_VERSION,
+            "glossary": METRIC_GLOSSARY,
+            "reason_codes": REASON_EXPLANATIONS,
+            "compatibility_matrix": {
+                "v2.2.8.1": "Verified base (read-only DB/authority/completion/activity supported; live Sheet/Drive preflight disabled in v0.1.0).",
+                "v2.2.9_legacy_reconciliation": "Deferred integration — detected via capability flag, not version string.",
+                "v2.2.9_ai_key_recovery": "Deferred integration — optional, never required.",
+            },
+        }
+
+
+def _pick_primary_recon_bucket(buckets: Sequence[str]) -> str:
+    priority = (
+        "conflicts_review",
+        "eligible_upgrades_preview_only",
+        "protected_manual",
+        "fill_gaps",
+        "same_value_provenance_improvements",
+        "unknown_legacy_provenance",
+        "weaker_retained",
+        "unavailable_or_missing",
+    )
+    bset = set(buckets)
+    for p in priority:
+        if p in bset:
+            return p
+    return "unavailable_or_missing"
