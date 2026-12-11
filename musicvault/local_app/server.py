@@ -1,4 +1,4 @@
-"""Hardened localhost-only FastAPI server & CLI launcher for MusicVault Local v0.1.0 Alpha.
+"""Hardened localhost-only FastAPI server & CLI launcher for MusicVault Local v0.1.1 Alpha.
 
 Security & read-only guarantees:
 - Binds strictly to ``127.0.0.1`` only (refuses non-loopback hosts).
@@ -19,6 +19,7 @@ import sqlite3
 import sys
 from typing import Any, Dict, Optional
 
+import anyio
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 
@@ -27,15 +28,21 @@ from .adapter import ReadOnlyEngineAdapter
 
 STATIC_DIR = pathlib.Path(__file__).resolve().parent / "static"
 ALLOWED_STATIC_FILES = {
+    # The shell (HTML/JS/CSS) must always revalidate so a new candidate is never masked by a cached
+    # old build. Vendored assets are content-stable and may be cached longer.
     "index.html": ("text/html; charset=utf-8", "no-cache"),
-    "styles.css": ("text/css; charset=utf-8", "public, max-age=300"),
-    "app.js": ("application/javascript; charset=utf-8", "public, max-age=300"),
-    "manifest.webmanifest": ("application/manifest+json; charset=utf-8", "public, max-age=300"),
+    "styles.css": ("text/css; charset=utf-8", "no-cache"),
+    "app.js": ("application/javascript; charset=utf-8", "no-cache"),
+    "manifest.webmanifest": ("application/manifest+json; charset=utf-8", "no-cache"),
     "sw.js": ("application/javascript; charset=utf-8", "no-cache"),
     "icon.svg": ("image/svg+xml", "public, max-age=86400"),
     "vendor/chart.umd.min.js": ("application/javascript; charset=utf-8", "public, max-age=86400"),
     "vendor/CHARTJS_LICENSE.md": ("text/plain; charset=utf-8", "public, max-age=86400"),
 }
+
+# Connection-level failures raised when a mobile browser drops a slow request. They are expected
+# behaviour, not server faults, so they are answered (and counted) instead of logging tracebacks.
+_CLIENT_GONE_EXCEPTIONS = (anyio.WouldBlock, anyio.ClosedResourceError, anyio.BrokenResourceError)
 
 _ALLOWED_HOSTS = {"127.0.0.1", "localhost", "testserver"}
 _ALLOWED_ORIGIN_PREFIXES = ("http://127.0.0.1", "http://localhost", "http://testserver")
@@ -87,6 +94,7 @@ def create_app(
     )
     app.state.adapter = adapter
     app.state.session_token = session_token
+    app.state.client_disconnects = 0
 
     @app.middleware("http")
     async def security_guard_middleware(request: Request, call_next: Any) -> Response:
@@ -94,7 +102,7 @@ def create_app(
         if request.method.upper() not in _ALLOWED_METHODS:
             return JSONResponse(
                 status_code=405,
-                content={"error": "method_not_allowed", "detail": "MusicVault Local v0.1.0 is strictly read-only (GET/HEAD only)."},
+                content={"error": "method_not_allowed", "detail": "MusicVault Local v0.1.1 is strictly read-only (GET/HEAD only)."},
             )
 
         # 2. Validate Host header (DNS rebinding & hostile host protection)
@@ -123,7 +131,15 @@ def create_app(
                     content={"error": "session_required", "detail": "Open the local app root first to establish a session."},
                 )
 
-        response: Response = await call_next(request)
+        try:
+            response: Response = await call_next(request)
+        except _CLIENT_GONE_EXCEPTIONS:
+            # A cancelled/disconnected client is normal on mobile; never a 500 traceback.
+            app.state.client_disconnects += 1
+            return JSONResponse(
+                status_code=499,
+                content={"error": "client_disconnected", "detail": "Request was cancelled by the client."},
+            )
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
             "connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
@@ -186,15 +202,31 @@ def create_app(
     # --- Versioned Read-Only JSON API (/api/v1/*) ---
     @app.get("/api/v1/health")
     def api_health() -> Dict[str, Any]:
+        # Deliberately cheap and independent of the shared snapshot build.
         return adapter.get_health()
 
+    @app.get("/api/v1/snapshot")
+    def api_snapshot() -> Dict[str, Any]:
+        """Cache/as-of diagnostics only; never triggers a library build."""
+        return {
+            "app_version": APP_VERSION,
+            "generation": adapter.generation_token(),
+            **adapter.snapshot_stats(),
+        }
+
     @app.get("/api/v1/overview")
-    def api_overview(scope: str = Query(default="all", pattern="^(all|source|vault|destination)$")) -> Dict[str, Any]:
-        return _safe_api_call(lambda: adapter.get_overview(scope=scope))
+    def api_overview(
+        scope: str = Query(default="all", pattern="^(all|source|vault|destination)$"),
+        refresh: bool = Query(default=False),
+    ) -> Dict[str, Any]:
+        return _safe_api_call(lambda: adapter.get_overview(scope=scope, refresh=refresh))
 
     @app.get("/api/v1/coverage")
-    def api_coverage(scope: str = Query(default="all", pattern="^(all|source|vault|destination)$")) -> Dict[str, Any]:
-        return _safe_api_call(lambda: adapter.get_coverage(scope=scope))
+    def api_coverage(
+        scope: str = Query(default="all", pattern="^(all|source|vault|destination)$"),
+        refresh: bool = Query(default=False),
+    ) -> Dict[str, Any]:
+        return _safe_api_call(lambda: adapter.get_coverage(scope=scope, refresh=refresh))
 
     @app.get("/api/v1/tracks")
     def api_tracks(
@@ -298,7 +330,7 @@ def build_cli_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[list[str]] = None) -> int:
     args = build_cli_parser().parse_args(argv)
     if args.host.strip() != "127.0.0.1":
-        sys.stderr.write("[x] Refused: MusicVault Local v0.1.0 binds strictly to 127.0.0.1 only (no LAN/public binding).\n")
+        sys.stderr.write("[x] Refused: MusicVault Local v0.1.1 binds strictly to 127.0.0.1 only (no LAN/public binding).\n")
         return 2
     db_p = pathlib.Path(args.db).expanduser()
     if not db_p.exists() or not db_p.is_file():
@@ -316,7 +348,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     print(f"Starting {APP_NAME} v{APP_VERSION} (read-only) at http://127.0.0.1:{args.port}/")
     print("Press Ctrl+C to stop cleanly.")
-    uvicorn.run(app, host="127.0.0.1", port=int(args.port), log_level="warning")
+    uvicorn.run(
+        app,
+        host="127.0.0.1",
+        port=int(args.port),
+        log_level="warning",
+        # Bounded shutdown: a slow library build can never hold the process open indefinitely.
+        timeout_graceful_shutdown=5,
+    )
     return 0
 
 

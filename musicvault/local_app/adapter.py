@@ -13,14 +13,17 @@ Read-only invariants:
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import pathlib
 import sqlite3
+import threading
+import time
 from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .. import __version__ as ENGINE_VERSION
 from ..config import Config
@@ -60,6 +63,19 @@ SUPPORTED_SCHEMA_VERSIONS: Tuple[int, ...] = (SCHEMA_VERSION,)
 SQLITE_TIMEOUT_SECONDS = 3.0
 SQLITE_BUSY_TIMEOUT_MS = 3000
 MAX_PAGE_SIZE = 100
+
+# --- Shared snapshot policy (v0.1.1) ------------------------------------------------------
+# The canonical library build is expensive (authority + completion + per-track views). It is built
+# at most once per observed database generation and shared by every read-only endpoint.
+SNAPSHOT_MAX_AGE_SECONDS = 300.0
+SNAPSHOT_UNSTABLE_REVALIDATE_SECONDS = 5.0
+SNAPSHOT_BUILD_ATTEMPTS = 2
+SNAPSHOT_SINGLE_FLIGHT_WAIT_SECONDS = 180.0
+SNAPSHOT_TOKEN_DB_SUFFIXES: Tuple[str, ...] = ("", "-wal", "-journal")
+SNAPSHOT_TOKEN_CONFIG_SUFFIXES: Tuple[str, ...] = (".env", ".json", ".ini", ".toml", ".yaml", ".yml")
+SNAPSHOT_TOKEN_CONFIG_PREFIXES: Tuple[str, ...] = ("config", "policy", "rules")
+SNAPSHOT_CONFIG_STAT_LIMIT = 200
+ALL_SCOPES: Tuple[str, ...] = ("all", "source", "vault", "destination")
 
 REASON_EXPLANATIONS: Dict[str, str] = {
     HOLD_MANUAL_LOCK: "Protected by an explicit user manual lock; never overwritten automatically.",
@@ -137,6 +153,242 @@ def _db_identity_label(db_path: pathlib.Path) -> str:
         return db_path.name
 
 
+def _stat_fingerprint(path: pathlib.Path) -> Tuple[Any, ...]:
+    """Identity of one file for cache generation checks (stat metadata only, never file content)."""
+    try:
+        st = path.stat()
+    except OSError:
+        return (path.name, None)
+    return (path.name, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def generation_token(db_path: pathlib.Path, config_dir: Optional[pathlib.Path]) -> str:
+    """Return a short token that changes on any relevant on-disk change.
+
+    Covers the main database file **and** its ``-wal``/``-journal`` siblings, so a WAL-only commit,
+    a checkpoint, a journal rollback or a replaced/missing file all invalidate the snapshot. Also
+    covers relevant configuration/policy files by stat metadata. File contents are never read.
+    """
+    db = pathlib.Path(db_path)
+    parts: List[Any] = [_stat_fingerprint(pathlib.Path(f"{db}{suffix}")) for suffix in SNAPSHOT_TOKEN_DB_SUFFIXES]
+    if config_dir:
+        cfg_dir = pathlib.Path(config_dir)
+        picked: List[pathlib.Path] = []
+        try:
+            for entry in sorted(cfg_dir.iterdir()):
+                if not entry.is_file():
+                    continue
+                name = entry.name.lower()
+                if name.endswith(SNAPSHOT_TOKEN_CONFIG_SUFFIXES) or name.startswith(
+                    SNAPSHOT_TOKEN_CONFIG_PREFIXES
+                ):
+                    picked.append(entry)
+                if len(picked) >= SNAPSHOT_CONFIG_STAT_LIMIT:
+                    break
+        except OSError:
+            picked = []
+        parts.append(tuple(_stat_fingerprint(p) for p in picked))
+    return hashlib.sha256(repr(parts).encode("utf-8")).hexdigest()[:16]
+
+
+class _Snapshot:
+    """Immutable, fully built canonical view of one database generation."""
+
+    __slots__ = (
+        "token",
+        "observed_utc",
+        "source_timestamp_utc",
+        "schema_version",
+        "schema_info",
+        "views",
+        "overviews",
+        "coverage",
+        "candidates_raw",
+        "completion",
+        "build_ms",
+        "build_attempts",
+        "generation_unstable",
+        "revalidate_at",
+        "built_at",
+    )
+
+    def __init__(
+        self,
+        *,
+        token: str,
+        observed_utc: str,
+        schema_info: Mapping[str, Any],
+        views: Sequence[Mapping[str, Any]],
+        overviews: Mapping[str, Dict[str, Any]],
+        coverage: Mapping[str, Dict[str, Any]],
+        candidates_raw: Mapping[str, List[Dict[str, Any]]],
+        completion: Mapping[str, Any],
+        build_ms: float,
+        build_attempts: int,
+        generation_unstable: bool,
+    ) -> None:
+        now = time.monotonic()
+        self.token = token
+        self.observed_utc = observed_utc
+        self.source_timestamp_utc = str(schema_info.get("source_mtime_utc") or "")
+        self.schema_version = int(schema_info.get("schema_version") or 0)
+        self.schema_info = dict(schema_info)
+        self.views = tuple(views)
+        self.overviews = dict(overviews)
+        self.coverage = dict(coverage)
+        self.candidates_raw = dict(candidates_raw)
+        self.completion = dict(completion)
+        self.build_ms = float(build_ms)
+        self.build_attempts = int(build_attempts)
+        self.generation_unstable = bool(generation_unstable)
+        self.built_at = now
+        self.revalidate_at = (
+            now + SNAPSHOT_UNSTABLE_REVALIDATE_SECONDS if generation_unstable else 0.0
+        )
+
+    def is_fresh(self, token: str) -> bool:
+        if self.token != token:
+            return False
+        if (time.monotonic() - self.built_at) > SNAPSHOT_MAX_AGE_SECONDS:
+            return False
+        if self.revalidate_at and time.monotonic() >= self.revalidate_at:
+            return False
+        return True
+
+    def stats(self) -> Dict[str, Any]:
+        return {
+            "generation": self.token,
+            "as_of_utc": self.observed_utc,
+            "source_timestamp_utc": self.source_timestamp_utc,
+            "track_count": len(self.views),
+            "build_ms": round(self.build_ms, 1),
+            "build_attempts": self.build_attempts,
+            "generation_changed_during_build": self.generation_unstable,
+        }
+
+
+class SnapshotCache:
+    """Bounded, thread-safe, single-flight canonical snapshot cache.
+
+    One build per valid generation, never one per concurrent request. Waiters join an in-flight
+    build instead of starting another. A failed build is never published, and stale data is only
+    served when it is explicitly labelled through the returned ``stale`` flag.
+    """
+
+    def __init__(
+        self,
+        builder: Callable[[str], _Snapshot],
+        token_fn: Callable[[], str],
+    ) -> None:
+        self._builder = builder
+        self._token_fn = token_fn
+        self._cond = threading.Condition(threading.Lock())
+        self._snapshot: Optional[_Snapshot] = None
+        self._building = False
+        self._build_seq = 0
+        self._builds = 0
+        self._hits = 0
+        self._failures = 0
+        self._last_error = ""
+        self._last_build_ms = 0.0
+
+    def get(self, *, force: bool = False) -> Tuple[_Snapshot, bool]:
+        """Return ``(snapshot, stale)``; ``stale`` is True only for a labelled fallback."""
+        token = self._token_fn()
+        with self._cond:
+            snap = self._snapshot
+            if not force and snap is not None and snap.is_fresh(token):
+                self._hits += 1
+                return snap, False
+            start_seq = self._build_seq
+            if self._building:
+                deadline = time.monotonic() + SNAPSHOT_SINGLE_FLIGHT_WAIT_SECONDS
+                while self._building and time.monotonic() < deadline:
+                    self._cond.wait(0.02)
+                if self._build_seq != start_seq and self._snapshot is not None:
+                    self._hits += 1
+                    return self._snapshot, False
+                token = self._token_fn()
+            self._building = True
+
+        error: Optional[BaseException] = None
+        published: Optional[_Snapshot] = None
+        build_attempts = 0
+        try:
+            for attempt in range(1, SNAPSHOT_BUILD_ATTEMPTS + 1):
+                build_attempts = attempt
+                token_before = self._token_fn()
+                started = time.perf_counter()
+                try:
+                    candidate = self._builder(token_before)
+                except Exception as exc:  # noqa: BLE001 - reported, never published
+                    error = exc
+                    if attempt < SNAPSHOT_BUILD_ATTEMPTS:
+                        time.sleep(0.05 * attempt)
+                        continue
+                    break
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                token_after = self._token_fn()
+                unstable = token_after != token_before
+                candidate.build_ms = elapsed_ms
+                candidate.build_attempts = attempt
+                candidate.generation_unstable = unstable
+                if unstable:
+                    # The database changed while we were reading it: publish under the CURRENT
+                    # generation and force an early revalidation instead of claiming freshness.
+                    candidate.token = token_after
+                    candidate.revalidate_at = time.monotonic() + SNAPSHOT_UNSTABLE_REVALIDATE_SECONDS
+                    if attempt < SNAPSHOT_BUILD_ATTEMPTS:
+                        error = RuntimeError("generation_changed_during_build")
+                        continue
+                published = candidate
+                error = None
+                break
+        except BaseException as exc:  # noqa: BLE001 - include cancellation; never publish
+            error = exc
+        finally:
+            with self._cond:
+                self._building = False
+                self._build_seq += 1
+                if error is not None:
+                    self._failures += 1
+                    self._last_error = f"{type(error).__name__}: {error}"
+                if published is not None:
+                    self._snapshot = published
+                    self._builds += 1
+                    self._last_build_ms = published.build_ms
+                    self._last_error = ""
+                self._cond.notify_all()
+
+        if published is not None:
+            return published, False
+        with self._cond:
+            previous = self._snapshot
+        if previous is not None and error is not None:
+            # Honest degraded mode: serve the last good snapshot, explicitly labelled stale.
+            return previous, True
+        assert error is not None
+        raise error
+
+    def invalidate(self) -> None:
+        with self._cond:
+            self._snapshot = None
+            self._cond.notify_all()
+
+    def stats(self) -> Dict[str, Any]:
+        with self._cond:
+            snap = self._snapshot
+            return {
+                "builds": self._builds,
+                "hits": self._hits,
+                "failures": self._failures,
+                "last_build_ms": round(self._last_build_ms, 1),
+                "last_error": self._last_error,
+                "has_snapshot": snap is not None,
+                "current": snap.stats() if snap is not None else None,
+            }
+
+
 def open_readonly_sqlite(db_path: pathlib.Path) -> sqlite3.Connection:
     """Open an existing SQLite DB strictly read-only (mode=ro + query_only=ON, no create-on-missing, no immutable=1)."""
     p = pathlib.Path(db_path)
@@ -165,6 +417,7 @@ class ReadOnlyEngineAdapter:
         self.config_dir = pathlib.Path(config_dir) if config_dir else self.db_path.parent
         self.export_dir = pathlib.Path(export_dir) if export_dir else None
         self.demo_mode = bool(demo_mode)
+        self._cache = SnapshotCache(builder=self._build_snapshot, token_fn=self.generation_token)
 
     def _build_ro_config(self) -> Config:
         # Construct Config pointing at config_dir WITHOUT calling save or writing .env
@@ -205,12 +458,47 @@ class ReadOnlyEngineAdapter:
             )
         return info
 
+    # --- Shared canonical snapshot (one build per database generation) ---------------------- #
+
+    def generation_token(self) -> str:
+        return generation_token(self.db_path, self.config_dir)
+
+    def snapshot_stats(self) -> Dict[str, Any]:
+        return self._cache.stats()
+
+    def invalidate_snapshot(self) -> None:
+        self._cache.invalidate()
+
+    def _get_snapshot(self, *, force: bool = False) -> Tuple[_Snapshot, bool]:
+        return self._cache.get(force=force)
+
+    def _build_snapshot(self, token: str) -> _Snapshot:
+        state = self._load_canonical_state(scope="all")
+        views = self._build_track_views(state)
+        overviews = {scope: self._compute_overview(state, views, scope) for scope in ALL_SCOPES}
+        coverage = {scope: _coverage_from_overview(overviews[scope], scope) for scope in ALL_SCOPES}
+        return _Snapshot(
+            token=token,
+            observed_utc=str(state["observed_utc"]),
+            schema_info=state["schema_info"],
+            views=views,
+            overviews=overviews,
+            coverage=coverage,
+            candidates_raw=state["candidates_raw"],
+            completion=state["completion"],
+            build_ms=0.0,
+            build_attempts=1,
+            generation_unstable=False,
+        )
+
     def _load_canonical_state(self, scope: str = "all") -> Dict[str, Any]:
         schema_info = self._check_ready()
         cfg = self._build_ro_config()
         ro_db = self._build_ro_db()
-        auth_bundle = load_authority_records(ro_db, cfg, scope=scope)
-        comp = build_completion_report(ro_db, cfg, scope="library", include_records=False)
+        # One canonical completion pass feeds both the completion summary and the authority bundle.
+        # ``scope="library"`` normalises to the same all-scope record set as ``scope="all"``.
+        comp = build_completion_report(ro_db, cfg, scope="library", include_records=True)
+        auth_bundle = load_authority_records(ro_db, cfg, scope=scope, completion_report=comp)
 
         with closing(open_readonly_sqlite(self.db_path)) as conn:
             tracks_raw: Dict[str, Dict[str, Any]] = {}
@@ -239,11 +527,16 @@ class ReadOnlyEngineAdapter:
                 ).fetchall():
                     candidates_raw[str(r["file_id"])].append(dict(r))
 
+        # Keep only the summary keys the app actually reports; the per-track rows stay out of memory.
+        completion_summary = {
+            key: comp.get(key) for key in ("version", "denominator", "core_completion")
+        }
+
         return {
             "schema_info": schema_info,
             "config": cfg,
             "auth_bundle": auth_bundle,
-            "completion": comp,
+            "completion": completion_summary,
             "tracks_raw": tracks_raw,
             "membership_raw": membership_raw,
             "candidates_raw": candidates_raw,
@@ -300,6 +593,7 @@ class ReadOnlyEngineAdapter:
             "demo_mode": self.demo_mode,
             "error": err,
             "capabilities": self._capabilities(db_ok=info["schema_supported"]),
+            "snapshot_cache": self._cache.stats(),
         }
 
     def _capabilities(self, *, db_ok: bool) -> Dict[str, Any]:
@@ -528,9 +822,9 @@ class ReadOnlyEngineAdapter:
             )
         return out
 
-    def get_overview(self, scope: str = "all") -> Dict[str, Any]:
-        state = self._load_canonical_state(scope="all")
-        views = self._build_track_views(state)
+    def _compute_overview(
+        self, state: Mapping[str, Any], views: Sequence[Mapping[str, Any]], scope: str
+    ) -> Dict[str, Any]:
         schema_info = state["schema_info"]
 
         # Exact Source + Vault union counts
@@ -616,22 +910,22 @@ class ReadOnlyEngineAdapter:
             "capabilities": self._capabilities(db_ok=True),
         }
 
-    def get_coverage(self, scope: str = "all") -> Dict[str, Any]:
-        ov = self.get_overview(scope=scope)
-        pf = ov["per_field_coverage"]
-        return {
-            "scope": scope,
-            "denominator": ov["scoped_denominator"],
-            "source_timestamp_utc": ov["source_timestamp_utc"],
-            "fields": pf,
-            "chart_series": {
-                "labels": ["Parent Genre", "Subgenre (Opt.)", "BPM (Int)", "Camelot Key"],
-                "accepted_counts": [pf[f]["accepted_usable_count"] for f in ("genre", "subgenre", "bpm", "key")],
-                "durable_counts": [pf[f]["durable_decision_count"] for f in ("genre", "subgenre", "bpm", "key")],
-                "conflict_counts": [pf[f]["conflict_count"] for f in ("genre", "subgenre", "bpm", "key")],
-                "locked_counts": [pf[f]["manual_locked_count"] for f in ("genre", "subgenre", "bpm", "key")],
-            },
-        }
+    @staticmethod
+    def _snapshot_envelope(payload: Dict[str, Any], snap: _Snapshot, stale: bool) -> Dict[str, Any]:
+        payload["data_stale"] = stale
+        payload["snapshot_as_of_utc"] = snap.observed_utc
+        payload["snapshot_generation"] = snap.token
+        if stale:
+            payload["data_stale_reason"] = "refresh_failed_serving_last_good_snapshot"
+        return payload
+
+    def get_overview(self, scope: str = "all", *, refresh: bool = False) -> Dict[str, Any]:
+        snap, stale = self._get_snapshot(force=refresh)
+        return self._snapshot_envelope(copy.deepcopy(snap.overviews[scope]), snap, stale)
+
+    def get_coverage(self, scope: str = "all", *, refresh: bool = False) -> Dict[str, Any]:
+        snap, stale = self._get_snapshot(force=refresh)
+        return self._snapshot_envelope(copy.deepcopy(snap.coverage[scope]), snap, stale)
 
     def list_tracks(
         self,
@@ -651,8 +945,8 @@ class ReadOnlyEngineAdapter:
         page: int = 1,
         page_size: int = 25,
     ) -> Dict[str, Any]:
-        state = self._load_canonical_state(scope="all")
-        views = self._build_track_views(state)
+        snap, stale = self._get_snapshot()
+        views = snap.views
 
         q_low = q.strip().lower()
         mem_f = membership.strip().lower()
@@ -721,14 +1015,14 @@ class ReadOnlyEngineAdapter:
         start = (p_num - 1) * p_size
         page_items = filtered[start : start + p_size]
 
-        return {
+        return self._snapshot_envelope({
             "total": total,
             "page": p_num,
             "page_size": p_size,
             "total_pages": max(1, (total + p_size - 1) // p_size),
             "sort": sort_key,
             "order": "desc" if reverse else "asc",
-            "source_timestamp_utc": state["schema_info"]["source_mtime_utc"],
+            "source_timestamp_utc": snap.source_timestamp_utc,
             "items": [
                 {
                     "file_id": it["file_id"],
@@ -748,16 +1042,16 @@ class ReadOnlyEngineAdapter:
                 }
                 for it in page_items
             ],
-        }
+        }, snap, stale)
 
     def get_track_detail(self, stable_id: str) -> Optional[Dict[str, Any]]:
-        state = self._load_canonical_state(scope="all")
-        views = self._build_track_views(state)
+        snap, stale = self._get_snapshot()
+        views = snap.views
         match = next((v for v in views if v["file_id"] == stable_id), None)
         if match is None:
             return None
 
-        cands = state["candidates_raw"].get(stable_id) or []
+        cands = snap.candidates_raw.get(stable_id) or []
         formatted_cands: List[Dict[str, Any]] = []
         for c in cands:
             try:
@@ -800,17 +1094,17 @@ class ReadOnlyEngineAdapter:
                 ).fetchall()
             ]
 
-        return {
+        return self._snapshot_envelope(copy.deepcopy({
             **match,
             "candidates": formatted_cands,
             "acoustic_analysis": dict(ac_row) if ac_row else None,
             "processing_history": audit_rows,
-            "source_timestamp_utc": state["schema_info"]["source_mtime_utc"],
-        }
+            "source_timestamp_utc": snap.source_timestamp_utc,
+        }), snap, stale)
 
     def get_reconciliation(self, *, bucket: str = "", page: int = 1, page_size: int = 25) -> Dict[str, Any]:
-        state = self._load_canonical_state(scope="all")
-        views = self._build_track_views(state)
+        snap, stale = self._get_snapshot()
+        views = snap.views
         all_field_rows: List[Dict[str, Any]] = []
         bucket_counts: Counter = Counter()
         for v in views:
@@ -832,8 +1126,8 @@ class ReadOnlyEngineAdapter:
         total = len(all_field_rows)
         start = (p_num - 1) * p_size
 
-        return {
-            "source_timestamp_utc": state["schema_info"]["source_mtime_utc"],
+        return self._snapshot_envelope({
+            "source_timestamp_utc": snap.source_timestamp_utc,
             "canonical_v229_legacy_reconciliation_available": False,
             "live_sheet_observed": False,
             "availability_note": (
@@ -845,8 +1139,8 @@ class ReadOnlyEngineAdapter:
             "total": total,
             "page": p_num,
             "page_size": p_size,
-            "items": all_field_rows[start : start + p_size],
-        }
+            "items": copy.deepcopy(all_field_rows[start : start + p_size]),
+        }, snap, stale)
 
     def get_reconciliation_track(self, stable_id: str) -> Optional[Dict[str, Any]]:
         detail = self.get_track_detail(stable_id)
@@ -861,11 +1155,13 @@ class ReadOnlyEngineAdapter:
             "live_sheet_observed": False,
             "fields": detail["reconciliation_fields"],
             "source_timestamp_utc": detail["source_timestamp_utc"],
+            "data_stale": detail.get("data_stale", False),
+            "snapshot_as_of_utc": detail.get("snapshot_as_of_utc"),
         }
 
     def get_routing(self) -> Dict[str, Any]:
-        state = self._load_canonical_state(scope="all")
-        views = self._build_track_views(state)
+        snap, stale = self._get_snapshot()
+        views = snap.views
         by_placement = Counter(v["observed_placement"] for v in views)
         initial_source_ready = [
             v["file_id"]
@@ -877,8 +1173,8 @@ class ReadOnlyEngineAdapter:
             for v in views
             if v["observed_placement"] == "vault_wrong_parent" and v["parent_routing_eligible_local"]
         ]
-        return {
-            "source_timestamp_utc": state["schema_info"]["source_mtime_utc"],
+        return self._snapshot_envelope({
+            "source_timestamp_utc": snap.source_timestamp_utc,
             "live_drive_preflight_available": False,
             "destination_folder_verification": "unknown_incomplete_evidence_offline_alpha",
             "observed_placements": dict(by_placement),
@@ -887,7 +1183,7 @@ class ReadOnlyEngineAdapter:
             "initial_sample_ids": initial_source_ready[:50],
             "corrective_sample_ids": corrective_vault_ready[:50],
             "executable_in_alpha": False,
-        }
+        }, snap, stale)
 
     def get_sheet_status(self) -> Dict[str, Any]:
         schema_info = self._check_ready()
@@ -1033,3 +1329,21 @@ def _pick_primary_recon_bucket(buckets: Sequence[str]) -> str:
         if p in bset:
             return p
     return "unavailable_or_missing"
+
+
+def _coverage_from_overview(overview: Mapping[str, Any], scope: str) -> Dict[str, Any]:
+    """Derive the chart-ready coverage payload from the same overview response (no rebuild)."""
+    pf = overview["per_field_coverage"]
+    return {
+        "scope": scope,
+        "denominator": overview["scoped_denominator"],
+        "source_timestamp_utc": overview["source_timestamp_utc"],
+        "fields": dict(pf),
+        "chart_series": {
+            "labels": ["Parent Genre", "Subgenre (Opt.)", "BPM (Int)", "Camelot Key"],
+            "accepted_counts": [pf[f]["accepted_usable_count"] for f in ("genre", "subgenre", "bpm", "key")],
+            "durable_counts": [pf[f]["durable_decision_count"] for f in ("genre", "subgenre", "bpm", "key")],
+            "conflict_counts": [pf[f]["conflict_count"] for f in ("genre", "subgenre", "bpm", "key")],
+            "locked_counts": [pf[f]["manual_locked_count"] for f in ("genre", "subgenre", "bpm", "key")],
+        },
+    }

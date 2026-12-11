@@ -15,7 +15,7 @@
       <div class="brand">
         <span class="brand-dot" aria-hidden="true"></span>
         <span class="brand-title">MusicVault Local</span>
-        <span id="badge-version" class="pill pill-muted">v0.1.0-alpha</span>
+        <span id="badge-version" class="pill pill-muted">v0.1.1-alpha</span>
       </div>
       <div class="topbar-badges">
         <span id="badge-readonly" class="pill pill-green">READ-ONLY</span>
@@ -44,16 +44,19 @@
           <option value="vault">Scope: Vault Only</option>
         </select>
       </div>
+      <div id="dash-status" class="view-status" role="status">Loading library snapshot. The first load builds the whole library once.</div>
       <div id="dash-kpis" class="kpi-grid"></div>
       <div class="card">
         <h2>Per-Field Coverage (Counts &amp; Denominators)</h2>
         <p class="card-sub">Usable/accepted engine values vs durable DB decisions vs conflicts. Live Sheet sync is unavailable in read-only v0.1.0 alpha.</p>
         <div class="chart-wrap"><canvas id="chart-coverage"></canvas></div>
+        <div id="chart-coverage-fallback" class="chart-fallback hidden" role="status"></div>
         <div id="dash-field-table" class="field-list"></div>
       </div>
       <div class="card">
         <h2>Source + Vault Membership Union</h2>
         <div class="chart-wrap chart-sm"><canvas id="chart-membership"></canvas></div>
+        <div id="chart-membership-fallback" class="chart-fallback hidden" role="status"></div>
         <div id="dash-membership-links" class="chip-row"></div>
       </div>
     </section>
@@ -64,6 +67,7 @@
         <h1>Library Tracks</h1>
         <span id="lib-count" class="pill pill-muted">0 tracks</span>
       </div>
+      <div id="lib-status" class="view-status hidden" role="status"></div>
       <div class="filter-bar">
         <input id="lib-search" type="search" placeholder="Search artist, title, filename, or exact ID…" aria-label="Search tracks">
         <div class="filter-row">
@@ -114,6 +118,7 @@
         <h1>Reconciliation</h1>
         <span class="pill pill-amber">LOCAL DB PREVIEW</span>
       </div>
+      <div id="recon-status" class="view-status hidden" role="status"></div>
       <div id="recon-notice" class="alert alert-amber"></div>
       <div id="recon-buckets" class="chip-row"></div>
       <div id="recon-list" class="track-list"></div>
@@ -125,12 +130,14 @@
         <h1>Engine &amp; History</h1>
         <span id="engine-status-pill" class="pill pill-green">READ-ONLY</span>
       </div>
+      <div id="engine-status" class="view-status hidden" role="status"></div>
       <div id="engine-health-card" class="card"></div>
       <div class="card">
         <h2>Recorded Run History</h2>
         <p class="card-sub">Built strictly from persisted timestamped database runs. Never shows invented demo points.</p>
         <div id="history-empty" class="empty-state hidden">No persisted historical runs recorded in this database.</div>
         <div id="history-chart-wrap" class="chart-wrap hidden"><canvas id="chart-history"></canvas></div>
+        <div id="history-chart-fallback" class="chart-fallback hidden" role="status"></div>
       </div>
       <div id="engine-providers-card" class="card"></div>
     </section>
@@ -141,6 +148,7 @@
         <h1>Live &amp; Persisted Activity</h1>
         <span class="pill pill-muted">Polls every 8s when visible</span>
       </div>
+      <div id="activity-status" class="view-status hidden" role="status"></div>
       <div id="activity-live" class="card"></div>
       <div id="activity-runs" class="card"></div>
     </section>
@@ -151,6 +159,7 @@
         <h1>Sheet Status</h1>
         <span class="pill pill-amber">NO LIVE PREFLIGHT</span>
       </div>
+      <div id="sheet-status" class="view-status hidden" role="status"></div>
       <div id="sheet-content" class="card"></div>
     </section>
 
@@ -160,6 +169,7 @@
         <h1>Organisation &amp; Routing</h1>
         <span class="pill pill-amber">OBSERVED SNAPSHOT</span>
       </div>
+      <div id="org-status" class="view-status hidden" role="status"></div>
       <div id="org-content" class="card"></div>
     </section>
 
@@ -169,6 +179,7 @@
         <h1>Runtime Info &amp; Glossary</h1>
         <span class="pill pill-green">NO CONFIG EDITS</span>
       </div>
+      <div id="settings-status" class="view-status hidden" role="status"></div>
       <div id="settings-runtime" class="card"></div>
       <div id="settings-glossary" class="card"></div>
     </section>

@@ -1,6 +1,7 @@
-// MusicVault Local v0.1.0-alpha.1 Service Worker
+// MusicVault Local v0.1.1-alpha.1 Service Worker
 // Caches ONLY the versioned static shell. NEVER caches /api/* private data!
-const SHELL_CACHE = "musicvault-local-shell-v0.1.0-alpha.1";
+const CACHE_PREFIX = "musicvault-local-shell-";
+const SHELL_CACHE = "musicvault-local-shell-v0.1.1-alpha.1";
 const SHELL_ASSETS = [
   "/",
   "/static/styles.css",
@@ -19,7 +20,12 @@ self.addEventListener("install", (event) => {
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== SHELL_CACHE).map((k) => caches.delete(k)))
+      // Only delete caches this app owns, and only obsolete versions of them.
+      Promise.all(
+        keys
+          .filter((k) => k.indexOf(CACHE_PREFIX) === 0 && k !== SHELL_CACHE)
+          .map((k) => caches.delete(k))
+      )
     ).then(() => self.clients.claim())
   );
 });
@@ -30,7 +36,20 @@ self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET" || url.pathname.startsWith("/api/")) {
     return;
   }
+  if (url.origin !== self.location.origin) {
+    return;
+  }
+  // Network-first shell: a new candidate build is picked up immediately after a restart, and the
+  // cached copy is used only when the local server is not reachable.
   event.respondWith(
-    caches.match(event.request).then((cached) => cached || fetch(event.request))
+    fetch(event.request)
+      .then((response) => {
+        if (response && response.ok && SHELL_ASSETS.indexOf(url.pathname) !== -1) {
+          const copy = response.clone();
+          caches.open(SHELL_CACHE).then((cache) => cache.put(event.request, copy)).catch(() => {});
+        }
+        return response;
+      })
+      .catch(() => caches.match(event.request).then((cached) => cached || Response.error()))
   );
 });

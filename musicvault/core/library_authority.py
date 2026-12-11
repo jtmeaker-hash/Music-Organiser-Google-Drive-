@@ -313,11 +313,17 @@ def load_authority_records(
     scope: str = "all",
     sheet_values: Optional[Mapping[str, Mapping[str, Any]]] = None,
     limit: int = 0,
+    completion_report: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Load contract input records for the library using one shared eligibility & provenance policy.
 
     ``sheet_values`` maps a file ID to ``{field: value}`` read from the live Sheet. Without it, the
     Sheet value is empty and a write is proposed only for an eligible resolved value.
+
+    ``completion_report`` lets a read-only caller pass an already-built
+    :func:`musicvault.core.completion.build_completion_report` result (same scope, complete
+    records) so one canonical completion pass serves both the completion summary and this
+    authority bundle. Omit it for the unchanged default behaviour.
     """
     from .artist_rules import load_artist_rules
     from .completion import build_completion_report
@@ -325,7 +331,9 @@ def load_authority_records(
     from .rules import hdrr_policy_from_config
     from .tempo_resolution import REVIEW_CLASSES, resolve_tempo
 
-    report = build_completion_report(db, config, scope=scope, include_records=True)
+    report = dict(completion_report) if completion_report is not None else build_completion_report(
+        db, config, scope=scope, include_records=True
+    )
     tracks = list(report.get("tracks") or [])
     if int(limit or 0) > 0:
         tracks = tracks[: int(limit)]

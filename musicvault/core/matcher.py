@@ -5,6 +5,7 @@ and conservative recording verification utilities.
 import re
 import unicodedata
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -68,6 +69,12 @@ class ParsedFilenameIdentity:
 
 def norm(s: Any) -> str:
     """Normalize a string: NFKD decomposition, casefolded, alphanumeric only."""
+    return _norm_cached(s)
+
+
+@lru_cache(maxsize=200_000)
+def _norm_cached(s: Any) -> str:
+    """Memoized body of :func:`norm` (pure: same input always yields the same string)."""
     if s is None:
         return ""
     text = str(s).replace("official decibel", "decibel")
@@ -83,14 +90,20 @@ def artist_alias(a: str) -> str:
 
 def parse_artists(artist_str: str) -> List[str]:
     """Split artist string into normalized individual artist tokens."""
+    return list(_parse_artists_cached(artist_str))
+
+
+@lru_cache(maxsize=65_536)
+def _parse_artists_cached(artist_str: str) -> Tuple[str, ...]:
+    """Memoized body of :func:`parse_artists`; returns an immutable tuple (pure)."""
     if not artist_str:
-        return []
+        return ()
     tokens = re.split(
         r"\s*(?:,|;|/|\s&\s|\band\b|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\bvs\.?\b|\bx\b|\bwith\b)\s*",
         artist_str,
         flags=re.I,
     )
-    return [artist_alias(x) for x in tokens if norm(x)]
+    return tuple(artist_alias(x) for x in tokens if norm(x))
 
 
 def extract_version_tokens(title: str) -> Tuple[str, Set[str], str]:
@@ -181,6 +194,11 @@ def versions_compatible(query_title: str, candidate_title: str) -> bool:
     Check whether two titles represent compatible editions/mixes.
     Blocks matching an Original against a Remix/VIP/Acoustic/Sped-Up or two different remixers.
     """
+    return _versions_compatible_cached(query_title, candidate_title)
+
+
+@lru_cache(maxsize=131_072)
+def _versions_compatible_cached(query_title: str, candidate_title: str) -> bool:
     _, q_vers, q_rem = extract_version_tokens(query_title)
     _, c_vers, c_rem = extract_version_tokens(candidate_title)
 
@@ -219,6 +237,19 @@ def match_track(
     Requires compatible edition/remix, matching normalized title (exact or feat-stripped base),
     and at least one overlapping primary artist.
     """
+    return _match_track_cached(
+        query_artist, query_title, candidate_title, tuple(candidate_artists or ())
+    )
+
+
+@lru_cache(maxsize=131_072)
+def _match_track_cached(
+    query_artist: str,
+    query_title: str,
+    candidate_title: str,
+    candidate_artists: Tuple[str, ...],
+) -> bool:
+    """Memoized body of :func:`match_track` (pure; identical repeated pairings are common)."""
     if not query_artist or not query_title or not candidate_title:
         return False
 

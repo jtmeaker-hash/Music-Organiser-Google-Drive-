@@ -10,6 +10,14 @@ MusicVault inventories the configured source and destination vault by exact Driv
 
 [Debian PRoot upgrade, provider settings, and rollback](docs/V203_TERMUX.md) · [Changelog](CHANGELOG.md)
 
+## Local dashboard app (read-only, candidate)
+
+The separate `musicvault/local_app` package adds a mobile-first, strictly read-only web dashboard for Android via Termux. It never writes to the database, Google Sheets or Drive, and it keeps the engine version (`2.2.8.1`) and schema (`4`) unchanged.
+
+- **Current candidate:** app `0.1.1-alpha.1` on branch `app/local-v0.1.1`. It builds the canonical library once per database change and shares that snapshot with every screen, so the dashboard no longer rebuilds the library for each request.
+- **Still installed by the owner:** app `0.1.0-alpha.1` on branch `app/local-v0.1.0`. v0.1.1 is a separate candidate until the owner verifies it on the device.
+- **Docs:** [v0.1.1 report](docs/REPORT_LOCAL_APP_v0.1.1.md) · [v0.1.1 install and smoke checklist](docs/README_LOCAL_APP_v0.1.1.md) · [app changelog](docs/CHANGELOG_LOCAL_APP.md) · [v0.1.0 docs](docs/README_LOCAL_APP_v0.1.0.md)
+
 
 A modular Python CLI and terminal application for **Android (Termux & Debian/Ubuntu PRoot)** and Linux to inventory, hydrate audio tags, research recording metadata, and preview parent-genre organisation for DJ libraries stored on **Google Drive** and indexed in **Google Sheets**.
 

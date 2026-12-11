@@ -269,3 +269,35 @@ h2 { font-size: 16px; margin: 0 0 8px; }
 .kv { display: flex; justify-content: space-between; gap: 10px; padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
 .kv-k { color: var(--muted); }
 .kv-v { text-align: right; word-break: break-word; }
+
+/* v0.1.1: explicit loading / stale / error / chart-fallback states (never a silent blank panel) */
+.view-status {
+  margin: 8px 0 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  font-size: 13px;
+  line-height: 1.4;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+}
+.view-status-loading { color: var(--blue); border-color: var(--blue); }
+.view-status-warn { color: var(--amber, #d29922); border-color: var(--amber, #d29922); }
+.view-status-error { color: var(--red, #f85149); border-color: var(--red, #f85149); }
+.view-status.hidden, .chart-fallback.hidden { display: none; }
+
+.chart-fallback {
+  margin: 8px 0 4px;
+  padding: 10px 12px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.02);
+  font-size: 12px;
+  color: var(--muted);
+}
+.chart-fallback-title { font-weight: 600; color: var(--text, #f0f6fc); margin-bottom: 4px; }
+.chart-fallback-row { padding: 2px 0; }
+
+.alert-text { flex: 1 1 auto; }
+.btn-retry { margin-left: 10px; }
+.btn-icon.busy { opacity: 0.45; }

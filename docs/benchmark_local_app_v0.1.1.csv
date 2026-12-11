@@ -1,0 +1,13 @@
+metric,baseline_v0.1.0,candidate_v0.1.1,unit
+cold_dashboard_median,23.705,2.523,s
+cold_dashboard_worst,25.02,2.69,s
+warm_overview_median,9.669,0.002,s
+warm_coverage_median,n/a,0.001,s
+warm_tracks_median,n/a,0.002,s
+warm_search_median,n/a,0.003,s
+concurrent_dashboard,35.899,0.045,s
+canonical_builds_per_dashboard,2,1,count
+completion_reports_per_dashboard,2,1,count
+select_statements_per_dashboard,844,238,count
+health_during_cold_median,0.01,0.01,s
+rss_after_snapshot,n/a,99.2,MB
