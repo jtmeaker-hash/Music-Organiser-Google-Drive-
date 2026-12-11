@@ -1,0 +1,104 @@
+{
+  "schema": "musicvault_v229_rc2_evidence_v1",
+  "generated_utc": "2026-12-11",
+  "candidate_only": true,
+  "package_version": "2.2.8.1",
+  "base_sha": "b89a703e61d6d2e9fefa16e9c397a5f849fce9eb",
+  "code_sha": "7a82e5704aba9fdf765fa3a399bd5867aa49b8c0",
+  "branch": "release/v2.2.9-rc2",
+  "environment": {
+    "python": "3.12.3",
+    "pytest": "9.2.0",
+    "system_ffmpeg": false,
+    "audio_fixtures": "built in-process (MPEG frames, WAV PCM, mutagen tags)"
+  },
+  "regression": {
+    "new_focused_tests": {"passed": 43, "failed": 0, "duration_s": 0.52},
+    "full_suite": {
+      "test_modules": 116,
+      "shard_1": {"files": 58, "passed": 840, "failed": 0, "duration_s": 98.10},
+      "shard_2": {"files": 58, "passed": 797, "failed": 0, "duration_s": 101.61},
+      "passed_total": 1637,
+      "failed_total": 0,
+      "skipped_total": 0
+    },
+    "rc1_baseline": {"passed": 1594, "new_tests": 43, "sum": 1637, "matches": true}
+  },
+  "parity": {
+    "fixture": "8 tracks, validation/fixture, exact-ID union",
+    "pairs": {
+      "stable_vs_rc1": {"completion_differences": 0, "library_differences": 0, "csv_ids_both": 8},
+      "stable_vs_rc2": {"completion_differences": 0, "library_differences": 0, "csv_ids_both": 8},
+      "rc1_vs_rc2": {"completion_differences": 0, "library_differences": 0, "csv_ids_both": 8}
+    },
+    "volatile_keys_stripped": ["utc", "generated", "elapsed", "duration_ms", "timing"]
+  },
+  "read_only_mutation_probe": {
+    "method": "isolated DB copy, closed+checkpointed sha256 and full logical table dump, before and after the real CLI",
+    "commands": [
+      "status", "completion-report", "library-audit", "eligibility-compare", "resolve-preview",
+      "legacy-audit", "legacy-reconcile-preview:state-registration",
+      "legacy-reconcile-preview:metadata-corrections", "ai-verify"
+    ],
+    "db_states": ["unseeded", "seeded(seed_default boost=0)"],
+    "rc1": {
+      "mutating": [
+        {"state": "unseeded", "command": "completion-report", "delta": {"artist_rules": 1, "artist_rules_audit": 1, "sqlite_sequence": 1}},
+        {"state": "unseeded", "command": "eligibility-compare", "delta": {"artist_rules": 1, "artist_rules_audit": 1, "sqlite_sequence": 1}},
+        {"state": "unseeded", "command": "resolve-preview", "delta": {"artist_rules": 1, "artist_rules_audit": 1, "sqlite_sequence": 1}},
+        {"state": "seeded", "command": "completion-report", "delta": {"artist_rules": 0, "artist_rules_audit": 1, "sqlite_sequence": 1}},
+        {"state": "seeded", "command": "eligibility-compare", "delta": {"artist_rules": 0, "artist_rules_audit": 1, "sqlite_sequence": 1}},
+        {"state": "seeded", "command": "resolve-preview", "delta": {"artist_rules": 0, "artist_rules_audit": 1, "sqlite_sequence": 1}}
+      ],
+      "non_mutating": ["status", "library-audit", "legacy-audit", "legacy-reconcile-preview:state-registration", "legacy-reconcile-preview:metadata-corrections", "ai-verify"]
+    },
+    "rc2": {"runs": 18, "mutated": 0, "all_exit_zero": true}
+  },
+  "placeholder_identity": {
+    "policy": {
+      "rejected": ["blank", "whitespace", "punctuation-only (-, --, ???, _)", "unknown", "unknown artist", "unknown title", "no artist", "no title", "n/a", "n.a.", "tba"],
+      "accepted_examples": ["A-RIZE", "D-Block & S-te-Fan", "NV'D", "Mr. Traxx", "The AssassinZ Archives"],
+      "raw_provenance": "raw_artist and raw_title always keep the original tag value"
+    },
+    "cases": [
+      {"case": "artist real, title '-'", "rc1": "verified_embedded/verified_embedded", "rc2": "title_only/filename_ambiguous"},
+      {"case": "artist real, title blank", "rc1": "title_only/verified_embedded", "rc2": "title_only/filename_ambiguous"},
+      {"case": "artist real, title spaces", "rc1": "title_only/verified_embedded", "rc2": "title_only/filename_ambiguous"},
+      {"case": "artist real, title '???'", "rc1": "verified_embedded/verified_embedded", "rc2": "title_only/filename_ambiguous"},
+      {"case": "artist '-', title real", "rc1": "verified_embedded/verified_embedded", "rc2": "title_only/filename_ambiguous"},
+      {"case": "A-RIZE / Some - Title", "rc1": "verified_embedded/verified_embedded", "rc2": "verified_embedded/verified_embedded"},
+      {"case": "D-Block & S-te-Fan / Ghost (Radio Edit)", "rc1": "verified_embedded/verified_embedded", "rc2": "verified_embedded/verified_embedded"},
+      {"case": "Headhunterz / Dragonborn", "rc1": "verified_embedded/verified_embedded", "rc2": "verified_embedded/verified_embedded"}
+    ],
+    "downstream": {
+      "verify_recording_candidate_title_only": "Title-only review",
+      "sheet_exact_id_still_wins": true,
+      "old_rows_migrated": false
+    }
+  },
+  "owner_stage_a_script": {
+    "path": "docs/OWNER_STAGE_A_v2.2.9_RC2.sh",
+    "pinned_code_sha": "7a82e5704aba9fdf765fa3a399bd5867aa49b8c0",
+    "fixture_run": {"commands_exit_zero": 11, "commands_total": 11, "snapshot_byte_identical": true, "artist_rules_before": 0, "artist_rules_after": 0, "result": "PASS"},
+    "owner_device_run": "NOT RUN"
+  },
+  "count_bridge": {
+    "script": "tools/count_bridge.py",
+    "self_test": "PASS",
+    "owner_numbers": {"registration_needed_fields": 528, "eligible_items": 526, "gap": 2},
+    "owner_numbers_status": "UNVERIFIED",
+    "app_ui_5387_status": "UNVERIFIED"
+  },
+  "gates": {
+    "software_regression": "PASS",
+    "read_only_integrity": "PASS",
+    "stable_parity": "PASS",
+    "count_reconciliation": "UNVERIFIED",
+    "metadata_trust_legacy": "ADVISORY",
+    "ai_metadata_trust": "ADVISORY",
+    "owner_stage_a": "NOT RUN",
+    "stage_b_sheet_drive": "NOT RUN",
+    "stage_c_ai": "NOT RUN",
+    "stable_release_tag_deploy_promotion": "HOLD"
+  }
+}
