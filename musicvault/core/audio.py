@@ -13,6 +13,8 @@ import mutagen
 from ..models import TrackMetadata
 from ..services.range_reader import HydrationTransportError
 from .matcher import (
+    identity_components_complete,
+    is_placeholder_identity_component,
     normalize_bpm_str,
     normalize_key_to_camelot,
     parse_artist_title_from_stem,
@@ -214,14 +216,18 @@ def extract_embedded_tags_from_stream(
     norm_key = normalize_key_to_camelot(raw_key)
     norm_isrc = _normalize_isrc(raw_isrc)
 
-    has_full_embedded = bool(raw_artist and raw_title)
+    # A placeholder tag ('-', blank, '???') is not identity evidence. The raw value is retained in
+    # raw_artist/raw_title for provenance, but it must never count as a verified embedded component.
+    artist_identity = "" if is_placeholder_identity_component(raw_artist) else raw_artist
+    title_identity = "" if is_placeholder_identity_component(raw_title) else raw_title
+    has_full_embedded = identity_components_complete(artist_identity, title_identity)
     origin = "embedded" if (raw_artist or raw_title or norm_isrc or norm_bpm or norm_key or raw_genre) else "unresolved"
     conf = "verified_embedded" if has_full_embedded else "unresolved"
 
     meta = TrackMetadata(
         version=version_id,
-        artist=raw_artist,
-        title=raw_title,
+        artist=artist_identity,
+        title=title_identity,
         duration=duration,
         isrc=norm_isrc,
         embedded_bpm=norm_bpm or raw_bpm,

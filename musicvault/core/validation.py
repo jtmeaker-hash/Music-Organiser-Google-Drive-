@@ -986,7 +986,15 @@ def plan_validation(
         try:
             from .artist_rules import load_artist_rules
 
-            artist_rules = load_artist_rules(db=db, config=config, active_only=True)
+            # Read-only plan: never seed or upgrade artist rules in the database. The in-memory
+            # default keeps the classification effect identical to a persisting load.
+            artist_rules = load_artist_rules(
+                db=db,
+                config=config,
+                active_only=True,
+                seed_defaults=False,
+                ephemeral_defaults=True,
+            )
         except Exception:
             artist_rules = []
 

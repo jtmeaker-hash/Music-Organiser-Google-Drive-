@@ -17,6 +17,7 @@ Core Governance Guarantees:
 5. Inferred rules learned from recurring manual corrections are ALWAYS created with
    `status='pending_approval'` (`enabled=False`) and NEVER auto-activated without user approval.
 """
+import copy
 import hashlib
 import json
 import re
@@ -626,12 +627,43 @@ def upsert_artist_rule(db: Any, rule: ArtistRule, actor: str = "user", notes: st
     return rule
 
 
+def _apply_ephemeral_default_rule(by_id: Dict[str, ArtistRule]) -> None:
+    """Give a read-only evaluation the same default rule a persisting load would have seeded.
+
+    The rule is injected in memory only, so a report can keep its classification semantics on a
+    fresh database while performing zero database writes. A persisted seed row whose stored
+    ``confidence_boost`` is still the pre-v2.2.2 ``0`` is replaced in memory with the current
+    default, mirroring `ensure_default_artist_rules` without its write and audit row.
+    """
+    existing = next(
+        (
+            r
+            for r in by_id.values()
+            if r.rule_id == DEFAULT_PEYGAN_RULE.rule_id
+            or r.norm_artist == DEFAULT_PEYGAN_RULE.norm_artist
+        ),
+        None,
+    )
+    if existing is not None:
+        if existing.source_origin == "seed_default" and int(existing.confidence_boost or 0) == 0:
+            by_id[existing.rule_id] = copy.deepcopy(DEFAULT_PEYGAN_RULE)
+        return
+    merged = dict(by_id)
+    merged[DEFAULT_PEYGAN_RULE.rule_id] = copy.deepcopy(DEFAULT_PEYGAN_RULE)
+    # SQLite rows were read with ORDER BY rule_id ASC; keep that order for the injected rule too so
+    # rule evaluation precedence is identical to a persisted load.
+    ordered = dict(sorted(merged.items(), key=lambda kv: kv[0]))
+    by_id.clear()
+    by_id.update(ordered)
+
+
 def load_artist_rules(
     db: Optional[Any] = None,
     config: Optional[Any] = None,
     sheet_rules: Optional[List[ArtistRule]] = None,
     active_only: bool = False,
     seed_defaults: bool = True,
+    ephemeral_defaults: bool = False,
 ) -> List[ArtistRule]:
     """
     Load merged artist rules from SQLite, optional `ARTIST_RULES_JSON` config, and optional
@@ -639,7 +671,9 @@ def load_artist_rules(
 
     ``seed_defaults=False`` is the strictly read-only mode used by audit surfaces: it never inserts
     or upgrades the default rule, so a report can promise it performed no database write. Existing
-    seeded rules are still read normally.
+    seeded rules are still read normally. Combine it with ``ephemeral_defaults=True`` when a report
+    must also keep the default rule's classification effect on a fresh database: the default is then
+    evaluated in memory only, never persisted, never audited.
     """
     by_id: Dict[str, ArtistRule] = {}
 
@@ -672,6 +706,8 @@ def load_artist_rules(
                 created_utc=r["created_utc"] or "",
                 updated_utc=r["updated_utc"] or "",
             )
+        if ephemeral_defaults:
+            _apply_ephemeral_default_rule(by_id)
     else:
         by_id[DEFAULT_PEYGAN_RULE.rule_id] = DEFAULT_PEYGAN_RULE
 

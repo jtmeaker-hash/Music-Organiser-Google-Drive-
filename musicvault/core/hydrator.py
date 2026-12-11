@@ -21,7 +21,7 @@ from ..services.range_reader import (
     RemoteVersionChangedError,
 )
 from .audio import extract_embedded_tags_from_stream
-from .matcher import parse_filename_identity
+from .matcher import identity_components_complete, parse_filename_identity
 
 
 @dataclass
@@ -64,8 +64,11 @@ def apply_fallback_identity(
         embedded_meta.sheet_artist = (s_artist or "").strip()
         embedded_meta.sheet_title = (s_title or "").strip()
 
-    # 1. Complete embedded artist + title
-    if embedded_meta.artist.strip() and embedded_meta.title.strip():
+    # 1. Complete embedded artist + title. A filename-derived identity (origin != 'embedded') or a
+    # placeholder tag ('-', blank) must never be promoted to verified embedded evidence.
+    if embedded_meta.identity_origin == "embedded" and identity_components_complete(
+        embedded_meta.artist, embedded_meta.title
+    ):
         embedded_meta.identity_origin = "embedded"
         embedded_meta.identity_confidence = "verified_embedded"
         return embedded_meta, "success", "embedded"
@@ -155,8 +158,7 @@ def hydrate_live_inventory(
             if (
                 not track.content_stale
                 and track.metadata.identity_origin == "embedded"
-                and track.metadata.artist.strip()
-                and track.metadata.title.strip()
+                and identity_components_complete(track.metadata.artist, track.metadata.title)
                 and track.metadata.duration > 0
                 and (not ver or track.hydration_version == ver or track.metadata.version == ver)
             ):

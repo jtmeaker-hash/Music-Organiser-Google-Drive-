@@ -879,7 +879,10 @@ def _eligibility_records(config: Config, db: Database, scope: str) -> List[Dict[
         roles = scope_roles(canonical_scope)
         tracked = {t.file_id for t in tracks if (t.is_live_source and "source" in roles) or ((not t.is_live_source) and "destination" in roles)}
         tracks = [t for t in tracks if t.file_id in tracked]
-    artist_rules = load_artist_rules(db=db, config=config, active_only=True)
+    # Read-only comparison: evaluate the default rule in memory, never seed the database.
+    artist_rules = load_artist_rules(
+        db=db, config=config, active_only=True, seed_defaults=False, ephemeral_defaults=True
+    )
     hdrr_policy = hdrr_policy_from_config(config)
     disabled = _disabled_families(config)
     records: List[Dict[str, Any]] = []

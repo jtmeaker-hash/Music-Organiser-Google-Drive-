@@ -2353,7 +2353,7 @@ def _flac_meta_to_track_metadata(flac_meta: Dict[str, Any], version_id: str) -> 
     """Convert parsed FLAC `STREAMINFO` + `VORBIS_COMMENT` metadata into `TrackMetadata` (0 cover-art bytes read)."""
     from ..models import TrackMetadata
     from .audio import _normalize_isrc
-    from .matcher import normalize_bpm_str
+    from .matcher import identity_components_complete, is_placeholder_identity_component, normalize_bpm_str
 
     si = flac_meta["streaminfo"]
     vt = flac_meta.get("vorbis_tags") or {}
@@ -2367,14 +2367,18 @@ def _flac_meta_to_track_metadata(flac_meta: Dict[str, Any], version_id: str) -> 
     norm_bpm = normalize_bpm_str(raw_bpm)
     norm_key = normalize_key_to_camelot(raw_key)
     norm_isrc = _normalize_isrc(raw_isrc)
-    has_full = bool(raw_artist and raw_title)
+    # Same placeholder policy as core/audio.py: raw tags stay in raw_* for provenance, but a
+    # placeholder never counts as a verified embedded identity component.
+    artist_identity = "" if is_placeholder_identity_component(raw_artist) else raw_artist
+    title_identity = "" if is_placeholder_identity_component(raw_title) else raw_title
+    has_full = identity_components_complete(artist_identity, title_identity)
     origin = "embedded" if (raw_artist or raw_title or norm_isrc or norm_bpm or norm_key or raw_genre) else "unresolved"
     conf = "verified_embedded" if has_full else "unresolved"
 
     return TrackMetadata(
         version=version_id,
-        artist=raw_artist,
-        title=raw_title,
+        artist=artist_identity,
+        title=title_identity,
         duration=float(si.get("duration") or 0.0),
         isrc=norm_isrc,
         embedded_bpm=norm_bpm or raw_bpm,

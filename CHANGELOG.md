@@ -1,5 +1,28 @@
 # Changelog
 
+## v2.2.9 RC2 (`release/v2.2.9-rc2`) — Targeted Corrections Only
+
+Corrective candidate on RC1 tip `b89a703e61d6d2e9fefa16e9c397a5f849fce9eb`. Two defects from the
+RC1 owner-validation report are fixed, and the count definitions behind `528 vs 526` are traced.
+Package version remains `2.2.8.1`; `SCHEMA_VERSION = 4`, queue and serialization contracts are
+unchanged. No migration, no new provider, no UI change, no live Sheet/Drive/AI call. This is **RC2,
+not a published release**; `release/v2.2.9` remains unpublished. See `docs/REPORT_v2.2.9_RC2.md`.
+
+### Fixed
+
+- `completion-report`, `eligibility-compare` and `resolve-preview` no longer seed or upgrade
+  `AR-PEYGAN-001` in `artist_rules`/`artist_rules_audit`. The default rule is injected in memory for
+  evaluation only, so a read-only surface performs zero database writes and its classification is
+  unchanged. Explicit initialization paths still seed as before.
+- Placeholder embedded tags (blank, `-`, punctuation-only, `Unknown Artist`, `N/A`) no longer earn
+  `verified_embedded` identity in MP3/WAV/FLAC tag extraction or in hydration. Raw tag values stay in
+  `raw_artist`/`raw_title`; no replacement identity is fabricated and no stored row is migrated.
+
+### Added
+
+- Focused regression coverage in `tests/test_v229_rc2_corrections.py` for both fixes, real audio
+  fixtures in two formats, and read-only parity of the default artist rule.
+
 ## v2.2.9 Combined Integration RC1 (`integration/v229-combined-rc1`) — Integration Candidate Only
 
 Isolated integration candidate built on verified `origin/release/v2.2.8.1`

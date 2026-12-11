@@ -3789,7 +3789,10 @@ def run_resolve_preview(
     plan = validation_core.plan_validation(db, config, scope="library", sample_limit=0, file_ids=requested)
     records_by_id = {r["file_id"]: r for r in plan["records"]}
     candidates_map = db.get_candidates_map(requested)
-    rules = load_artist_rules(db=db, config=config)
+    # This preview is documented as zero-write: keep the default rule in memory only.
+    rules = load_artist_rules(
+        db=db, config=config, seed_defaults=False, ephemeral_defaults=True
+    )
     records: List[Dict[str, Any]] = []
     csv_rows: List[Dict[str, Any]] = []
     field_order = ("bpm", "key", "genre", "subgenre")

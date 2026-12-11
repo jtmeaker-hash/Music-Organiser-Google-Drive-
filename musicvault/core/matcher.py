@@ -66,6 +66,46 @@ class ParsedFilenameIdentity:
     confidence: str = "unresolved"  # 'filename_ambiguous', 'title_only', 'unresolved'
 
 
+# Embedded artist/title values that are demonstrably placeholders, never identity evidence.
+# Comparison is whitespace/casefolded with separators collapsed, so ' N/A ', 'n.a.' and 'N/A' all
+# resolve to the same conservative decision. Real hyphenated or punctuation-bearing names
+# ('A-RIZE', 'D-Block & S-te-Fan') keep alphanumeric content and are never rejected.
+_PLACEHOLDER_IDENTITY_VALUES = frozenset({
+    "unknown",
+    "unknown artist",
+    "unknown title",
+    "no artist",
+    "no title",
+    "n a",
+    "tba",
+})
+
+
+def normalize_identity_component(value: Any) -> str:
+    """Trim surrounding whitespace and zero-width padding from an embedded identity component."""
+    return str(value or "").strip().strip("\u200b").strip()
+
+
+def is_placeholder_identity_component(value: Any) -> bool:
+    """True only for demonstrably empty or placeholder embedded artist/title values.
+
+    A lone '-', punctuation-only text or a known placeholder word carries no identity. The raw tag
+    value is never discarded: callers keep it in ``raw_artist``/``raw_title`` for provenance.
+    """
+    text = normalize_identity_component(value)
+    if not text:
+        return True
+    if not norm(text):
+        return True  # '-', '--', '???', '_' and similar punctuation-only values
+    collapsed = " ".join(re.sub(r"[\-_./\\|]+", " ", text.casefold()).split())
+    return collapsed in _PLACEHOLDER_IDENTITY_VALUES
+
+
+def identity_components_complete(artist: Any, title: Any) -> bool:
+    """Both embedded identity components are real values (not blank and not placeholders)."""
+    return not is_placeholder_identity_component(artist) and not is_placeholder_identity_component(title)
+
+
 def norm(s: Any) -> str:
     """Normalize a string: NFKD decomposition, casefolded, alphanumeric only."""
     if s is None:
