@@ -1,0 +1,119 @@
+{
+  "schema": "musicvault.integration_rc1_summary.v1",
+  "generated_utc": "2026-12-11",
+  "branch": "integration/v229-combined-rc1",
+  "release_published": false,
+  "package_version": "2.2.8.1",
+  "schema_version": 4,
+  "queue_version": "v2.2.7_sheet_batch_queue",
+  "serialization_contract": "v2.2.8_typed_bpm",
+  "base": {
+    "ref": "release/v2.2.8.1",
+    "sha": "5b3f10f631d4d7c42e17c70fc23b158fc2705f27"
+  },
+  "candidates": {
+    "ai_key_recovery": {
+      "ref": "freebuff/v229-ai-key-recovery",
+      "sha": "1150676d887de1439c42fa911fa6409c26bd6214",
+      "merged_as": "230660e",
+      "ancestor_of_tip": true
+    },
+    "legacy_reconciliation": {
+      "ref": "reconciliation/v229-legacy",
+      "sha": "55961ed10a7851c8d895fa9ae9c1be5732b53395",
+      "merged_as": "8e615fb",
+      "ancestor_of_tip": true
+    }
+  },
+  "conflicts_resolved": [
+    "CHANGELOG.md",
+    "musicvault/__main__.py",
+    "musicvault/cli/menu.py"
+  ],
+  "menu_options": {
+    "preserved": "1-65",
+    "legacy": [66, 67, 68],
+    "ai": [69, 70],
+    "max_line_width": 76
+  },
+  "tests": {
+    "collection_before_integration_tests": 1586,
+    "candidate_ai_suite": {"passed": 10, "failed": 0, "skipped": 0, "elapsed_s": 1.16},
+    "candidate_legacy_suite": {"passed": 15, "failed": 0, "skipped": 0, "elapsed_s": 2.18},
+    "combined_authoritative": {
+      "collected": 1594,
+      "passed": 1594,
+      "failed": 0,
+      "skipped": 0,
+      "xfailed": 0,
+      "shards": [
+        {"shard": "1/4", "files": 29, "passed": 468, "failed": 0, "elapsed_s": 102.10},
+        {"shard": "2/4", "files": 29, "passed": 429, "failed": 0, "elapsed_s": 104.82},
+        {"shard": "3/4", "files": 29, "passed": 372, "failed": 0, "elapsed_s": 41.20},
+        {"shard": "4/4", "files": 29, "passed": 325, "failed": 0, "elapsed_s": 34.36}
+      ]
+    },
+    "integration_tests_added": 8,
+    "integration_test_file": "tests/test_v229_combined_rc1.py",
+    "environment_only_failures_without_ffmpeg": 2,
+    "environment_only_failure_note": "Two acoustic FLAC tests require an ffmpeg binary; they fail identically on the pinned base without one and pass with FFMPEG_BINARY."
+  },
+  "cli_smoke": {
+    "location": "outside checkout (/tmp), isolated venv, isolated config/export dirs",
+    "version_output": "musicvault 2.2.8.1",
+    "commands_exit_zero": [
+      "--version",
+      "--help",
+      "ai-status",
+      "ai-status --help",
+      "ai-verify --help",
+      "legacy-audit --help",
+      "legacy-review --help",
+      "legacy-reconcile-preview --help",
+      "bpm-type-audit --help",
+      "sheet-batches --help",
+      "parent-plan --help",
+      "export-status",
+      "interactive menu 66-70"
+    ],
+    "offline_preview_default": true,
+    "traceback_seen": false
+  },
+  "gates": {
+    "software_regression": "PASS",
+    "ai_metadata_trust": "ADVISORY",
+    "legacy_metadata_trust": "ADVISORY",
+    "ai_pilot_eligible": 23,
+    "ai_pilot_held": 2,
+    "ai_real_inference_tested": false,
+    "legacy_pilot_tracks": 40,
+    "legacy_blind_labels_provided": false,
+    "legacy_registration_proposals_total": 528,
+    "legacy_missing_db_state_proposals": 526,
+    "legacy_advisory_move_candidates": 35,
+    "executable_moves_authorized": 0
+  },
+  "production_effects": {
+    "database_writes": 0,
+    "sheet_writes": 0,
+    "drive_moves": 0,
+    "drive_folder_creations": 0,
+    "live_provider_calls": 0,
+    "openrouter_calls": 0,
+    "production_paths_accessed": false
+  },
+  "privacy": {
+    "secrets_committed": false,
+    "raw_file_ids_committed": false,
+    "local_production_paths_added": false,
+    "manifests_redacted": true
+  },
+  "limitations": [
+    "AI pilot gate stays ADVISORY: 23 eligible / 2 held, cached evidence only, no real inference or independent retrieval tested.",
+    "Legacy pilot gate stays ADVISORY: 40-track sample has no blind human labels.",
+    "Legacy baseline figures are a dated 2026-12-10 snapshot, not new live counts.",
+    "Non-editable pip install omits musicvault.cli (pre-existing packaging defect on the base).",
+    "No Android export copy was produced: the configured Exports path does not exist in this environment."
+  ],
+  "next_stage": "PLAN ONLY: isolated installed candidate, read-only DB snapshot, owner-approved free-only AI smoke then frozen pilot, legacy read-only audit and 40-track blind review. No writeback, no paid fallback, no live moves."
+}
