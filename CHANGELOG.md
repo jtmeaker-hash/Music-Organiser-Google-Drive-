@@ -1,5 +1,37 @@
 # Changelog
 
+## v2.2.9 Candidate (`freebuff/v229-ai-key-recovery`) — Optional OpenRouter AI Key Recovery
+
+Separable read-only-first candidate branch built on verified `origin/release/v2.2.8.1`
+(`5b3f10f631d4d7c42e17c70fc23b158fc2705f27`). Package version intentionally remains `2.2.8.1`
+until owner-approved integration. Preserves `SCHEMA_VERSION = 4`, `QUEUE_VERSION = "v2.2.7_sheet_batch_queue"`,
+`serialization_contract = "v2.2.8_typed_bpm"`, and all existing CLI/menu/executor contracts.
+Zero live OpenRouter calls or production mutations were performed. See `docs/REPORT_v2.2.9_AI_KEY_RECOVERY.md`.
+
+### Added
+
+- **Hardened Free-Only OpenRouter Adapter & Separate Local Ledger (`musicvault/core/openrouter_adapter.py`)**:
+  - Default disabled and offline; explicit free-only model allowlist (`:free` variants and `openrouter/free`
+    smoke router); blocks paid models, positive pricing, paid web tools, paid fallback on 429, and stops
+    immediately if any positive cost is reported.
+  - Safe credential loader preferring `OPENROUTER_API_KEY` with validated `0600` non-symlink file fallback,
+    redacted diagnostics, opaque correlation IDs, outbound privacy leakage guard, pre-request quota budgeting,
+    `429 Retry-After` / timeout unknown-outcome / `401/403` handling, and local cache/ledger/checkpoint storage
+    strictly outside production SQLite.
+- **Retrieval-First Evidence Assembly, Security Guards & Local Validator (`musicvault/core/ai_key_evidence.py`)**:
+  - Strict separation of Mode A (`evidence_review`, `independent_corroboration = false`) vs Mode B
+    (`independent_discovery`, allowlisted HTTPS + SSRF guard, explicit `blocked_no_free_retrieval_route` when
+    no free retrieval adapter is enabled).
+  - Prompt-injection neutralization/detection and deterministic local validation enforcing actual cited
+    `evidence_id`s, exact recording/remix/ISRC matching, provider licensing/disabled blocks, Camelot `1A..12A`/`1B..12B`
+    strictness (never equating relative/parallel/adjacent keys), manual locks, and populated-value protection.
+- **Workflow, 25-Track Frozen Pilot, CLI & Menu (`musicvault/core/ai_key_workflow.py`, `musicvault/cli/ai_verify.py`, `musicvault/__main__.py`, `musicvault/cli/menu.py`)**:
+  - Added `musicvault ai-status` and `musicvault ai-verify` (offline preview by default, SQLite `mode=ro`),
+    25-track diagnostic + blind held-out pilot builder and metrics evaluator, and non-colliding Termux menu
+    options `69–70`.
+- **Mandatory Offline Acceptance & Security Tests (`tests/test_v229_ai_key_recovery.py`)**:
+  - Added 10 offline acceptance/security tests (`1,571 passed, 0 failed` across all 113 test files).
+
 ## 2.2.8.1 — Typed BPM Repair Preflight Hotfix
 
 Narrowly scoped hotfix built directly on verified `origin/release/v2.2.8`
