@@ -12,4 +12,4 @@ gate_3_invalid_drive_file_id,,build_state_registration_plan,DEFINED,"file ID mus
 gate_4_confidence_below_medium,,build_state_registration_plan,DEFINED,"resolved evidence confidence must be HIGH or MEDIUM"
 gate_5_no_independent_provenance,,build_state_registration_plan,DEFINED,"at least one provenance source"
 gate_6_durable_decision_already_matches,,build_state_registration_plan,DEFINED,"a durable decision must not already equal the canonical value"
-self_test,tools/count_bridge.py --self-test,PASS,"eligible 2, one exclusion per bucket, residual 0"
+self_test,2,tools/count_bridge.py --self-test,PASS,"eligible 2, one exclusion per bucket, residual 0"
