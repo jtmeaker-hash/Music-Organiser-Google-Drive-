@@ -86,6 +86,7 @@ from .v225 import (
     run_trust_benchmark,
     run_work_report,
 )
+from .ai_verify import run_ai_status, run_ai_verify
 from .wizard import run_setup_wizard
 
 PARENT_PLAN_FILE = "master_parent_plan_223.json"
@@ -960,6 +961,9 @@ def _print_advanced_menu(width: int) -> None:
     print("  63. Genre & HDRR quality diagnostics")
     print("  64. BPM cell type audit & optional type-only repair (read-only)")
     print("  65. Field-level trust benchmark & calibration (read-only)")
+    print("  AI KEY VERIFICATION (optional, free-only, read-only)")
+    print("  69. AI status: OpenRouter key/quota diagnostics & cache stats")
+    print("  70. AI verify: key-first offline preview / bounded free-only run")
     print("-" * width)
 
 
@@ -994,14 +998,14 @@ def main_menu(config: Config, db: Database) -> None:
             print("  25. Routing: Execute approved parent batch (<=25 files, read-back)")
             print("  20. Backup: Verified SQLite database backup (non-destructive)")
             print("  19. Status, licensing & exports diagnostics")
-            print("   a. Advanced / legacy tools (1-65: 64 BPM type audit, 65 benchmark)")
+            print("   a. Advanced / legacy tools (1-65; 69-70 optional AI Verify)")
             print("   0. Exit")
             print("=" * width)
 
-            choice = input("Select an option [60/61/62/56/25/20/19/a/0 or legacy 1-65]: ").strip().lower()
+            choice = input("Select an option [60/61/62/56/25/20/19/a/0 or 1-70]: ").strip().lower()
             if choice == "a":
                 _print_advanced_menu(width)
-                choice = input("Select legacy/advanced option [0-65]: ").strip().lower()
+                choice = input("Select legacy/advanced option [0-70]: ").strip().lower()
             if choice in ("0", "q", "exit"):
                 print("\nExiting MusicVault. Checkpoints are preserved.\n")
                 break
@@ -1375,8 +1379,31 @@ def main_menu(config: Config, db: Database) -> None:
                     config,
                 )
                 _pause()
+            elif choice == "69":
+                chk = _ask("Query live OpenRouter /api/v1/key quota (yes/no)", "no").lower() in ("yes", "y")
+                _safe("AI key status", lambda: run_ai_status(config, check_quota=chk), config)
+                _pause()
+            elif choice == "70":
+                fld = _ask("Field: key / bpm / genre / all", "key").lower()
+                scp = _ask("Scope: all / source / vault", "all").lower()
+                lim = int(_ask("Limit (default 25)", "25") or "25")
+                net = _confirm("Allow bounded FREE-ONLY OpenRouter network calls (default No = offline preview)")
+                _safe(
+                    "AI key verification",
+                    lambda: run_ai_verify(
+                        config,
+                        db,
+                        field=fld,
+                        scope=scp,
+                        limit=lim,
+                        allow_network=net,
+                        export=True,
+                    ),
+                    config,
+                )
+                _pause()
             else:
-                print("[!] Enter a number from 0 to 65.")
+                print("[!] Enter a valid option number (0-65, 69, or 70).")
         except (KeyboardInterrupt, EOFError):
             print("\n[i] Interrupted cleanly. Checkpoints preserved.\n")
             break

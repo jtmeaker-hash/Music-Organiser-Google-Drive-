@@ -1,0 +1,290 @@
+{
+  "allow_network": false,
+  "db_mutations": 0,
+  "drive_moves": 0,
+  "estimated_network_calls_before_run": 23,
+  "items": [
+    {
+      "artist": "GRAVEDGR, Kayzo",
+      "correlation_id": "corr_88618f628a7e",
+      "current_value": "",
+      "evidence_items_count": 0,
+      "field": "key",
+      "independent_discovery_status": "not_requested_mode_a",
+      "role": "source",
+      "title": "SQUARE 4",
+      "verdict": "offline_preview_pending"
+    },
+    {
+      "artist": "High Valley",
+      "correlation_id": "corr_61c61a8647c6",
+      "current_value": "",
+      "evidence_items_count": 0,
+      "field": "key",
+      "independent_discovery_status": "not_requested_mode_a",
+      "role": "vault",
+      "title": "Single Man",
+      "verdict": "offline_preview_pending"
+    },
+    {
+      "artist": "Frontliner & John Harris",
+      "correlation_id": "corr_524fb8c41212",
+      "current_value": "",
+      "evidence_items_count": 1,
+      "field": "key",
+      "independent_discovery_status": "not_requested_mode_a",
+      "role": "vault",
+      "title": "Loud (Radio Edit)",
+      "verdict": "offline_preview_pending"
+    },
+    {
+      "artist": "Temper City, N4C",
+      "correlation_id": "corr_b182ff11feb5",
+      "current_value": "",
+      "evidence_items_count": 0,
+      "field": "key",
+      "independent_discovery_status": "not_requested_mode_a",
+      "role": "vault",
+      "title": "Temper City - Self Aware (N4C HARD TECHNO REMIX)",
+      "verdict": "offline_preview_pending"
+    },
+    {
+      "artist": "Kabin Crew",
+      "correlation_id": "corr_5ad0d6c60d7f",
+      "current_value": "",
+      "evidence_items_count": 1,
+      "field": "key",
+      "independent_discovery_status": "not_requested_mode_a",
+      "role": "vault",
+      "title": "The Spark (feat. Lisdoonvarna Crew)",
+      "verdict": "offline_preview_pending"
+    },
+    {
+      "artist": "The Offspring",
+      "correlation_id": "corr_6fca60993f28",
+      "current_value": "",
+      "evidence_items_count": 1,
+      "field": "key",
+      "independent_discovery_status": "not_requested_mode_a",
+      "role": "vault",
+      "title": "Bad Habit (2008 Remaster)",
+      "verdict": "offline_preview_pending"
+    },
+    {
+      "artist": "Flowidus",
+      "correlation_id": "corr_e95ab5916732",
+      "current_value": "",
+      "evidence_items_count": 1,
+      "field": "key",
+      "independent_discovery_status": "not_requested_mode_a",
+      "role": "vault",
+      "title": "Delirium (feat. Amy Maynard)",
+      "verdict": "offline_preview_pending"
+    },
+    {
+      "artist": "Flo Rida",
+      "correlation_id": "corr_7b80334b0d2b",
+      "current_value": "",
+      "evidence_items_count": 1,
+      "field": "key",
+      "independent_discovery_status": "not_requested_mode_a",
+      "role": "source",
+      "title": "My House",
+      "verdict": "offline_preview_pending"
+    },
+    {
+      "artist": "CASCAR",
+      "correlation_id": "corr_f61693d21407",
+      "current_value": "",
+      "evidence_items_count": 0,
+      "field": "key",
+      "independent_discovery_status": "not_requested_mode_a",
+      "role": "vault",
+      "title": "Alan Walker - Diamond Heart (Cascar Bounce Bootleg)",
+      "verdict": "offline_preview_pending"
+    },
+    {
+      "artist": "Angerfist & Mc Robs",
+      "correlation_id": "corr_d4c134c6cdae",
+      "current_value": "",
+      "evidence_items_count": 1,
+      "field": "key",
+      "independent_discovery_status": "not_requested_mode_a",
+      "role": "source",
+      "title": "Overdosis",
+      "verdict": "offline_preview_pending"
+    },
+    {
+      "artist": "Fox Stevenson",
+      "correlation_id": "corr_49290d494fb4",
+      "current_value": "",
+      "evidence_items_count": 1,
+      "field": "key",
+      "independent_discovery_status": "not_requested_mode_a",
+      "role": "source",
+      "title": "Victory over Truth",
+      "verdict": "offline_preview_pending"
+    },
+    {
+      "artist": "BoyWithUke",
+      "correlation_id": "corr_225ebdbd853f",
+      "current_value": "",
+      "evidence_items_count": 0,
+      "field": "key",
+      "independent_discovery_status": "not_requested_mode_a",
+      "role": "vault",
+      "title": "I Wish",
+      "verdict": "offline_preview_pending"
+    },
+    {
+      "artist": "Da Tweekaz",
+      "correlation_id": "corr_8dc283a9dc07",
+      "current_value": "",
+      "evidence_items_count": 1,
+      "field": "key",
+      "independent_discovery_status": "not_requested_mode_a",
+      "role": "source",
+      "title": "Escape",
+      "verdict": "offline_preview_pending"
+    },
+    {
+      "artist": "Alaguan",
+      "correlation_id": "corr_e444c00ecf58",
+      "current_value": "",
+      "evidence_items_count": 2,
+      "field": "key",
+      "independent_discovery_status": "not_requested_mode_a",
+      "role": "source",
+      "title": "Anything",
+      "verdict": "offline_preview_pending"
+    },
+    {
+      "artist": "Yves V",
+      "correlation_id": "corr_66d354f71895",
+      "current_value": "",
+      "evidence_items_count": 2,
+      "field": "key",
+      "independent_discovery_status": "not_requested_mode_a",
+      "role": "source",
+      "title": "Echo",
+      "verdict": "offline_preview_pending"
+    },
+    {
+      "artist": "HUMAN ERROR",
+      "correlation_id": "corr_ef761c919a1b",
+      "current_value": "",
+      "evidence_items_count": 2,
+      "field": "key",
+      "independent_discovery_status": "not_requested_mode_a",
+      "role": "source",
+      "title": "\u00dcberholspur",
+      "verdict": "offline_preview_pending"
+    },
+    {
+      "artist": "BoyWithUke",
+      "correlation_id": "corr_054527ca0ca6",
+      "current_value": "",
+      "evidence_items_count": 1,
+      "field": "key",
+      "independent_discovery_status": "not_requested_mode_a",
+      "role": "vault",
+      "title": "Green",
+      "verdict": "offline_preview_pending"
+    },
+    {
+      "artist": "Third \u2261 Party",
+      "correlation_id": "corr_4917d0aed503",
+      "current_value": "6A",
+      "evidence_items_count": 2,
+      "field": "key",
+      "independent_discovery_status": "not_requested_mode_a",
+      "role": "vault",
+      "title": "Remember",
+      "verdict": "offline_preview_pending"
+    },
+    {
+      "artist": "WILDER\u00cdCH",
+      "correlation_id": "corr_2954e90e9ddd",
+      "current_value": "1A",
+      "evidence_items_count": 3,
+      "field": "key",
+      "independent_discovery_status": "not_requested_mode_a",
+      "role": "vault",
+      "title": "2 U",
+      "verdict": "offline_preview_pending"
+    },
+    {
+      "artist": "WILDER\u00cdCH",
+      "correlation_id": "corr_ffee5ea73262",
+      "current_value": "1A",
+      "evidence_items_count": 2,
+      "field": "key",
+      "independent_discovery_status": "not_requested_mode_a",
+      "role": "source",
+      "title": "2 U",
+      "verdict": "offline_preview_pending"
+    },
+    {
+      "artist": "Act of Rage",
+      "correlation_id": "corr_82f25b966ead",
+      "current_value": "",
+      "evidence_items_count": 2,
+      "field": "key",
+      "independent_discovery_status": "not_requested_mode_a",
+      "role": "vault",
+      "title": "Living Fast",
+      "verdict": "offline_preview_pending"
+    },
+    {
+      "artist": "Gareth Emery, STANDERWICK, HALIENE, Hixxy",
+      "correlation_id": "corr_9daca6e9ec3f",
+      "current_value": "",
+      "evidence_items_count": 1,
+      "field": "key",
+      "independent_discovery_status": "not_requested_mode_a",
+      "role": "source",
+      "title": "Saving Light - Hixxy Remix",
+      "verdict": "offline_preview_pending"
+    },
+    {
+      "artist": "Coone",
+      "correlation_id": "corr_1f7f9bdf75fc",
+      "current_value": "",
+      "evidence_items_count": 1,
+      "field": "key",
+      "independent_discovery_status": "not_requested_mode_a",
+      "role": "vault",
+      "title": "Dum",
+      "verdict": "offline_preview_pending"
+    }
+  ],
+  "pilot_blind_held_out_count": 21,
+  "pilot_diagnostic_count": 4,
+  "pilot_strata_counts": {
+    "conflicting_key": 4,
+    "diagnostic:Act of Rage - Living Fast": 1,
+    "diagnostic:Coone - Dum": 1,
+    "diagnostic:Da Tweekaz - Escape": 1,
+    "diagnostic:Saving Light (Hixxy Remix)": 1,
+    "missing_key_source": 3,
+    "missing_key_vault": 3,
+    "populated_key_control": 3,
+    "remix_or_edit": 3,
+    "unresolved_identity": 2,
+    "varied_genre": 3
+  },
+  "run_id": "frozen_25_offline_preview",
+  "selection_counts": {
+    "conflict_key_pool": 10,
+    "held_total": 2,
+    "missing_key_pool": 13,
+    "secondary_bpm_pool": 0,
+    "secondary_genre_pool": 0,
+    "selected_total": 23
+  },
+  "sheet_writes": 0,
+  "verdict_counts": {
+    "offline_preview_pending": 23
+  },
+  "version": "v2.2.9_ai_key_recovery"
+}

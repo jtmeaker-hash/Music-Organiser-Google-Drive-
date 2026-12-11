@@ -62,6 +62,7 @@ from .cli.commands import (
     run_suggestion_sync,
     run_validate,
 )
+from .cli.ai_verify import run_ai_status, run_ai_verify
 from .cli.menu import main_menu
 from .cli.v225 import (
     run_acoustic_modes,
@@ -1421,6 +1422,64 @@ def build_parser() -> argparse.ArgumentParser:
     # setup
     subparsers.add_parser("setup", help="Run credential & Google OAuth setup wizard")
 
+    # v2.2.9 candidate (freebuff/v229-ai-key-recovery): optional free-only OpenRouter AI verifier
+    ais_p = subparsers.add_parser(
+        "ai-status",
+        help="Show redacted OpenRouter key status, free-only policy, local cache stats, and optional quota check",
+    )
+    ais_p.add_argument(
+        "--check-quota",
+        action="store_true",
+        help="Explicit opt-in GET /api/v1/key quota check (zero inference calls)",
+    )
+    ais_p.add_argument(
+        "--allow-key-file",
+        action="store_true",
+        help="Allow loading ~/.openrouter_key when OPENROUTER_API_KEY is unset (enforces 0600 regular file)",
+    )
+    ais_p.add_argument("--export-dir", type=str, default="", help="Override export root for local cache/ledger lookup")
+
+    aiv_p = subparsers.add_parser(
+        "ai-verify",
+        help="Optional free-only evidence-grounded AI key verifier (offline preview by default, read-only)",
+        description=(
+            "Key-first evidence-grounded AI verification using OpenRouter free-only models. "
+            "Default is strictly offline preview (zero network calls, zero DB/Sheet/Drive mutations). "
+            "Pass --allow-network for bounded free-only inference (default max 25 requests including retries)."
+        ),
+    )
+    aiv_p.add_argument("--field", choices=("key", "bpm", "genre", "all"), default="key")
+    aiv_p.add_argument("--scope", choices=("source", "vault", "all"), default="all")
+    aiv_p.add_argument("--limit", type=int, default=25, help="Max candidate items to evaluate (default: 25)")
+    aiv_p.add_argument("--file-id", action="append", default=[], help="Exact Drive file ID (repeatable)")
+    aiv_p.add_argument("--ids-file", type=str, default="", help="UTF-8 file with one exact file ID per line")
+    aiv_p.add_argument("--missing-only", action="store_true", help="Restrict to missing-field candidates only")
+    aiv_p.add_argument("--conflicts-only", action="store_true", help="Restrict to conflicting-field candidates only")
+    aiv_p.add_argument(
+        "--mode",
+        choices=("evidence-review", "independent-discovery"),
+        default="evidence-review",
+        help="Mode A evidence-review (default, existing permitted sources) or Mode B independent-discovery",
+    )
+    aiv_p.add_argument(
+        "--model",
+        type=str,
+        default="nvidia/nemotron-3.5-super-vl:free",
+        help="Free-only OpenRouter model ID (must be in free allowlist)",
+    )
+    aiv_p.add_argument(
+        "--allow-network",
+        action="store_true",
+        help="Explicit opt-in for bounded free-only OpenRouter inference (default OFF / offline preview)",
+    )
+    aiv_p.add_argument("--max-requests", type=int, default=25, help="Hard request cap incl. retries (default: 25)")
+    aiv_p.add_argument("--refresh", action="store_true", help="Bypass local cache and re-evaluate selected items")
+    aiv_p.add_argument("--resume", dest="run_id", type=str, default="", help="Run ID to checkpoint/resume cleanly")
+    aiv_p.add_argument("--allow-key-file", action="store_true", help="Allow validated 0600 ~/.openrouter_key fallback")
+    aiv_p.add_argument("--export", action="store_true", default=True, help="Auto-export JSON/CSV bundle (default: on)")
+    aiv_p.add_argument("--no-export", dest="export", action="store_false", help="Skip writing export bundle")
+    aiv_p.add_argument("--export-dir", type=str, default="", help="Override export root directory")
+
     return parser
 
 
@@ -1461,6 +1520,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         run_setup_wizard(config)
         return 0
 
+    if args.command == "ai-status":
+        run_ai_status(
+            config,
+            check_quota=bool(args.check_quota),
+            allow_file_fallback=bool(args.allow_key_file),
+            export_dir=Path(args.export_dir) if args.export_dir else None,
+        )
+        return 0
+
     try:
         if args.command == "preflight" and not Path(config.db_path).exists():
             # Preflight is strictly read-only: report a missing workspace instead of initialising a
@@ -1495,6 +1563,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 export_json=Path(args.export_json) if args.export_json else None,
                 live=bool(args.live),
             )
+        if args.command == "ai-verify" and Path(config.db_path).exists():
+            # Strictly read-only: open SQLite mode=ro and skip database_lock so no DB write lock
+            # is ever held across network calls or active jobs.
+            ro_db = Database(config.db_path, initialize=False, read_only=True)
+            return dispatch(args, config, ro_db)
         with database_lock(config.db_path, register_owner=True):
             db = Database(config.db_path, initialize=False)
             version = db.get_schema_version()
@@ -2559,6 +2632,28 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 max_folders=args.max_folders,
             )
             return 1 if vfe_res.get("status") in ("refused", "failed", "partial") else 0
+        elif args.command == "ai-verify":
+            run_ai_verify(
+                config,
+                db,
+                field=args.field,
+                scope=args.scope,
+                limit=args.limit,
+                file_ids=args.file_id or None,
+                ids_file=Path(args.ids_file) if args.ids_file else None,
+                missing_only=bool(args.missing_only),
+                conflicts_only=bool(args.conflicts_only),
+                mode=args.mode,
+                model_id=args.model,
+                allow_network=bool(args.allow_network),
+                max_requests=args.max_requests,
+                refresh_cache=bool(args.refresh),
+                run_id=args.run_id or None,
+                export=bool(args.export),
+                export_dir=Path(args.export_dir) if args.export_dir else None,
+                allow_file_fallback=bool(args.allow_key_file),
+            )
+            return 0
     except KeyboardInterrupt:
         print("\n[i] Interrupted cleanly (Ctrl+C). Saved checkpoints preserved.")
         return 130
