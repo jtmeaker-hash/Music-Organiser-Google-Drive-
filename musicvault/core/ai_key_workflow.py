@@ -31,9 +31,19 @@ from .ai_key_evidence import (
     VERDICT_REJECTED_VALIDATION,
     VERDICT_SUPPORTED_EXISTING_REVIEW,
     VERDICT_SUPPORTED_NEW_INDEPENDENT,
+    VERDICT_TECHNICAL_FAILURE,
     build_track_evidence_bundle,
     select_ai_verify_candidates,
+    try_deterministic_local_resolution,
     validate_ai_proposal,
+)
+from .ai_retrieval import (
+    DEFAULT_MAX_RETRIEVAL_CALLS,
+    RetrievalBudget,
+    RetrievalEvidenceCache,
+    build_permitted_retriever,
+    inspect_retrieval_routes,
+    load_manual_reference_evidence,
 )
 from .camelot import canonical_camelot
 from .coverage import _disabled_families
@@ -41,10 +51,12 @@ from .exports import resolve_export_dir, write_export_pair
 from .field_contract import load_field_authority, values_agree
 from .library_authority import load_authority_records
 from .licensing import resolve_cleared_families
+from .live_progress import current as current_progress
 from .openrouter_adapter import (
     ALLOWED_FREE_MODELS,
     DATA_POLICY_DISCLOSURE,
     DEFAULT_FREE_MODEL,
+    DEFAULT_MAX_OUTPUT_TOKENS,
     DEFAULT_MAX_PER_MINUTE,
     DEFAULT_PILOT_MAX_REQUESTS,
     AuthStoppedError,
@@ -60,7 +72,7 @@ from .openrouter_adapter import (
     validate_free_model,
 )
 
-AI_KEY_WORKFLOW_VERSION = "v2.2.9_ai_key_recovery"
+AI_KEY_WORKFLOW_VERSION = "v2.2.9_rc3_ai_key_recovery"
 _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 # Known diagnostic track patterns from Section 7 (identifiers only — NEVER injected as ground truth!)
@@ -142,8 +154,13 @@ def run_ai_verify_workflow(
     model_id: str = DEFAULT_FREE_MODEL,
     allow_network: bool = False,
     allow_smoke_router: bool = True,
+    discover_models: bool = False,
+    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
     max_requests: int = DEFAULT_PILOT_MAX_REQUESTS,
+    max_retrieval_calls: int = DEFAULT_MAX_RETRIEVAL_CALLS,
     max_per_minute: int = DEFAULT_MAX_PER_MINUTE,
+    deterministic_first: bool = False,
+    manual_reference_file: Optional[pathlib.Path | str] = None,
     refresh_cache: bool = False,
     run_id: Optional[str] = None,
     export: bool = True,
@@ -153,6 +170,7 @@ def run_ai_verify_workflow(
     secret_file: Optional[pathlib.Path | str] = None,
     allow_file_fallback: bool = False,
     http_transport: Optional[Callable[..., Any]] = None,
+    retrieval_http_transport: Optional[Callable[..., Any]] = None,
     sleep_fn: Optional[Callable[[float], None]] = None,
     independent_retriever: Optional[Callable[[Mapping[str, Any]], Sequence[Mapping[str, Any]]]] = None,
     app_version: str = "2.2.8.1",
@@ -161,8 +179,6 @@ def run_ai_verify_workflow(
 
     Strictly read-only toward production DB, Google Sheets, and Google Drive.
     """
-    # Validate free-only model up front (raises PaidModelBlockedError even in offline mode!)
-    model_info = validate_free_model(model_id, allow_smoke_router=allow_smoke_router)
     eff_mode = (
         MODE_INDEPENDENT_DISCOVERY
         if str(mode or "").strip().lower().replace("-", "_") == MODE_INDEPENDENT_DISCOVERY
@@ -176,6 +192,39 @@ def run_ai_verify_workflow(
     eff_ledger_dir = pathlib.Path(ledger_dir) if ledger_dir else (export_root / "ai_key_recovery_ledger")
     ledger = OpenRouterLedger(eff_ledger_dir)
 
+    # Check cached verified models catalogue (zero network) before initial model validation
+    cached_catalogue = None if refresh_cache else ledger.get_models_catalogue()
+    req_model_clean = str(model_id or "").strip()
+    is_auto_model = req_model_clean.lower() == "auto"
+    if not is_auto_model:
+        # Validate free-only policy up front (raises PaidModelBlockedError even in offline mode!)
+        # If the user chose a dynamic :free model not in static allowlist, allow deferred live
+        # catalogue verification when allow_network=True; non-:free / paid models ALWAYS raise now!
+        if req_model_clean.endswith(":free") and allow_network and (discover_models or cached_catalogue is None):
+            # Still reject non-free/paid immediately via allowlist=None pre-check
+            model_info = validate_free_model(
+                req_model_clean,
+                allowlist=None,
+                allow_smoke_router=allow_smoke_router,
+                verified_catalogue=cached_catalogue,
+            )
+        else:
+            model_info = validate_free_model(
+                req_model_clean,
+                allow_smoke_router=allow_smoke_router,
+                verified_catalogue=cached_catalogue,
+            )
+    else:
+        if cached_catalogue and cached_catalogue.get("verified_models"):
+            top_m = cached_catalogue["verified_models"][0]
+            model_info = validate_free_model(
+                top_m["model_id"],
+                allow_smoke_router=allow_smoke_router,
+                verified_catalogue=cached_catalogue,
+            )
+        else:
+            model_info = validate_free_model(DEFAULT_FREE_MODEL, allow_smoke_router=allow_smoke_router)
+
     # Enforce SQLite engine-level read-only access (zero DB writes even if caller passed RW handle!)
     db = _as_readonly_db(db)
 
@@ -183,6 +232,10 @@ def run_ai_verify_workflow(
     with closing(db._get_connection()) as lic_conn:
         cleared_families, licensing_audit = resolve_cleared_families(config, conn=lic_conn)
     disabled_families = set(_disabled_families(config))
+
+    manual_refs_by_id: Dict[str, List[Dict[str, Any]]] = {}
+    if manual_reference_file:
+        manual_refs_by_id = load_manual_reference_evidence(manual_reference_file)
 
     selection = select_ai_verify_candidates(
         db,
@@ -206,7 +259,7 @@ def run_ai_verify_workflow(
     completed_keys: Dict[str, Dict[str, Any]] = dict(prev_cp.get("completed_items") or {})
     unknown_keys: Dict[str, Dict[str, Any]] = dict(prev_cp.get("unknown_outcome_items") or {})
 
-    # Credential check (never dumps raw key!)
+    # Unified credential check (never dumps raw key!)
     raw_key, cred_diag = resolve_openrouter_credential(
         env=env,
         secret_file=secret_file,
@@ -216,10 +269,137 @@ def run_ai_verify_workflow(
         str(getattr(config, "sheet_id", "") or ""),
         str(getattr(config, "source_folder_id", "") or ""),
         str(getattr(config, "vault_folder_id", "") or ""),
+        str(getattr(config, "getsongbpm_api_key", "") or ""),
+        str(getattr(config, "discogs_token", "") or ""),
+        str(getattr(config, "sonovault_api_key", "") or ""),
+        str(getattr(config, "audiometa_api_key", "") or ""),
         raw_key,
     ] + list(sel_fids)
 
-    # Pre-build permitted evidence bundles & check cache hits (0 network!)
+    # Separate bounded retrieval budget & real Mode B permitted adapter registry
+    retrieval_budget = RetrievalBudget(max_calls=max(1, int(max_retrieval_calls)))
+    retrieval_cache = RetrievalEvidenceCache(eff_ledger_dir)
+    if independent_retriever is not None:
+        eff_retriever = independent_retriever if allow_network else None
+        retrieval_routes = inspect_retrieval_routes(
+            config,
+            field=field,
+            cleared_families=cleared_families,
+            disabled_families=disabled_families,
+        )
+        retrieval_routes["custom_retriever_supplied"] = True
+    elif eff_mode == MODE_INDEPENDENT_DISCOVERY:
+        built_ret, retrieval_routes = build_permitted_retriever(
+            config,
+            field=field,
+            cleared_families=cleared_families,
+            disabled_families=disabled_families,
+            retrieval_budget=retrieval_budget,
+            cache=retrieval_cache,
+            refresh_cache=refresh_cache,
+            http_transport=retrieval_http_transport,
+        )
+        eff_retriever = built_ret if allow_network else None
+    else:
+        eff_retriever = None
+        retrieval_routes = inspect_retrieval_routes(
+            config,
+            field=field,
+            cleared_families=cleared_families,
+            disabled_families=disabled_families,
+        )
+
+    # Budget, quota & optional live model catalogue initialization BEFORE preparing inference calls
+    budget = QuotaBudget(
+        max_requests=max(1, int(max_requests)),
+        max_per_minute=max(1, int(max_per_minute)),
+    )
+    quota_check: Optional[Dict[str, Any]] = None
+    models_catalogue_info: Optional[Dict[str, Any]] = cached_catalogue
+    client: Optional[OpenRouterClient] = None
+    stop_reason = ""
+
+    if allow_network:
+        if not raw_key:
+            stop_reason = "missing_openrouter_api_key"
+            budget.stopped_reason = stop_reason
+        else:
+            # Optional catalogue discovery for auto model, explicit --discover-models, or unverified dynamic :free model
+            need_discovery = bool(
+                discover_models
+                or is_auto_model
+                or (
+                    req_model_clean not in set(ALLOWED_FREE_MODELS)
+                    and not (cached_catalogue and req_model_clean in (cached_catalogue.get("verified_by_id") or {}))
+                )
+            )
+            if need_discovery:
+                probe_client = OpenRouterClient(
+                    api_key=raw_key,
+                    model_id=DEFAULT_FREE_MODEL,
+                    allow_smoke_router=allow_smoke_router,
+                    http_transport=http_transport,
+                    sleep_fn=sleep_fn,
+                )
+                cat = probe_client.discover_free_models(
+                    ledger=ledger,
+                    refresh=refresh_cache or discover_models,
+                    allow_smoke_router=allow_smoke_router,
+                )
+                models_catalogue_info = cat
+                if not cat.get("ok"):
+                    stop_reason = f"models_catalogue_failed:{cat.get('error') or 'unknown'}"
+                    budget.stopped_reason = stop_reason
+                elif is_auto_model:
+                    vmodels = cat.get("verified_models") or []
+                    if not vmodels:
+                        stop_reason = "no_verified_free_structured_model_available"
+                        budget.stopped_reason = stop_reason
+                    else:
+                        model_info = validate_free_model(
+                            vmodels[0]["model_id"],
+                            allow_smoke_router=allow_smoke_router,
+                            verified_catalogue=cat,
+                        )
+                else:
+                    # Strictly verify operator model against discovered catalogue!
+                    v_by_id = cat.get("verified_by_id") or {}
+                    if req_model_clean not in v_by_id:
+                        stop_reason = f"requested_model_not_in_verified_free_structured_catalogue:{req_model_clean}"
+                        budget.stopped_reason = stop_reason
+                    else:
+                        model_info = validate_free_model(
+                            req_model_clean,
+                            allow_smoke_router=allow_smoke_router,
+                            verified_catalogue=cat,
+                        )
+
+            if not stop_reason:
+                client = OpenRouterClient(
+                    api_key=raw_key,
+                    model_id=model_info["model_id"],
+                    allow_smoke_router=allow_smoke_router,
+                    verified_catalogue=models_catalogue_info,
+                    max_output_tokens=max_output_tokens,
+                    http_transport=http_transport,
+                    sleep_fn=sleep_fn,
+                )
+                quota_check = client.check_quota()
+                budget.quota_checked_utc = str(quota_check.get("checked_utc") or _utc_now())
+                if not quota_check.get("ok"):
+                    stop_reason = f"quota_check_failed:{quota_check.get('error') or 'unknown'}"
+                    budget.stopped_reason = stop_reason
+                else:
+                    budget.is_free_tier = quota_check.get("is_free_tier")
+                    budget.server_limit = quota_check.get("daily_request_limit")
+                    budget.server_remaining = quota_check.get("daily_requests_remaining")
+                    budget.quota_known = quota_check.get("quota_known")
+                    budget.quota_policy = str(quota_check.get("quota_policy") or "")
+                    if budget.server_remaining is not None and budget.server_remaining <= 0:
+                        stop_reason = "account_daily_quota_exhausted"
+                        budget.stopped_reason = stop_reason
+
+    # Pre-build permitted evidence bundles (with bounded Mode B retrieval when allow_network=True) & check cache hits
     prepared: List[Dict[str, Any]] = []
     cache_hits = 0
     estimated_network_calls = 0
@@ -234,8 +414,9 @@ def run_ai_verify_workflow(
             cleared_families=cleared_families,
             disabled_families=disabled_families,
             field=fname,
-            independent_retriever=independent_retriever if allow_network else None,
+            independent_retriever=eff_retriever if (allow_network and not stop_reason) else None,
             mode=eff_mode,
+            manual_references=manual_refs_by_id.get(fid, ()),
         )
         ckey = OpenRouterLedger.compute_cache_key(
             correlation_id=item["correlation_id"],
@@ -247,7 +428,11 @@ def run_ai_verify_workflow(
         cached = None if refresh_cache else ledger.get_cached(ckey)
         if cached is not None:
             cache_hits += 1
-        elif f"{fid}:{fname}" not in completed_keys and f"{fid}:{fname}" not in unknown_keys:
+        elif (
+            len(ev_bundle["evidence_items"]) > 0
+            and f"{fid}:{fname}" not in completed_keys
+            and f"{fid}:{fname}" not in unknown_keys
+        ):
             estimated_network_calls += 1
 
         prepared.append(
@@ -260,39 +445,9 @@ def run_ai_verify_workflow(
             }
         )
 
-    # Budget & quota initialization
-    budget = QuotaBudget(
-        max_requests=max(1, int(max_requests)),
-        max_per_minute=max(1, int(max_per_minute)),
-    )
-    quota_check: Optional[Dict[str, Any]] = None
-    client: Optional[OpenRouterClient] = None
-    stop_reason = ""
-
-    if allow_network:
-        if not raw_key:
-            stop_reason = "missing_openrouter_api_key"
-            budget.stopped_reason = stop_reason
-        else:
-            client = OpenRouterClient(
-                api_key=raw_key,
-                model_id=model_info["model_id"],
-                allow_smoke_router=allow_smoke_router,
-                http_transport=http_transport,
-                sleep_fn=sleep_fn,
-            )
-            quota_check = client.check_quota()
-            budget.quota_checked_utc = str(quota_check.get("checked_utc") or _utc_now())
-            if not quota_check.get("ok"):
-                stop_reason = f"quota_check_failed:{quota_check.get('error') or 'unknown'}"
-                budget.stopped_reason = stop_reason
-            else:
-                budget.is_free_tier = quota_check.get("is_free_tier")
-                budget.server_limit = quota_check.get("daily_request_limit")
-                budget.server_remaining = quota_check.get("daily_requests_remaining")
-                if budget.server_remaining is not None and budget.server_remaining <= 0:
-                    stop_reason = "account_daily_quota_exhausted"
-                    budget.stopped_reason = stop_reason
+    prog = current_progress()
+    if prog:
+        prog.begin_stage("ai_verify", total=len(prepared))
 
     results: List[Dict[str, Any]] = []
     evidence_ledger_entries: List[Dict[str, Any]] = []
@@ -308,6 +463,7 @@ def run_ai_verify_workflow(
         ckey = prep["cache_key"]
         cached = prep["cached_entry"]
         t_obj = prep["track"]
+        display_name = f"{item.get('artist') or ''} - {item.get('title') or fid}".strip(" -")
 
         evidence_ledger_entries.append(
             {
@@ -317,6 +473,7 @@ def run_ai_verify_workflow(
                 "evidence_hash": ev_bundle["evidence_hash"],
                 "independent_discovery_status": ev_bundle["independent_discovery_status"],
                 "new_independent_items_count": ev_bundle["new_independent_items_count"],
+                "manual_reference_items_count": ev_bundle.get("manual_reference_items_count", 0),
                 "evidence_items": ev_bundle["evidence_items"],
             }
         )
@@ -326,6 +483,8 @@ def run_ai_verify_workflow(
             entry = dict(completed_keys[pair_key])
             entry["execution_source"] = "checkpoint_resumed"
             results.append(entry)
+            if prog:
+                prog.item(display_name, provider="checkpoint", counters={"skipped": 1})
             continue
 
         # 2. Do NOT blindly resubmit unknown-outcome items from a crashed run!
@@ -333,6 +492,8 @@ def run_ai_verify_workflow(
             entry = dict(unknown_keys[pair_key])
             entry["execution_source"] = "checkpoint_unknown_outcome_held"
             results.append(entry)
+            if prog:
+                prog.item(display_name, provider="checkpoint", counters={"held": 1})
             continue
 
         # 3. Reuse deterministic cache hit (0 network calls!)
@@ -349,17 +510,23 @@ def run_ai_verify_workflow(
                 disabled_families=disabled_families,
                 mode=eff_mode,
             )
+            if val_res.get("verdict") == VERDICT_ABSTAINED:
+                budget.valid_abstention_count += 1
             row = _build_result_row(
                 item=item,
                 ev_bundle=ev_bundle,
                 validation=val_res,
                 execution_source="cache_hit",
                 model_actual=str(cached.get("model_actual") or model_info["model_id"]),
+                provider_actual=str(cached.get("provider_actual") or ""),
                 cost_usd=0.0,
                 cost_unknown=False,
+                cost_certainty="confirmed_zero",
             )
             results.append(row)
             completed_keys[pair_key] = row
+            if prog:
+                prog.item(display_name, provider="cache", counters={"recovered": 1})
             continue
 
         # 4. Offline preview default -> send ZERO requests!
@@ -379,18 +546,92 @@ def run_ai_verify_workflow(
                 "independent_discovery_status": ev_bundle["independent_discovery_status"],
                 "evidence_items_count": len(ev_bundle["evidence_items"]),
                 "cited_families": [],
+                "cited_lineages": [],
                 "ai_verified_durable": False,
                 "auto_write_authorized": False,
+                "cost_usd": 0.0,
+                "cost_unknown": False,
+                "cost_certainty": "confirmed_zero",
+                "technical_failure": False,
+                "valid_abstention": False,
                 "flags": ["offline_no_network_sent"],
                 "reasons": ["dry_run_offline_preview_only"],
             }
             results.append(row)
             remaining_ids.append(fid)
+            if prog:
+                prog.item(display_name, provider="offline_preview", counters={"planned": 1})
             continue
 
-        # 5. Online bounded free-only inference
+        # 5. Zero usable evidence -> skip AI inference (0 AI requests spent!)
+        if len(ev_bundle["evidence_items"]) == 0:
+            det_zero = try_deterministic_local_resolution(
+                correlation_id=corr_id,
+                field=fname,
+                track_obj=t_obj,
+                evidence_bundle=ev_bundle,
+                existing_value=str(item.get("existing_value") or ""),
+                manual_locked=False,
+                cleared_families=cleared_families,
+                disabled_families=disabled_families,
+                mode=eff_mode,
+            )
+            budget.valid_abstention_count += 1
+            row = _build_result_row(
+                item=item,
+                ev_bundle=ev_bundle,
+                validation=det_zero or {"verdict": VERDICT_ABSTAINED, "flags": ["zero_usable_evidence_skipped_inference"], "reasons": ["no_usable_evidence"]},
+                execution_source="skipped_zero_usable_evidence",
+                model_actual="none",
+                provider_actual="local",
+                cost_usd=0.0,
+                cost_unknown=False,
+                cost_certainty="confirmed_zero",
+            )
+            results.append(row)
+            completed_keys[pair_key] = row
+            if prog:
+                prog.item(display_name, provider="local_skip", counters={"skipped": 1})
+            continue
+
+        # 6. Optional deterministic local resolver for unambiguous single-source normalization / clear conflicts
+        if deterministic_first:
+            det_val = try_deterministic_local_resolution(
+                correlation_id=corr_id,
+                field=fname,
+                track_obj=t_obj,
+                evidence_bundle=ev_bundle,
+                existing_value=str(item.get("existing_value") or ""),
+                manual_locked=False,
+                cleared_families=cleared_families,
+                disabled_families=disabled_families,
+                mode=eff_mode,
+            )
+            if det_val is not None:
+                if det_val.get("verdict") == VERDICT_ABSTAINED:
+                    budget.valid_abstention_count += 1
+                row = _build_result_row(
+                    item=item,
+                    ev_bundle=ev_bundle,
+                    validation=det_val,
+                    execution_source="deterministic_local",
+                    model_actual="none",
+                    provider_actual="local_deterministic",
+                    cost_usd=0.0,
+                    cost_unknown=False,
+                    cost_certainty="confirmed_zero",
+                )
+                results.append(row)
+                completed_keys[pair_key] = row
+                if prog:
+                    prog.item(display_name, provider="local_deterministic", counters={"recovered": 1})
+                continue
+
+        # 7. Online bounded free-only inference
         if stop_reason or client is None:
             remaining_ids.append(fid)
+            if prog:
+                prog.item(display_name, provider="stopped", counters={"held": 1})
             continue
 
         meta = getattr(t_obj, "metadata", None)
@@ -413,15 +654,29 @@ def run_ai_verify_workflow(
                 ledger=ledger,
                 forbidden_tokens=forbidden_tokens,
                 mode=eff_mode,
+                strict_schema=True,
             )
         except (AuthStoppedError, PaidModelBlockedError, QuotaExhaustedError) as exc:
             stop_reason = redact_openrouter_secret(str(exc), raw_key)[:200]
             budget.stopped_reason = stop_reason
             remaining_ids.extend(str(p["item"]["file_id"]) for p in prepared[idx:])
+            if prog:
+                prog.item(display_name, provider="openrouter", counters={"failed": 1})
             break
 
         if not call_res.get("ok"):
             outcome = str(call_res.get("outcome") or "failed")
+            budget.technical_failure_count += 1
+            if call_res.get("model_unavailable"):
+                # Refresh catalogue cache so operator sees live available models; never silently degrade!
+                try:
+                    models_catalogue_info = client.discover_free_models(
+                        ledger=ledger,
+                        refresh=True,
+                        allow_smoke_router=allow_smoke_router,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             row = {
                 "file_id": fid,
                 "correlation_id": corr_id,
@@ -431,17 +686,28 @@ def run_ai_verify_workflow(
                 "title": item["title"],
                 "current_value": item["existing_value"],
                 "proposed_value": "",
-                "verdict": VERDICT_ABSTAINED,
+                "verdict": VERDICT_TECHNICAL_FAILURE,
                 "execution_source": f"network_{outcome}",
                 "independent_corroboration": False,
                 "independent_discovery_status": ev_bundle["independent_discovery_status"],
                 "evidence_items_count": len(ev_bundle["evidence_items"]),
                 "cited_families": [],
+                "cited_lineages": [],
+                "model_actual": str(call_res.get("model_actual") or model_info["model_id"]),
+                "provider_actual": str(call_res.get("provider_actual") or ""),
+                "finish_reason": str(call_res.get("finish_reason") or ""),
+                "content_type": str(call_res.get("content_type") or ""),
+                "content_length_chars": call_res.get("content_length_chars"),
+                "reasoning_tokens": call_res.get("reasoning_tokens"),
+                "latency_ms": call_res.get("latency_ms"),
                 "ai_verified_durable": False,
                 "auto_write_authorized": False,
                 "cost_usd": call_res.get("cost_usd"),
                 "cost_unknown": bool(call_res.get("cost_unknown")),
-                "flags": [outcome],
+                "cost_certainty": str(call_res.get("cost_certainty") or ("unknown" if call_res.get("cost_unknown") else "confirmed_zero")),
+                "technical_failure": True,
+                "valid_abstention": False,
+                "flags": [outcome, "technical_failure"],
                 "reasons": [str(call_res.get("error") or outcome)],
             }
             results.append(row)
@@ -458,6 +724,8 @@ def run_ai_verify_workflow(
                     "budget": budget.to_dict(),
                 },
             )
+            if prog:
+                prog.item(display_name, provider="openrouter", counters={"failed": 1})
             continue
 
         ai_out = call_res["output"]
@@ -473,6 +741,8 @@ def run_ai_verify_workflow(
             disabled_families=disabled_families,
             mode=eff_mode,
         )
+        if val_res.get("verdict") == VERDICT_ABSTAINED:
+            budget.valid_abstention_count += 1
         ledger.put_cached(
             ckey,
             {
@@ -493,8 +763,15 @@ def run_ai_verify_workflow(
             validation=val_res,
             execution_source="live_inference",
             model_actual=str(call_res.get("model_actual") or model_info["model_id"]),
+            provider_actual=str(call_res.get("provider_actual") or ""),
             cost_usd=call_res.get("cost_usd"),
             cost_unknown=bool(call_res.get("cost_unknown")),
+            cost_certainty=str(call_res.get("cost_certainty") or ("unknown" if call_res.get("cost_unknown") else "confirmed_zero")),
+            finish_reason=str(call_res.get("finish_reason") or ""),
+            content_type=str(call_res.get("content_type") or ""),
+            content_length_chars=call_res.get("content_length_chars"),
+            reasoning_tokens=call_res.get("reasoning_tokens"),
+            latency_ms=call_res.get("latency_ms"),
         )
         results.append(row)
         completed_keys[pair_key] = row
@@ -509,6 +786,8 @@ def run_ai_verify_workflow(
                 "budget": budget.to_dict(),
             },
         )
+        if prog:
+            prog.item(display_name, provider="openrouter", counters={"recovered": 1})
 
     # Final checkpoint save
     cp_path = ledger.save_checkpoint(
@@ -520,11 +799,33 @@ def run_ai_verify_workflow(
             "remaining_ids": remaining_ids,
             "stop_reason": stop_reason,
             "budget": budget.to_dict(),
+            "retrieval_budget": retrieval_budget.to_dict(),
         },
     )
 
     verdict_counts = Counter(str(r.get("verdict") or "") for r in results)
     source_counts = Counter(str(r.get("execution_source") or "") for r in results)
+
+    hard_failure_reasons = (
+        "missing_openrouter_api_key",
+        "quota_check_failed",
+        "auth_error_http_",
+        "positive_cost_detected",
+        "models_catalogue_failed",
+        "no_verified_free_structured_model_available",
+        "requested_model_not_in_verified_free_structured_catalogue",
+    )
+    hard_failure = bool(
+        allow_network
+        and (
+            any(stop_reason.startswith(pref) for pref in hard_failure_reasons)
+            or (
+                budget.attempts_reserved > 0
+                and budget.validated_json_success_count == 0
+                and budget.technical_failure_count > 0
+            )
+        )
+    )
 
     manifest = {
         "version": AI_KEY_WORKFLOW_VERSION,
@@ -542,20 +843,45 @@ def run_ai_verify_workflow(
         "paid_web_search_enabled": False,
         "mode": eff_mode,
         "model_requested": model_info["model_id"],
+        "model_catalogue_verified": bool(model_info.get("catalogue_verified")),
+        "max_output_tokens": min(max(256, int(max_output_tokens)), 4096),
+        "deterministic_first": bool(deterministic_first),
         "scope": selection["scope"],
         "field": field,
         "data_policy_disclosure": DATA_POLICY_DISCLOSURE,
         "credential_diagnostics": cred_diag,
         "quota_check": quota_check,
+        "models_catalogue_summary": (
+            {
+                "ok": models_catalogue_info.get("ok"),
+                "from_cache": models_catalogue_info.get("from_cache"),
+                "fetched_utc": models_catalogue_info.get("fetched_utc"),
+                "free_models_seen": models_catalogue_info.get("free_models_seen"),
+                "verified_structured_count": len(models_catalogue_info.get("verified_models") or []),
+                "verified_model_ids": [m["model_id"] for m in (models_catalogue_info.get("verified_models") or [])[:15]],
+            }
+            if isinstance(models_catalogue_info, Mapping)
+            else None
+        ),
         "budget": budget.to_dict(),
+        "retrieval_budget": retrieval_budget.to_dict(),
+        "retrieval_routes": {
+            "has_permitted_route": retrieval_routes.get("has_permitted_route"),
+            "active_routes": retrieval_routes.get("active_routes"),
+            "missing_or_blocked_routes": retrieval_routes.get("missing_or_blocked_routes"),
+            "custom_retriever_supplied": bool(retrieval_routes.get("custom_retriever_supplied")),
+        },
         "selection_counts": selection["counts"],
         "duplicate_input_ids": selection["duplicate_input_ids"],
         "estimated_network_calls_before_run": estimated_network_calls,
         "cache_hits": cache_hits,
+        "items_processed": len(results),
         "verdict_counts": dict(verdict_counts),
         "execution_source_counts": dict(source_counts),
+        "per_item_unknown_cost_rows": sum(1 for r in results if r.get("cost_unknown")),
         "remaining_ids_count": len(remaining_ids),
         "stop_reason": stop_reason,
+        "hard_failure": hard_failure,
         "checkpoint_path": str(cp_path),
         "ledger_dir": str(eff_ledger_dir),
     }
@@ -633,7 +959,15 @@ def _build_result_row(
     model_actual: str,
     cost_usd: Optional[float],
     cost_unknown: bool,
+    provider_actual: str = "",
+    cost_certainty: str = "",
+    finish_reason: str = "",
+    content_type: str = "",
+    content_length_chars: Optional[int] = None,
+    reasoning_tokens: Optional[int] = None,
+    latency_ms: Optional[int] = None,
 ) -> Dict[str, Any]:
+    verdict = validation.get("verdict") or VERDICT_ABSTAINED
     return {
         "file_id": item["file_id"],
         "correlation_id": item["correlation_id"],
@@ -643,17 +977,30 @@ def _build_result_row(
         "title": item["title"],
         "current_value": item["existing_value"],
         "proposed_value": validation.get("normalized_value") or "",
-        "verdict": validation.get("verdict") or VERDICT_ABSTAINED,
+        "verdict": verdict,
         "execution_source": execution_source,
         "independent_corroboration": bool(validation.get("independent_corroboration")),
+        "new_retrieval_present": bool(validation.get("new_retrieval_present")),
+        "multi_lineage_corroborated": bool(validation.get("multi_lineage_corroborated")),
+        "corroboration_grade": str(validation.get("corroboration_grade") or ""),
         "independent_discovery_status": ev_bundle.get("independent_discovery_status") or "",
         "evidence_items_count": len(ev_bundle.get("evidence_items") or []),
         "cited_evidence_ids": list(validation.get("cited_evidence_ids") or []),
         "cited_families": list(validation.get("cited_families") or []),
+        "cited_lineages": list(validation.get("cited_lineages") or []),
         "unverified_search_leads": list(validation.get("unverified_search_leads") or []),
         "model_actual": model_actual,
+        "provider_actual": provider_actual,
+        "finish_reason": finish_reason,
+        "content_type": content_type,
+        "content_length_chars": content_length_chars,
+        "reasoning_tokens": reasoning_tokens,
+        "latency_ms": latency_ms,
         "cost_usd": cost_usd,
         "cost_unknown": cost_unknown,
+        "cost_certainty": cost_certainty or ("unknown" if cost_unknown else "confirmed_zero"),
+        "technical_failure": verdict == VERDICT_TECHNICAL_FAILURE,
+        "valid_abstention": verdict == VERDICT_ABSTAINED,
         "ai_self_confidence_diagnostic_only": validation.get("ai_self_confidence_diagnostic_only") or "UNKNOWN",
         "ai_verified_durable": False,
         "auto_write_authorized": False,

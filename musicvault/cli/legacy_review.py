@@ -111,6 +111,13 @@ def _print_tracker_summary(manifest: Mapping[str, Any]) -> None:
         f"BPM-type={prov.get('bpm_type_method', 'not_run')}"
     )
     print(
+        f"  Network reads:    total={manifest.get('network_requests', 0)}  "
+        f"(sheet={(manifest.get('network_telemetry') or {}).get('sheet_read_calls', 0)}, "
+        f"aux={(manifest.get('network_telemetry') or {}).get('auxiliary_tab_read_calls', 0)}, "
+        f"drive={(manifest.get('network_telemetry') or {}).get('drive_read_calls', 0)})  |  "
+        f"mutations={manifest.get('mutation_requests', 0)}"
+    )
+    print(
         f"  Denominators:     union={den.get('inventory_total_union_ids', 0)}  "
         f"db={den.get('db_tracks_total', 0)}  "
         f"sheet_rows={den.get('sheet_rows_nonblank', 0)}  "
@@ -447,3 +454,83 @@ def run_legacy_reconcile_preview(
         return {"surface": surf, "status": "ok", "report_path": str(out_path), "folder_integrity": fi}
 
     raise ValueError(f"Unknown legacy-reconcile-preview surface: {surface}")
+
+
+@progress_operation("Standard vs Legacy audit reconciliation (read-only)", operation_name="audit_reconcile")
+def run_audit_reconcile(
+    config: Any,
+    db: Any,
+    *,
+    scope: str = "all",
+    file_ids: Optional[Sequence[str]] = None,
+    ids_file: Optional[pathlib.Path | str] = None,
+    tab: str = "Tracks",
+    live_sheet: bool = False,
+    live_drive: bool = False,
+    parent_folder_id_map_file: Optional[pathlib.Path | str] = None,
+    export: bool = True,
+    export_dir: Optional[pathlib.Path | str] = None,
+    sheets_override: Any = None,
+    drive_override: Any = None,
+) -> Dict[str, Any]:
+    """Run exact-ID reconciliation of Standard Audit, Legacy Audit, Guarded Executor & Vault Folder Ambiguity."""
+    from ..core.audit_reconcile import reconcile_standard_and_legacy_audits
+
+    selected = [str(f).strip() for f in (file_ids or []) if str(f).strip()]
+    if ids_file:
+        selected.extend(_load_ids_file(ids_file))
+    selected_clean = sorted(set(selected)) or None
+
+    user_map: Optional[Dict[str, str]] = None
+    if parent_folder_id_map_file:
+        raw_map = json.loads(pathlib.Path(parent_folder_id_map_file).read_text(encoding="utf-8"))
+        if isinstance(raw_map, Mapping):
+            user_map = {str(k): str(v) for k, v in raw_map.items()}
+
+    sheets_reader = sheets_override
+    if sheets_reader is None and live_sheet:
+        sheets_reader = _resolve_read_only_sheets(config)
+    drive_reader = drive_override
+    if drive_reader is None and live_drive:
+        drive_reader = _resolve_read_only_drive(config)
+
+    report = reconcile_standard_and_legacy_audits(
+        db,
+        config,
+        sheets_reader=sheets_reader,
+        drive_reader=drive_reader,
+        parent_folder_id_map=user_map,
+        scope=scope,
+        file_ids=selected_clean,
+        tab=tab,
+        export=export,
+        export_dir=export_dir,
+    )
+    dp = report["denominator_parity"]
+    s = report["summary"]
+    va = report["vault_folder_ambiguity"]["summary"]
+    print("\n=== STANDARD vs LEGACY vs EXECUTOR RECONCILIATION (READ-ONLY) ===")
+    print(
+        f"  Exact IDs:        union={dp['reconciled_exact_ids_total']}  "
+        f"standard={dp['standard_audit_total']}  legacy={dp['legacy_audit_total']}  "
+        f"overlap={dp['exact_id_overlap']}"
+    )
+    print(
+        f"  Readiness:        core={s['core_ready']}  class_ready={s['classification_ready']}  "
+        f"route_ready={s['route_ready']}  dest_held={s['classification_ready_but_destination_held']}  "
+        f"executor_ready={s['guarded_executor_ready']}"
+    )
+    print(
+        f"  Legacy vs Std:    legacy_parent_ready={s['legacy_parent_only_ready']}  "
+        f"legacy_moves={s['legacy_move_candidates']}  reg_proposals={s['registration_proposal_tracks']}  "
+        f"stale_path={s['stale_path_or_status_tracks']}  no_state={s['historical_without_state_tracks']}"
+    )
+    print(
+        f"  Vault Folders:    exists={va['deterministic_exists']}  mapped={va['resolved_by_user_map']}  "
+        f"ambiguous={va['genuine_ambiguous']}  missing={va['verified_missing']}  "
+        f"create_previews={va['create_on_execute_previews']}"
+    )
+    if report.get("exported_files", {}).get("dir"):
+        print(f"  Export directory: {report['exported_files']['dir']}")
+        print(f"  Report digest:    {report['report_sha256']}")
+    return report

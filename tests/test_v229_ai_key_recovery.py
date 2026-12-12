@@ -28,6 +28,7 @@ from musicvault.core.ai_key_evidence import (
     VERDICT_REJECTED_VALIDATION,
     VERDICT_SUPPORTED_EXISTING_REVIEW,
     VERDICT_SUPPORTED_NEW_INDEPENDENT,
+    VERDICT_TECHNICAL_FAILURE,
     build_track_evidence_bundle,
     detect_prompt_injection,
     sanitize_untrusted_text,
@@ -1090,7 +1091,9 @@ def test_malformed_model_json_exhausted_quota_and_ai_status_quota_check(tmp_path
         env={"OPENROUTER_API_KEY": "sk-or-v1-mocktestkey00001"},
         http_transport=transport_bad_json,
     )
-    assert res_mal["results"][0]["verdict"] == VERDICT_ABSTAINED
+    assert res_mal["results"][0]["verdict"] == VERDICT_TECHNICAL_FAILURE
+    assert res_mal["results"][0]["technical_failure"] is True
+    assert res_mal["results"][0]["valid_abstention"] is False
     assert "malformed_model_json_output" in res_mal["results"][0]["flags"]
 
     # 3. ai-status --check-quota with mocked /api/v1/key

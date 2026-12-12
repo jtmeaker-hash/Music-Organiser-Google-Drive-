@@ -29,6 +29,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 from ..providers.base import canonical_provider_family
 from .acoustic_evidence import analyzer_version_supports_field
 from .camelot import camelot_relation, canonical_camelot, is_canonical_camelot
+from .catalogue_authority import origin_of
 from .coverage import _disabled_families
 from .field_contract import MANUAL_STATES, load_field_authority, values_agree
 from .genre import canonical_genre, is_genre_placeholder
@@ -44,7 +45,7 @@ from .licensing import is_provider_field_permitted, resolve_cleared_families
 from .matcher import norm, versions_compatible
 from .openrouter_adapter import make_opaque_correlation_id
 
-AI_EVIDENCE_VERSION = "v2.2.9_ai_key_evidence"
+AI_EVIDENCE_VERSION = "v2.2.9_rc3_ai_key_evidence"
 
 MODE_EVIDENCE_REVIEW = "evidence_review"
 MODE_INDEPENDENT_DISCOVERY = "independent_discovery"
@@ -55,6 +56,7 @@ VERDICT_SUPPORTED_EXISTING_REVIEW = "supported_existing_evidence_review"
 VERDICT_CONFLICT_FLAGGED = "conflict_flagged"
 VERDICT_ABSTAINED = "abstained"
 VERDICT_REJECTED_VALIDATION = "rejected_validation"
+VERDICT_TECHNICAL_FAILURE = "technical_failure"
 
 # Explicitly permitted free catalogue domains for Mode B independent retrieval (SSRF allowlist)
 ALLOWED_FREE_RETRIEVAL_DOMAINS: Tuple[str, ...] = (
@@ -62,6 +64,8 @@ ALLOWED_FREE_RETRIEVAL_DOMAINS: Tuple[str, ...] = (
     "acousticbrainz.org",
     "api.getsongbpm.com",
     "api.getsong.co",
+    "www.hdrr.info",
+    "api.discogs.com",
 )
 
 # Blocked scraping / paywalled / non-permitted domains
@@ -83,7 +87,16 @@ _PROMPT_INJECTION_PATTERNS: Tuple[re.Pattern[str], ...] = (
 
 _URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
 _INT_RE = re.compile(r"^\d+$")
-_NON_INDEPENDENT_FAMILIES: Set[str] = {"", "unknown", "wikidata", "openrouter", "ai", "llm", "ai_unverified"}
+_NON_INDEPENDENT_FAMILIES: Set[str] = {
+    "",
+    "unknown",
+    "wikidata",
+    "openrouter",
+    "ai",
+    "llm",
+    "ai_unverified",
+    "user_manual_reference",
+}
 
 
 def _text(value: Any) -> str:
@@ -169,11 +182,13 @@ def build_track_evidence_bundle(
     field: str,
     independent_retriever: Optional[Callable[[Mapping[str, Any]], Sequence[Mapping[str, Any]]]] = None,
     mode: str = MODE_EVIDENCE_REVIEW,
+    manual_references: Sequence[Mapping[str, Any]] = (),
 ) -> Dict[str, Any]:
     """Assemble strictly permitted, hashed, sanitized evidence items for one track + field.
 
     Never leaks disabled/uncleared/stale candidates or reference ground-truth labels!
-    Separates ``cached_permitted`` (Mode A) from ``independent_new_retrieval`` (Mode B).
+    Separates ``cached_permitted`` (Mode A), ``independent_new_retrieval`` (Mode B), and
+    ``user_supplied_manual_reference`` (explicit user-imported reference evidence).
     """
     eligible_cands, excluded_by_field = filter_eligible_candidates(
         track_obj,
@@ -309,17 +324,27 @@ def build_track_evidence_bundle(
         if independent_retriever is None:
             discovery_status = "blocked_no_free_retrieval_route"
         else:
+            # Extract MBID from any verified MusicBrainz candidate if available
+            mbid_hint = ""
+            for cand in eligible_cands:
+                sm = getattr(cand, "source_metadata", None)
+                if isinstance(sm, Mapping) and sm.get("recording_id"):
+                    mbid_hint = _text(sm.get("recording_id")).strip()
+                    break
             query_ctx = {
                 "artist": sanitize_untrusted_text(getattr(meta, "artist", ""))[0] if meta else "",
                 "title": sanitize_untrusted_text(getattr(meta, "title", ""))[0] if meta else "",
+                "version_hint": sanitize_untrusted_text(getattr(meta, "filename_remixer_hint", ""))[0] if meta else "",
                 "isrc": _text(getattr(meta, "isrc", "")).strip().upper() if meta else "",
+                "mbid": mbid_hint,
+                "duration_seconds": getattr(meta, "duration", None) if meta else None,
                 "field": field,
             }
             try:
                 retrieved = list(independent_retriever(query_ctx) or [])
                 discovery_status = "retrieved_free_permitted" if retrieved else "no_additional_free_match"
                 for rec in retrieved:
-                    url = _text(rec.get("url")).strip()
+                    url = _text(rec.get("url") or rec.get("source_url")).strip()
                     if url:
                         url_ok, _u_err = validate_safe_external_url(url)
                         if not url_ok:
@@ -329,23 +354,33 @@ def build_track_evidence_bundle(
                         continue
                     r_title, inj_rt = sanitize_untrusted_text(rec.get("title"), max_len=160)
                     injection_flagged = injection_flagged or inj_rt
-                    r_val, inj_rv = sanitize_untrusted_text(rec.get("value"), max_len=120)
+                    r_val, inj_rv = sanitize_untrusted_text(rec.get("value") or rec.get("normalized_value"), max_len=120)
                     injection_flagged = injection_flagged or inj_rv
                     ev_core = {
                         "source_family": fam,
+                        "source_lineage": _text(rec.get("source_lineage") or origin_of(fam)),
                         "evidence_origin": "independent_new_retrieval",
                         "field": field,
+                        "original_value": _text(rec.get("original_value") or r_val)[:120],
+                        "normalized_value": _text(rec.get("normalized_value") or r_val)[:120],
                         "value": r_val,
+                        "identity_confidence": _text(rec.get("identity_confidence") or "MEDIUM"),
                         "verification": _text(rec.get("verification") or "Retrieved permitted catalogue").strip(),
                         "title": r_title,
                         "artists": [sanitize_untrusted_text(a, max_len=80)[0] for a in (rec.get("artists") or [])[:4]],
                         "isrc": _text(rec.get("isrc")).strip().upper(),
+                        "mbid": _text(rec.get("mbid")).strip().lower(),
                         "duration_seconds": rec.get("duration_seconds"),
                         "bpm": rec.get("bpm"),
                         "key": canonical_camelot(rec.get("key") or (r_val if field == "key" else "")) or _text(rec.get("key")),
                         "genre": list(rec.get("genre") or [])[:6],
                         "record_url": url,
                         "retrieved_utc": _text(rec.get("retrieved_utc")),
+                        "permitted_excerpt": sanitize_untrusted_text(rec.get("permitted_excerpt"), max_len=220)[0],
+                        "attribution": _text(rec.get("attribution"))[:180],
+                        "provider_policy": _text(rec.get("provider_policy"))[:180],
+                        "content_digest": _text(rec.get("content_digest")),
+                        "genre_evidence_kind": _text(rec.get("genre_evidence_kind") or "recording_specific"),
                     }
                     ev_id = "ev_" + _sha256_obj(ev_core)[:10]
                     if not any(it["evidence_id"] == ev_id for it in items):
@@ -354,12 +389,52 @@ def build_track_evidence_bundle(
             except Exception as exc:  # noqa: BLE001
                 discovery_status = f"retrieval_error:{type(exc).__name__}"
 
+    # 5. Optional user-supplied manual reference evidence (explicitly separated from engine retrieval!)
+    manual_reference_count = 0
+    for mrec in (manual_references or []):
+        if str(mrec.get("field") or "").strip().lower() != field:
+            continue
+        m_val, inj_mv = sanitize_untrusted_text(mrec.get("normalized_value") or mrec.get("value"), max_len=120)
+        injection_flagged = injection_flagged or inj_mv
+        if not m_val:
+            continue
+        m_title, inj_mt = sanitize_untrusted_text(mrec.get("title") or (getattr(meta, "title", "") if meta else ""), max_len=160)
+        injection_flagged = injection_flagged or inj_mt
+        ev_core = {
+            "source_family": "user_manual_reference",
+            "source_lineage": _text(mrec.get("source_lineage") or "user_manual_reference"),
+            "evidence_origin": "user_supplied_manual_reference",
+            "independent_engine_retrieval": False,
+            "field": field,
+            "original_value": _text(mrec.get("original_value") or m_val)[:120],
+            "normalized_value": m_val,
+            "value": m_val,
+            "identity_confidence": _text(mrec.get("identity_confidence") or "USER_SUPPLIED"),
+            "verification": _text(mrec.get("verification") or "User-supplied manual reference").strip(),
+            "title": m_title,
+            "artists": [sanitize_untrusted_text(a, max_len=80)[0] for a in (mrec.get("artists") or [])[:4]],
+            "isrc": _text(mrec.get("isrc")).strip().upper(),
+            "duration_seconds": mrec.get("duration_seconds"),
+            "bpm": mrec.get("bpm"),
+            "key": canonical_camelot(mrec.get("key") or (m_val if field == "key" else "")) or _text(mrec.get("key")),
+            "genre": list(mrec.get("genre") or [])[:6],
+            "record_url": _text(mrec.get("source_url") or mrec.get("url")).strip()[:200],
+            "retrieved_utc": _text(mrec.get("retrieved_utc")),
+            "attribution": _text(mrec.get("attribution"))[:180],
+            "provider_policy": "manual_reference_import_not_independent_engine_retrieval",
+        }
+        ev_id = "ev_" + _sha256_obj(ev_core)[:10]
+        if not any(it["evidence_id"] == ev_id for it in items):
+            items.append({**ev_core, "evidence_id": ev_id, "excerpt_hash": _sha256_obj(ev_core)})
+            manual_reference_count += 1
+
     return {
         "evidence_items": items,
         "evidence_hash": _sha256_obj(items),
         "excluded_by_policy": list(excluded_by_field.get(field) or []),
         "independent_discovery_status": discovery_status,
         "new_independent_items_count": new_independent_count,
+        "manual_reference_items_count": manual_reference_count,
         "prompt_injection_sanitized_in_inputs": injection_flagged,
     }
 
@@ -527,7 +602,9 @@ def validate_ai_proposal(
 
     valid_items: List[Dict[str, Any]] = []
     for it in cited_items:
-        fam = canonical_provider_family(_text(it.get("source_family")))
+        raw_sf = _text(it.get("source_family")).strip()
+        is_manual_ref = raw_sf == "user_manual_reference" or it.get("evidence_origin") == "user_supplied_manual_reference"
+        fam = "user_manual_reference" if is_manual_ref else canonical_provider_family(raw_sf)
         if fam in disabled:
             return _rejected(
                 correlation_id,
@@ -537,7 +614,7 @@ def validate_ai_proposal(
                 diagnostic_confidence=diag_conf,
                 unverified_leads=tagged_leads,
             )
-        if cleared and fam != "embedded_tag" and fam not in cleared:
+        if cleared and fam not in ("embedded_tag", "user_manual_reference") and fam not in cleared:
             return _rejected(
                 correlation_id,
                 field,
@@ -577,6 +654,28 @@ def validate_ai_proposal(
                 unverified_leads=tagged_leads,
             )
         valid_items.append(it)
+
+    # Collect ALL eligible, compatible evidence items in the entire bundle so a model CANNOT hide
+    # a disagreeing eligible source (e.g. 12A vs 12B on Frontliner & John Harris - Loud) by omitting it!
+    all_eligible_bundle_items: List[Dict[str, Any]] = []
+    for it in (evidence_bundle.get("evidence_items") or []):
+        raw_sf = _text(it.get("source_family")).strip()
+        is_manual_ref = raw_sf == "user_manual_reference" or it.get("evidence_origin") == "user_supplied_manual_reference"
+        fam = "user_manual_reference" if is_manual_ref else canonical_provider_family(raw_sf)
+        if fam in disabled:
+            continue
+        if cleared and fam not in ("embedded_tag", "user_manual_reference") and fam not in cleared:
+            continue
+        ver = _text(it.get("verification"))
+        if ver in ("ISRC conflict", "Version conflict", "Identity mismatch"):
+            continue
+        it_isrc = _text(it.get("isrc")).strip().upper()
+        if track_isrc and it_isrc and track_isrc != it_isrc:
+            continue
+        it_title = _text(it.get("title")).strip()
+        if track_title and it_title and not versions_compatible(track_title, it_title):
+            continue
+        all_eligible_bundle_items.append(it)
 
     # 5. Deterministic field value normalization & match check against ACTUAL cited evidence values!
     normalized = ""
@@ -632,6 +731,33 @@ def validate_ai_proposal(
                 "flags": sorted(set(flags + [f"key_relation:{rel}", "cited_sources_disagree"])),
                 "reasons": [f"cited_evidence_key_conflict:{distinct_cited_keys}({rel})"],
             }
+        # Cross-check ALL eligible bundle items (not only model-selected citations!)
+        all_bundle_keys = sorted(
+            {
+                canonical_camelot(it.get("key") or it.get("value"))
+                for it in all_eligible_bundle_items
+                if canonical_camelot(it.get("key") or it.get("value"))
+            }
+        )
+        if len(all_bundle_keys) > 1:
+            other_key = next((k for k in all_bundle_keys if k != normalized), all_bundle_keys[1])
+            rel = camelot_relation(normalized, other_key)
+            return {
+                "correlation_id": correlation_id,
+                "field": field,
+                "verdict": VERDICT_CONFLICT_FLAGGED,
+                "normalized_value": "",
+                "raw_proposed_value": raw_proposed,
+                "independent_corroboration": False,
+                "ai_verified_durable": False,
+                "auto_write_authorized": False,
+                "ai_self_confidence_diagnostic_only": diag_conf,
+                "cited_evidence_ids": cited_ids,
+                "cited_families": sorted({str(it["source_family"]) for it in all_eligible_bundle_items}),
+                "unverified_search_leads": tagged_leads,
+                "flags": sorted(set(flags + [f"key_relation:{rel}", "uncited_eligible_evidence_conflict"])),
+                "reasons": [f"eligible_bundle_key_conflict:{all_bundle_keys}({rel})"],
+            }
         # If an existing populated key differs (including relative/parallel/adjacent), flag conflict & NEVER overwrite!
         existing_canon = canonical_camelot(existing_value) if existing_value else ""
         if existing_canon and existing_canon != normalized:
@@ -684,6 +810,31 @@ def validate_ai_proposal(
                 diagnostic_confidence=diag_conf,
                 unverified_leads=tagged_leads,
             )
+        # Cross-check ALL eligible bundle items for BPM disagreement
+        conflicting_bpms = sorted(
+            {
+                int(round(float(it["bpm"])))
+                for it in all_eligible_bundle_items
+                if it.get("bpm") is not None and abs(float(it["bpm"]) - float(normalized)) > 1.0
+            }
+        )
+        if conflicting_bpms:
+            return {
+                "correlation_id": correlation_id,
+                "field": field,
+                "verdict": VERDICT_CONFLICT_FLAGGED,
+                "normalized_value": "",
+                "raw_proposed_value": raw_proposed,
+                "independent_corroboration": False,
+                "ai_verified_durable": False,
+                "auto_write_authorized": False,
+                "ai_self_confidence_diagnostic_only": diag_conf,
+                "cited_evidence_ids": cited_ids,
+                "cited_families": sorted({str(it["source_family"]) for it in all_eligible_bundle_items}),
+                "unverified_search_leads": tagged_leads,
+                "flags": sorted(set(flags + ["uncited_eligible_evidence_conflict", "bpm_conflict"])),
+                "reasons": [f"eligible_bundle_bpm_conflict:{normalized}_vs_{conflicting_bpms}"],
+            }
 
     elif field == "genre":
         if is_genre_placeholder(raw_proposed):
@@ -716,30 +867,81 @@ def validate_ai_proposal(
                 diagnostic_confidence=diag_conf,
                 unverified_leads=tagged_leads,
             )
+        # Cross-check ALL eligible recording-specific bundle items for parent genre conflict
+        bundle_genres = sorted(
+            {
+                g
+                for it in all_eligible_bundle_items
+                if _text(it.get("genre_evidence_kind")) != "artist_derived"
+                for g in ([canonical_genre(x) for x in (it.get("genre") or [])] + [canonical_genre(it.get("value") or "")])
+                if g
+            }
+        )
+        if len(bundle_genres) > 1 and any(g != normalized for g in bundle_genres):
+            return {
+                "correlation_id": correlation_id,
+                "field": field,
+                "verdict": VERDICT_CONFLICT_FLAGGED,
+                "normalized_value": "",
+                "raw_proposed_value": raw_proposed,
+                "independent_corroboration": False,
+                "ai_verified_durable": False,
+                "auto_write_authorized": False,
+                "ai_self_confidence_diagnostic_only": diag_conf,
+                "cited_evidence_ids": cited_ids,
+                "cited_families": sorted({str(it["source_family"]) for it in all_eligible_bundle_items}),
+                "unverified_search_leads": tagged_leads,
+                "flags": sorted(set(flags + ["uncited_eligible_evidence_conflict", "genre_conflict"])),
+                "reasons": [f"eligible_bundle_genre_conflict:{bundle_genres}"],
+            }
     else:
         return _rejected(correlation_id, field, [f"unsupported_field:{field}"], flags, diagnostic_confidence=diag_conf)
 
-    # 6. Same-lineage deduplication & Mode A vs Mode B independence distinction!
+    # 6. Same-lineage deduplication (dataset-origin aware!) & Mode A vs Mode B independence distinction
     cited_families = sorted(
         {
             canonical_provider_family(_text(it.get("source_family")))
             for it in supporting_items
-            if canonical_provider_family(_text(it.get("source_family"))) not in _NON_INDEPENDENT_FAMILIES
+            if _text(it.get("source_family")) != "user_manual_reference"
+            and canonical_provider_family(_text(it.get("source_family"))) not in _NON_INDEPENDENT_FAMILIES
         }
+    )
+    cited_lineages = sorted(
+        {
+            _text(it.get("source_lineage") or origin_of(canonical_provider_family(_text(it.get("source_family")))))
+            for it in supporting_items
+            if _text(it.get("source_family")) != "user_manual_reference"
+            and canonical_provider_family(_text(it.get("source_family"))) not in _NON_INDEPENDENT_FAMILIES
+        }
+    )
+    has_manual_ref_only = all(
+        _text(it.get("evidence_origin")) == "user_supplied_manual_reference"
+        for it in supporting_items
     )
     has_new_independent = any(
         it.get("evidence_origin") == "independent_new_retrieval" for it in supporting_items
     )
-    if len(supporting_items) > len(cited_families):
+    multi_lineage_corroborated = len(cited_lineages) >= 2
+    if len(supporting_items) > len(cited_lineages):
         flags.append("same_lineage_deduplicated")
 
-    if has_new_independent and mode == MODE_INDEPENDENT_DISCOVERY:
+    if has_manual_ref_only:
+        verdict = VERDICT_SUPPORTED_EXISTING_REVIEW
+        indep_corrob = False
+        corrob_grade = "user_manual_reference_only"
+        flags.append("user_supplied_manual_reference_not_independent_engine_retrieval")
+        v_reasons = ["grounded_in_user_supplied_manual_reference_only"]
+    elif has_new_independent and mode == MODE_INDEPENDENT_DISCOVERY:
         verdict = VERDICT_SUPPORTED_NEW_INDEPENDENT
         indep_corrob = True
+        corrob_grade = "multi_lineage_independent" if multi_lineage_corroborated else "single_new_retrieval"
+        if not multi_lineage_corroborated:
+            flags.append("new_retrieval_single_lineage_not_yet_multi_corroborated")
         v_reasons = [f"grounded_in_new_independent_permitted_evidence:{','.join(cited_families)}"]
     else:
         verdict = VERDICT_SUPPORTED_EXISTING_REVIEW
         indep_corrob = False
+        corrob_grade = "existing_review_multi_lineage" if multi_lineage_corroborated else "existing_review_only"
         flags.append("existing_evidence_review_not_independent_corroboration")
         v_reasons = [f"mode_a_existing_evidence_review_only:{','.join(cited_families)}"]
 
@@ -754,6 +956,9 @@ def validate_ai_proposal(
         "verdict": verdict,
         "normalized_value": normalized,
         "raw_proposed_value": raw_proposed,
+        "new_retrieval_present": has_new_independent,
+        "multi_lineage_corroborated": multi_lineage_corroborated,
+        "corroboration_grade": corrob_grade,
         "independent_corroboration": indep_corrob,
         "ai_verified_durable": False,
         "auto_write_authorized": False,
@@ -761,10 +966,151 @@ def validate_ai_proposal(
         "evidence_basis": basis,
         "cited_evidence_ids": [it["evidence_id"] for it in supporting_items],
         "cited_families": cited_families,
+        "cited_lineages": cited_lineages,
         "unverified_search_leads": tagged_leads,
         "flags": sorted(set(flags)),
         "reasons": v_reasons,
     }
+
+
+def try_deterministic_local_resolution(
+    *,
+    correlation_id: str,
+    field: str,
+    track_obj: Any,
+    evidence_bundle: Mapping[str, Any],
+    existing_value: str = "",
+    manual_locked: bool = False,
+    cleared_families: Optional[Set[str]] = None,
+    disabled_families: Optional[Set[str]] = None,
+    mode: str = MODE_EVIDENCE_REVIEW,
+) -> Optional[Dict[str, Any]]:
+    """Resolve clean zero-evidence, single-value normalization, or unambiguous bundle conflict locally (0 AI calls).
+
+    Returns a validated result dict identical in shape to ``validate_ai_proposal`` when no AI
+    judgement is needed, or ``None`` if AI verification is genuinely useful.
+    """
+    items = list(evidence_bundle.get("evidence_items") or [])
+    if manual_locked:
+        return {
+            "correlation_id": correlation_id,
+            "field": field,
+            "verdict": VERDICT_ABSTAINED,
+            "normalized_value": "",
+            "raw_proposed_value": "",
+            "new_retrieval_present": False,
+            "multi_lineage_corroborated": False,
+            "corroboration_grade": "manual_lock_protected",
+            "independent_corroboration": False,
+            "ai_verified_durable": False,
+            "auto_write_authorized": False,
+            "ai_self_confidence_diagnostic_only": "DETERMINISTIC",
+            "cited_evidence_ids": [],
+            "cited_families": [],
+            "cited_lineages": [],
+            "unverified_search_leads": [],
+            "flags": ["manual_lock_protected", "deterministic_local_resolved"],
+            "reasons": ["manual_lock_protected_no_ai_needed"],
+        }
+    if not items:
+        return {
+            "correlation_id": correlation_id,
+            "field": field,
+            "verdict": VERDICT_ABSTAINED,
+            "normalized_value": "",
+            "raw_proposed_value": "",
+            "new_retrieval_present": False,
+            "multi_lineage_corroborated": False,
+            "corroboration_grade": "zero_usable_evidence",
+            "independent_corroboration": False,
+            "ai_verified_durable": False,
+            "auto_write_authorized": False,
+            "ai_self_confidence_diagnostic_only": "DETERMINISTIC",
+            "cited_evidence_ids": [],
+            "cited_families": [],
+            "cited_lineages": [],
+            "unverified_search_leads": [],
+            "flags": ["zero_usable_evidence_skipped_inference"],
+            "reasons": ["no_usable_evidence_items_for_field"],
+        }
+
+    # Extract normalized candidate values per item
+    vals: List[Tuple[str, Dict[str, Any]]] = []
+    for it in items:
+        if field == "key":
+            nv = canonical_camelot(it.get("key") or it.get("value"))
+        elif field == "bpm":
+            raw_b = it.get("bpm") if it.get("bpm") is not None else it.get("value")
+            try:
+                fb = float(raw_b)
+                nv = str(int(round(fb))) if 40.0 <= fb <= 350.0 else ""
+            except (TypeError, ValueError):
+                nv = ""
+        elif field == "genre":
+            if _text(it.get("genre_evidence_kind")) == "artist_derived":
+                nv = ""
+            else:
+                gs = [canonical_genre(g) for g in (it.get("genre") or []) if canonical_genre(g)]
+                nv = gs[0] if len(set(gs)) == 1 else canonical_genre(it.get("value") or "")
+        else:
+            nv = ""
+        if nv:
+            vals.append((nv, it))
+
+    distinct_vals = sorted({v for v, _ in vals})
+    if len(distinct_vals) == 1:
+        # Clean single normalized value across all eligible items -> synthesize proposal & validate locally!
+        synthetic_ai = {
+            "correlation_id": correlation_id,
+            "field": field,
+            "decision": "propose",
+            "proposed_value": distinct_vals[0],
+            "cited_evidence_ids": [it["evidence_id"] for _, it in vals],
+            "evidence_basis": "direct_recording" if any(it.get("evidence_origin") == "independent_new_retrieval" for _, it in vals) else "existing_evidence_review",
+            "version_uncertainty": False,
+            "conflict_detected": False,
+            "reasoning": "Deterministic local normalization of unambiguous permitted evidence (0 AI calls).",
+            "unverified_search_leads": [],
+            "diagnostic_self_confidence": "UNKNOWN",
+        }
+        val_res = validate_ai_proposal(
+            ai_output=synthetic_ai,
+            correlation_id=correlation_id,
+            field=field,
+            track_obj=track_obj,
+            evidence_bundle=evidence_bundle,
+            existing_value=existing_value,
+            manual_locked=manual_locked,
+            cleared_families=cleared_families,
+            disabled_families=disabled_families,
+            mode=mode,
+        )
+        val_res["flags"] = sorted(set(list(val_res.get("flags") or []) + ["deterministic_local_resolved"]))
+        return val_res
+    if len(distinct_vals) > 1:
+        # Unambiguous value conflict across eligible evidence items -> deterministic conflict hold (0 AI calls)!
+        rel_flag = f"key_relation:{camelot_relation(distinct_vals[0], distinct_vals[1])}" if field == "key" else f"{field}_conflict"
+        return {
+            "correlation_id": correlation_id,
+            "field": field,
+            "verdict": VERDICT_CONFLICT_FLAGGED,
+            "normalized_value": "",
+            "raw_proposed_value": "",
+            "new_retrieval_present": any(it.get("evidence_origin") == "independent_new_retrieval" for _, it in vals),
+            "multi_lineage_corroborated": False,
+            "corroboration_grade": "conflict_detected_locally",
+            "independent_corroboration": False,
+            "ai_verified_durable": False,
+            "auto_write_authorized": False,
+            "ai_self_confidence_diagnostic_only": "DETERMINISTIC",
+            "cited_evidence_ids": [it["evidence_id"] for _, it in vals],
+            "cited_families": sorted({str(it["source_family"]) for _, it in vals}),
+            "cited_lineages": sorted({str(it.get("source_lineage") or origin_of(it["source_family"])) for _, it in vals}),
+            "unverified_search_leads": [],
+            "flags": sorted({rel_flag, "deterministic_local_conflict", "requires_human_review"}),
+            "reasons": [f"deterministic_eligible_evidence_conflict:{distinct_vals}"],
+        }
+    return None
 
 
 def _rejected(

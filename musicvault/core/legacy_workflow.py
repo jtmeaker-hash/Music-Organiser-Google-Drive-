@@ -30,6 +30,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, 
 from .bpm_type_audit import build_bpm_type_repair_queue
 from .exports import resolve_export_dir, write_export_pair
 from .field_contract import MANUAL_STATES, load_field_authority, values_agree
+from .live_progress import current as current_progress
 from .legacy_folder_integrity import (
     PLACE_MEMBERSHIP_CONFLICT,
     PLACE_MEMBERSHIP_UNKNOWN,
@@ -1063,6 +1064,10 @@ def execute_legacy_audit_workflow(
     prev_cp = load_checkpoint(cp_path)
 
     # 6. Offline deterministic field-level reconciliation
+    prog = current_progress()
+    scoped_count = len(selected_file_ids) if selected_file_ids else len(union_inv.get("scoped_ids") or [])
+    if prog:
+        prog.begin_stage("reconciliation", total=scoped_count)
     reconciliation = run_offline_reconciliation(
         db,
         config,
@@ -1073,6 +1078,13 @@ def execute_legacy_audit_workflow(
         selected_file_ids=selected_file_ids,
         previous_checkpoint=prev_cp,
     )
+    if prog:
+        for fid, tsum in sorted((reconciliation.get("track_summaries") or {}).items()):
+            prog.item(
+                str(tsum.get("name") or fid)[:60],
+                provider="local_reconcile",
+                counters={"eligible": 1},
+            )
 
     # 7. Read-only folder integrity assessment
     folder_integrity = audit_folder_integrity(
@@ -1126,6 +1138,11 @@ def execute_legacy_audit_workflow(
         save_checkpoint(cp_path, reconciliation["checkpoint_payload"])
         saved_cp_path = str(cp_path)
 
+    sheet_read_calls = int((sheet_inv or {}).get("network_read_calls") or 0)
+    aux_read_calls = int((aux_tabs or {}).get("network_read_calls") or 0)
+    drive_read_calls = int((drive_inv or {}).get("network_read_calls") or 0)
+    total_network_reads = sheet_read_calls + aux_read_calls + drive_read_calls
+
     manifest = {
         "version": LEGACY_WORKFLOW_VERSION,
         "app_version": app_version,
@@ -1135,7 +1152,19 @@ def execute_legacy_audit_workflow(
         "scope": scope,
         "read_only": True,
         "durable_decision": False,
-        "network_requests": 0,
+        "network_requests": total_network_reads,
+        "research_network_requests": 0,
+        "mutation_requests": 0,
+        "network_telemetry": {
+            "sheet_read_calls": sheet_read_calls,
+            "auxiliary_tab_read_calls": aux_read_calls,
+            "drive_read_calls": drive_read_calls,
+            "drive_audio_list_calls": int((drive_inv or {}).get("drive_audio_list_calls") or 0),
+            "drive_folder_list_calls": int((drive_inv or {}).get("drive_folder_list_calls") or 0),
+            "total_read_requests": total_network_reads,
+            "research_network_requests": 0,
+            "mutation_requests": 0,
+        },
         "db_mutations": 0,
         "sheet_writes": 0,
         "drive_moves": 0,

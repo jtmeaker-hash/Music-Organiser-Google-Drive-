@@ -520,6 +520,8 @@ def read_tracks_full_inventory(
         bpm_audit_summary = _summarize_enriched_bpm_types(snapshot, bpm_enrich)
 
     # Read full raw row matrix (formatted + formula) to capture every column beyond C:F
+    # Count real read-only Sheet API calls: snapshot values + protection metadata + optional BPM raw types + raw & formula ranges
+    sheet_read_calls = 1 + (1 if snapshot.protection_read_ok else 0) + (1 if (inspect_raw_bpm_types and bpm_ranges) else 0)
     headers = list(snapshot.headers)
     extra_cols = _resolve_extra_columns(headers)
     last_col = _col_letter(max(27, len(headers)))
@@ -527,9 +529,11 @@ def read_tracks_full_inventory(
     end_row = f"{limit + 1}" if limit > 0 else ""
     range_name = f"{_quote_tab(tab)}!A2:{last_col}{end_row}"
     raw_rows, raw_err = _read_range_safe(reader, spreadsheet_id, range_name)
+    sheet_read_calls += 1
     if raw_rows is None:
         raw_rows = []
     formula_rows, _ = _read_range_safe(reader, spreadsheet_id, range_name, render="FORMULA")
+    sheet_read_calls += 1
 
     drive_col = int(snapshot.drive_id_col)
     rows_by_id: Dict[str, Dict[str, Any]] = {}
@@ -694,6 +698,7 @@ def read_tracks_full_inventory(
             "error": str(bpm_enrich.get("error") or ""),
         },
         "bpm_type_audit": bpm_audit_summary,
+        "network_read_calls": sheet_read_calls,
         "errors": list(snapshot.errors) + ([raw_err] if raw_err else []),
         "snapshot": snapshot,
         "read_only": True,
@@ -806,6 +811,7 @@ def discover_and_read_auxiliary_tabs(
 
     try:
         meta = getter(spreadsheet_id)
+        aux_read_calls = 1
     except Exception as exc:  # noqa: BLE001
         return {
             "status": "read_failed",
@@ -814,6 +820,7 @@ def discover_and_read_auxiliary_tabs(
             "linked_by_file_id": {},
             "unlinked_evidence": [],
             "tab_summaries": {},
+            "network_read_calls": 1,
             "errors": [f"{type(exc).__name__}: {exc}"[:300]],
         }
 
@@ -841,6 +848,7 @@ def discover_and_read_auxiliary_tabs(
         inspected_tabs.append(title)
         qtab = _quote_tab(title)
         rows, err = _read_range_safe(reader, spreadsheet_id, f"{qtab}!A1:AZ{int(max_rows_per_tab)}")
+        aux_read_calls += 1
         if rows is None:
             errors.append(f"{title}: {err}")
             tab_summaries[title] = {"status": "read_failed", "error": err, "rows": 0}
@@ -902,6 +910,7 @@ def discover_and_read_auxiliary_tabs(
         "linked_by_file_id": dict(linked_by_id),
         "unlinked_evidence": unlinked,
         "tab_summaries": tab_summaries,
+        "network_read_calls": aux_read_calls,
         "errors": errors,
     }
 
@@ -934,6 +943,9 @@ def read_live_drive_inventory(
             "folders_by_root": {},
             "depth_limited_folders": [],
             "listing_errors": [],
+            "network_read_calls": 0,
+            "drive_audio_list_calls": 0,
+            "drive_folder_list_calls": 0,
         }
 
     def _walk_root(root_id: str, role: str) -> Dict[str, Any]:
@@ -943,6 +955,8 @@ def read_live_drive_inventory(
         depth_limited: List[str] = []
         errors: List[str] = []
         visited_folders: Set[str] = set()
+        audio_list_calls = 0
+        folder_list_calls = 0
 
         if not str(root_id or "").strip():
             errors.append(f"{role}: root_id not configured")
@@ -953,6 +967,8 @@ def read_live_drive_inventory(
                 "depth_limited": depth_limited,
                 "errors": errors,
                 "complete": False,
+                "audio_list_calls": 0,
+                "folder_list_calls": 0,
             }
 
         queue: List[Tuple[str, List[str], List[str], int]] = [(str(root_id), [str(root_id)], [], 0)]
@@ -965,6 +981,7 @@ def read_live_drive_inventory(
             # List audio children in this folder
             try:
                 if hasattr(drive, "list_audio_children"):
+                    audio_list_calls += 1
                     res = drive.list_audio_children(folder_id)
                     if isinstance(res, tuple) and len(res) >= 1:
                         children = res[0] or []
@@ -980,6 +997,7 @@ def read_live_drive_inventory(
                     else:
                         children = list(res or [])
                 elif hasattr(drive, "list_files_in_folder"):
+                    audio_list_calls += 1
                     children = list(drive.list_files_in_folder(folder_id) or [])
                 else:
                     errors.append(f"{role}:{folder_id}: drive exposes no audio listing method")
@@ -1017,6 +1035,7 @@ def read_live_drive_inventory(
             subfolders_norm: List[Dict[str, str]] = []
             try:
                 if hasattr(drive, "get_children_folders"):
+                    folder_list_calls += 1
                     raw_sf = drive.get_children_folders(folder_id)
                     if isinstance(raw_sf, Mapping):
                         for sf_name, sf_ids in raw_sf.items():
@@ -1062,6 +1081,8 @@ def read_live_drive_inventory(
             "depth_limited": depth_limited,
             "errors": errors,
             "complete": not errors and not depth_limited,
+            "audio_list_calls": audio_list_calls,
+            "folder_list_calls": folder_list_calls,
         }
 
     src = _walk_root(source_root_id, MEMBERSHIP_SOURCE)
@@ -1129,6 +1150,11 @@ def read_live_drive_inventory(
         },
         "depth_limited_folders": depth_limited,
         "listing_errors": listing_errors,
+        "drive_audio_list_calls": int(src["audio_list_calls"] + vlt["audio_list_calls"]),
+        "drive_folder_list_calls": int(src["folder_list_calls"] + vlt["folder_list_calls"]),
+        "network_read_calls": int(
+            src["audio_list_calls"] + vlt["audio_list_calls"] + src["folder_list_calls"] + vlt["folder_list_calls"]
+        ),
     }
 
 

@@ -64,6 +64,7 @@ from .cli.commands import (
 )
 from .cli.ai_verify import run_ai_status, run_ai_verify
 from .cli.legacy_review import (
+    run_audit_reconcile,
     run_legacy_audit,
     run_legacy_reconcile_preview,
     run_legacy_review,
@@ -1485,6 +1486,25 @@ def build_parser() -> argparse.ArgumentParser:
     lpre_p.add_argument("--live-drive", action="store_true", help="Read-only live Drive walk")
     lpre_p.add_argument("--export-dir", type=str, default="", help="Override export root directory")
 
+    arec_p = subparsers.add_parser(
+        "audit-reconcile",
+        help="Reconcile standard library-audit, legacy-audit, guarded executor & Vault folder ambiguity (read-only)",
+    )
+    arec_p.add_argument("--scope", choices=("source", "vault", "all"), default="all")
+    arec_p.add_argument("--file-id", action="append", default=[], help="Exact Drive file ID (repeatable)")
+    arec_p.add_argument("--ids-file", type=str, default="", help="UTF-8 file with one exact file ID per line")
+    arec_p.add_argument("--tab", type=str, default="Tracks")
+    arec_p.add_argument("--live-sheet", action="store_true", help="Read-only live Tracks Sheet snapshot")
+    arec_p.add_argument("--live-drive", action="store_true", help="Read-only live Drive walk")
+    arec_p.add_argument(
+        "--parent-folder-id-map",
+        type=str,
+        default="",
+        help="Optional JSON file mapping ambiguous canonical parent genre -> verified Vault direct-child folder ID",
+    )
+    arec_p.add_argument("--export-dir", type=str, default="", help="Override export root directory")
+    arec_p.add_argument("--no-export", action="store_true", help="Skip writing exported JSON/CSV bundle")
+
     # v2.2.9 candidate (freebuff/v229-ai-key-recovery): optional free-only OpenRouter AI verifier
     ais_p = subparsers.add_parser(
         "ai-status",
@@ -1494,6 +1514,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--check-quota",
         action="store_true",
         help="Explicit opt-in GET /api/v1/key quota check (zero inference calls)",
+    )
+    ais_p.add_argument(
+        "--discover-models",
+        action="store_true",
+        help="Explicit opt-in GET /api/v1/models check for currently live zero-cost structured free models",
     )
     ais_p.add_argument(
         "--allow-key-file",
@@ -1528,14 +1553,37 @@ def build_parser() -> argparse.ArgumentParser:
         "--model",
         type=str,
         default="nvidia/nemotron-3.5-super-vl:free",
-        help="Free-only OpenRouter model ID (must be in free allowlist)",
+        help="Free-only OpenRouter model ID (or 'auto' to pick from verified live free catalogue)",
+    )
+    aiv_p.add_argument(
+        "--discover-models",
+        action="store_true",
+        help="Query GET /api/v1/models and verify free structured-output capability before inference",
+    )
+    aiv_p.add_argument(
+        "--max-output-tokens",
+        type=int,
+        default=2048,
+        help="Bounded output token cap per inference call (256..4096, default: 2048)",
     )
     aiv_p.add_argument(
         "--allow-network",
         action="store_true",
         help="Explicit opt-in for bounded free-only OpenRouter inference (default OFF / offline preview)",
     )
-    aiv_p.add_argument("--max-requests", type=int, default=25, help="Hard request cap incl. retries (default: 25)")
+    aiv_p.add_argument("--max-requests", type=int, default=25, help="Hard AI inference cap incl. retries (default: 25)")
+    aiv_p.add_argument("--max-retrieval-calls", type=int, default=25, help="Separate bounded Mode B retrieval call cap (default: 25)")
+    aiv_p.add_argument(
+        "--deterministic-first",
+        action="store_true",
+        help="Resolve clean single-source normalization or clear bundle conflicts locally (0 AI calls) before inference",
+    )
+    aiv_p.add_argument(
+        "--manual-reference-file",
+        type=str,
+        default="",
+        help="Optional user-supplied JSON/CSV manual reference evidence (labelled separately from engine retrieval)",
+    )
     aiv_p.add_argument("--refresh", action="store_true", help="Bypass local cache and re-evaluate selected items")
     aiv_p.add_argument("--resume", dest="run_id", type=str, default="", help="Run ID to checkpoint/resume cleanly")
     aiv_p.add_argument("--allow-key-file", action="store_true", help="Allow validated 0600 ~/.openrouter_key fallback")
@@ -1584,13 +1632,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.command == "ai-status":
-        run_ai_status(
+        st_res = run_ai_status(
             config,
             check_quota=bool(args.check_quota),
+            discover_models=bool(args.discover_models),
             allow_file_fallback=bool(args.allow_key_file),
             export_dir=Path(args.export_dir) if args.export_dir else None,
         )
-        return 0
+        return 1 if st_res.get("hard_failure") else 0
 
     if args.command == "legacy-review":
         res = run_legacy_review(
@@ -1638,7 +1687,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 export_json=Path(args.export_json) if args.export_json else None,
                 live=bool(args.live),
             )
-        if args.command in ("legacy-audit", "legacy-reconcile-preview", "ai-verify") and Path(config.db_path).exists():
+        if args.command in ("legacy-audit", "legacy-reconcile-preview", "audit-reconcile", "ai-verify") and Path(config.db_path).exists():
             # Strictly read-only: open SQLite mode=ro and skip database_lock so no DB write lock is ever
             # held across network calls or active jobs.
             ro_db = Database(config.db_path, initialize=False, read_only=True)
@@ -2744,8 +2793,23 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 export_dir=Path(args.export_dir) if args.export_dir else None,
             )
             return 0
+        elif args.command == "audit-reconcile":
+            run_audit_reconcile(
+                config,
+                db,
+                scope=args.scope,
+                file_ids=args.file_id or None,
+                ids_file=Path(args.ids_file) if args.ids_file else None,
+                tab=args.tab,
+                live_sheet=bool(args.live_sheet),
+                live_drive=bool(args.live_drive),
+                parent_folder_id_map_file=Path(args.parent_folder_id_map) if args.parent_folder_id_map else None,
+                export=not bool(args.no_export),
+                export_dir=Path(args.export_dir) if args.export_dir else None,
+            )
+            return 0
         elif args.command == "ai-verify":
-            run_ai_verify(
+            aiv_res = run_ai_verify(
                 config,
                 db,
                 field=args.field,
@@ -2758,14 +2822,19 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 mode=args.mode,
                 model_id=args.model,
                 allow_network=bool(args.allow_network),
+                discover_models=bool(args.discover_models),
+                max_output_tokens=args.max_output_tokens,
                 max_requests=args.max_requests,
+                max_retrieval_calls=args.max_retrieval_calls,
+                deterministic_first=bool(args.deterministic_first),
+                manual_reference_file=Path(args.manual_reference_file) if args.manual_reference_file else None,
                 refresh_cache=bool(args.refresh),
                 run_id=args.run_id or None,
                 export=bool(args.export),
                 export_dir=Path(args.export_dir) if args.export_dir else None,
                 allow_file_fallback=bool(args.allow_key_file),
             )
-            return 0
+            return 1 if (aiv_res.get("manifest") or {}).get("hard_failure") else 0
     except KeyboardInterrupt:
         print("\n[i] Interrupted cleanly (Ctrl+C). Saved checkpoints preserved.")
         return 130

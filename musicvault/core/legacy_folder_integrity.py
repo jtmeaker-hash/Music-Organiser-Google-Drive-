@@ -136,8 +136,15 @@ def _build_vault_folder_lookup(
 def _resolve_destination_folder_state(
     parent_genre: str,
     vault_lookup: Mapping[str, Any],
+    *,
+    parent_folder_id_map: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Resolve destination Vault parent folder state: exists | verified_missing | ambiguous | unknown."""
+    """Resolve destination Vault parent folder state: exists | verified_missing | ambiguous | unknown.
+
+    Only direct children of the verified Vault root are eligible parent destinations.
+    If multiple direct-child folders match, NEVER arbitrarily tie-break; stay ``ambiguous`` unless
+    an explicit user-approved ``parent_folder_id_map`` maps the parent to one verified direct child ID.
+    """
     if not parent_genre:
         return {"state": STATE_UNKNOWN, "folder_id": "", "folder_name": "", "reason": "no_canonical_parent_genre"}
     if not vault_lookup.get("measured") or not vault_lookup.get("root_listing_complete"):
@@ -153,11 +160,30 @@ def _resolve_destination_folder_state(
             "reason": "verified_existing_vault_parent",
         }
     if len(matches) > 1:
+        # Check explicit user-approved folder ID map (must match one of the verified direct children!)
+        if parent_folder_id_map:
+            mapped_id = ""
+            for k, v in parent_folder_id_map.items():
+                if _vault_parent_folder_key(str(k)) == target_key:
+                    mapped_id = str(v or "").strip()
+                    break
+            if mapped_id:
+                chosen = next((m for m in matches if m["id"] == mapped_id), None)
+                if chosen is not None:
+                    return {
+                        "state": STATE_EXISTS,
+                        "folder_id": chosen["id"],
+                        "folder_name": chosen["name"],
+                        "resolved_via_user_map": True,
+                        "ambiguous_ids_all": [m["id"] for m in matches],
+                        "reason": "resolved_by_explicit_user_approved_folder_id_map",
+                    }
         return {
             "state": STATE_AMBIGUOUS,
             "folder_id": "",
             "folder_name": "",
             "ambiguous_ids": [m["id"] for m in matches],
+            "ambiguous_names": [m["name"] for m in matches],
             "reason": "multiple_matching_vault_parent_folders",
         }
     return {
@@ -177,6 +203,7 @@ def audit_folder_integrity(
     live_drive_inventory: Optional[Mapping[str, Any]] = None,
     source_root_id: str = "",
     vault_root_id: str = "",
+    parent_folder_id_map: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
     """Audit Drive folder placement integrity for all scoped tracks (Source + Vault).
 
@@ -203,6 +230,7 @@ def audit_folder_integrity(
     vault_lookup = _build_vault_folder_lookup(live_drive_inventory, vault_root_id)
 
     placement_counts: Counter = Counter()
+    placement_by_role: Dict[str, Counter] = {}
     records: List[Dict[str, Any]] = []
     executable_move_candidates: List[Dict[str, Any]] = []
     create_on_execute_proposals: List[Dict[str, Any]] = []
@@ -298,7 +326,11 @@ def audit_folder_integrity(
             stale_recorded_path_ids.append(fid)
 
         # Destination folder verification inside verified Vault root
-        dest_info = _resolve_destination_folder_state(canonical_parent, vault_lookup)
+        dest_info = _resolve_destination_folder_state(
+            canonical_parent,
+            vault_lookup,
+            parent_folder_id_map=parent_folder_id_map,
+        )
         parent_route_ready = bool(tsum.get("parent_only_routing_ready"))
 
         # Classify observed placement strictly from verified root ID + ancestry
@@ -358,6 +390,7 @@ def audit_folder_integrity(
                         needs_move = True
 
         placement_counts[placement] += 1
+        placement_by_role.setdefault(actual_role, Counter())[placement] += 1
 
         # Assess executable move candidacy strictly separately from observed placement!
         # Never authorizes a move on:
@@ -394,9 +427,14 @@ def audit_folder_integrity(
                             "file_id": fid,
                             "name": tsum.get("name") or "",
                             "vault_root_id": str(vault_root_id),
+                            "parent_id": str(vault_root_id),
+                            "exact_path": f"Vault/{canonical_parent}",
                             "missing_folder_name": canonical_parent,
                             "folder_state": STATE_MISSING,
+                            "collision_checked": True,
+                            "collision_status": "verified_no_direct_child_collision",
                             "create_authorized": False,
+                            "live_creation_executed": False,
                             "policy": "safe_create_on_execute_within_verified_vault_root",
                         }
                     )
@@ -464,6 +502,10 @@ def audit_folder_integrity(
         "summary": {
             "total_audited_tracks": len(records),
             "observed_placements": {p: int(placement_counts[p]) for p in ALL_PLACEMENTS},
+            "observed_placements_by_actual_role": {
+                role: {p: int(cnt[p]) for p in ALL_PLACEMENTS if cnt[p]}
+                for role, cnt in sorted(placement_by_role.items())
+            },
             "vault_correct_total": correct_vault,
             "vault_incorrect_total": incorrect_vault,
             "stale_recorded_path_count": len(stale_recorded_path_ids),

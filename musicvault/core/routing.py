@@ -176,6 +176,7 @@ def destination_layer(
     allowlist_folder_ids: Optional[Sequence[str]] = None,
     subgenre: str = "",
     nested_folders: Optional[Mapping[str, Mapping[str, Sequence[str]]]] = None,
+    parent_folder_id_map: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
     """Resolve an existing ``Vault/<Parent>`` or ``Vault/<Parent>/<Subgenre>`` folder.
 
@@ -208,6 +209,19 @@ def destination_layer(
     for folder_name, ids in (vault_folders or {}).items():
         if _vault_parent_folder_key(folder_name) == key:
             folder_ids.extend(str(i) for i in ids)
+    folder_ids = list(dict.fromkeys(folder_ids))
+    # Explicit user-approved parent_folder_id_map may disambiguate multiple verified Vault root-child folders.
+    # Never accepts an ID that is not in the live verified direct-child folder_ids list!
+    resolved_via_user_map = False
+    if len(folder_ids) > 1 and parent_folder_id_map:
+        mapped_id = ""
+        for map_k, map_v in parent_folder_id_map.items():
+            if _vault_parent_folder_key(str(map_k)) == key:
+                mapped_id = str(map_v or "").strip()
+                break
+        if mapped_id and mapped_id in folder_ids:
+            folder_ids = [mapped_id]
+            resolved_via_user_map = True
     current = [str(p) for p in (parents or [])]
     allowlist = {str(a) for a in (allowlist_folder_ids or []) if str(a)}
     parent_folder_id = folder_ids[0] if len(folder_ids) == 1 else ""
@@ -253,6 +267,7 @@ def destination_layer(
         "destination_id": destination,
         "nested": bool(nested_id) and destination == nested_id,
         "subgenre": str(subgenre or ""),
+        "resolved_via_user_map": resolved_via_user_map,
         "reason": reason,
     }
 
@@ -325,6 +340,7 @@ def assess_route(
     allowlist_folder_ids: Optional[Sequence[str]] = None,
     nested_folders: Optional[Mapping[str, Mapping[str, Sequence[str]]]] = None,
     folder_mapping: Optional[Mapping[str, Any]] = None,
+    parent_folder_id_map: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
     """Return the layered, read-only routing decision for one track.
 
@@ -507,6 +523,7 @@ def assess_route(
         allowlist_folder_ids=allowlist_folder_ids,
         subgenre=destination_subgenre,
         nested_folders=nested_folders,
+        parent_folder_id_map=parent_folder_id_map,
     )
     routing["destination"] = destination
 

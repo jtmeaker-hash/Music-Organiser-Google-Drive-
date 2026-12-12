@@ -433,7 +433,9 @@ def test_legacy_with_no_state_and_old_valid_retained(tmp_path: pathlib.Path) -> 
     assert sheets.write_calls == 0
     assert result["manifest"]["db_mutations"] == 0
     assert result["manifest"]["sheet_writes"] == 0
-    assert result["manifest"]["network_requests"] == 0
+    assert result["manifest"]["mutation_requests"] == 0
+    assert result["manifest"]["research_network_requests"] == 0
+    assert result["manifest"]["network_requests"] > 0  # live FakeSheets reads are counted accurately!
 
 
 def test_same_lineage_dedup_and_ai_assertion_rejected() -> None:

@@ -20,6 +20,7 @@ SONOVAULT_PAID_TTL_DAYS = 365
 
 ALWAYS_OPEN_FAMILIES: frozenset[str] = frozenset({
     "musicbrainz",
+    "acousticbrainz",
     "local_acoustic",
     "embedded",
     "manual",
@@ -55,6 +56,27 @@ PROVIDER_LICENSING_REGISTRY: Dict[str, Dict[str, Any]] = {
         "requires_explicit_clearance": False,
         "permitted_sheet_fields": ("subgenre",),
         "summary": "Track identity/ISRC & subgenre corroboration permitted; standalone artist-derived genre held LOW.",
+    },
+    "acousticbrainz": {
+        "status": "VERIFIED_OPEN_CC0",
+        "license": "CC0 1.0 Universal (Archived Low-Level Audio Features)",
+        "allows_raw_cache": True,
+        "allows_permanent_sheet_write": True,
+        "requires_explicit_clearance": False,
+        "permitted_sheet_fields": ("bpm", "key"),
+        "summary": "CC0 public domain acoustic features keyed by MusicBrainz recording ID (archived 2022).",
+    },
+    "getsongbpm": {
+        "status": "CONDITIONAL_CC_BY_ATTRIBUTION",
+        "license": "CC BY 4.0 (Mandatory Visible Attribution & Backlink to https://getsongbpm.com)",
+        "allows_raw_cache": False,
+        "allows_permanent_sheet_write": True,
+        "requires_explicit_clearance": True,
+        "permitted_sheet_fields": ("bpm", "key"),
+        "summary": (
+            "Song-level BPM and key under CC BY 4.0; requires GETSONGBPM_API_KEY, explicit clearance, "
+            "and mandatory attribution. Shares dataset lineage with GetSongKEY/TuneBat aggregators."
+        ),
     },
     "discogs": {
         "status": "CONDITIONAL_CC0_FACTUAL",
@@ -144,6 +166,9 @@ def verify_provider_licensing(
     reg = PROVIDER_LICENSING_REGISTRY.get(fam)
     if reg is None:
         return False, f"Unrecognized provider '{fam}'; licensing unverified"
+
+    if fam == "getsongbpm":
+        return True, "Verified GetSongBPM CC BY 4.0 with mandatory attribution/backlink (https://getsongbpm.com)"
 
     if fam == "discogs":
         if conn is not None:
@@ -237,8 +262,8 @@ def resolve_cleared_families(
                 "reason": msg,
             }
         elif fam in requested and config is None:
-            # Config-less unit-test call with explicit_cleared_providers: verify Discogs/open only
-            ok = fam == "discogs"
+            # Config-less unit-test call with explicit_cleared_providers: verify Discogs/GetSongBPM/open only
+            ok = fam in ("discogs", "getsongbpm")
             if ok:
                 cleared.add(fam)
             audit[fam] = {
