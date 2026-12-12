@@ -10,12 +10,13 @@
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
+  <a class="skip-link" href="#app-main">Skip to content</a>
   <header class="topbar">
     <div class="topbar-row">
       <div class="brand">
         <span class="brand-dot" aria-hidden="true"></span>
         <span class="brand-title">MusicVault Local</span>
-        <span id="badge-version" class="pill pill-muted">v0.1.1-alpha</span>
+        <span id="badge-version" class="pill pill-muted">v0.2.0-alpha</span>
       </div>
       <div class="topbar-badges">
         <span id="badge-readonly" class="pill pill-green">READ-ONLY</span>
@@ -24,44 +25,85 @@
       </div>
     </div>
     <div id="meta-strip" class="meta-strip">Loading database identity…</div>
-    <nav class="subnav" aria-label="Secondary views">
+    <nav class="subnav" aria-label="More views">
       <button type="button" class="subnav-btn" data-view="sheet">Sheet</button>
-      <button type="button" class="subnav-btn" data-view="organisation">Organisation</button>
+      <button type="button" class="subnav-btn" data-view="engine">Engine</button>
+      <button type="button" class="subnav-btn" data-view="activity">Activity</button>
       <button type="button" class="subnav-btn" data-view="settings">Info &amp; Glossary</button>
     </nav>
   </header>
 
   <main id="app-main" class="main-container">
     <div id="global-error" class="alert alert-red hidden" role="alert"></div>
+    <div id="shell-incompatible" class="alert alert-red hidden" role="alert"></div>
 
-    <!-- DASHBOARD VIEW -->
+    <!-- DASHBOARD -->
     <section id="view-dashboard" class="view active" aria-label="Dashboard">
       <div class="section-head">
         <h1>Library Dashboard</h1>
         <select id="dash-scope" class="select-sm" aria-label="Scope filter">
           <option value="all">Scope: All (Source + Vault)</option>
-          <option value="source">Scope: Source Only</option>
-          <option value="vault">Scope: Vault Only</option>
+          <option value="source">Scope: Source only</option>
+          <option value="vault">Scope: Vault only</option>
         </select>
       </div>
+      <div id="dash-basis" class="basis-strip" role="status">Current local DB snapshot — loading…</div>
       <div id="dash-status" class="view-status" role="status">Loading library snapshot. The first load builds the whole library once.</div>
       <div id="dash-kpis" class="kpi-grid"></div>
+
       <div class="card">
-        <h2>Per-Field Coverage (Counts &amp; Denominators)</h2>
-        <p class="card-sub">Usable/accepted engine values vs durable DB decisions vs conflicts. Live Sheet sync is unavailable in read-only v0.1.0 alpha.</p>
-        <div class="chart-wrap"><canvas id="chart-coverage"></canvas></div>
+        <h2>Metadata states by field</h2>
+        <p class="card-sub">Five different quantities, never one accuracy score. Sheet column is unavailable in this read-only candidate.</p>
+        <div class="table-wrap">
+          <table class="data-table" id="dash-metadata-table">
+            <caption class="sr-only">Metadata state counts per field</caption>
+            <thead>
+              <tr>
+                <th scope="col">Field</th>
+                <th scope="col">Populated</th>
+                <th scope="col">Proposed</th>
+                <th scope="col">Accepted</th>
+                <th scope="col">Durable</th>
+                <th scope="col">Written in Sheet</th>
+                <th scope="col">Conflicts</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <p id="dash-metadata-note" class="muted"></p>
+      </div>
+
+      <div class="card">
+        <h2>Physical placement</h2>
+        <p class="card-sub" id="dash-placement-sub">Observed from the local DB snapshot. Nothing is moved by this app.</p>
+        <div id="dash-placement" class="bar-list"></div>
+        <div id="dash-held-reasons" class="chip-row"></div>
+      </div>
+
+      <div class="card">
+        <h2>Per-field coverage</h2>
+        <p class="card-sub">Usable/accepted engine values vs durable DB decisions vs conflicts. Live Sheet sync is not read.</p>
+        <div class="chart-wrap"><canvas id="chart-coverage" aria-label="Field coverage chart" role="img"></canvas></div>
         <div id="chart-coverage-fallback" class="chart-fallback hidden" role="status"></div>
         <div id="dash-field-table" class="field-list"></div>
       </div>
+
       <div class="card">
-        <h2>Source + Vault Membership Union</h2>
-        <div class="chart-wrap chart-sm"><canvas id="chart-membership"></canvas></div>
+        <h2>Source + Vault membership union</h2>
+        <div class="chart-wrap chart-sm"><canvas id="chart-membership" aria-label="Membership chart" role="img"></canvas></div>
         <div id="chart-membership-fallback" class="chart-fallback hidden" role="status"></div>
         <div id="dash-membership-links" class="chip-row"></div>
       </div>
+
+      <div class="card">
+        <h2>Research and identity</h2>
+        <div id="dash-research" class="kv-list"></div>
+        <div id="dash-caveats" class="kv-list"></div>
+      </div>
     </section>
 
-    <!-- LIBRARY VIEW -->
+    <!-- LIBRARY -->
     <section id="view-library" class="view" aria-label="Library Browser">
       <div class="section-head">
         <h1>Library Tracks</h1>
@@ -69,39 +111,86 @@
       </div>
       <div id="lib-status" class="view-status hidden" role="status"></div>
       <div class="filter-bar">
-        <input id="lib-search" type="search" placeholder="Search artist, title, filename, or exact ID…" aria-label="Search tracks">
+        <input id="lib-search" type="search" placeholder="Search artist, title, filename or exact ID" aria-label="Search tracks">
         <div class="filter-row">
           <select id="lib-membership" aria-label="Membership filter">
-            <option value="">All locations</option>
+            <option value="">All membership</option>
             <option value="source">Source</option>
             <option value="vault">Vault</option>
             <option value="conflict">Conflict</option>
             <option value="unknown">Unknown</option>
           </select>
+          <select id="lib-scope" aria-label="Scope filter">
+            <option value="">Scope: all</option>
+            <option value="source">Scope: Source</option>
+            <option value="vault">Scope: Vault</option>
+          </select>
+          <select id="lib-placement" aria-label="Organisation placement filter">
+            <option value="">All placements</option>
+            <option value="membership_conflict">Membership conflict</option>
+            <option value="membership_unknown">Membership unknown</option>
+            <option value="source_waiting">Source (not routed)</option>
+            <option value="source_path_unknown">Source, path unknown</option>
+            <option value="vault_correct_parent">Vault, parent correct</option>
+            <option value="vault_correct_nested">Vault, parent correct (nested)</option>
+            <option value="vault_correction_ready">Vault, correction eligible</option>
+            <option value="vault_correction_held">Vault, correction held</option>
+            <option value="vault_unclassified">Vault, no parent genre</option>
+            <option value="vault_placement_unknown">Vault, path unknown</option>
+          </select>
           <select id="lib-state" aria-label="Metadata state filter">
             <option value="">All states</option>
-            <option value="missing_key">Missing Key</option>
+            <option value="missing_key">Missing key</option>
             <option value="missing_bpm">Missing BPM</option>
-            <option value="missing_genre">Missing Genre</option>
-            <option value="locked">Manual Locked</option>
+            <option value="missing_genre">Missing genre</option>
+            <option value="locked">Manual locked</option>
+          </select>
+          <select id="lib-confidence" aria-label="Confidence filter">
+            <option value="">All confidence</option>
+            <option value="HIGH">HIGH</option>
+            <option value="MEDIUM">MEDIUM</option>
+            <option value="LOW">LOW</option>
           </select>
           <select id="lib-recon" aria-label="Reconciliation filter">
             <option value="">All reconciliation</option>
             <option value="conflicts_review">Conflicts</option>
-            <option value="eligible_upgrades_preview_only">Upgrades (Preview)</option>
-            <option value="fill_gaps">Fill Gaps</option>
-            <option value="same_value_provenance_improvements">Same-Value Provenance</option>
-            <option value="protected_manual">Protected Manual</option>
-            <option value="unknown_legacy_provenance">Unknown Legacy</option>
+            <option value="eligible_upgrades_preview_only">Upgrades (preview)</option>
+            <option value="fill_gaps">Fill gaps</option>
+            <option value="same_value_provenance_improvements">Same-value provenance</option>
+            <option value="protected_manual">Protected manual</option>
+            <option value="unknown_legacy_provenance">Unknown legacy</option>
           </select>
           <select id="lib-sort" aria-label="Sort tracks">
-            <option value="name">Sort: Name</option>
-            <option value="artist">Sort: Artist</option>
-            <option value="genre">Sort: Genre</option>
+            <option value="name">Sort: name</option>
+            <option value="artist">Sort: artist</option>
+            <option value="title">Sort: title</option>
+            <option value="genre">Sort: parent genre</option>
             <option value="bpm">Sort: BPM</option>
-            <option value="key">Sort: Key</option>
-            <option value="role">Sort: Role</option>
+            <option value="key">Sort: key</option>
+            <option value="role">Sort: membership</option>
           </select>
+          <select id="lib-order" aria-label="Sort order">
+            <option value="asc">Ascending</option>
+            <option value="desc">Descending</option>
+          </select>
+        </div>
+        <div class="filter-row filter-row-3">
+          <input id="lib-genre" type="text" placeholder="Parent genre" aria-label="Parent genre filter">
+          <input id="lib-subgenre" type="text" placeholder="Subgenre (optional)" aria-label="Subgenre filter">
+          <input id="lib-key" type="text" placeholder="Camelot key (8A)" aria-label="Camelot key filter" maxlength="8">
+          <input id="lib-bpm-min" type="number" inputmode="numeric" placeholder="BPM min" aria-label="Minimum BPM" min="0" max="400">
+          <input id="lib-bpm-max" type="number" inputmode="numeric" placeholder="BPM max" aria-label="Maximum BPM" min="0" max="400">
+        </div>
+        <fieldset class="check-group">
+          <legend>Missing accepted value</legend>
+          <label><input type="checkbox" id="lib-missing-genre" value="genre"> Genre</label>
+          <label><input type="checkbox" id="lib-missing-subgenre" value="subgenre"> Subgenre</label>
+          <label><input type="checkbox" id="lib-missing-bpm" value="bpm"> BPM</label>
+          <label><input type="checkbox" id="lib-missing-key" value="key"> Key</label>
+        </fieldset>
+        <div class="check-group">
+          <label><input type="checkbox" id="lib-conflicts"> Conflicts only</label>
+          <label><input type="checkbox" id="lib-caveats"> Identity caveats only</label>
         </div>
       </div>
       <div id="lib-list" class="track-list"></div>
@@ -112,7 +201,7 @@
       </div>
     </section>
 
-    <!-- RECONCILIATION VIEW -->
+    <!-- RECONCILIATION -->
     <section id="view-reconciliation" class="view" aria-label="Reconciliation">
       <div class="section-head">
         <h1>Reconciliation</h1>
@@ -120,12 +209,80 @@
       </div>
       <div id="recon-status" class="view-status hidden" role="status"></div>
       <div id="recon-notice" class="alert alert-amber"></div>
+      <div id="recon-counts" class="kv-list"></div>
       <div id="recon-buckets" class="chip-row"></div>
+      <div class="filter-row filter-row-3">
+        <select id="recon-field" aria-label="Field filter">
+          <option value="">All fields</option>
+          <option value="genre">Parent genre</option>
+          <option value="subgenre">Subgenre</option>
+          <option value="bpm">BPM</option>
+          <option value="key">Key</option>
+        </select>
+        <select id="recon-bucket-select" aria-label="Action filter">
+          <option value="">All actions</option>
+          <option value="conflicts_review">Conflicts</option>
+          <option value="eligible_upgrades_preview_only">Upgrades (preview)</option>
+          <option value="fill_gaps">Fill gaps</option>
+          <option value="same_value_provenance_improvements">Same-value provenance</option>
+          <option value="protected_manual">Protected manual</option>
+          <option value="unknown_legacy_provenance">Unknown legacy</option>
+          <option value="weaker_retained">Weaker retained</option>
+          <option value="unavailable_or_missing">Unavailable / missing</option>
+        </select>
+        <select id="recon-confidence" aria-label="Confidence filter">
+          <option value="">All confidence</option>
+          <option value="HIGH">HIGH</option>
+          <option value="MEDIUM">MEDIUM</option>
+          <option value="LOW">LOW</option>
+        </select>
+      </div>
       <div id="recon-list" class="track-list"></div>
+      <div class="pager">
+        <button id="recon-prev" type="button" class="btn-secondary">Previous</button>
+        <span id="recon-page-info" class="muted">Page 1</span>
+        <button id="recon-next" type="button" class="btn-secondary">Next</button>
+      </div>
     </section>
 
-    <!-- ENGINE VIEW -->
-    <section id="view-engine" class="view" aria-label="Engine & History">
+    <!-- ORGANISATION -->
+    <section id="view-organisation" class="view" aria-label="Organisation">
+      <div class="section-head">
+        <h1>Organisation</h1>
+        <span class="pill pill-amber">OBSERVED SNAPSHOT</span>
+      </div>
+      <div id="org-status" class="view-status hidden" role="status"></div>
+      <div class="alert alert-amber" id="org-notice">
+        Read-only placement preview from the local database. No folder is created, renamed or moved, and no live Drive preflight runs.
+      </div>
+      <div id="org-tiles" class="kpi-grid"></div>
+      <div id="org-quantities" class="bar-list"></div>
+      <div id="org-states" class="chip-row"></div>
+      <div id="org-holds" class="kv-list"></div>
+      <div id="org-list" class="track-list"></div>
+      <div class="pager">
+        <button id="org-prev" type="button" class="btn-secondary">Previous</button>
+        <span id="org-page-info" class="muted">Page 1</span>
+        <button id="org-next" type="button" class="btn-secondary">Next</button>
+      </div>
+    </section>
+
+    <!-- PROGRESS HISTORY -->
+    <section id="view-progress" class="view" aria-label="Progress History">
+      <div class="section-head">
+        <h1>Progress History</h1>
+        <span class="pill pill-muted">DATED REPORTS ONLY</span>
+      </div>
+      <div id="progress-status" class="view-status hidden" role="status"></div>
+      <div id="progress-notice" class="alert alert-amber"></div>
+      <div id="progress-files" class="card"></div>
+      <div id="progress-series" class="progress-series"></div>
+      <div id="progress-discontinuities" class="card"></div>
+      <div id="progress-empty" class="empty-state hidden">No comparable history.</div>
+    </section>
+
+    <!-- ENGINE -->
+    <section id="view-engine" class="view" aria-label="Engine">
       <div class="section-head">
         <h1>Engine &amp; History</h1>
         <span id="engine-status-pill" class="pill pill-green">READ-ONLY</span>
@@ -133,27 +290,30 @@
       <div id="engine-status" class="view-status hidden" role="status"></div>
       <div id="engine-health-card" class="card"></div>
       <div class="card">
-        <h2>Recorded Run History</h2>
-        <p class="card-sub">Built strictly from persisted timestamped database runs. Never shows invented demo points.</p>
+        <h2>Recorded scan and replay runs</h2>
+        <p class="card-sub">Built only from persisted, timestamped database runs. No invented points.</p>
         <div id="history-empty" class="empty-state hidden">No persisted historical runs recorded in this database.</div>
         <div id="history-chart-wrap" class="chart-wrap hidden"><canvas id="chart-history"></canvas></div>
         <div id="history-chart-fallback" class="chart-fallback hidden" role="status"></div>
+        <div id="engine-history-list" class="kv-list"></div>
       </div>
       <div id="engine-providers-card" class="card"></div>
+      <div id="engine-caps-card" class="card"></div>
     </section>
 
-    <!-- ACTIVITY VIEW -->
+    <!-- ACTIVITY -->
     <section id="view-activity" class="view" aria-label="Activity">
       <div class="section-head">
         <h1>Live &amp; Persisted Activity</h1>
         <span class="pill pill-muted">Polls every 8s when visible</span>
       </div>
       <div id="activity-status" class="view-status hidden" role="status"></div>
+      <div id="activity-telemetry" class="kv-list"></div>
       <div id="activity-live" class="card"></div>
       <div id="activity-runs" class="card"></div>
     </section>
 
-    <!-- SHEET SECONDARY VIEW -->
+    <!-- SHEET -->
     <section id="view-sheet" class="view" aria-label="Sheet Status">
       <div class="section-head">
         <h1>Sheet Status</h1>
@@ -163,17 +323,7 @@
       <div id="sheet-content" class="card"></div>
     </section>
 
-    <!-- ORGANISATION SECONDARY VIEW -->
-    <section id="view-organisation" class="view" aria-label="Organisation & Routing">
-      <div class="section-head">
-        <h1>Organisation &amp; Routing</h1>
-        <span class="pill pill-amber">OBSERVED SNAPSHOT</span>
-      </div>
-      <div id="org-status" class="view-status hidden" role="status"></div>
-      <div id="org-content" class="card"></div>
-    </section>
-
-    <!-- SETTINGS / INFO / GLOSSARY SECONDARY VIEW -->
+    <!-- SETTINGS / INFO -->
     <section id="view-settings" class="view" aria-label="Settings and Glossary">
       <div class="section-head">
         <h1>Runtime Info &amp; Glossary</h1>
@@ -196,13 +346,13 @@
     </div>
   </div>
 
-  <!-- BOTTOM NAVIGATION -->
+  <!-- PRIMARY NAVIGATION -->
   <nav class="bottom-nav" aria-label="Primary navigation">
     <button type="button" class="nav-btn active" data-view="dashboard"><span>Dashboard</span></button>
     <button type="button" class="nav-btn" data-view="library"><span>Library</span></button>
     <button type="button" class="nav-btn" data-view="reconciliation"><span>Reconcile</span></button>
-    <button type="button" class="nav-btn" data-view="engine"><span>Engine</span></button>
-    <button type="button" class="nav-btn" data-view="activity"><span>Activity</span></button>
+    <button type="button" class="nav-btn" data-view="organisation"><span>Organise</span></button>
+    <button type="button" class="nav-btn" data-view="progress"><span>History</span></button>
   </nav>
 
   <script src="/static/vendor/chart.umd.min.js" defer></script>

@@ -1,0 +1,139 @@
+{
+  "schema": "musicvault-local-benchmark/1",
+  "generated_utc": "2026-12-12T08:08:52Z",
+  "note": "Isolated synthetic 2295-track snapshot. No production database, no track-level private data, no credentials, no Android device.",
+  "environment": {
+    "cpu_arch": "x86_64",
+    "python": "3.12.3",
+    "platform": "Linux-7.0.0-38-generic-x86_64-with-glibc2.39",
+    "engine_version": "2.2.8.1",
+    "device": "cloud x86_64 Linux VM (NOT the owner's Android/ARM device)"
+  },
+  "snapshot": {
+    "stored_tracks": 2295,
+    "source": 764,
+    "vault": 1373,
+    "in_scope_views": 2153,
+    "overlap_conflicts": 16,
+    "candidates": 3949,
+    "manual_locks": 280,
+    "db_bytes": 2949120,
+    "track_names": "synthetic, redacted"
+  },
+  "candidate_v0_2_0": {
+    "label": "candidate_v0_2_0",
+    "app_version": "0.2.0-alpha.1",
+    "cold_dashboard_seconds": [
+      3.183,
+      3.145,
+      3.413
+    ],
+    "cold_dashboard_median": 3.183,
+    "cold_dashboard_range": [
+      3.145,
+      3.413
+    ],
+    "cold_snapshot_build_seconds": [
+      3.183,
+      3.145,
+      3.413
+    ],
+    "canonical_builds_per_dashboard": [
+      1,
+      1,
+      1
+    ],
+    "completion_reports_per_dashboard": [
+      1,
+      1,
+      1
+    ],
+    "select_statements_per_dashboard": [
+      238,
+      238,
+      238
+    ],
+    "warm_navigation_seconds": 0.003,
+    "warm": {
+      "overview": {
+        "median": 0.003,
+        "min": 0.002,
+        "max": 0.003
+      },
+      "coverage": {
+        "median": 0.002,
+        "min": 0.002,
+        "max": 0.002
+      },
+      "tracks": {
+        "median": 0.004,
+        "min": 0.003,
+        "max": 0.004
+      },
+      "reconciliation": {
+        "median": 0.017,
+        "min": 0.017,
+        "max": 0.022
+      },
+      "routing": {
+        "median": 0.003,
+        "min": 0.003,
+        "max": 0.003
+      },
+      "organisation": {
+        "median": 0.006,
+        "min": 0.005,
+        "max": 0.008
+      },
+      "activity": {
+        "median": 0.004,
+        "min": 0.004,
+        "max": 0.004
+      },
+      "search": {
+        "median": 0.003,
+        "min": 0.003,
+        "max": 0.004
+      },
+      "overview_vault_scope": {
+        "median": 0.002,
+        "min": 0.002,
+        "max": 0.002
+      }
+    },
+    "payload_bytes": {
+      "overview": 9406,
+      "coverage": 1779,
+      "tracks_page_25": 14113,
+      "reconciliation_page_40": 26824,
+      "organisation_page_25": 20569,
+      "activity": 4587
+    },
+    "concurrent": {
+      "3x_dashboard_seconds": 0.056,
+      "per_client_max": 0.054
+    },
+    "health_during_cold_median": 0.007,
+    "health_during_cold_seconds": [
+      0.007,
+      0.007,
+      0.006
+    ],
+    "rss_after_build_mb": [
+      127.9,
+      149.4,
+      177.7
+    ]
+  },
+  "comparison_v0_1_1": {
+    "source": "docs/benchmark_local_app_v0.1.1.json (same synthetic shape, earlier VM run)",
+    "cold_dashboard_median_seconds": 2.523,
+    "warm_navigation_median_seconds": 0.002,
+    "note": "v0.2.0 cold build is 0.66 s slower because each canonical view now derives identity caveats, organisation state/holds and the extra aggregate blocks. Warm navigation stays ~3 ms."
+  },
+  "goals": {
+    "warm_navigation_under_1s": true,
+    "cold_dashboard_under_5s": true,
+    "measured_on_android_arm": false
+  }
+}

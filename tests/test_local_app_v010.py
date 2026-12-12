@@ -536,8 +536,8 @@ def test_packaged_static_assets_and_version_discipline() -> None:
     from musicvault.db import SCHEMA_VERSION
 
     assert ENGINE_VERSION == "2.2.8.1"
-    # v0.1.1 hotfix increments only the app version (engine release + schema stay unchanged).
-    assert APP_VERSION == "0.1.1-alpha.1"
+    # v0.2.0 increments only the app version (engine release + schema stay unchanged).
+    assert APP_VERSION == "0.2.0-alpha.1"
     assert SCHEMA_VERSION == 4
 
     required_assets = [

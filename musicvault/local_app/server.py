@@ -73,6 +73,7 @@ def create_app(
     db_path: pathlib.Path | str,
     config_dir: Optional[pathlib.Path | str] = None,
     export_dir: Optional[pathlib.Path | str] = None,
+    report_dir: Optional[pathlib.Path | str] = None,
     demo_mode: bool = False,
     require_session_cookie: bool = False,
 ) -> FastAPI:
@@ -81,6 +82,7 @@ def create_app(
         db_path=db_path,
         config_dir=config_dir,
         export_dir=export_dir,
+        report_dir=report_dir,
         demo_mode=demo_mode,
     )
     session_token = secrets.token_urlsafe(24)
@@ -203,7 +205,11 @@ def create_app(
     @app.get("/api/v1/health")
     def api_health() -> Dict[str, Any]:
         # Deliberately cheap and independent of the shared snapshot build.
-        return adapter.get_health()
+        health = adapter.get_health()
+        # The shell uses this pair to refuse to run against an incompatible server build.
+        health["shell_api_contract"] = "v1"
+        health["app_build"] = APP_VERSION
+        return health
 
     @app.get("/api/v1/snapshot")
     def api_snapshot() -> Dict[str, Any]:
@@ -232,6 +238,7 @@ def create_app(
     def api_tracks(
         q: str = Query(default="", max_length=120),
         membership: str = Query(default="", max_length=32),
+        scope: str = Query(default="", pattern="^(|all|source|vault)$"),
         genre: str = Query(default="", max_length=64),
         subgenre: str = Query(default="", max_length=64),
         field_state: str = Query(default="", max_length=32),
@@ -240,15 +247,24 @@ def create_app(
         hold_reason: str = Query(default="", max_length=64),
         discrepancy: bool = Query(default=False),
         reconciliation_status: str = Query(default="", max_length=64),
+        bpm_min: Optional[int] = Query(default=None, ge=0, le=400),
+        bpm_max: Optional[int] = Query(default=None, ge=0, le=400),
+        key: str = Query(default="", max_length=8),
+        missing: str = Query(default="", max_length=64),
+        conflicts: bool = Query(default=False),
+        identity_caveats: bool = Query(default=False),
+        placement: str = Query(default="", max_length=64),
         sort: str = Query(default="name", max_length=32),
         order: str = Query(default="asc", pattern="^(asc|desc)$"),
         page: int = Query(default=1, ge=1, le=10000),
         page_size: int = Query(default=25, ge=1, le=100),
     ) -> Dict[str, Any]:
+        missing_fields = [m for m in missing.split(",") if m.strip() in ("genre", "subgenre", "bpm", "key")]
         return _safe_api_call(
             lambda: adapter.list_tracks(
                 q=q,
                 membership=membership,
+                scope=scope,
                 genre=genre,
                 subgenre=subgenre,
                 field_state=field_state,
@@ -257,6 +273,13 @@ def create_app(
                 hold_reason=hold_reason,
                 discrepancy_only=discrepancy,
                 reconciliation_status=reconciliation_status,
+                bpm_min=bpm_min,
+                bpm_max=bpm_max,
+                key=key,
+                missing_fields=missing_fields,
+                conflicts_only=conflicts,
+                identity_caveats_only=identity_caveats,
+                placement=placement,
                 sort=sort,
                 order=order,
                 page=page,
@@ -274,10 +297,31 @@ def create_app(
     @app.get("/api/v1/reconciliation")
     def api_reconciliation(
         bucket: str = Query(default="", max_length=64),
+        field: str = Query(default="", max_length=32),
+        confidence: str = Query(default="", max_length=16),
         page: int = Query(default=1, ge=1, le=10000),
         page_size: int = Query(default=25, ge=1, le=100),
     ) -> Dict[str, Any]:
-        return _safe_api_call(lambda: adapter.get_reconciliation(bucket=bucket, page=page, page_size=page_size))
+        return _safe_api_call(
+            lambda: adapter.get_reconciliation(
+                bucket=bucket, field=field, confidence=confidence, page=page, page_size=page_size
+            )
+        )
+
+    @app.get("/api/v1/organisation")
+    def api_organisation(
+        scope: str = Query(default="all", pattern="^(all|source|vault|destination)$"),
+        state: str = Query(default="", max_length=64),
+        page: int = Query(default=1, ge=1, le=10000),
+        page_size: int = Query(default=25, ge=1, le=100),
+    ) -> Dict[str, Any]:
+        return _safe_api_call(
+            lambda: adapter.get_organisation(scope=scope, state=state, page=page, page_size=page_size)
+        )
+
+    @app.get("/api/v1/progress-history")
+    def api_progress_history() -> Dict[str, Any]:
+        return _safe_api_call(adapter.get_progress_history)
 
     @app.get("/api/v1/reconciliation/{stable_id}")
     def api_reconciliation_detail(stable_id: str) -> Dict[str, Any]:
@@ -321,6 +365,12 @@ def build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--db", type=str, required=True, help="Explicit path to existing SQLite DB (read-only; never created)")
     parser.add_argument("--config-dir", type=str, default="", help="Optional config directory for read-only policy & live_progress")
     parser.add_argument("--export-dir", type=str, default="", help="Optional export directory for read-only manifest status")
+    parser.add_argument(
+        "--report-dir",
+        type=str,
+        default="",
+        help="Optional directory of dated benchmark JSON reports for the read-only Progress History view",
+    )
     parser.add_argument("--host", type=str, default=DEFAULT_HOST, help="Bind host (must be 127.0.0.1)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Bind port (default: 8765)")
     parser.add_argument("--demo-mode", action="store_true", help="Label UI explicitly as synthetic demo/fixture data")
@@ -343,6 +393,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         db_path=db_p,
         config_dir=pathlib.Path(args.config_dir).expanduser() if args.config_dir else None,
         export_dir=pathlib.Path(args.export_dir).expanduser() if args.export_dir else None,
+        report_dir=pathlib.Path(args.report_dir).expanduser() if args.report_dir else None,
         demo_mode=bool(args.demo_mode),
         require_session_cookie=True,
     )

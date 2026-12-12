@@ -1,7 +1,7 @@
-// MusicVault Local v0.1.1-alpha.1 Service Worker
-// Caches ONLY the versioned static shell. NEVER caches /api/* private data!
+// MusicVault Local v0.2.0-alpha.1 Service Worker
+// Caches ONLY the versioned static shell. NEVER caches /api/* private data.
 const CACHE_PREFIX = "musicvault-local-shell-";
-const SHELL_CACHE = "musicvault-local-shell-v0.1.1-alpha.1";
+const SHELL_CACHE = "musicvault-local-shell-v0.2.0-alpha.1";
 const SHELL_ASSETS = [
   "/",
   "/static/styles.css",
@@ -32,15 +32,15 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
-  // NEVER cache API data or non-GET requests
+  // NEVER cache API data or non-GET requests.
   if (event.request.method !== "GET" || url.pathname.startsWith("/api/")) {
     return;
   }
   if (url.origin !== self.location.origin) {
     return;
   }
-  // Network-first shell: a new candidate build is picked up immediately after a restart, and the
-  // cached copy is used only when the local server is not reachable.
+  // Network-first shell: a restarted server is picked up immediately, and the cached copy is used
+  // only when the local server is not reachable. app.js then refuses a mismatched server build.
   event.respondWith(
     fetch(event.request)
       .then((response) => {

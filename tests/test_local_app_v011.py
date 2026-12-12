@@ -101,7 +101,14 @@ def test_exact_parity_against_uncached_canonical_build(tmp_path: pathlib.Path) -
 
     for scope in ALL_SCOPES:
         ov = _strip(client.get(f"/api/v1/overview?scope={scope}").json())
-        assert ov == base["overviews"][scope], scope
+        # v0.2.0 adds keys; every v0.1.1 key must keep its exact value. The build timestamp inside
+        # ``basis`` is new and differs between two builds by design, so it is excluded.
+        legacy_expected = base["overviews"][scope]
+        ov.get("basis", {}).pop("as_of_utc", None)
+        legacy_expected = dict(legacy_expected)
+        legacy_expected["basis"] = dict(legacy_expected.get("basis") or {})
+        legacy_expected["basis"].pop("as_of_utc", None)
+        assert {k: ov[k] for k in legacy_expected} == legacy_expected, scope
         cov = _strip(client.get(f"/api/v1/coverage?scope={scope}").json())
         assert cov == base["coverage"][scope], scope
 
@@ -473,11 +480,11 @@ def test_frontend_loading_states_abort_controls_and_service_worker_version() -> 
         assert "innerHTML" not in txt
         assert "https://" not in txt and "http://" not in txt
     # Service worker: versioned cache, obsolete owned entries removed, API never cached.
-    assert 'musicvault-local-shell-v0.1.1-alpha.1' in sw
+    assert 'musicvault-local-shell-v0.2.0-alpha.1' in sw
     assert 'url.pathname.startsWith("/api/")' in sw
     assert "caches.delete" in sw
     assert "CACHE_PREFIX" in sw
-    assert APP_VERSION == "0.1.1-alpha.1"
+    assert APP_VERSION == "0.2.0-alpha.1"
 
 
 def test_snapshot_cache_unit_semantics(tmp_path: pathlib.Path) -> None:

@@ -36,6 +36,9 @@ ENDPOINTS = [
     ("tracks", "/api/v1/tracks?page_size=25"),
     ("reconciliation", "/api/v1/reconciliation?page_size=40"),
     ("routing", "/api/v1/routing"),
+    # v0.2.0 views: measured with the same shared snapshot, never a rebuild per route.
+    ("organisation", "/api/v1/organisation?page_size=25"),
+    ("activity", "/api/v1/activity"),
 ]
 
 COUNTED: Dict[str, int] = {"builds": 0, "completion_reports": 0, "selects": 0}
@@ -74,9 +77,17 @@ def _count_sql(statement: str) -> None:
         COUNTED["selects"] += 1
 
 
+REPORT_DIR: pathlib.Path | None = None
+
+
 class Server:
     def __init__(self, db: pathlib.Path, port: int = 0) -> None:
-        self.app = create_app(db_path=db, config_dir=db.parent / "cfg", require_session_cookie=True)
+        self.app = create_app(
+            db_path=db,
+            config_dir=db.parent / "cfg",
+            report_dir=REPORT_DIR,
+            require_session_cookie=True,
+        )
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.bind(("127.0.0.1", port))
             self.port = s.getsockname()[1]
@@ -120,6 +131,15 @@ def _timed(client: httpx.Client, path: str) -> Dict[str, Any]:
     return {"status": r.status_code, "seconds": round(elapsed, 3), "bytes": len(r.content)}
 
 
+def _rss_mb() -> float:
+    try:
+        import resource
+
+        return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
 def cold_run(db: pathlib.Path, lite: bool = False) -> Dict[str, Any]:
     """Fresh app instance: first dashboard load exactly as the browser does it (overview + coverage)."""
     out: Dict[str, Any] = {}
@@ -138,9 +158,11 @@ def cold_run(db: pathlib.Path, lite: bool = False) -> Dict[str, Any]:
         out["builds_dashboard"] = COUNTED["builds"]
         out["completion_reports_dashboard"] = COUNTED["completion_reports"]
         out["selects_dashboard"] = COUNTED["selects"]
+        out["rss_after_build_mb"] = _rss_mb()
         for name, path in (ENDPOINTS[:1] if lite else ENDPOINTS):
             r = _timed(client, path)
             out[f"{name}_warm_after_cold"] = r["seconds"]
+            out[f"{name}_bytes"] = r["bytes"]
         out["total_unique_track_ids"] = ov.json().get("union_membership", {}).get("total_unique_track_ids")
     return out
 
@@ -233,9 +255,12 @@ def main() -> int:
     parser.add_argument("--label", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--report-dir", default="", help="Optional dated report directory for Progress History")
     parser.add_argument("--lite", action="store_true", help="Reduced sampling for very slow baselines")
     args = parser.parse_args()
     db = pathlib.Path(args.db).expanduser().resolve()
+    global REPORT_DIR
+    REPORT_DIR = pathlib.Path(args.report_dir).expanduser().resolve() if args.report_dir else None
     original = _install_counters()
     try:
         report: Dict[str, Any] = {
@@ -262,10 +287,15 @@ def main() -> int:
     out.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
     cold = report["cold"]
+    warm_medians = [
+        entry["median"] for entry in report["warm"]["warm"].values() if isinstance(entry.get("median"), (int, float))
+    ]
     print(json.dumps({
         "label": args.label,
         "cold_dashboard": [c["dashboard_cold_seconds"] for c in cold],
         "cold_dashboard_median": round(statistics.median(c["dashboard_cold_seconds"] for c in cold), 3),
+        "warm_navigation_median": round(statistics.median(warm_medians), 3) if warm_medians else None,
+        "rss_after_build_mb": [c.get("rss_after_build_mb") for c in cold],
         "cold_builds_per_dashboard": [c["builds_dashboard"] for c in cold],
         "completion_reports": [c["completion_reports_dashboard"] for c in cold],
         "selects": [c["selects_dashboard"] for c in cold],

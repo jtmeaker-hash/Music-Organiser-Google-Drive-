@@ -1,0 +1,17 @@
+measure,variant,value
+cold_dashboard_seconds,median,3.183
+cold_dashboard_seconds,min,3.145
+cold_dashboard_seconds,max,3.413
+warm_navigation_seconds,median_of_view_medians,0.003
+warm_overview_seconds,median,0.003
+warm_coverage_seconds,median,0.002
+warm_tracks_seconds,median,0.004
+warm_reconciliation_seconds,median,0.017
+warm_routing_seconds,median,0.003
+warm_organisation_seconds,median,0.006
+warm_activity_seconds,median,0.004
+warm_search_seconds,median,0.003
+warm_overview_vault_scope_seconds,median,0.002
+canonical_builds_per_dashboard,all_trials,1
+health_during_cold_seconds,median,0.007
+rss_after_build_mb,max,177.7

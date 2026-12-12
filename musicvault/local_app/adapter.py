@@ -58,6 +58,17 @@ from ..core.live_progress import read_live_operations
 from ..core.organizer import _vault_parent_folder_key
 from ..db import SCHEMA_VERSION, Database
 from . import API_VERSION, APP_NAME, APP_VERSION
+from .metrics import (
+    IDENTITY_CAVEAT_DEFINITIONS,
+    ORGANISATION_HOLD_DEFINITIONS,
+    ORGANISATION_QUANTITY_DEFINITIONS,
+    ORGANISATION_STATE_DEFINITIONS,
+    identity_caveats as derive_identity_caveats,
+    organisation_holds as derive_organisation_holds,
+    organisation_state as derive_organisation_state,
+    research_terminality,
+    summarise_report_history,
+)
 
 SUPPORTED_SCHEMA_VERSIONS: Tuple[int, ...] = (SCHEMA_VERSION,)
 SQLITE_TIMEOUT_SECONDS = 3.0
@@ -131,6 +142,18 @@ METRIC_GLOSSARY: List[Dict[str, str]] = [
     {
         "term": "Unknown Legacy Provenance",
         "definition": "A historical value without recorded modern state or source lineage. NOT treated as low confidence or wrong without stronger contradicting evidence.",
+    },
+    {
+        "term": "Populated / Proposed / Accepted / Durable / Written",
+        "definition": "Five separate quantities: populated = a value exists in embedded tags; proposed = a canonical value exists without a stored durable decision; accepted = the canonical engine resolved it under policy; durable = a decision row is stored in the DB; written/verified in Sheet = a live Sheet read-back confirmed it (unavailable here, reported as null).",
+    },
+    {
+        "term": "Classification eligible vs Live preflight ready",
+        "definition": "Classification eligibility means a canonical parent genre is ready for routing. Live preflight ready means the destination folder was verified live. The second is unavailable in this read-only candidate and is reported as null, never 0.",
+    },
+    {
+        "term": "Optional Subgenre",
+        "definition": "Subgenre is complementary. A blank subgenre is not a metadata failure and is never required for parent-genre placement.",
     },
 ]
 
@@ -411,11 +434,14 @@ class ReadOnlyEngineAdapter:
         db_path: pathlib.Path | str,
         config_dir: Optional[pathlib.Path | str] = None,
         export_dir: Optional[pathlib.Path | str] = None,
+        report_dir: Optional[pathlib.Path | str] = None,
         demo_mode: bool = False,
     ) -> None:
         self.db_path = pathlib.Path(db_path)
         self.config_dir = pathlib.Path(config_dir) if config_dir else self.db_path.parent
         self.export_dir = pathlib.Path(export_dir) if export_dir else None
+        # Authorised, dated benchmark/report directory (read-only JSON only). Never the engine DB.
+        self.report_dir = pathlib.Path(report_dir) if report_dir else None
         self.demo_mode = bool(demo_mode)
         self._cache = SnapshotCache(builder=self._build_snapshot, token_fn=self.generation_token)
 
@@ -602,11 +628,15 @@ class ReadOnlyEngineAdapter:
             "dashboard_overview": db_ok,
             "track_browser_and_detail": db_ok,
             "db_reconciliation_view": db_ok,
+            "organisation_view": db_ok,
+            "progress_history_from_reports": bool(self.report_dir),
+            "identity_caveats": db_ok,
             "live_sheet_preflight": False,
             "live_drive_preflight": False,
             "canonical_v229_legacy_reconciliation": False,
+            "canonical_v229_status": "provisional_not_approved",
             "mutations_or_approvals": False,
-            "reason_live_unavailable": "Alpha v0.1.0 is strictly local DB read-only; live Google Sheets/Drive preflight and mutations are disabled.",
+            "reason_live_unavailable": "This read-only candidate is strictly local DB read-only; live Google Sheets/Drive preflight and mutations are disabled.",
         }
 
     def _build_track_views(self, state: Mapping[str, Any]) -> List[Dict[str, Any]]:
@@ -707,8 +737,10 @@ class ReadOnlyEngineAdapter:
             recon_buckets = sorted({rf["bucket"] for rf in recon_fields})
             primary_recon = _pick_primary_recon_bucket(recon_buckets)
 
-            views.append(
-                {
+            # v0.2.0: display-only identity caveats (never an engine decision) and one exclusive
+            # organisation state derived from the canonical role/eligibility above.
+            caveats = derive_identity_caveats(tr.get("artist"), tr.get("title"))
+            view = {
                     "file_id": fid,
                     "name": _text(tr.get("name") or rec.get("name") or fid),
                     "artist": _text(tr.get("artist")),
@@ -742,8 +774,13 @@ class ReadOnlyEngineAdapter:
                     "hydration_status": _text(tr.get("hydration_status")),
                     "research_status": _text(tr.get("research_status")),
                     "last_scanned_utc": _text(tr.get("last_scanned_utc")),
-                }
-            )
+                    "identity_caveats": caveats,
+                    "identity_caveat_codes": [c["code"] for c in caveats],
+            }
+            view["organisation_state"] = derive_organisation_state(view)
+            view["organisation_holds"] = derive_organisation_holds(view)
+            view["organisation_hold_codes"] = [h["code"] for h in view["organisation_holds"]]
+            views.append(view)
         return views
 
     def _reconcile_track_fields(
@@ -866,6 +903,44 @@ class ReadOnlyEngineAdapter:
         placement_counts = Counter(v["observed_placement"] for v in scoped_views)
         recon_counts = Counter(v["reconciliation_status"] for v in scoped_views)
 
+        # v0.2.0: explicit, non-interchangeable aggregates. Each one carries its denominator and a
+        # definition; unavailable live values stay None (never 0).
+        placement = _placement_summary(scoped_views)
+        caveat_views = [v for v in scoped_views if v["identity_caveat_codes"]]
+        caveat_by_code: Counter = Counter()
+        for v in caveat_views:
+            for code in v["identity_caveat_codes"]:
+                caveat_by_code[code] += 1
+
+        metadata_state: Dict[str, Dict[str, Any]] = {}
+        for fname in ("genre", "subgenre", "bpm", "key"):
+            pf = per_field[fname]
+            accepted_n = int(pf["accepted_usable_count"])
+            durable_n = int(pf["durable_decision_count"])
+            accepted_not_durable = sum(
+                1
+                for v in scoped_views
+                if v["fields"][fname]["accepted_value"] and not v["fields"][fname]["durable_value"]
+            )
+            durable_not_accepted = sum(
+                1
+                for v in scoped_views
+                if v["fields"][fname]["durable_value"] and not v["fields"][fname]["accepted_value"]
+            )
+            metadata_state[fname] = {
+                "denominator": denom,
+                "populated_count": pf["populated_embedded_count"],
+                "populated_source": "embedded_tags" if fname != "subgenre" else "not_separately_recorded",
+                "accepted_count": accepted_n,
+                "durable_count": durable_n,
+                "accepted_not_durable_count": accepted_not_durable,
+                "durable_not_accepted_count": durable_not_accepted,
+                "written_verified_in_sheet_count": None,
+                "written_verified_in_sheet_status": "unavailable_live_sheet_not_read",
+                "optional": fname == "subgenre",
+                "blank_is_not_a_failure": fname == "subgenre",
+            }
+
         return {
             "app_version": APP_VERSION,
             "engine_version": ENGINE_VERSION,
@@ -876,6 +951,17 @@ class ReadOnlyEngineAdapter:
             "read_only": True,
             "demo_mode": self.demo_mode,
             "scope": scope,
+            "basis": {
+                "source": "current_local_snapshot",
+                "label": "CURRENT LOCAL DB SNAPSHOT",
+                "as_of_utc": state["observed_utc"],
+                "source_timestamp_utc": schema_info["source_mtime_utc"],
+                "scope": scope,
+                "denominator": denom,
+                "live_preflight_available": False,
+                "live_preflight_reason": "Strictly read-only local candidate: no live Google Sheets or Drive call is made.",
+                "previous_report_used": False,
+            },
             "union_membership": {
                 "total_unique_track_ids": total_unique,
                 "source_only": int(role_counts[MEMBERSHIP_SOURCE]),
@@ -889,7 +975,19 @@ class ReadOnlyEngineAdapter:
                 "denominator": denom,
                 "pct": round((identity_verified_n / denom) * 100.0, 1) if denom else 0.0,
             },
+            "identity_caveats": {
+                "count": len(caveat_views),
+                "denominator": denom,
+                "by_code": dict(caveat_by_code),
+                "definitions": IDENTITY_CAVEAT_DEFINITIONS,
+                "note": (
+                    "Caveats only: a punctuation-only title such as '-' is surfaced for review. The app "
+                    "does not change engine identity policy, acceptance or any stored value."
+                ),
+            },
             "per_field_coverage": per_field,
+            "metadata_state": metadata_state,
+            "placement": placement,
             "parent_routing": {
                 "eligible_local_count": parent_ready_n,
                 "denominator": denom,
@@ -897,6 +995,17 @@ class ReadOnlyEngineAdapter:
                 "live_preflight_status": "unavailable_read_only_alpha",
                 "observed_placements": dict(placement_counts),
             },
+            "routing": {
+                "classification_eligible_count": placement["classification_eligible"],
+                "live_executable_ready_count": None,
+                "live_preflight_status": "unavailable_read_only_alpha",
+                "denominator": denom,
+                "note": (
+                    "Classification eligibility prepares a parent genre. Live execution readiness needs a "
+                    "fresh Drive destination preflight, which this read-only candidate does not perform."
+                ),
+            },
+            "research": research_terminality(v["research_status"] for v in scoped_views),
             "reconciliation_summary": {
                 "by_track_status": dict(recon_counts),
                 "canonical_v229_legacy_reconciliation_available": False,
@@ -932,6 +1041,7 @@ class ReadOnlyEngineAdapter:
         *,
         q: str = "",
         membership: str = "",
+        scope: str = "",
         genre: str = "",
         subgenre: str = "",
         field_state: str = "",
@@ -940,6 +1050,13 @@ class ReadOnlyEngineAdapter:
         hold_reason: str = "",
         discrepancy_only: bool = False,
         reconciliation_status: str = "",
+        bpm_min: Optional[int] = None,
+        bpm_max: Optional[int] = None,
+        key: str = "",
+        missing_fields: Sequence[str] = (),
+        conflicts_only: bool = False,
+        identity_caveats_only: bool = False,
+        placement: str = "",
         sort: str = "name",
         order: str = "asc",
         page: int = 1,
@@ -950,15 +1067,53 @@ class ReadOnlyEngineAdapter:
 
         q_low = q.strip().lower()
         mem_f = membership.strip().lower()
+        scope_f = scope.strip().lower()
         gen_f = genre.strip().lower()
         sub_f = subgenre.strip().lower()
         st_f = field_state.strip().lower()
         conf_f = confidence.strip().upper()
         hold_f = hold_reason.strip().lower()
         recon_f = reconciliation_status.strip().lower()
+        key_f = (canonical_camelot(key) or "").upper() if key.strip() else ""
+        placement_f = placement.strip().lower()
+        missing_wanted = [m.strip().lower() for m in missing_fields if m.strip()]
+
+        def _field_int_bpm(v: Mapping[str, Any]) -> Optional[int]:
+            raw = _text(v["fields"]["bpm"]["accepted_value"])
+            try:
+                return int(round(float(raw)))
+            except (TypeError, ValueError):
+                return None
 
         filtered: List[Dict[str, Any]] = []
         for v in views:
+            if scope_f == "source" and v["membership_role"] != MEMBERSHIP_SOURCE:
+                continue
+            if scope_f == "vault" and v["membership_role"] != MEMBERSHIP_VAULT:
+                continue
+            if placement_f and v.get("organisation_state") != placement_f:
+                continue
+            if bpm_min is not None or bpm_max is not None:
+                value = _field_int_bpm(v)
+                if value is None:
+                    continue
+                if bpm_min is not None and value < int(bpm_min):
+                    continue
+                if bpm_max is not None and value > int(bpm_max):
+                    continue
+            if key_f and _text(v["fields"]["key"]["accepted_value"]) != key_f:
+                continue
+            if missing_wanted and not all(
+                not _text(v["fields"].get(m, {}).get("accepted_value")) for m in missing_wanted if m in ("genre", "subgenre", "bpm", "key")
+            ):
+                continue
+            if conflicts_only and not (
+                any(v["fields"][f]["has_conflict"] for f in ("genre", "subgenre", "bpm", "key"))
+                or any(str(c).startswith("field_conflict") for c in v.get("organisation_hold_codes") or [])
+            ):
+                continue
+            if identity_caveats_only and not v.get("identity_caveats"):
+                continue
             if q_low and not (
                 q_low in v["name"].lower()
                 or q_low in v["artist"].lower()
@@ -984,7 +1139,9 @@ class ReadOnlyEngineAdapter:
                 continue
             if routing_ready is not None and bool(v["parent_routing_eligible_local"]) != bool(routing_ready):
                 continue
-            if hold_f and not any(hold_f in h.lower() for h in v["holds"]) and hold_f not in v["parent_routing_hold"].lower():
+            if hold_f and not any(hold_f in h.lower() for h in v["holds"]) and hold_f not in v["parent_routing_hold"].lower() and not any(
+                hold_f in str(code).lower() for code in v.get("organisation_hold_codes") or []
+            ):
                 continue
             if discrepancy_only and not v["has_discrepancy"]:
                 continue
@@ -1036,9 +1193,14 @@ class ReadOnlyEngineAdapter:
                     "bpm": int(it["fields"]["bpm"]["accepted_value"]) if it["fields"]["bpm"]["accepted_value"].isdigit() else None,
                     "key": it["fields"]["key"]["accepted_value"],
                     "parent_routing_eligible_local": it["parent_routing_eligible_local"],
+                    "parent_routing_hold": it["parent_routing_hold"],
                     "reconciliation_status": it["reconciliation_status"],
                     "has_discrepancy": it["has_discrepancy"],
                     "holds": it["holds"],
+                    "identity_caveats": it["identity_caveats"],
+                    "placement_state": it["organisation_state"],
+                    "observed_placement": it["observed_placement"],
+                    "organisation_hold_codes": it.get("organisation_hold_codes") or [],
                 }
                 for it in page_items
             ],
@@ -1094,22 +1256,34 @@ class ReadOnlyEngineAdapter:
                 ).fetchall()
             ]
 
+        acoustic = dict(ac_row) if ac_row else None
         return self._snapshot_envelope(copy.deepcopy({
             **match,
             "candidates": formatted_cands,
-            "acoustic_analysis": dict(ac_row) if ac_row else None,
+            "field_alternatives": _field_alternatives(match, formatted_cands, acoustic),
+            "acoustic_analysis": acoustic,
             "processing_history": audit_rows,
+            "organisation_holds": match.get("organisation_holds") or [],
+            "sheet_observation": {
+                "available": False,
+                "status": "unavailable_live_sheet_not_read",
+                "note": "Existing Sheet cell values are not read by this read-only candidate. A stored sheet_value is shown only when the database recorded one.",
+            },
             "source_timestamp_utc": snap.source_timestamp_utc,
         }), snap, stale)
 
-    def get_reconciliation(self, *, bucket: str = "", page: int = 1, page_size: int = 25) -> Dict[str, Any]:
+    def get_reconciliation(self, *, bucket: str = "", field: str = "", confidence: str = "", page: int = 1, page_size: int = 25) -> Dict[str, Any]:
         snap, stale = self._get_snapshot()
         views = snap.views
         all_field_rows: List[Dict[str, Any]] = []
         bucket_counts: Counter = Counter()
+        bucket_tracks: Dict[str, Set[str]] = defaultdict(set)
+        field_filter = field.strip().lower()
+        conf_filter = confidence.strip().upper()
         for v in views:
             for rf in v["reconciliation_fields"]:
                 bucket_counts[rf["bucket"]] += 1
+                bucket_tracks[rf["bucket"]].add(v["file_id"])
                 row = {
                     **rf,
                     "name": v["name"],
@@ -1117,14 +1291,21 @@ class ReadOnlyEngineAdapter:
                     "title": v["title"],
                     "membership_role": v["membership_role"],
                     "observed_placement": v["observed_placement"],
+                    "review_priority": _review_priority(rf),
                 }
-                if not bucket or rf["bucket"] == bucket:
-                    all_field_rows.append(row)
+                if bucket and rf["bucket"] != bucket:
+                    continue
+                if field_filter and rf["field"] != field_filter:
+                    continue
+                if conf_filter and str(rf["confidence"] or "").upper() != conf_filter:
+                    continue
+                all_field_rows.append(row)
 
         p_size = min(max(1, int(page_size)), MAX_PAGE_SIZE)
         p_num = max(1, int(page))
         total = len(all_field_rows)
         start = (p_num - 1) * p_size
+        total_tracks_in_view = len({r["file_id"] for r in all_field_rows})
 
         return self._snapshot_envelope({
             "source_timestamp_utc": snap.source_timestamp_utc,
@@ -1133,12 +1314,20 @@ class ReadOnlyEngineAdapter:
             "availability_note": (
                 "Showing local DB reconciliation (durable decisions vs eligible candidates vs manual locks vs embedded tags) "
                 "across all Source and Vault tracks. Live Google Sheets cell comparison requires live Sheet preflight, which is "
-                "disabled in v0.1.0 alpha."
+                "disabled in this read-only candidate."
             ),
             "bucket_counts": dict(bucket_counts),
+            "bucket_track_counts": {name: len(ids) for name, ids in bucket_tracks.items()},
+            "field_counts": dict(Counter(r["field"] for r in all_field_rows)),
+            "track_counts": {
+                "distinct_tracks_in_filter": total_tracks_in_view,
+                "field_rows_in_filter": total,
+                "note": "Field rows and distinct tracks are different quantities and are never added together.",
+            },
             "total": total,
             "page": p_num,
             "page_size": p_size,
+            "total_pages": max(1, (total + p_size - 1) // p_size),
             "items": copy.deepcopy(all_field_rows[start : start + p_size]),
         }, snap, stale)
 
@@ -1254,14 +1443,32 @@ class ReadOnlyEngineAdapter:
 
     def get_activity(self) -> Dict[str, Any]:
         schema_info = self._check_ready()
-        live_ops = []
+        telemetry: Dict[str, Any] = {}
+        live_entries: List[Dict[str, Any]] = []
+        active_count = 0
+        finished_count = 0
+        live_available = False
         try:
-            live_ops = list(read_live_operations(config_dir=self.config_dir) or [])
-        except Exception:  # noqa: BLE001
-            live_ops = []
+            # v0.2.0 fix: read_live_operations returns one dict (schema/available/active/operations),
+            # not an iterable of operations.
+            live_doc = read_live_operations(path=pathlib.Path(self.config_dir) / "live_progress")
+            if isinstance(live_doc, Mapping):
+                live_available = bool(live_doc.get("available"))
+                active_count = int(live_doc.get("active") or 0)
+                finished_count = int(live_doc.get("finished") or 0)
+                for op in live_doc.get("operations") or []:
+                    live_entries.append(_redact_live_operation(op))
+            telemetry["engine_live_progress"] = "available" if live_available else "directory_missing"
+            telemetry["live_progress_as_of_utc"] = str((live_doc or {}).get("as_of_utc") or "") if isinstance(live_doc, Mapping) else ""
+        except Exception as exc:  # noqa: BLE001 - telemetry is optional, never fatal
+            telemetry["engine_live_progress"] = "unavailable"
+            telemetry["engine_live_progress_error"] = f"{type(exc).__name__}"
 
         runs: List[Dict[str, Any]] = []
         provider_stats: Dict[str, Dict[str, int]] = defaultdict(dict)
+        latest_completion = ""
+        latest_error = ""
+        latest_error_utc = ""
         with closing(open_readonly_sqlite(self.db_path)) as conn:
             for tbl, id_c, st_c, ts_c in (
                 ("process_runs", "id", "phase", "updated_utc"),
@@ -1276,28 +1483,131 @@ class ReadOnlyEngineAdapter:
                 ).fetchall():
                     raw_st = _text(r["st"]).lower()
                     norm_st = "finished" if raw_st in ("completed", "done", "finished", "success") else (
-                        "interrupted" if raw_st in ("interrupted", "cancelled", "failed") else "recorded_historical"
+                        "failed" if raw_st in ("failed", "error") else (
+                            "interrupted" if raw_st in ("interrupted", "cancelled") else "recorded_historical"
+                        )
                     )
+                    ts = _text(r["ts"])
+                    if norm_st == "finished" and ts > latest_completion:
+                        latest_completion = ts
+                    if norm_st == "failed" and ts > latest_error_utc:
+                        latest_error_utc, latest_error = ts, f"{tbl} run {_text(r['rid'])} reported status {_text(r['st'])}"
                     runs.append(
                         {
                             "table": tbl,
                             "run_id": _text(r["rid"]),
                             "raw_status": _text(r["st"]),
                             "normalized_state": norm_st,
-                            "timestamp_utc": _text(r["ts"]),
+                            "timestamp_utc": ts,
                         }
                     )
             if "provider_metrics" in schema_info["tables"]:
                 for r in conn.execute("SELECT provider, metric, value FROM provider_metrics").fetchall():
                     provider_stats[_text(r["provider"])][_text(r["metric"])] = int(r["value"] or 0)
 
+        runs.sort(key=lambda r: str(r["timestamp_utc"]), reverse=True)
+        telemetry["persisted_runs"] = "available" if runs else "no_recorded_runs"
+        telemetry["app_snapshot"] = "ok"
+
         return {
             "source_timestamp_utc": schema_info["source_mtime_utc"],
-            "live_operations": live_ops,
+            "live": {
+                "available": live_available,
+                "active_count": active_count,
+                "completed_count": finished_count,
+                "operations": live_entries,
+                "unavailable_reason": "" if live_available else "No live_progress directory is present for this config directory.",
+            },
+            "persisted": {
+                "runs": runs,
+                "latest_completion_utc": latest_completion,
+                "latest_error_utc": latest_error_utc,
+                "latest_error": latest_error,
+            },
+            # Kept for older clients: same redacted live entries, never invented activity.
+            "live_operations": live_entries,
             "persisted_runs": runs,
             "provider_metrics": dict(provider_stats),
-            "note": "Old completed runs are never marked active; live state reflects active live_progress files only.",
+            "telemetry": telemetry,
+            "note": (
+                "Old completed runs are never marked active. Live state reflects reconciled live_progress "
+                "records only; a missing directory or field is unavailable, never zero activity."
+            ),
         }
+
+    def get_organisation(
+        self,
+        *,
+        scope: str = "all",
+        state: str = "",
+        page: int = 1,
+        page_size: int = 25,
+    ) -> Dict[str, Any]:
+        """Organisation view: distinct physical/canonical quantities plus a filtered track list."""
+        snap, stale = self._get_snapshot()
+        scope_f = scope.strip().lower()
+        scoped = [
+            v
+            for v in snap.views
+            if scope_f == "all"
+            or (scope_f == "source" and v["membership_role"] == MEMBERSHIP_SOURCE)
+            or (scope_f in ("vault", "destination") and v["membership_role"] == MEMBERSHIP_VAULT)
+        ]
+        summary = _placement_summary(scoped)
+        summary["scope"] = scope_f
+        summary["live_drive_preflight_available"] = False
+        summary["live_drive_preflight_status"] = "unavailable_read_only_candidate"
+        summary["executable"] = False
+
+        state_f = state.strip().lower()
+        items = [v for v in scoped if not state_f or v.get("organisation_state") == state_f]
+        items.sort(key=lambda v: (str(v.get("organisation_state")), str(v.get("name")).lower()))
+        p_size = min(max(1, int(page_size)), MAX_PAGE_SIZE)
+        p_num = max(1, int(page))
+        start = (p_num - 1) * p_size
+        return self._snapshot_envelope(
+            {
+                "summary": summary,
+                "state_filter": state_f,
+                "state_definitions": ORGANISATION_STATE_DEFINITIONS,
+                "hold_definitions": ORGANISATION_HOLD_DEFINITIONS,
+                "quantity_definitions": ORGANISATION_QUANTITY_DEFINITIONS,
+                "total": len(items),
+                "page": p_num,
+                "page_size": p_size,
+                "total_pages": max(1, (len(items) + p_size - 1) // p_size),
+                "items": [
+                    {
+                        "file_id": v["file_id"],
+                        "name": v["name"],
+                        "artist": v["artist"],
+                        "title": v["title"],
+                        "membership_role": v["membership_role"],
+                        "placement_state": v["organisation_state"],
+                        "observed_placement": v["observed_placement"],
+                        "actual_folder": v["actual_folder"],
+                        "actual_subfolder": v["actual_subfolder"],
+                        "intended_parent_folder": v["intended_parent_folder"],
+                        "parent_routing_eligible_local": v["parent_routing_eligible_local"],
+                        "holds": v.get("organisation_holds") or [],
+                        "identity_caveats": v.get("identity_caveats") or [],
+                    }
+                    for v in items[start : start + p_size]
+                ],
+            },
+            snap,
+            stale,
+        )
+
+    def get_progress_history(self) -> Dict[str, Any]:
+        """Dated, authorised report observations only. Never writes history into the engine DB."""
+        history = summarise_report_history(self.report_dir)
+        history["capture_basis"] = "authorised_dated_report_files"
+        history["writes_history_to_database"] = False
+        history["app_version"] = APP_VERSION
+        history["engine_version"] = ENGINE_VERSION
+        history["current_snapshot_metrics_separate"] = True
+        return history
 
     def get_glossary(self) -> Dict[str, Any]:
         return {
@@ -1305,12 +1615,173 @@ class ReadOnlyEngineAdapter:
             "engine_version": ENGINE_VERSION,
             "glossary": METRIC_GLOSSARY,
             "reason_codes": REASON_EXPLANATIONS,
+            "organisation_states": ORGANISATION_STATE_DEFINITIONS,
+            "organisation_quantities": ORGANISATION_QUANTITY_DEFINITIONS,
+            "organisation_holds": ORGANISATION_HOLD_DEFINITIONS,
+            "identity_caveats": IDENTITY_CAVEAT_DEFINITIONS,
             "compatibility_matrix": {
-                "v2.2.8.1": "Verified base (read-only DB/authority/completion/activity supported; live Sheet/Drive preflight disabled in v0.1.0).",
+                "v2.2.8.1": "Verified base (read-only DB/authority/completion/activity supported; live Sheet/Drive preflight disabled).",
+                "v2.2.9_rc2": (
+                    "Provisional only. RC2 (code 7a82e57, tip 7afa690) is not approved: release, tags and deployment "
+                    "remain HOLD. Not merged into this app candidate."
+                ),
                 "v2.2.9_legacy_reconciliation": "Deferred integration — detected via capability flag, not version string.",
                 "v2.2.9_ai_key_recovery": "Deferred integration — optional, never required.",
             },
         }
+
+
+def _placement_summary(views: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Distinct organisation quantities for one scope.
+
+    ``state_counts`` are mutually exclusive and sum to the denominator. The other quantities are
+    explicitly labelled non-exclusive (a held track can also be eligible), so they are never added
+    together into a fake total.
+    """
+    denominator = len(views)
+    states = Counter(str(v.get("organisation_state") or "unknown") for v in views)
+    physical_source = sum(1 for v in views if v["membership_role"] == MEMBERSHIP_SOURCE)
+    physical_vault = sum(1 for v in views if v["membership_role"] == MEMBERSHIP_VAULT)
+    physical_unknown = denominator - physical_source - physical_vault
+    correct = states.get("vault_correct_parent", 0) + states.get("vault_correct_nested", 0)
+    correction = states.get("vault_correction_ready", 0) + states.get("vault_correction_held", 0)
+    unknown_states = (
+        "membership_conflict",
+        "membership_unknown",
+        "source_path_unknown",
+        "vault_unclassified",
+        "vault_placement_unknown",
+    )
+    unknown_placement = sum(states.get(name, 0) for name in unknown_states)
+    held_views = [v for v in views if v.get("organisation_hold_codes")]
+    held_by_reason: Counter = Counter()
+    for v in held_views:
+        for code in v.get("organisation_hold_codes") or []:
+            held_by_reason[str(code).split(":")[0]] += 1
+    return {
+        "denominator": denominator,
+        "state_counts": dict(states),
+        "physical_source": physical_source,
+        "physical_vault": physical_vault,
+        "physical_unknown": physical_unknown,
+        "correct_parent_placement": correct,
+        "correction_needed": correction,
+        "unknown_placement": unknown_placement,
+        "classification_eligible": sum(1 for v in views if v["parent_routing_eligible_local"]),
+        "destination_resolved": sum(1 for v in views if str(v.get("intended_parent_folder") or "")),
+        "live_preflight_ready": None,
+        "live_preflight_status": "unavailable_read_only_candidate",
+        "held": len(held_views),
+        "held_by_reason": dict(held_by_reason),
+        "already_correctly_placed": correct,
+        "quantity_definitions": ORGANISATION_QUANTITY_DEFINITIONS,
+        "exclusivity_note": (
+            "state_counts are mutually exclusive and sum to the denominator. physical_*, "
+            "correct_parent_placement, correction_needed and unknown_placement are exclusive groups. "
+            "classification_eligible, destination_resolved and held overlap by design and must not be added."
+        ),
+    }
+
+
+def _review_priority(row: Mapping[str, Any]) -> str:
+    """Deterministic review priority for a reconciliation field row (display ordering only)."""
+    bucket = str(row.get("bucket") or "")
+    if bucket in ("conflicts_review", "eligible_upgrades_preview_only"):
+        return "high"
+    if bucket in ("fill_gaps", "unknown_legacy_provenance", "protected_manual"):
+        return "medium"
+    return "low"
+
+
+def _field_alternatives(
+    view: Mapping[str, Any],
+    candidates: Sequence[Mapping[str, Any]],
+    acoustic: Optional[Mapping[str, Any]],
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Per-field stored alternatives with provenance. Read-only evidence, never a proposal approval."""
+    out: Dict[str, List[Dict[str, Any]]] = {fname: [] for fname in ("genre", "subgenre", "bpm", "key")}
+    seen: Dict[str, Set[tuple]] = {fname: set() for fname in out}
+
+    def _add(fname: str, value: Any, provider: str, verification: str, created: str, kind: str) -> None:
+        text = _text(value).strip()
+        if not text or text == "None":
+            return
+        if fname == "key":
+            text = canonical_camelot(text) or text
+        if fname == "bpm":
+            try:
+                text = str(int(round(float(text))))
+            except ValueError:
+                return
+        marker = (text.lower(), provider, kind)
+        if marker in seen[fname]:
+            return
+        seen[fname].add(marker)
+        if len(out[fname]) >= 8:
+            return
+        out[fname].append(
+            {
+                "value": text,
+                "provider": provider,
+                "verification": verification,
+                "created_utc": created,
+                "evidence_kind": kind,
+            }
+        )
+
+    for cand in candidates:
+        provider = _text(cand.get("provider"))
+        verification = _text(cand.get("verification"))
+        created = _text(cand.get("created_utc"))
+        for genre in cand.get("genres") or []:
+            _add("genre", genre, provider, verification, created, "candidate_genre")
+        if cand.get("bpm") is not None:
+            _add("bpm", cand.get("bpm"), provider, verification, created, "candidate_bpm")
+        if cand.get("key"):
+            _add("key", cand.get("key"), provider, verification, created, "candidate_key")
+    if acoustic:
+        analyzer = f"acoustic {_text(acoustic.get('analyzer_version')) or 'unknown analyzer'}"
+        created = _text(acoustic.get("analyzed_utc"))
+        if acoustic.get("bpm") is not None:
+            _add("bpm", acoustic.get("bpm"), analyzer, _text(acoustic.get("status")), created, "acoustic_bpm")
+        if acoustic.get("key"):
+            _add("key", acoustic.get("key"), analyzer, _text(acoustic.get("status")), created, "acoustic_key")
+    for fname, items in out.items():
+        accepted = _text(view.get("fields", {}).get(fname, {}).get("accepted_value"))
+        for item in items:
+            item["matches_accepted_value"] = bool(accepted) and item["value"].lower() == accepted.lower()
+    return out
+
+
+def _redact_live_operation(op: Mapping[str, Any]) -> Dict[str, Any]:
+    """Whitelist live progress fields. Filesystem paths and raw records are never returned."""
+    counters = op.get("counters") if isinstance(op.get("counters"), Mapping) else {}
+    return {
+        "id": _text(op.get("id")),
+        "label": _text(op.get("label")) or _text(op.get("operation")) or "operation",
+        "operation": _text(op.get("operation")),
+        "state": _text(op.get("state")),
+        "recorded_state": _text(op.get("recorded_state")),
+        "active": bool(op.get("active")),
+        "stalled": bool(op.get("stalled")),
+        "pid_alive": op.get("pid_alive"),
+        "stage": _text(op.get("stage")),
+        "stage_processed": op.get("stage_processed"),
+        "stage_total": op.get("stage_total"),
+        "processed": op.get("processed"),
+        "total": op.get("total"),
+        "percent": op.get("percent"),
+        "rate_per_second": op.get("rate_per_second"),
+        "eta_seconds": op.get("eta_seconds"),
+        "elapsed_seconds": op.get("elapsed_seconds"),
+        "heartbeat_age_seconds": op.get("heartbeat_age_seconds"),
+        "started_utc": _text(op.get("started_utc")),
+        "updated_utc": _text(op.get("updated_utc")),
+        "finished_utc": _text(op.get("finished_utc")),
+        "refusal_reason": _text(op.get("refusal_reason")),
+        "messages": [_text(m) for m in (op.get("messages") or [])][-5:],
+        "counters": {k: int(v) for k, v in counters.items() if isinstance(v, (int, float))},
+    }
 
 
 def _pick_primary_recon_bucket(buckets: Sequence[str]) -> str:
