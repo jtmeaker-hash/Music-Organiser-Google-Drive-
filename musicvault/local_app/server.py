@@ -1,4 +1,4 @@
-"""Hardened localhost-only FastAPI server & CLI launcher for MusicVault Local v0.1.1 Alpha.
+"""Hardened localhost-only FastAPI server & CLI launcher for MusicVault Local v0.2.0 Alpha.
 
 Security & read-only guarantees:
 - Binds strictly to ``127.0.0.1`` only (refuses non-loopback hosts).
@@ -104,7 +104,7 @@ def create_app(
         if request.method.upper() not in _ALLOWED_METHODS:
             return JSONResponse(
                 status_code=405,
-                content={"error": "method_not_allowed", "detail": "MusicVault Local v0.1.1 is strictly read-only (GET/HEAD only)."},
+                content={"error": "method_not_allowed", "detail": "MusicVault Local is strictly read-only (GET/HEAD only)."},
             )
 
         # 2. Validate Host header (DNS rebinding & hostile host protection)

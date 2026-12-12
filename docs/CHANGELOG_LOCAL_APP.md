@@ -2,6 +2,57 @@
 
 This file records the independent local-app releases. The engine changelog stays in the repository root `CHANGELOG.md`.
 
+## 0.2.0-alpha.1 — 2026-12-12 (library intelligence & usability, candidate)
+
+**Engine:** unchanged (`2.2.8.1`). **Schema:** unchanged (`4`). **Mode:** strictly read-only.
+**v2.2.9:** provisional only — RC2 (`7a82e57`, tip `7afa690`) is not approved and is not merged.
+
+### Added
+
+- **Explicit metadata states.** `populated` (embedded tags), `proposed` (accepted but not durable),
+  `accepted`, `durable` and `written/verified in Sheet` (unavailable → `null`, never `0`). Subgenre is
+  marked optional; a blank subgenre is not a failure.
+- **Identity caveats.** Conservative placeholder detection (`-`, `??`, `unknown`, blank) surfaced for
+  review. It never changes engine identity policy, acceptance or a stored value; legitimate names
+  such as `A-RIZE` are not flagged.
+- **Organisation view and metrics.** One mutually exclusive state per track (Source waiting, Vault
+  correct parent/nested, correction eligible/held, unclassified, unknown, conflict) with hold reasons,
+  classification eligibility vs live readiness (`null`), destination resolved, held and already
+  correctly placed as distinct quantities.
+- **Progress History view.** Reads only allowlisted dated benchmark reports. Series are comparable
+  only when measure, definition, denominator and scope match; single points are labelled baselines
+  and changed denominators are explicit discontinuities. History is never written to the engine DB.
+- **Library intelligence.** Filters for scope, BPM range, Camelot key, missing fields, conflicts,
+  identity caveats and placement; detail adds stored field alternatives with provenance.
+- **API:** `GET /api/v1/organisation`, `GET /api/v1/progress-history`; richer `overview`, `tracks`,
+  reconciliation and `activity` payloads. New `--report-dir` flag.
+- `tools/smoke_dom_v020.js` (jsdom data-binding smoke) and v0.2.0 benchmark artifacts.
+
+### Fixed
+
+- **Live activity never rendered.** v0.1.1 passed the config directory string to
+  `read_live_operations`, which returns one document, so `list(...)` yielded dictionary keys. The
+  adapter now reads the live-progress directory correctly, reconciles each record (gone process →
+  `interrupted`, stale → `stalled`), keeps rate/ETA `null` when unmeasured, and never leaks paths.
+- **Reconciliation counts.** Field rows and distinct tracks are now separate, labelled quantities.
+
+### Changed
+
+- App version `0.1.1-alpha.1` → `0.2.0-alpha.1`. Engine version, schema, queue contracts and CLI
+  behaviour are untouched.
+- Navigation: bottom tabs Dashboard · Library · Reconcile · Organise · History; Sheet, Engine,
+  Activity and Info stay in the header. Service-worker cache `musicvault-local-shell-v0.2.0-alpha.1`
+  plus an app/API version guard that refuses to run against a mismatched server build.
+- Cold dashboard on the 2295-track synthetic snapshot: 3.183 s (was 2.523 s) because each view now
+  derives caveats, organisation state and holds. Warm navigation stays ~3 ms; one canonical build.
+
+### Tests
+
+- `tests/test_local_app_v020.py` — 12 new tests (organisation math, canonical parity, metadata
+  states, optional subgenre, placeholder identity, BPM/key/missing filters, pagination, detail
+  alternatives, history comparability, activity truthfulness, version guard, security boundary).
+- Full app suite: 32 passed. Two assertions updated for the version bump and cache name only.
+
 ## 0.1.1-alpha.1 — 2026-12-11 (performance & reliability hotfix, candidate)
 
 **Engine:** unchanged (`2.2.8.1`). **Schema:** unchanged (`4`). **Mode:** strictly read-only.

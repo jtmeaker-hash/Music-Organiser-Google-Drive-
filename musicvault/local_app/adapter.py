@@ -1,4 +1,4 @@
-"""Strictly read-only SQLite & canonical MusicVault engine adapter for MusicVault Local v0.1.0.
+"""Strictly read-only SQLite & canonical MusicVault engine adapter for MusicVault Local v0.2.0.
 
 Read-only invariants:
 - Opens ONLY an explicit existing SQLite database via URI ``?mode=ro`` + ``PRAGMA query_only = ON``.
@@ -820,7 +820,7 @@ class ReadOnlyEngineAdapter:
             elif dur and acc and not values_agree(fname, dur, acc):
                 if conf == "HIGH" and prov:
                     bucket = "eligible_upgrades_preview_only"
-                    reason = "Stronger eligible evidence differs from durable DB value (preview only; live Sheet preflight unavailable in v0.1.0)."
+                    reason = "Stronger eligible evidence differs from durable DB value (preview only; live Sheet preflight is unavailable in this read-only candidate)."
                 else:
                     bucket = "conflicts_review"
                     reason = "Candidate disagrees with durable value without HIGH corroborated proof."
