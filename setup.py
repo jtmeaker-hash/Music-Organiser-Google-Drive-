@@ -11,6 +11,14 @@ setup(
     author_email="jtmeaker@gmail.com",
     url="https://github.com/jtmeaker-hash/Music-Organiser-Google-Drive-",
     packages=find_packages(),
+    include_package_data=True,
+    package_data={
+        "musicvault": [
+            "local_app/requirements-local-app.txt",
+            "local_app/static/*",
+            "local_app/static/vendor/*",
+        ],
+    },
     python_requires=">=3.11",
     install_requires=[
         "mutagen>=1.47.0",
@@ -20,9 +28,16 @@ setup(
         "google-auth-oauthlib>=1.0.0",
         "google-auth-httplib2>=0.2.0",
     ],
+    extras_require={
+        "local-app": [
+            "fastapi>=0.115,<1.0",
+            "uvicorn>=0.30,<1.0",
+        ],
+    },
     entry_points={
         "console_scripts": [
             "musicvault=musicvault.__main__:main",
+            "musicvault-local=musicvault.local_app.server:main",
         ],
     },
     classifiers=[

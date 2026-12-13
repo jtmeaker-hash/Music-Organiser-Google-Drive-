@@ -1,0 +1,77 @@
+MusicVault Local v0.2.0-alpha.1 — test summary (actual runs)
+Date: 2026-12-12 | Environment: cloud x86_64 Linux VM, Python 3.12.3, isolated venv, synthetic fixtures
+No production database, Sheet, Drive, token, .env or owner process was touched.
+
+1. APP SUITE (all app tests, isolated fixtures)
+   Command:
+     python -m pytest tests/test_local_app_v010.py tests/test_local_app_v011.py tests/test_local_app_v020.py -q
+   Result: 32 passed, 1 warning (Starlette/httpx deprecation), 29.10 s when run alone
+           (50.37 s when re-run under concurrent load). 0 failed, 0 skipped.
+   Breakdown: v0.1.0 = 7, v0.1.1 = 13, v0.2.0 = 12.
+   Two assertions changed on purpose: pinned app version 0.1.1 → 0.2.0, and the service-worker
+   cache name. The v0.1.1 parity test still compares every legacy key against the uncached
+   canonical build and still fails on any value change.
+
+2. NEW v0.2.0 TEST FILE (12 tests)
+   Organisation: exclusive state sum == denominator, physical roles exclusive, unknown placement,
+   live preflight null, held documented non-exclusive, state filter exact, conflict track present,
+   canonical authority classification-eligible parity.
+   Data: five distinct metadata states, subgenre optional/blank-not-failure, Sheet counts null,
+   placeholder title "-" is a caveat and the raw value is preserved, legitimate hyphenated names
+   not flagged.
+   Library: BPM inclusive range, inverted range empty, Camelot case-insensitive, missing-field
+   filters, identity-caveat filter, placement/scope filters, pagination disjoint and bounded,
+   page_size>100 rejected (422).
+   Detail: stored alternatives with provenance, Sheet value never synthesised, 405 on
+   POST/DELETE for every new route.
+   History: no directory → available false; one report → baseline, not chartable; two reports →
+   chartable with both capture times; denominator change → separate series + discontinuity; broken
+   and unrelated JSON ignored; no absolute paths in the payload.
+   Activity: missing telemetry directory is unavailable (not zero), recorded-running-but-dead
+   process → interrupted, rate/ETA null, no filesystem path leak.
+   Shell: required element ids/views, version guard, no innerHTML/external URLs, SW cache name.
+   Security: session required, hostile Host/Origin 403, mutation methods 405.
+
+3. ENGINE REGRESSION SUBSET (canonical surfaces the app reads; not modified by this change)
+   Command:
+     python -m pytest -q tests/test_v211_completion.py tests/test_v2231_completion_authority.py \
+       tests/test_v2231_live_progress.py tests/test_v224_parent_routing.py tests/test_v216_manual_authority.py
+   Result: 78 passed, 0 failed, 138.30 s.
+
+4. FULL REPOSITORY SUITE — ATTEMPTED, NOT COMPLETED (not a pass claim)
+   Command: python -m pytest -q
+   Observed: first 97 collected tests passed, reaching 4% of collection, then the run was stopped
+   because the suite needs roughly an hour in this VM. 0 failures in the part that ran.
+   FFmpeg is not installed here, so audio-dependent tests could not be relied on either way.
+   This is reported as incomplete; it is not evidence that the whole suite passes.
+
+5. REAL SERVER, AUTHENTICATED HTTP (127.0.0.1:8872, synthetic 2295-track DB)
+   /, /static/*, /sw.js, /manifest.webmanifest: 200
+   /api/v1/{health, overview, coverage, tracks, tracks/{id}, reconciliation, organisation,
+            progress-history, activity, history, routing, sheet-status, glossary}: 200
+   First overview build 3.02 s; all later views 2–23 ms. Server stopped cleanly.
+
+6. DOM SMOKE (real payloads, jsdom; no layout engine)
+   Command: NODE_PATH=<jsdom> node tools/smoke_dom_v020.js --api <captured-api-dir>
+   Result: 26/26 checks passed, 0 console errors, 0 missing payloads.
+   Covers dashboard KPIs/basis/metadata table/placement bars/held chips/research, library rows and
+   search, reconciliation counts, organisation tiles/bars/chips/list, progress files and series,
+   activity telemetry, engine capabilities, track detail modal, and absence of mutation buttons.
+   NOT covered: visual layout, mobile width, overflow, touch targets (no renderer).
+
+7. SHELL VERSION GUARD (jsdom, deliberately mismatched payload)
+   Health reported 0.1.1-alpha.1 to a 0.2.0-alpha.1 shell:
+   → blocking alert shown ("This app shell is 0.2.0-alpha.1, but the server reports 0.1.1-alpha.1.
+     Restart the local server, then reload this page. Nothing was read."), 0 dashboard KPIs
+     rendered, service-worker registrations unregistered. No stale data displayed.
+
+8. READ-ONLY EVIDENCE
+   Database SHA-256 before and after the full request set (including refresh=1):
+     b2dfeb8c71d3794a3b0a9b238326b9b17866d9fceb175968256840564eb50559 (identical)
+   No -wal/-shm/-journal left. DDL/DML through the read-only connection raises in tests.
+   Payloads asserted free of secret markers and absolute config paths.
+
+9. NOT VERIFIED
+   Android/ARM execution, screenshots and mobile layout: cloud browser blocked by administrator
+   policy and no Chromium in the VM. Live Sheet/Drive preflight: unavailable by design.
+   v2.2.9 parity: not applicable (RC2 unapproved, not merged).

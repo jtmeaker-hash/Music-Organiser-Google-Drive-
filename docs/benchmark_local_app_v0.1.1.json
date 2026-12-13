@@ -1,0 +1,143 @@
+{
+  "schema": "musicvault-local-benchmark/1",
+  "generated_utc": "2026-12-11T06:51:33Z",
+  "note": "Isolated synthetic snapshot; no production database, no track-level private data, no credentials.",
+  "environment": {
+    "cpu_arch": "x86_64",
+    "python": "3.12.3",
+    "platform": "Linux-7.0.0-38-generic-x86_64-with-glibc2.39",
+    "cores": null,
+    "device": "cloud x86_64 Linux VM (NOT the owner's Android/ARM device)"
+  },
+  "snapshot": {
+    "stored_tracks": 2295,
+    "source": 837,
+    "vault": 1458,
+    "in_scope_views": 2153,
+    "candidates": 3949,
+    "field_decisions": 3855,
+    "acoustic_rows": 911,
+    "manual_locks": 280,
+    "conflicts": 96,
+    "db_bytes": 2949120,
+    "track_names": "synthetic, redacted"
+  },
+  "baseline_v0_1_0": {
+    "label": "baseline_v0_1_0",
+    "app_version": "0.1.0-alpha.1",
+    "cold_dashboard_seconds": [
+      22.39,
+      25.02
+    ],
+    "cold_dashboard_median": 23.705,
+    "cold_dashboard_range": [
+      22.39,
+      25.02
+    ],
+    "canonical_builds_per_dashboard": 2,
+    "completion_reports_per_dashboard": 2,
+    "select_statements_per_dashboard": 844,
+    "warm_overview_median": 9.669,
+    "warm_overview_range": [
+      9.319,
+      10.018
+    ],
+    "concurrent": {
+      "2x_dashboard_seconds": 35.899,
+      "per_client_max": 35.899
+    },
+    "health_during_cold_median": 0.01
+  },
+  "candidate_v0_1_1": {
+    "label": "candidate_v0_1_1",
+    "app_version": "0.1.1-alpha.1",
+    "cold_dashboard_seconds": [
+      2.295,
+      2.69,
+      2.523
+    ],
+    "cold_dashboard_median": 2.523,
+    "cold_dashboard_range": [
+      2.295,
+      2.69
+    ],
+    "cold_snapshot_build_seconds": [
+      2.292,
+      2.686,
+      2.52
+    ],
+    "canonical_builds_per_dashboard": 1,
+    "completion_reports_per_dashboard": 1,
+    "select_statements_per_dashboard": 238,
+    "warm": {
+      "overview": {
+        "median": 0.002,
+        "min": 0.002,
+        "max": 0.004
+      },
+      "coverage": {
+        "median": 0.001,
+        "min": 0.001,
+        "max": 0.002
+      },
+      "tracks": {
+        "median": 0.002,
+        "min": 0.002,
+        "max": 0.003
+      },
+      "reconciliation": {
+        "median": 0.014,
+        "min": 0.012,
+        "max": 0.113
+      },
+      "routing": {
+        "median": 0.002,
+        "min": 0.002,
+        "max": 0.002
+      },
+      "search": {
+        "median": 0.003,
+        "min": 0.003,
+        "max": 0.004
+      },
+      "overview_vault_scope": {
+        "median": 0.002,
+        "min": 0.002,
+        "max": 0.002
+      }
+    },
+    "concurrent": {
+      "3x_dashboard_seconds": 0.045,
+      "per_client_max": 0.043
+    },
+    "health_during_cold_median": 0.01,
+    "health_during_cold_seconds": [
+      0.035,
+      0.002,
+      0.01
+    ],
+    "builds_per_dashboard_all_runs": [
+      1,
+      1,
+      1
+    ]
+  },
+  "speedups": {
+    "cold_dashboard": 9.4,
+    "warm_overview": 4834.5,
+    "concurrent_dashboard": 797.8
+  },
+  "goals": {
+    "cold_dashboard_under_5s": true,
+    "warm_dashboard_under_1s": true,
+    "warm_tab_switch_search_under_1s": true,
+    "health_during_cold_under_1s": true,
+    "measured_on_android_arm": false
+  },
+  "memory": {
+    "rss_before_snapshot_mb": 15.4,
+    "rss_after_snapshot_mb": 99.2,
+    "snapshot_views": 2153,
+    "note": "peak RSS measured in-process on x86_64"
+  }
+}
