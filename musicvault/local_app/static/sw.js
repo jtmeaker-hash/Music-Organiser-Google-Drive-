@@ -1,7 +1,7 @@
-// MusicVault Local v0.2.0-alpha.1 Service Worker
+// MusicVault Local v0.3.0-alpha.1 Service Worker
 // Caches ONLY the versioned static shell. NEVER caches /api/* private data.
 const CACHE_PREFIX = "musicvault-local-shell-";
-const SHELL_CACHE = "musicvault-local-shell-v0.2.0-alpha.1";
+const SHELL_CACHE = "musicvault-local-shell-v0.3.0-alpha.1";
 const SHELL_ASSETS = [
   "/",
   "/static/styles.css",

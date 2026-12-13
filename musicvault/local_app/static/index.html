@@ -16,7 +16,7 @@
       <div class="brand">
         <span class="brand-dot" aria-hidden="true"></span>
         <span class="brand-title">MusicVault Local</span>
-        <span id="badge-version" class="pill pill-muted">v0.2.0-alpha</span>
+        <span id="badge-version" class="pill pill-muted">v0.3.0-alpha</span>
       </div>
       <div class="topbar-badges">
         <span id="badge-readonly" class="pill pill-green">READ-ONLY</span>
@@ -26,6 +26,7 @@
     </div>
     <div id="meta-strip" class="meta-strip">Loading database identity…</div>
     <nav class="subnav" aria-label="More views">
+      <button type="button" class="subnav-btn" data-view="reconciliation">Reconcile</button>
       <button type="button" class="subnav-btn" data-view="sheet">Sheet</button>
       <button type="button" class="subnav-btn" data-view="engine">Engine</button>
       <button type="button" class="subnav-btn" data-view="activity">Activity</button>
@@ -100,6 +101,162 @@
         <h2>Research and identity</h2>
         <div id="dash-research" class="kv-list"></div>
         <div id="dash-caveats" class="kv-list"></div>
+      </div>
+    </section>
+
+    <!-- MOVE REVIEW & APPROVAL -->
+    <section id="view-move-review" class="view" aria-label="Move Review and Approval">
+      <div class="section-head">
+        <h1>Move Review</h1>
+        <div class="mr-head-actions">
+          <span id="mr-mode-pill" class="pill pill-green">READ-ONLY</span>
+          <button id="mr-btn-refresh-live" type="button" class="btn-secondary btn-sm">Refresh Live</button>
+        </div>
+      </div>
+
+      <div id="mr-provenance" class="basis-strip" role="status">Loading Move Review inventory…</div>
+      <div id="mr-status" class="view-status hidden" role="status"></div>
+      <div id="mr-notice" class="alert alert-amber hidden"></div>
+
+      <div class="mr-subtabs" role="tablist" aria-label="Move Review sections">
+        <button type="button" class="chip-btn active" role="tab" id="mr-tab-candidates" data-mr-tab="candidates">Candidates</button>
+        <button type="button" class="chip-btn" role="tab" id="mr-tab-queue" data-mr-tab="queue">Approved Queue (0)</button>
+        <button type="button" class="chip-btn" role="tab" id="mr-tab-history" data-mr-tab="history">Execution &amp; Exports</button>
+      </div>
+
+      <!-- SUB-VIEW: CANDIDATES -->
+      <div id="mr-panel-candidates" class="mr-panel">
+        <div id="mr-summary-kpis" class="kpi-grid"></div>
+        <div id="mr-status-chips" class="chip-row" aria-label="Status filters"></div>
+
+        <div class="filter-bar">
+          <input id="mr-search" type="search" placeholder="Search title, artist, remix, filename, path or exact ID" aria-label="Search move review candidates">
+          <div class="filter-row">
+            <select id="mr-route-scope" aria-label="Route scope filter">
+              <option value="">All route scopes</option>
+              <option value="source_to_vault">Source → Vault</option>
+              <option value="vault_correction">Vault correction</option>
+              <option value="source">Membership: Source</option>
+              <option value="vault">Membership: Vault</option>
+            </select>
+            <select id="mr-proposed-genre" aria-label="Proposed parent genre filter">
+              <option value="">All proposed genres</option>
+            </select>
+            <select id="mr-current-genre" aria-label="Current folder filter">
+              <option value="">All current folders</option>
+            </select>
+            <select id="mr-confidence" aria-label="Confidence filter">
+              <option value="">All confidence</option>
+              <option value="HIGH">HIGH</option>
+              <option value="MEDIUM">MEDIUM</option>
+              <option value="LOW">LOW</option>
+            </select>
+            <select id="mr-provider" aria-label="Provider source filter">
+              <option value="">All sources/providers</option>
+            </select>
+            <select id="mr-missing-folder" aria-label="Missing folder filter">
+              <option value="">Missing folder: all</option>
+              <option value="only">Missing folder only</option>
+              <option value="exclude">Existing destination only</option>
+            </select>
+            <select id="mr-sort" aria-label="Sort or group candidates">
+              <option value="destination">Group by destination</option>
+              <option value="proposed_genre">Sort: proposed genre</option>
+              <option value="name">Sort: filename</option>
+              <option value="artist">Sort: artist</option>
+              <option value="confidence">Sort: confidence</option>
+              <option value="status">Sort: status</option>
+              <option value="route_kind">Sort: route scope</option>
+            </select>
+            <select id="mr-order" aria-label="Sort order">
+              <option value="asc">Ascending</option>
+              <option value="desc">Descending</option>
+            </select>
+          </div>
+          <div class="mr-selection-bar">
+            <div class="mr-sel-buttons">
+              <button id="mr-select-page" type="button" class="btn-secondary btn-sm">Select page (visible)</button>
+              <button id="mr-select-matching" type="button" class="btn-secondary btn-sm">Select all matching</button>
+              <button id="mr-clear-selection" type="button" class="btn-secondary btn-sm">Clear selection</button>
+            </div>
+            <div class="mr-sel-meta">
+              <span id="mr-selection-summary" class="muted">0 selected · Checkbox selection is not authorization</span>
+              <select id="mr-page-size" class="select-sm" aria-label="Rows per page">
+                <option value="25">25 / page</option>
+                <option value="50">50 / page</option>
+                <option value="100">100 / page</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div id="mr-list" class="track-list"></div>
+        <div class="pager">
+          <button id="mr-prev" type="button" class="btn-secondary">Previous</button>
+          <span id="mr-page-info" class="muted">Page 1</span>
+          <button id="mr-next" type="button" class="btn-secondary">Next</button>
+        </div>
+      </div>
+
+      <!-- SUB-VIEW: APPROVED QUEUE & GUARDED EXECUTION -->
+      <div id="mr-panel-queue" class="mr-panel hidden">
+        <div class="card">
+          <h2>Approved Review Queue &amp; Batch Builder</h2>
+          <p class="card-sub">
+            Approving a track adds it to this queue without moving files or verifying metadata. Build a fresh canonical execution manifest for exact selected IDs (internal execution batches are capped at 25 files).
+          </p>
+          <div class="mr-queue-controls">
+            <label class="mr-inline-field">
+              <span>Batch count to take</span>
+              <input id="mr-exec-count" type="number" min="1" max="5000" value="10" inputmode="numeric">
+            </label>
+            <label class="mr-inline-field">
+              <span>Internal batch size (max 25)</span>
+              <input id="mr-exec-batch-size" type="number" min="1" max="25" value="25" inputmode="numeric">
+            </label>
+            <label class="mr-inline-check">
+              <input id="mr-exec-enforce-licensing" type="checkbox">
+              <span>Enforce licensing policy</span>
+            </label>
+          </div>
+          <div class="mr-queue-buttons">
+            <button id="mr-btn-build-manifest" type="button" class="btn-primary">Build Fresh Execution Manifest</button>
+            <button id="mr-btn-select-approved-queue" type="button" class="btn-secondary">Use Selected Approved IDs</button>
+          </div>
+          <div id="mr-queue-list" class="track-list mr-top-gap"></div>
+        </div>
+
+        <div id="mr-manifest-card" class="card hidden">
+          <h2>Final Execution Manifest Preview</h2>
+          <div id="mr-manifest-body"></div>
+        </div>
+      </div>
+
+      <!-- SUB-VIEW: EXECUTION PROGRESS, HISTORY & EXPORTS -->
+      <div id="mr-panel-history" class="mr-panel hidden">
+        <div id="mr-active-job-card" class="card hidden">
+          <h2>Execution Progress</h2>
+          <div id="mr-active-job-body"></div>
+        </div>
+
+        <div class="card">
+          <h2>Versioned Exports</h2>
+          <p class="card-sub">Export timestamped review reports, positive/negative quality labels, and queues. Prior exports are preserved.</p>
+          <div class="mr-export-buttons">
+            <button type="button" class="btn-secondary btn-sm" data-export-kind="review_report" data-export-fmt="json">Review Report (JSON)</button>
+            <button type="button" class="btn-secondary btn-sm" data-export-kind="review_report" data-export-fmt="csv">Review Report (CSV)</button>
+            <button type="button" class="btn-secondary btn-sm" data-export-kind="review_labels" data-export-fmt="json">Review Labels (JSON)</button>
+            <button type="button" class="btn-secondary btn-sm" data-export-kind="approved_queue" data-export-fmt="csv">Approved Queue (CSV)</button>
+            <button type="button" class="btn-secondary btn-sm" data-export-kind="rejected_list" data-export-fmt="csv">Rejected List (CSV)</button>
+          </div>
+          <div id="mr-exports-list" class="kv-list mr-top-gap"></div>
+        </div>
+
+        <div class="card">
+          <h2>Persisted Execution Journals &amp; Recovery</h2>
+          <p class="card-sub">Actual terminal journal states only. Unknown outcomes are reconciled by read-back and never blindly retried.</p>
+          <div id="mr-history-list" class="track-list"></div>
+        </div>
       </div>
     </section>
 
@@ -335,6 +492,65 @@
     </section>
   </main>
 
+  <!-- STICKY BATCH REVIEW TRAY -->
+  <div id="mr-batch-tray" class="batch-tray hidden" role="region" aria-label="Bulk review actions">
+    <div class="batch-tray-info">
+      <strong id="mr-tray-count">0 selected</strong>
+      <span id="mr-tray-note" class="muted small">Selection is not authorization</span>
+    </div>
+    <div class="batch-tray-actions">
+      <button id="mr-tray-approve" type="button" class="btn-primary btn-sm">Approve</button>
+      <button id="mr-tray-reject" type="button" class="btn-danger btn-sm">Mark Incorrect</button>
+      <button id="mr-tray-defer" type="button" class="btn-secondary btn-sm">Defer</button>
+      <button id="mr-tray-undo" type="button" class="btn-secondary btn-sm">Undo</button>
+      <button id="mr-tray-clear" type="button" class="btn-secondary btn-sm">Clear</button>
+    </div>
+  </div>
+
+  <!-- MARK INCORRECT / MANUAL CORRECTION MODAL -->
+  <div id="mr-reject-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="mr-reject-title">
+    <div class="modal-sheet">
+      <div class="modal-head">
+        <h2 id="mr-reject-title">Mark Incorrect / Reject Proposal</h2>
+        <button id="mr-reject-close" type="button" class="btn-icon" aria-label="Close modal">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="mr-reject-summary" class="card-sub"></p>
+        <div class="mr-form-group">
+          <label for="mr-reject-category">Rejection category (optional)</label>
+          <select id="mr-reject-category">
+            <option value="">Unspecified (simple rejection)</option>
+            <option value="wrong_genre">Wrong genre classification</option>
+            <option value="wrong_destination">Wrong destination folder</option>
+            <option value="identity_mismatch">Identity / remix mismatch</option>
+            <option value="uncertain">Uncertain / needs listening</option>
+          </select>
+        </div>
+        <div class="mr-form-group">
+          <label for="mr-reject-reason">Note / reason (optional — never required)</label>
+          <input id="mr-reject-reason" type="text" maxlength="500" placeholder="Optional note">
+        </div>
+        <div class="mr-form-group">
+          <label for="mr-correct-parent">Optional corrected parent genre (leave blank if unknown)</label>
+          <select id="mr-correct-parent">
+            <option value="">None / unknown (do not invent)</option>
+          </select>
+        </div>
+        <div class="mr-form-group">
+          <label for="mr-correct-subgenre">Optional subgenre (separate from parent move approval)</label>
+          <select id="mr-correct-subgenre">
+            <option value="">None (parent-only)</option>
+          </select>
+        </div>
+        <div class="mr-modal-actions">
+          <button id="mr-reject-confirm" type="button" class="btn-danger">Save Persistent Rejection</button>
+          <button id="mr-correct-preview-btn" type="button" class="btn-secondary hidden">Preview Manual Lock Correction</button>
+        </div>
+        <div id="mr-correct-preview-box" class="mr-top-gap hidden"></div>
+      </div>
+    </div>
+  </div>
+
   <!-- TRACK DETAIL MODAL -->
   <div id="detail-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="detail-title">
     <div class="modal-sheet">
@@ -349,8 +565,8 @@
   <!-- PRIMARY NAVIGATION -->
   <nav class="bottom-nav" aria-label="Primary navigation">
     <button type="button" class="nav-btn active" data-view="dashboard"><span>Dashboard</span></button>
+    <button type="button" class="nav-btn" data-view="move-review"><span>Move Review</span></button>
     <button type="button" class="nav-btn" data-view="library"><span>Library</span></button>
-    <button type="button" class="nav-btn" data-view="reconciliation"><span>Reconcile</span></button>
     <button type="button" class="nav-btn" data-view="organisation"><span>Organise</span></button>
     <button type="button" class="nav-btn" data-view="progress"><span>History</span></button>
   </nav>

@@ -254,12 +254,16 @@ class MasterProgress:
         self.last_activity_utc = utc_iso()
 
     def throughput_per_minute(self) -> Optional[float]:
-        if len(self.completions) < 2:
+        if self.completed <= 0:
             return None
-        span = self.completions[-1] - self.completions[0]
-        if span <= 0:
+        if len(self.completions) >= 2:
+            span = self.completions[-1] - self.completions[0]
+            if span >= 0.5:
+                return round(60.0 * (len(self.completions) - 1) / span, 2)
+        elapsed = self.elapsed_seconds()
+        if elapsed < 0.25:
             return None
-        return round(60.0 * (len(self.completions) - 1) / span, 2)
+        return round(60.0 * self.completed / elapsed, 2)
 
     def eta_seconds(self) -> Optional[float]:
         rate = self.throughput_per_minute()

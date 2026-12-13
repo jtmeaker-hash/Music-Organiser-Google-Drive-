@@ -436,7 +436,7 @@ def test_frontend_shell_contract_and_version_guard() -> None:
         assert f'data-view="{view}"' in index, view
 
     # Version/API guard: the shell refuses to run against a different server build.
-    assert "0.2.0-alpha.1" in app_js
+    assert "0.3.0-alpha.1" in app_js
     assert "shell-incompatible" in app_js
     assert "unregister" in app_js
 
@@ -445,14 +445,14 @@ def test_frontend_shell_contract_and_version_guard() -> None:
     for txt in (app_js, index, sw):
         assert "innerHTML" not in txt
         assert "http://" not in txt and "https://" not in txt
-    assert "musicvault-local-shell-v0.2.0-alpha.1" in sw
+    assert "musicvault-local-shell-v0.3.0-alpha.1" in sw
 
 
 def test_app_version_and_engine_unchanged() -> None:
     from musicvault import __version__ as engine_version
     from musicvault.db import SCHEMA_VERSION
 
-    assert APP_VERSION == "0.2.0-alpha.1"
+    assert APP_VERSION == "0.3.0-alpha.1"
     assert engine_version == "2.2.8.1"
     assert SCHEMA_VERSION == 4
 

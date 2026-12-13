@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="760" viewBox="0 0 1200 760" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif">
+  <rect width="1200" height="760" fill="#0d1117"/>
+  <!-- Topbar -->
+  <rect x="0" y="0" width="1200" height="72" fill="#161b22" stroke="#30363d"/>
+  <circle cx="28" cy="28" r="6" fill="#2ea043"/>
+  <text x="44" y="34" fill="#f0f6fc" font-size="17" font-weight="700">MusicVault Local</text>
+  <rect x="198" y="16" width="166" height="24" rx="12" fill="#21262d" stroke="#30363d"/>
+  <text x="210" y="32" fill="#9aa4b2" font-size="11" font-weight="600">app 0.3.0-alpha.1 · eng 2.2.8.1</text>
+  <rect x="960" y="16" width="150" height="24" rx="12" fill="rgba(88,166,255,0.16)" stroke="#58a6ff"/>
+  <text x="974" y="32" fill="#79c0ff" font-size="11" font-weight="700">REVIEW WRITES ON</text>
+  <text x="28" y="58" fill="#9aa4b2" font-size="12">DB: musicvault.db (a91f3c2d8e) · Schema v4 · Loopback 127.0.0.1 only · Reconcile | Sheet | Engine | Activity | Info &amp; Glossary</text>
+
+  <!-- Main Container -->
+  <text x="50" y="108" fill="#f0f6fc" font-size="22" font-weight="700">Move Review &amp; Approval</text>
+  <rect x="50" y="122" width="1100" height="36" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="66" y="144" fill="#9aa4b2" font-size="12">Cached canonical plan · 907 unique IDs (reconciled: ready 10, deferred 91, missing-folder 32, already-correct 0, held 774, unknown 0)</text>
+
+  <!-- KPI Row (4 cards) -->
+  <rect x="50" y="170" width="265" height="72" rx="12" fill="#161b22" stroke="#30363d"/>
+  <text x="66" y="192" fill="#9aa4b2" font-size="11">Total Unique IDs</text>
+  <text x="66" y="218" fill="#f0f6fc" font-size="22" font-weight="700">907</text>
+  <text x="66" y="234" fill="#9aa4b2" font-size="11">Source + Vault union (0 duplicates)</text>
+
+  <rect x="328" y="170" width="265" height="72" rx="12" fill="#161b22" stroke="#30363d"/>
+  <text x="344" y="192" fill="#9aa4b2" font-size="11">Existing Destinations</text>
+  <text x="344" y="218" fill="#79c0ff" font-size="22" font-weight="700">101</text>
+  <text x="344" y="234" fill="#9aa4b2" font-size="11">10 listed ready · 91 deferred</text>
+
+  <rect x="606" y="170" width="265" height="72" rx="12" fill="#161b22" stroke="#30363d"/>
+  <text x="622" y="192" fill="#9aa4b2" font-size="11">Missing-Folder Proposals</text>
+  <text x="622" y="218" fill="#f2cc60" font-size="22" font-weight="700">32</text>
+  <text x="622" y="234" fill="#9aa4b2" font-size="11">27 Happy Hardcore · 5 Trance</text>
+
+  <rect x="884" y="170" width="266" height="72" rx="12" fill="#161b22" stroke="#30363d"/>
+  <text x="900" y="192" fill="#9aa4b2" font-size="11">Approved Queue / Rejected</text>
+  <text x="900" y="218" fill="#7ee787" font-size="22" font-weight="700">4 / 2</text>
+  <text x="900" y="234" fill="#9aa4b2" font-size="11">Rejections block Local &amp; CLI</text>
+
+  <!-- Left Column: Candidates List -->
+  <rect x="50" y="256" width="690" height="420" rx="12" fill="#161b22" stroke="#30363d"/>
+  <text x="66" y="282" fill="#f0f6fc" font-size="15" font-weight="700">Candidate Pool (Grouped by Destination)</text>
+  <rect x="66" y="294" width="658" height="28" rx="8" fill="rgba(88,166,255,0.08)" stroke="rgba(88,166,255,0.35)"/>
+  <text x="78" y="313" fill="#f0f6fc" font-size="12" font-weight="600">Vault/Hardstyle/ — 4 tracks visible</text>
+
+  <!-- Row 1 -->
+  <rect x="66" y="332" width="658" height="96" rx="10" fill="#21262d" stroke="#58a6ff"/>
+  <rect x="78" y="344" width="20" height="20" rx="4" fill="#58a6ff"/>
+  <text x="83" y="359" fill="#0d1117" font-size="13" font-weight="700">✓</text>
+  <text x="108" y="358" fill="#f0f6fc" font-size="13" font-weight="700">Kutski &amp; Gammer — Take Me High (Kutski &amp; Gammer Remix)</text>
+  <rect x="628" y="343" width="82" height="20" rx="10" fill="rgba(248,81,73,0.16)" stroke="#f85149"/>
+  <text x="642" y="357" fill="#ffa198" font-size="10" font-weight="700">REJECTED</text>
+  <text x="108" y="378" fill="#9aa4b2" font-size="11">Source/Unsorted/ → Vault/Hardstyle/ · MEDIUM conf · Source: hdrr · Blocked in Local &amp; CLI</text>
+  <rect x="108" y="390" width="90" height="28" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="118" y="408" fill="#f0f6fc" font-size="11">Undo / Reopen</text>
+  <rect x="206" y="390" width="160" height="28" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="218" y="408" fill="#f0f6fc" font-size="11">Preview Manual Correction</text>
+
+  <!-- Row 2 -->
+  <rect x="66" y="438" width="658" height="96" rx="10" fill="#21262d" stroke="#30363d"/>
+  <rect x="78" y="450" width="20" height="20" rx="4" fill="#0d1117" stroke="#30363d"/>
+  <text x="108" y="464" fill="#f0f6fc" font-size="13" font-weight="700">Vaskan — My Heart (Original Mix)</text>
+  <rect x="628" y="449" width="82" height="20" rx="10" fill="rgba(46,160,67,0.16)" stroke="#2ea043"/>
+  <text x="640" y="463" fill="#7ee787" font-size="10" font-weight="700">APPROVED</text>
+  <text x="108" y="484" fill="#9aa4b2" font-size="11">Source/Unsorted/ → Vault/Hardstyle/ · HIGH conf · discogs, hdrr · 150 BPM · 8A</text>
+  <rect x="108" y="496" width="106" height="28" rx="8" fill="rgba(248,81,73,0.16)" stroke="#f85149"/>
+  <text x="120" y="514" fill="#ffdcd7" font-size="11">Mark Incorrect</text>
+  <rect x="222" y="496" width="64" height="28" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="236" y="514" fill="#f0f6fc" font-size="11">Defer</text>
+  <rect x="294" y="496" width="68" height="28" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="308" y="514" fill="#f0f6fc" font-size="11">Details</text>
+
+  <!-- Row 3 -->
+  <rect x="66" y="544" width="658" height="72" rx="10" fill="#21262d" stroke="#30363d"/>
+  <text x="108" y="570" fill="#f0f6fc" font-size="13" font-weight="700">Nested Subfolder Track — Already Correctly Placed</text>
+  <rect x="598" y="555" width="112" height="20" rx="10" fill="rgba(46,160,67,0.16)" stroke="#2ea043"/>
+  <text x="608" y="569" fill="#7ee787" font-size="10" font-weight="700">ALREADY CORRECT</text>
+  <text x="108" y="592" fill="#9aa4b2" font-size="11">Vault/Hardstyle/Euphoric/ · Nested subfolder preserved (never flattened or executable)</text>
+
+  <!-- Right Column: Guarded Batch Execution Manifest -->
+  <rect x="756" y="256" width="394" height="420" rx="12" fill="#161b22" stroke="#30363d"/>
+  <text x="774" y="282" fill="#f0f6fc" font-size="15" font-weight="700">Guarded Batch Execution Manifest</text>
+  <text x="774" y="302" fill="#9aa4b2" font-size="11">Fresh canonical master-parent-plan · exact 4 approved IDs</text>
+  <rect x="774" y="316" width="358" height="62" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="786" y="336" fill="#9aa4b2" font-size="11">Plan SHA-256: 7f2c9a8e14b0...31d9</text>
+  <text x="786" y="354" fill="#9aa4b2" font-size="11">Internal batches: 1 batch × max 25 files</text>
+  <text x="786" y="370" fill="#9aa4b2" font-size="11">Policy: field_level=true · sheet_checked=true</text>
+
+  <rect x="774" y="390" width="358" height="62" rx="8" fill="rgba(210,153,34,0.14)" stroke="#d29922"/>
+  <text x="786" y="410" fill="#f8e3a1" font-size="11" font-weight="600">Pre-Execution SQLite Backup Verified</text>
+  <text x="786" y="426" fill="#f8e3a1" font-size="10">A DB backup protects local state only; it does NOT undo</text>
+  <text x="786" y="440" fill="#f8e3a1" font-size="10">Drive moves. Original parent IDs preserved in journal.</text>
+
+  <rect x="774" y="466" width="358" height="76" rx="8" fill="#21262d" stroke="#30363d"/>
+  <text x="786" y="486" fill="#f0f6fc" font-size="12" font-weight="600">Separate Missing-Folder Approval</text>
+  <rect x="786" y="498" width="16" height="16" rx="3" fill="#0d1117" stroke="#30363d"/>
+  <text x="810" y="511" fill="#9aa4b2" font-size="11">Create Vault/Happy Hardcore/ (unchecked = held)</text>
+  <text x="786" y="531" fill="#9aa4b2" font-size="10">Track approval NEVER creates folders as a side effect.</text>
+
+  <rect x="774" y="556" width="358" height="44" rx="10" fill="rgba(248,81,73,0.16)" stroke="#f85149"/>
+  <text x="824" y="583" fill="#ffdcd7" font-size="13" font-weight="700">Confirm &amp; Execute Approved Batch (4)</text>
+
+  <text x="774" y="626" fill="#9aa4b2" font-size="11">Exports: mv_plan_*.json · mv_journal_*.json · mv_rollback_*.json</text>
+  <text x="774" y="646" fill="#9aa4b2" font-size="11">Release Gate: HOLD until owner preview + 1–4 item pilot validation</text>
+
+  <!-- Sticky Bottom Bar -->
+  <rect x="50" y="690" width="1100" height="54" rx="12" fill="#161b22" stroke="#58a6ff"/>
+  <text x="70" y="722" fill="#f0f6fc" font-size="13" font-weight="700">1 selected (1 on this page) · Checkbox selection is not authorization</text>
+  <rect x="730" y="700" width="90" height="34" rx="8" fill="#2ea043"/>
+  <text x="748" y="722" fill="#ffffff" font-size="12" font-weight="600">Approve</text>
+  <rect x="828" y="700" width="118" height="34" rx="8" fill="rgba(248,81,73,0.16)" stroke="#f85149"/>
+  <text x="842" y="722" fill="#ffdcd7" font-size="12" font-weight="600">Mark Incorrect</text>
+  <rect x="954" y="700" width="70" height="34" rx="8" fill="#21262d" stroke="#30363d"/>
+  <text x="972" y="722" fill="#f0f6fc" font-size="12">Defer</text>
+  <rect x="1032" y="700" width="100" height="34" rx="8" fill="#21262d" stroke="#30363d"/>
+  <text x="1046" y="722" fill="#f0f6fc" font-size="12">Clear Selection</text>
+</svg>

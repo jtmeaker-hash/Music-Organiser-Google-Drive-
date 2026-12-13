@@ -3,7 +3,7 @@
 
   // The shell refuses to render against a different server build, so a cached old service-worker
   // shell can never show numbers with a new, incompatible API.
-  const APP_VERSION = "0.2.0-alpha.1";
+  const APP_VERSION = "0.3.0-alpha.1";
   const API_VERSION = "v1";
   const COLD_TIMEOUT_MS = 90000;
   const REQUEST_TIMEOUT_MS = 20000;
@@ -40,6 +40,23 @@
     libState: { membership: "", scope: "", placement: "", fieldState: "", confidence: "", recon: "", sort: "name", order: "asc", genre: "", subgenre: "", key: "", bpmMin: "", bpmMax: "", missing: [], conflicts: false, caveats: false },
     reconState: { bucket: "", field: "", confidence: "", page: 1 },
     orgState: { state: "", page: 1 },
+    csrfToken: "",
+    reviewWritesEnabled: false,
+    liveMovesEnabled: false,
+    mrSubtab: "candidates",
+    mrPage: 1,
+    mrPageSize: 25,
+    mrFilters: { q: "", status: "", routeScope: "", proposedGenre: "", currentGenre: "", confidence: "", provider: "", missingFolder: "", sort: "destination", order: "asc" },
+    mrSelected: new Set(),
+    mrLastData: null,
+    mrTaxonomy: { parents: [], subgenres_by_parent: {} },
+    mrRejectTargets: [],
+    mrPendingCorrectionHash: "",
+    mrManifest: null,
+    mrSelectedFolderKeys: new Set(),
+    mrActiveJobId: "",
+    mrJobTimer: null,
+    mrBusy: false,
   };
 
   // ---------------------------------------------------------------------------------------------
@@ -118,6 +135,44 @@
     } finally {
       clearTimeout(timer);
       if (parent) parent.removeEventListener("abort", relay);
+    }
+  }
+
+  async function apiPost(path, payload, options) {
+    const opts = options || {};
+    const controller = new AbortController();
+    const timeoutMs = opts.timeoutMs || REQUEST_TIMEOUT_MS;
+    const timer = setTimeout(() => {
+      const timeoutErr = new Error("timeout");
+      timeoutErr.name = "TimeoutError";
+      controller.abort(timeoutErr);
+    }, timeoutMs);
+    try {
+      const headers = { "Content-Type": "application/json" };
+      if (state.csrfToken) headers["X-MusicVault-CSRF"] = state.csrfToken;
+      const resp = await fetch(path, {
+        method: "POST",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers,
+        body: JSON.stringify(payload || {}),
+        signal: controller.signal,
+      });
+      if (!resp.ok) {
+        let detail = `HTTP ${resp.status}`;
+        try {
+          const body = await resp.json();
+          const d = body && body.detail;
+          detail = (d && (d.message || d.error)) || d || (body && body.detail) || (body && body.error) || detail;
+          if (typeof detail === "object") detail = JSON.stringify(detail);
+        } catch (_) {
+          /* response was not JSON */
+        }
+        throw new Error(String(detail));
+      }
+      return await resp.json();
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -212,6 +267,7 @@
 
   const VIEW_LOADERS = {
     dashboard: () => loadDashboard(),
+    "move-review": () => loadMoveReview(),
     library: () => loadLibrary(),
     reconciliation: () => loadReconciliation(),
     organisation: () => loadOrganisation(),
@@ -235,6 +291,11 @@
       clearInterval(state.activityTimer);
       state.activityTimer = null;
     }
+    if (state.mrJobTimer && viewName !== "move-review") {
+      clearInterval(state.mrJobTimer);
+      state.mrJobTimer = null;
+    }
+    updateBatchTrayVisibility();
     if (viewName === "activity") {
       state.activityTimer = setInterval(() => {
         if (!document.hidden && state.view === "activity") loadActivity();
@@ -249,11 +310,28 @@
     try {
       const h = await ensureCompatible();
       if (!h) return null;
+      state.csrfToken = h.csrf_token || "";
+      state.reviewWritesEnabled = Boolean(h.review_writes_enabled);
+      state.liveMovesEnabled = Boolean(h.live_moves_enabled);
       $("badge-version").textContent = `app ${h.app_version} · eng ${h.engine_version}`;
+      const roBadge = $("badge-readonly");
+      if (roBadge) {
+        if (state.liveMovesEnabled) {
+          roBadge.textContent = "LIVE MOVES ON";
+          roBadge.className = "pill pill-amber";
+        } else if (state.reviewWritesEnabled) {
+          roBadge.textContent = "REVIEW WRITES";
+          roBadge.className = "pill pill-blue";
+        } else {
+          roBadge.textContent = "READ-ONLY";
+          roBadge.className = "pill pill-green";
+        }
+      }
       if (h.demo_mode) $("badge-demo").classList.remove("hidden");
       const strip = $("meta-strip");
+      const modeTxt = state.liveMovesEnabled ? "guarded live moves" : state.reviewWritesEnabled ? "review writes" : "read-only";
       if (h.status === "ok") {
-        strip.textContent = `DB: ${h.db_identity} · Schema v${h.schema_version} · Source ${sliceUtc(h.source_timestamp_utc)}Z · read-only`;
+        strip.textContent = `DB: ${h.db_identity} · Schema v${h.schema_version} · Source ${sliceUtc(h.source_timestamp_utc)}Z · ${modeTxt}`;
       } else {
         strip.textContent = `DB status: ${h.status}`;
         showError(h.error || h.status);
@@ -1401,6 +1479,950 @@
   }
 
   // ---------------------------------------------------------------------------------------------
+  // Move Review & Approval (v0.3.0)
+  // ---------------------------------------------------------------------------------------------
+
+  const MR_STATUS_META = {
+    ready: { label: "Ready", pill: "pill-blue" },
+    missing_folder: { label: "Missing folder", pill: "pill-amber" },
+    approved: { label: "Approved", pill: "pill-green" },
+    rejected: { label: "Rejected", pill: "pill-red" },
+    deferred: { label: "Deferred", pill: "pill-muted" },
+    stale: { label: "Stale — re-review", pill: "pill-amber" },
+    corrected: { label: "Corrected — review", pill: "pill-blue" },
+    already_correct: { label: "Already correct", pill: "pill-green" },
+    held: { label: "Held", pill: "pill-amber" },
+    executing: { label: "Executing", pill: "pill-blue" },
+    moved: { label: "Moved", pill: "pill-green" },
+    failed: { label: "Failed", pill: "pill-red" },
+    unknown_outcome: { label: "Unknown — reconcile", pill: "pill-red" },
+    unknown: { label: "Unknown", pill: "pill-muted" },
+  };
+
+  function mrStatusMeta(st) {
+    return MR_STATUS_META[st] || { label: st || "unknown", pill: "pill-muted" };
+  }
+
+  function mrSwitchSubtab(tab) {
+    state.mrSubtab = tab;
+    document.querySelectorAll("[data-mr-tab]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.mrTab === tab);
+    });
+    for (const name of ["candidates", "queue", "history"]) {
+      const panel = $(`mr-panel-${name}`);
+      if (panel) panel.classList.toggle("hidden", name !== tab);
+    }
+    updateBatchTrayVisibility();
+    if (tab === "queue") loadMoveReviewQueue();
+    if (tab === "history") loadMoveReviewHistoryAndExports();
+  }
+
+  function updateBatchTrayVisibility() {
+    const tray = $("mr-batch-tray");
+    if (!tray) return;
+    const show = state.view === "move-review" && state.mrSubtab === "candidates" && state.mrSelected.size > 0;
+    tray.classList.toggle("hidden", !show);
+    const totalSel = state.mrSelected.size;
+    const pageIds = (state.mrLastData && state.mrLastData.page_file_ids) || [];
+    let onPage = 0;
+    for (const id of pageIds) {
+      if (state.mrSelected.has(id)) onPage += 1;
+    }
+    const offPage = Math.max(0, totalSel - onPage);
+    const summaryText = totalSel
+      ? `${totalSel} selected (${onPage} on this page${offPage ? `, ${offPage} on other pages/filters` : ""}) · Selection is not authorization`
+      : "0 selected · Checkbox selection is not authorization";
+    const sumNode = $("mr-selection-summary");
+    if (sumNode) sumNode.textContent = summaryText;
+    const trayCount = $("mr-tray-count");
+    if (trayCount) trayCount.textContent = `${totalSel} track${totalSel === 1 ? "" : "s"} selected`;
+    const trayNote = $("mr-tray-note");
+    if (trayNote) {
+      trayNote.textContent = offPage
+        ? `Includes ${offPage} outside current page/filter · Selection is not authorization`
+        : "Checkbox selection is not authorization";
+    }
+    const disabled = !state.reviewWritesEnabled || state.mrBusy;
+    for (const bid of ["mr-tray-approve", "mr-tray-reject", "mr-tray-defer", "mr-tray-undo"]) {
+      const b = $(bid);
+      if (b) b.disabled = disabled;
+    }
+  }
+
+  function mrPopulateSelect(selectId, values, emptyLabel, currentValue) {
+    const sel = $(selectId);
+    if (!sel) return;
+    clear(sel);
+    const def = el("option", "", emptyLabel);
+    def.value = "";
+    sel.appendChild(def);
+    for (const v of values || []) {
+      const opt = el("option", "", v);
+      opt.value = v;
+      sel.appendChild(opt);
+    }
+    sel.value = currentValue || "";
+  }
+
+  function mrSyncTaxonomyDropdowns() {
+    const parents = (state.mrTaxonomy && state.mrTaxonomy.parents) || [];
+    mrPopulateSelect("mr-correct-parent", parents, "None / unknown (do not invent)", $("mr-correct-parent") ? $("mr-correct-parent").value : "");
+    mrUpdateSubgenreDropdown();
+  }
+
+  function mrUpdateSubgenreDropdown() {
+    const parentVal = $("mr-correct-parent") ? $("mr-correct-parent").value : "";
+    const byParent = (state.mrTaxonomy && state.mrTaxonomy.subgenres_by_parent) || {};
+    const subs = parentVal ? (byParent[parentVal] || []) : [];
+    mrPopulateSelect("mr-correct-subgenre", subs, parentVal ? "None (parent-only)" : "Select a parent genre first", "");
+  }
+
+  function mrQueryParams(extra) {
+    const f = state.mrFilters;
+    const params = new URLSearchParams();
+    params.set("page", String(state.mrPage));
+    params.set("page_size", String(state.mrPageSize));
+    params.set("sort", f.sort || "destination");
+    params.set("order", f.order || "asc");
+    if (f.q) params.set("q", f.q);
+    if (f.status) params.set("status", f.status);
+    if (f.routeScope) params.set("route_scope", f.routeScope);
+    if (f.proposedGenre) params.set("proposed_genre", f.proposedGenre);
+    if (f.currentGenre) params.set("current_genre", f.currentGenre);
+    if (f.confidence) params.set("confidence", f.confidence);
+    if (f.provider) params.set("provider", f.provider);
+    if (f.missingFolder) params.set("missing_folder", f.missingFolder);
+    if (extra) {
+      for (const [k, v] of Object.entries(extra)) params.set(k, String(v));
+    }
+    return params.toString();
+  }
+
+  function mrRenderCandidateCard(row) {
+    const selected = state.mrSelected.has(row.file_id);
+    const card = el("div", `row-card mr-card${selected ? " mr-card-selected" : ""}`);
+    card.dataset.fileId = row.file_id;
+
+    const head = el("div", "mr-card-head");
+    const chkWrap = el("label", "mr-checkbox-wrap");
+    const chk = document.createElement("input");
+    chk.type = "checkbox";
+    chk.className = "mr-checkbox";
+    chk.checked = selected;
+    chk.setAttribute("aria-label", `Select ${row.name || row.file_id}`);
+    chk.addEventListener("change", () => {
+      if (chk.checked) state.mrSelected.add(row.file_id);
+      else state.mrSelected.delete(row.file_id);
+      card.classList.toggle("mr-card-selected", chk.checked);
+      updateBatchTrayVisibility();
+    });
+    chkWrap.appendChild(chk);
+
+    const main = el("div", "mr-card-main");
+    const top = el("div", "row-top");
+    const displayTitle = row.artist && row.title ? `${row.artist} — ${row.title}` : (row.title || row.name || row.file_id);
+    top.appendChild(el("span", "row-title", displayTitle));
+    const sm = mrStatusMeta(row.effective_status);
+    top.appendChild(el("span", `pill ${sm.pill}`, sm.label));
+    main.appendChild(top);
+
+    const subMeta = el("div", "row-meta");
+    if (row.name) subMeta.appendChild(el("span", "", `File: ${row.name}`));
+    if (row.mix_version) subMeta.appendChild(el("span", "pill pill-muted", `Mix: ${row.mix_version}`));
+    subMeta.appendChild(el("span", "", `ID: ${row.file_id.length > 14 ? `${row.file_id.slice(0, 6)}…${row.file_id.slice(-4)}` : row.file_id}`));
+    main.appendChild(subMeta);
+
+    const routeLine = el("div", "mr-route-line");
+    routeLine.appendChild(el("span", "", row.current_path || "Unknown/"));
+    if (row.destination_path) {
+      routeLine.appendChild(el("span", "mr-route-arrow", "→"));
+      routeLine.appendChild(el("strong", "", row.destination_path));
+      if (row.proposed_subgenre) routeLine.appendChild(el("span", "muted small", ` (subgenre: ${row.proposed_subgenre})`));
+    } else if (row.proposed_parent) {
+      routeLine.appendChild(el("span", "mr-route-arrow", "→"));
+      routeLine.appendChild(el("strong", "", `Vault/${row.proposed_parent}/`));
+    }
+    if (row.missing_folder) routeLine.appendChild(el("span", "pill pill-amber", "MISSING FOLDER"));
+    if (row.is_nested_correct) routeLine.appendChild(el("span", "pill pill-green", "NESTED PRESERVED"));
+    main.appendChild(routeLine);
+
+    const chips = el("div", "chip-row chip-row-tight");
+    if (row.route_kind && row.route_kind !== "none") {
+      chips.appendChild(el("span", "chip-static", row.route_kind === "vault_correction" ? "Vault correction" : "Source → Vault"));
+    }
+    if (row.genre_confidence) {
+      const cPill = row.genre_confidence === "HIGH" ? "pill-green" : row.genre_confidence === "MEDIUM" ? "pill-amber" : "pill-muted";
+      chips.appendChild(el("span", `pill ${cPill}`, `${row.genre_confidence} conf`));
+    }
+    if (row.genre_source_families && row.genre_source_families.length) {
+      chips.appendChild(el("span", "chip-static", `Source: ${row.genre_source_families.join(", ")}`));
+    }
+    if (row.genre_evidence_kind) {
+      chips.appendChild(el("span", "chip-static", `Lineage: ${row.genre_evidence_kind}`));
+    }
+    if (row.identity_status) {
+      chips.appendChild(el("span", "chip-static", `Identity: ${row.identity_status}`));
+    }
+    if (row.bpm) chips.appendChild(el("span", "chip-static", `${row.bpm} BPM`));
+    if (row.key) chips.appendChild(el("span", "chip-static", `Key ${row.key}`));
+    if (row.manual && row.manual.manual_locked) {
+      chips.appendChild(el("span", "pill pill-blue", `Locked: ${row.manual.locked_genre || row.manual.locked_subgenre}`));
+    }
+    main.appendChild(chips);
+
+    if (row.blockers && row.blockers.length) {
+      const bText = row.blockers.map((b) => `${b.code}: ${b.detail}`).join(" | ");
+      main.appendChild(el("div", "row-meta row-hold", `Blocker: ${bText}`));
+    }
+    if (row.review && row.review.stale && row.review.stale_reasons && row.review.stale_reasons.length) {
+      main.appendChild(el("div", "row-meta row-hold", `Re-review needed: ${row.review.stale_reasons.join(", ")}`));
+    }
+    if (row.effective_status === "rejected" && row.review) {
+      const cat = row.review.rejection_category ? `[${row.review.rejection_category}] ` : "";
+      const note = row.review.reason ? row.review.reason : "Blocked across Local & CLI for this proposal";
+      main.appendChild(el("div", "row-meta row-hold", `Rejected: ${cat}${note}`));
+    }
+
+    head.append(chkWrap, main);
+    card.appendChild(head);
+
+    const actions = el("div", "mr-card-actions");
+    const canWrite = state.reviewWritesEnabled && !state.mrBusy;
+    if (row.reviewable && row.effective_status !== "approved") {
+      const bApp = el("button", "btn-primary btn-sm", "Approve");
+      bApp.type = "button";
+      bApp.disabled = !canWrite;
+      bApp.addEventListener("click", () => mrSubmitAction([row.file_id], "approve"));
+      actions.appendChild(bApp);
+    }
+    if (row.reviewable || row.effective_status === "approved") {
+      const bRej = el("button", "btn-danger btn-sm", "Mark Incorrect");
+      bRej.type = "button";
+      bRej.disabled = !canWrite;
+      bRej.addEventListener("click", () => mrOpenRejectModal([row]));
+      actions.appendChild(bRej);
+
+      const bDef = el("button", "btn-secondary btn-sm", "Defer");
+      bDef.type = "button";
+      bDef.disabled = !canWrite;
+      bDef.addEventListener("click", () => mrSubmitAction([row.file_id], "defer"));
+      actions.appendChild(bDef);
+    }
+    if (row.review && row.review.stored_status && row.review.stored_status !== "reopened") {
+      const bUndo = el("button", "btn-secondary btn-sm", "Undo / Reopen");
+      bUndo.type = "button";
+      bUndo.disabled = !canWrite;
+      bUndo.addEventListener("click", () => mrSubmitAction([row.file_id], "reopen"));
+      actions.appendChild(bUndo);
+    }
+    const bDet = el("button", "btn-secondary btn-sm", "Details");
+    bDet.type = "button";
+    bDet.addEventListener("click", () => mrOpenRowDetail(row));
+    actions.appendChild(bDet);
+
+    if (row.drive_url) {
+      const lnk = el("a", "mr-drive-link", "Open in Drive");
+      lnk.href = row.drive_url;
+      lnk.target = "_blank";
+      lnk.rel = "noopener noreferrer";
+      actions.appendChild(lnk);
+    }
+
+    card.appendChild(actions);
+    return card;
+  }
+
+  function mrOpenRowDetail(row) {
+    $("detail-title").textContent = row.name || row.file_id;
+    const body = $("detail-body");
+    clear(body);
+    body.appendChild(el("h3", "", "Exact identity & proposal"));
+    body.append(
+      kvRow("Exact File ID", row.file_id),
+      kvRow("Filename", row.name),
+      kvRow("Artist / Title", `${row.artist || "—"} / ${row.title || "—"}`),
+      kvRow("Mix / Version", row.mix_version || "original / unspecified"),
+      kvRow("Content Version", row.content_version || "unknown"),
+      kvRow("Membership / Route", `${row.membership_role} · ${row.route_kind}`),
+      kvRow("Current Path", row.current_path),
+      kvRow("Proposed Destination", row.destination_path || "none"),
+      kvRow("Proposed Parent / Subgenre", `${row.proposed_parent || "—"} / ${row.proposed_subgenre || "(optional/none)"}`),
+      kvRow("BPM / Key", `${row.bpm || "unknown"} / ${row.key || "unknown"}`),
+      kvRow("Engine Bucket / Status", `${row.engine_bucket} / ${row.effective_status}`),
+      kvRow("Blocked in Engine", row.blocked_in_engine ? "YES (active persistent rejection)" : "no")
+    );
+    body.appendChild(el("h3", "", "Evidence lineage & digests"));
+    body.append(
+      kvRow("Genre Confidence", row.genre_confidence || "unknown"),
+      kvRow("Evidence Lineage", row.genre_evidence_kind || "unknown"),
+      kvRow("Provider Families", (row.genre_source_families || []).join(", ") || "none"),
+      kvRow("Identity Verification", row.identity_status || "unknown"),
+      kvRow("Proposal Digest", row.proposal_digest || "—"),
+      kvRow("Decision Digest", row.decision_digest || "(offline local preview)"),
+      kvRow("Evidence Digest", row.evidence_digest || "—")
+    );
+    if (row.candidates_summary && row.candidates_summary.length) {
+      body.appendChild(el("h3", "", "Stored candidate evidence"));
+      for (const c of row.candidates_summary) {
+        body.appendChild(
+          kvRow(
+            `${c.provider} (${c.source_family})`,
+            `${(c.genres || []).join(", ") || "—"} · ${c.verification || "—"}`
+          )
+        );
+      }
+    }
+    if (row.blockers && row.blockers.length) {
+      body.appendChild(el("h3", "", "Engine blockers"));
+      for (const b of row.blockers) body.appendChild(kvRow(b.code, b.detail));
+    }
+    if (row.review && row.review.history && row.review.history.length) {
+      body.appendChild(el("h3", "", `Review audit history (${row.review.history_count})`));
+      for (const h of row.review.history) {
+        body.appendChild(
+          kvRow(
+            `${sliceUtc(h.utc)}Z · ${h.action}`,
+            `${h.previous_status || "none"} → ${h.new_status}${h.reason ? ` (${h.reason})` : ""}`
+          )
+        );
+      }
+    }
+    if (row.drive_url) {
+      const lnk = el("a", "mr-drive-link mr-top-gap", "Open file in Google Drive");
+      lnk.href = row.drive_url;
+      lnk.target = "_blank";
+      lnk.rel = "noopener noreferrer";
+      body.appendChild(lnk);
+    }
+    $("detail-modal").classList.remove("hidden");
+  }
+
+  function mrRenderMoveReview(data) {
+    state.mrLastData = data;
+    const caps = data.capabilities || {};
+    state.mrTaxonomy = caps.taxonomy || state.mrTaxonomy;
+    mrSyncTaxonomyDropdowns();
+
+    const pill = $("mr-mode-pill");
+    if (pill) {
+      if (caps.live_execution_ready) {
+        pill.textContent = "GUARDED LIVE READY";
+        pill.className = "pill pill-amber";
+      } else if (caps.review_writes_enabled) {
+        pill.textContent = "REVIEW WRITES · PREVIEW ONLY";
+        pill.className = "pill pill-blue";
+      } else {
+        pill.textContent = "READ-ONLY PREVIEW";
+        pill.className = "pill pill-green";
+      }
+    }
+    const refBtn = $("mr-btn-refresh-live");
+    if (refBtn) refBtn.disabled = !caps.live_transports_connected || !caps.review_writes_enabled;
+
+    const prov = $("mr-provenance");
+    if (prov) {
+      const ep = data.engine_partition_counts || {};
+      const recBadge = data.partitions_reconciled ? "reconciled" : "check mismatch";
+      prov.textContent =
+        `${data.source_label} · ${data.is_live ? "LIVE" : "CACHED/LOCAL"} · ` +
+        `Refreshed ${sliceUtc(data.refreshed_utc)}Z · ` +
+        `${data.unique_file_ids} unique IDs (${recBadge}: ` +
+        `ready ${ep.ready || 0}, deferred ${ep.deferred || 0}, missing-folder ${ep.missing_folder || 0}, ` +
+        `already-correct ${ep.already_correct || 0}, held ${ep.held || 0}, unknown ${ep.unknown || 0})`;
+    }
+
+    const notice = $("mr-notice");
+    if (notice) {
+      if (!caps.review_writes_enabled) {
+        notice.textContent =
+          "Read-only mode: you can inspect, search, filter, and select candidates, but saving approvals/rejections requires starting with --enable-review-writes.";
+        notice.classList.remove("hidden");
+      } else if (!caps.live_execution_ready && caps.live_blocker) {
+        notice.textContent = `Preview/export-only execution mode: ${caps.live_blocker}`;
+        notice.classList.remove("hidden");
+      } else {
+        notice.classList.add("hidden");
+      }
+    }
+
+    const qTab = $("mr-tab-queue");
+    if (qTab) qTab.textContent = `Approved Queue (${data.approved_queue_count || 0})`;
+
+    // KPI summary cards (exact-ID mutually exclusive totals)
+    const kpis = $("mr-summary-kpis");
+    clear(kpis);
+    const es = data.effective_status_counts || {};
+    const ep = data.engine_partition_counts || {};
+    const kpiSpecs = [
+      { label: "Total Unique IDs", val: data.unique_file_ids, sub: "Source + Vault union", st: "" },
+      { label: "Ready to Review", val: es.ready || 0, sub: `Deferred: ${es.deferred || 0}`, st: "ready" },
+      { label: "Missing Folder", val: es.missing_folder || 0, sub: `${(data.proposed_folders || []).length} proposed folder(s)`, st: "missing_folder" },
+      { label: "Approved Queue", val: es.approved || 0, sub: "Awaiting explicit execute", st: "approved" },
+      { label: "Rejected (Blocked)", val: es.rejected || 0, sub: "Blocks Local & CLI", st: "rejected" },
+      { label: "Already Correct", val: ep.already_correct || 0, sub: "Nested preserved", st: "already_correct" },
+      { label: "Held / Blocked", val: ep.held || 0, sub: `Stale: ${es.stale || 0}`, st: "held" },
+      { label: "Moved / Failed", val: `${es.moved || 0} / ${es.failed || 0}`, sub: `Unknown: ${es.unknown_outcome || 0}`, st: "moved" },
+    ];
+    for (const k of kpiSpecs) {
+      const btn = el("button", "kpi");
+      btn.type = "button";
+      btn.append(el("span", "kpi-label", k.label), el("span", "kpi-val", String(k.val)), el("span", "kpi-sub", k.sub));
+      btn.addEventListener("click", () => {
+        state.mrFilters.status = k.st;
+        state.mrPage = 1;
+        loadMoveReview();
+      });
+      kpis.appendChild(btn);
+    }
+
+    // Status filter chips
+    const chips = $("mr-status-chips");
+    clear(chips);
+    const chipOrder = [
+      ["", `All (${data.unique_file_ids})`],
+      ["ready", `Ready (${es.ready || 0})`],
+      ["missing_folder", `Missing folder (${es.missing_folder || 0})`],
+      ["approved", `Approved (${es.approved || 0})`],
+      ["rejected", `Rejected (${es.rejected || 0})`],
+      ["deferred", `Deferred (${es.deferred || 0})`],
+      ["stale", `Stale (${es.stale || 0})`],
+      ["corrected", `Corrected (${es.corrected || 0})`],
+      ["already_correct", `Already correct (${es.already_correct || 0})`],
+      ["held", `Held (${es.held || 0})`],
+      ["moved", `Moved (${es.moved || 0})`],
+      ["failed", `Failed (${es.failed || 0})`],
+      ["unknown_outcome", `Unknown outcome (${es.unknown_outcome || 0})`],
+    ];
+    for (const [val, label] of chipOrder) {
+      const b = el("button", `chip-btn${state.mrFilters.status === val ? " active" : ""}`, label);
+      b.type = "button";
+      b.addEventListener("click", () => {
+        state.mrFilters.status = val;
+        state.mrPage = 1;
+        loadMoveReview();
+      });
+      chips.appendChild(b);
+    }
+
+    // Facet dropdowns
+    const facets = data.facets || {};
+    mrPopulateSelect("mr-proposed-genre", facets.proposed_genres, "All proposed genres", state.mrFilters.proposedGenre);
+    mrPopulateSelect("mr-current-genre", facets.current_folders, "All current folders", state.mrFilters.currentGenre);
+    mrPopulateSelect("mr-provider", facets.providers, "All sources/providers", state.mrFilters.provider);
+
+    // Candidate list (grouped by destination when sort === "destination")
+    const list = $("mr-list");
+    clear(list);
+    const items = data.items || [];
+    if (!items.length) {
+      list.appendChild(el("div", "empty-state", "No tracks match the current Move Review filters."));
+    } else {
+      let lastGroup = null;
+      const groupByDest = state.mrFilters.sort === "destination";
+      for (const row of items) {
+        if (groupByDest) {
+          const grp = row.destination_path || "(No proposed destination)";
+          if (grp !== lastGroup) {
+            lastGroup = grp;
+            const gh = el("div", "mr-group-header");
+            gh.append(
+              el("span", "", grp),
+              el("span", "muted small", row.missing_folder ? "Missing folder proposal" : "Destination group")
+            );
+            list.appendChild(gh);
+          }
+        }
+        list.appendChild(mrRenderCandidateCard(row));
+      }
+    }
+
+    $("mr-page-info").textContent = `Page ${data.page} of ${data.total_pages} (${data.total} matching of ${data.unique_file_ids})`;
+    $("mr-prev").disabled = data.page <= 1;
+    $("mr-next").disabled = data.page >= data.total_pages;
+    const selPageBtn = $("mr-select-page");
+    if (selPageBtn) selPageBtn.textContent = `Select page (${items.length} visible)`;
+    const selMatchBtn = $("mr-select-matching");
+    if (selMatchBtn) selMatchBtn.textContent = `Select all matching (${data.total})`;
+    updateBatchTrayVisibility();
+  }
+
+  async function loadMoveReview(opts) {
+    if (!state.compatible) return;
+    const options = opts || {};
+    abortView();
+    const controller = new AbortController();
+    state.viewController = controller;
+    showError("");
+    setStatus("mr-status", "Loading Move Review candidate pool…", "loading");
+    try {
+      const qs = mrQueryParams(options.refreshLive ? { refresh_live: "true" } : null);
+      const data = await apiGet(`/api/v1/move-review/candidates?${qs}`, {
+        signal: controller.signal,
+        timeoutMs: COLD_TIMEOUT_MS,
+      });
+      if (controller.signal.aborted) return;
+      mrRenderMoveReview(data);
+      setStatus("mr-status", staleNote(data), data.data_stale ? "warn" : "");
+      if (state.mrSubtab === "queue") await loadMoveReviewQueue();
+      if (state.mrSubtab === "history") await loadMoveReviewHistoryAndExports();
+    } catch (err) {
+      if (isAbortError(err)) return;
+      setStatus("mr-status", `Move Review load failed: ${err.message}`, "error");
+      showError(err.message);
+    }
+  }
+
+  async function mrSubmitAction(fileIds, action, extra) {
+    if (!state.reviewWritesEnabled || state.mrBusy) return;
+    if (!fileIds || !fileIds.length) return;
+    state.mrBusy = true;
+    updateBatchTrayVisibility();
+    setStatus("mr-status", `Saving ${action} for ${fileIds.length} track(s)…`, "loading");
+    try {
+      const payload = Object.assign({ file_ids: fileIds, action }, extra || {});
+      const res = await apiPost("/api/v1/move-review/actions", payload);
+      const skipNote = res.skipped && res.skipped.length ? ` (${res.skipped.length} skipped as ineligible)` : "";
+      setStatus("mr-status", `Saved ${res.action} for ${res.updated_count} track(s)${skipNote}.`, "");
+      await loadMoveReview();
+    } catch (err) {
+      setStatus("mr-status", `Review action failed: ${err.message}`, "error");
+    } finally {
+      state.mrBusy = false;
+      updateBatchTrayVisibility();
+    }
+  }
+
+  function mrOpenRejectModal(rows) {
+    state.mrRejectTargets = rows || [];
+    state.mrPendingCorrectionHash = "";
+    const sum = $("mr-reject-summary");
+    if (rows.length === 1) {
+      const r = rows[0];
+      sum.textContent = `Rejecting proposal "${r.proposed_parent || "none"}" for ${r.name || r.file_id}. Reason is optional; rejection persists across refreshes/replans and blocks both Local and CLI.`;
+    } else {
+      sum.textContent = `Rejecting current parent proposals for ${rows.length} selected tracks. Reason is optional; no replacement metadata is invented.`;
+    }
+    $("mr-reject-category").value = "";
+    $("mr-reject-reason").value = "";
+    $("mr-correct-parent").value = "";
+    mrUpdateSubgenreDropdown();
+    const prevBtn = $("mr-correct-preview-btn");
+    if (prevBtn) prevBtn.classList.toggle("hidden", rows.length !== 1);
+    const prevBox = $("mr-correct-preview-box");
+    if (prevBox) {
+      clear(prevBox);
+      prevBox.classList.add("hidden");
+    }
+    $("mr-reject-modal").classList.remove("hidden");
+  }
+
+  function mrCloseRejectModal() {
+    $("mr-reject-modal").classList.add("hidden");
+    state.mrRejectTargets = [];
+    state.mrPendingCorrectionHash = "";
+  }
+
+  async function mrPreviewManualCorrection() {
+    if (state.mrRejectTargets.length !== 1) return;
+    const row = state.mrRejectTargets[0];
+    const parent = $("mr-correct-parent").value;
+    const sub = $("mr-correct-subgenre").value;
+    const box = $("mr-correct-preview-box");
+    clear(box);
+    box.classList.remove("hidden");
+    if (!parent && !sub) {
+      box.appendChild(el("div", "alert alert-amber", "Choose a canonical parent genre (and optional subgenre) before previewing a manual lock."));
+      return;
+    }
+    try {
+      const plan = await apiPost("/api/v1/move-review/corrections/preview", {
+        file_id: row.file_id,
+        parent_genre: parent,
+        subgenre: sub,
+        allow_overwrite_locked: false,
+      });
+      state.mrPendingCorrectionHash = plan.preview_hash || "";
+      if (plan.holds && plan.holds.length) {
+        for (const h of plan.holds) {
+          box.appendChild(el("div", "alert alert-red", `${h.action}: ${h.reason}`));
+        }
+        return;
+      }
+      if (!plan.changes || !plan.changes.length) {
+        box.appendChild(el("div", "alert alert-amber", "No manual lock change needed (already matches)."));
+        return;
+      }
+      const ch = plan.changes[0];
+      box.appendChild(el("h3", "", "Manual Lock Correction Preview (separate confirmation required)"));
+      box.append(
+        kvRow("Track", `${ch.name} (${ch.file_id})`),
+        kvRow("New USER_LOCKED Parent", ch.new_parent || "—"),
+        kvRow("New USER_LOCKED Subgenre", ch.new_subgenre || "(optional / none)"),
+        kvRow("Destination Preview", (ch.destination_preview && ch.destination_preview.path) || "—"),
+        kvRow("Preview Digest", plan.preview_hash),
+        kvRow("Google Sheets", (plan.sheet_sync && plan.sheet_sync.detail) || "Separate safe Sheet sync required")
+      );
+      const confirmBtn = el("button", "btn-primary mr-top-gap", "Confirm & Lock Manual Correction (does NOT auto-approve move)");
+      confirmBtn.type = "button";
+      confirmBtn.addEventListener("click", async () => {
+        confirmBtn.disabled = true;
+        try {
+          const res = await apiPost("/api/v1/move-review/corrections/apply", {
+            preview_hash: state.mrPendingCorrectionHash,
+            confirm_apply: true,
+          });
+          if (!res.applied) {
+            box.appendChild(el("div", "alert alert-red", `Refused: ${res.refused || "apply_failed"}`));
+            return;
+          }
+          mrCloseRejectModal();
+          setStatus("mr-status", "Manual correction locked. Fresh proposal generated — review it before approving or executing.", "");
+          await loadMoveReview();
+        } catch (err) {
+          box.appendChild(el("div", "alert alert-red", `Apply failed: ${err.message}`));
+          confirmBtn.disabled = false;
+        }
+      });
+      box.appendChild(confirmBtn);
+    } catch (err) {
+      box.appendChild(el("div", "alert alert-red", `Preview failed: ${err.message}`));
+    }
+  }
+
+  async function loadMoveReviewQueue() {
+    const qList = $("mr-queue-list");
+    if (!qList) return;
+    clear(qList);
+    try {
+      const data = await apiGet("/api/v1/move-review/candidates?status=approved&page=1&page_size=200&include_matching_ids=true");
+      const items = data.items || [];
+      const qTab = $("mr-tab-queue");
+      if (qTab) qTab.textContent = `Approved Queue (${data.total || 0})`;
+      if (!items.length) {
+        qList.appendChild(el("div", "empty-state", "Approved review queue is empty. Approve reviewed candidates first."));
+        return;
+      }
+      for (const r of items) {
+        const card = el("div", "row-card");
+        const top = el("div", "row-top");
+        top.append(el("span", "row-title", r.name || r.file_id), el("span", "pill pill-green", "APPROVED"));
+        card.appendChild(top);
+        card.appendChild(el("div", "row-meta", `${r.current_path} → ${r.destination_path || r.proposed_parent} · ID ${r.file_id}`));
+        qList.appendChild(card);
+      }
+    } catch (err) {
+      qList.appendChild(el("div", "alert alert-red", `Failed to load approved queue: ${err.message}`));
+    }
+  }
+
+  async function mrBuildExecutionManifest(explicitIds) {
+    const card = $("mr-manifest-card");
+    const body = $("mr-manifest-body");
+    clear(body);
+    card.classList.remove("hidden");
+    body.appendChild(el("div", "muted", "Generating fresh canonical master-parent-plan and validating review snapshots…"));
+    try {
+      let targetIds = explicitIds;
+      if (!targetIds || !targetIds.length) {
+        const count = Math.max(1, parseInt($("mr-exec-count").value || "10", 10));
+        const qData = await apiGet("/api/v1/move-review/candidates?status=approved&page=1&page_size=200&include_matching_ids=true");
+        targetIds = (qData.matching_file_ids || []).slice(0, count);
+      }
+      if (!targetIds.length) {
+        clear(body);
+        body.appendChild(el("div", "alert alert-amber", "No approved tracks selected for execution manifest."));
+        return;
+      }
+      const batchSize = Math.max(1, Math.min(25, parseInt($("mr-exec-batch-size").value || "25", 10)));
+      const enforceLic = Boolean($("mr-exec-enforce-licensing") && $("mr-exec-enforce-licensing").checked);
+      const manifest = await apiPost("/api/v1/move-review/execution/plan", {
+        file_ids: targetIds,
+        batch_size: batchSize,
+        enforce_licensing: enforceLic,
+        field_level: true,
+      }, { timeoutMs: COLD_TIMEOUT_MS });
+      state.mrManifest = manifest;
+      state.mrSelectedFolderKeys = new Set();
+      mrRenderExecutionManifest(manifest);
+    } catch (err) {
+      clear(body);
+      body.appendChild(el("div", "alert alert-red", `Execution manifest failed: ${err.message}`));
+    }
+  }
+
+  function mrRenderExecutionManifest(m) {
+    const body = $("mr-manifest-body");
+    clear(body);
+    const pol = m.policy || {};
+    body.append(
+      kvRow("Mode", m.mode),
+      kvRow("Plan SHA-256", m.plan_sha256 || "(preview/export only)"),
+      kvRow("Requested / Ready", `${m.requested_count} requested · ${m.ready_count ?? (m.items || []).length} ready`),
+      kvRow("Internal Batches", `${m.internal_batch_count} batch(es) × max ${m.internal_batch_size} files`),
+      kvRow("Policy", `field_level=${pol.field_level_eligibility} · enforce_licensing=${pol.enforce_licensing} · sheet_checked=${pol.manual_sheet_checked ?? false}`)
+    );
+    if (pol.backup_note) {
+      body.appendChild(el("div", "alert alert-amber mr-top-gap", pol.backup_note));
+    }
+
+    if (m.invalidated_approvals && m.invalidated_approvals.length) {
+      body.appendChild(el("h3", "", `Invalidated / Stale Approvals Returned to Review (${m.invalidated_approvals.length})`));
+      for (const inv of m.invalidated_approvals) {
+        body.appendChild(el("div", "alert alert-red", `${inv.file_id}: ${(inv.reasons || []).join(", ")}`));
+      }
+    }
+
+    if (m.holds && m.holds.length) {
+      body.appendChild(el("h3", "", `Held / Refused (${m.holds.length})`));
+      for (const h of m.holds) {
+        body.appendChild(kvRow(h.file_id || "plan", `${h.reason}: ${h.detail || ""}`));
+      }
+    }
+
+    if (m.proposed_folders && m.proposed_folders.length) {
+      body.appendChild(el("h3", "", `Separate Missing-Folder Creation Proposals (${m.proposed_folders.length})`));
+      body.appendChild(el("p", "card-sub", "Folder creation is separate from track approval. Only explicitly checked folder keys will be created."));
+      for (const pf of m.proposed_folders) {
+        const lbl = el("label", "mr-inline-check");
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.addEventListener("change", () => {
+          if (cb.checked) state.mrSelectedFolderKeys.add(pf.folder_key);
+          else state.mrSelectedFolderKeys.delete(pf.folder_key);
+        });
+        lbl.append(cb, el("span", "", `Create Vault/${pf.path}/ (${(pf.file_ids || []).length} track(s)) · key ${pf.folder_key}`));
+        body.appendChild(lbl);
+      }
+    }
+
+    const items = m.items || [];
+    if (items.length) {
+      body.appendChild(el("h3", "", `Exact Move Manifest (${items.length} row(s))`));
+      for (const it of items) {
+        const row = el("div", "row-card");
+        row.append(
+          el("div", "row-title", `${it.name || it.file_id} (${it.route_kind || "move"})`),
+          el("div", "row-meta", `${it.current_path} → ${it.destination_path} · ID ${it.file_id}`)
+        );
+        body.appendChild(row);
+      }
+    }
+
+    if (!m.live_execution_available) {
+      body.appendChild(el("div", "alert alert-amber mr-top-gap", `Preview/export-only mode: ${m.blocker || "Live execution is disabled."}`));
+      if (m.cli_handoff) {
+        body.appendChild(el("div", "mr-code-box", m.cli_handoff));
+      }
+      return;
+    }
+
+    if (!items.length && !(m.proposed_folders && m.proposed_folders.length)) {
+      body.appendChild(el("div", "alert alert-amber mr-top-gap", "No executable items remain in this manifest."));
+      return;
+    }
+
+    const confirmWrap = el("label", "mr-inline-check mr-top-gap");
+    const confirmCb = document.createElement("input");
+    confirmCb.type = "checkbox";
+    confirmCb.id = "mr-exec-confirm-check";
+    confirmWrap.append(confirmCb, el("span", "", "I verified the exact plan digest, file IDs, and destinations above."));
+    body.appendChild(confirmWrap);
+
+    const execBtn = el("button", "btn-danger mr-top-gap", `Execute Approved Batch (${items.length} file(s))`);
+    execBtn.type = "button";
+    execBtn.id = "mr-btn-execute-now";
+    execBtn.disabled = true;
+    confirmCb.addEventListener("change", () => {
+      execBtn.disabled = !confirmCb.checked;
+    });
+    const idempotencyKey = `exec_${m.plan_sha256}_${Date.now()}`;
+    execBtn.addEventListener("click", async () => {
+      if (!confirmCb.checked) return;
+      execBtn.disabled = true;
+      execBtn.textContent = "Starting guarded execution…";
+      try {
+        const approveIds = items.map((i) => i.file_id);
+        const folderKeys = Array.from(state.mrSelectedFolderKeys);
+        const job = await apiPost("/api/v1/move-review/execution/start", {
+          plan_sha256: m.plan_sha256,
+          approve_file_ids: approveIds,
+          approve_folder_keys: folderKeys,
+          batch_size: m.internal_batch_size || 25,
+          confirm_execute: true,
+          idempotency_key: idempotencyKey,
+          run_async: true,
+        }, { timeoutMs: COLD_TIMEOUT_MS });
+        state.mrActiveJobId = job.job_id;
+        mrSwitchSubtab("history");
+        mrPollActiveJob();
+      } catch (err) {
+        body.appendChild(el("div", "alert alert-red mr-top-gap", `Execution refused: ${err.message}`));
+        execBtn.disabled = false;
+        execBtn.textContent = `Execute Approved Batch (${items.length} file(s))`;
+      }
+    });
+    body.appendChild(execBtn);
+  }
+
+  function mrRenderJobProgress(job) {
+    const card = $("mr-active-job-card");
+    const body = $("mr-active-job-body");
+    if (!card || !body) return;
+    card.classList.remove("hidden");
+    clear(body);
+    const p = job.progress || {};
+    const total = Number(p.total || (job.file_ids || []).length || 0);
+    const completed = Number(p.completed || 0);
+    const pctDone = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
+
+    const top = el("div", "row-top");
+    top.append(
+      el("strong", "", `Job ${job.job_id} (${job.manifest_id})`),
+      el("span", `pill ${job.status === "running" ? "pill-blue" : job.status === "applied" ? "pill-green" : "pill-amber"}`, String(job.status || "").toUpperCase())
+    );
+    body.appendChild(top);
+
+    const bar = el("div", "mr-progress-bar");
+    const fill = el("div", "mr-progress-fill");
+    fill.style.width = `${pctDone}%`;
+    bar.appendChild(fill);
+    body.appendChild(bar);
+
+    const rateTxt = p.throughput_per_minute === null || p.throughput_per_minute === undefined ? "—" : `${p.throughput_per_minute} items/min`;
+    body.append(
+      kvRow("Terminal progress", `${completed} / ${total} (${pctDone}%)`),
+      kvRow("Outcomes", `moved=${p.moved || 0} · held=${p.held || 0} · failed=${p.failed || 0} · skipped=${p.skipped || 0}`),
+      kvRow("Elapsed / Throughput", `${p.elapsed_seconds ?? 0}s · ${rateTxt}`),
+      kvRow("Pre-execution SQLite Backup", job.backup ? `${job.backup.filename} (integrity=${job.backup.integrity_check})` : "—")
+    );
+    if (job.error) body.appendChild(el("div", "alert alert-red", job.error));
+    if (job.status === "running") {
+      const stopBtn = el("button", "btn-danger btn-sm mr-top-gap", job.cancel_requested ? "Stopping at safe boundary…" : "Stop After Current Batch");
+      stopBtn.type = "button";
+      stopBtn.disabled = Boolean(job.cancel_requested);
+      stopBtn.addEventListener("click", async () => {
+        stopBtn.disabled = true;
+        await apiPost(`/api/v1/move-review/execution/${encodeURIComponent(job.job_id)}/cancel`, {});
+        mrPollActiveJob();
+      });
+      body.appendChild(stopBtn);
+    }
+  }
+
+  async function mrPollActiveJob() {
+    if (!state.mrActiveJobId) return;
+    try {
+      const job = await apiGet(`/api/v1/move-review/execution/${encodeURIComponent(state.mrActiveJobId)}`);
+      mrRenderJobProgress(job);
+      if (job.status === "running") {
+        if (!state.mrJobTimer) {
+          state.mrJobTimer = setInterval(mrPollActiveJob, 1500);
+        }
+      } else {
+        if (state.mrJobTimer) {
+          clearInterval(state.mrJobTimer);
+          state.mrJobTimer = null;
+        }
+        await loadMoveReviewHistoryAndExports();
+        await loadMoveReview();
+      }
+    } catch (_) {
+      if (state.mrJobTimer) {
+        clearInterval(state.mrJobTimer);
+        state.mrJobTimer = null;
+      }
+    }
+  }
+
+  async function loadMoveReviewHistoryAndExports() {
+    const hList = $("mr-history-list");
+    const eList = $("mr-exports-list");
+    if (!hList || !eList) return;
+    try {
+      const [hist, exps] = await Promise.all([
+        apiGet("/api/v1/move-review/execution/history"),
+        apiGet("/api/v1/move-review/exports"),
+      ]);
+      clear(eList);
+      const exportItems = exps.exports || [];
+      if (!exportItems.length) {
+        eList.appendChild(el("div", "muted", "No exported Move Review artifacts yet."));
+      } else {
+        for (const item of exportItems) {
+          const row = el("div", "kv");
+          const lnk = el("a", "mr-drive-link", item.filename);
+          lnk.href = item.download_url;
+          lnk.setAttribute("download", item.filename);
+          row.append(lnk, el("span", "kv-v", `${item.size_bytes} B · ${sliceUtc(item.modified_utc)}Z`));
+          eList.appendChild(row);
+        }
+      }
+
+      clear(hList);
+      const runs = hist.persisted_journals || [];
+      if (!runs.length) {
+        hList.appendChild(el("div", "empty-state", "No master parent execution journals recorded yet."));
+      } else {
+        for (const r of runs) {
+          const card = el("div", "row-card");
+          const top = el("div", "row-top");
+          top.append(
+            el("span", "row-title", r.manifest_id),
+            el("span", `pill ${r.status === "applied" ? "pill-green" : r.status === "partial" ? "pill-amber" : "pill-muted"}`, String(r.status || "").toUpperCase())
+          );
+          card.appendChild(top);
+          const c = r.counts || {};
+          card.appendChild(
+            el("div", "row-meta", `moved=${c.moved || 0} · already_correct=${c.already_correct || 0} · held=${c.held || 0} · failed=${c.failed || 0} · unknown=${c.unknown || 0} · batches=${r.batches || 0} · ${sliceUtc(r.updated_utc)}Z`)
+          );
+          const actRow = el("div", "mr-card-actions");
+          const rbBtn = el("button", "btn-secondary btn-sm", "Rollback Preview");
+          rbBtn.type = "button";
+          rbBtn.addEventListener("click", async () => {
+            try {
+              const rb = await apiGet(`/api/v1/move-review/execution/${encodeURIComponent(r.manifest_id)}/rollback-preview`);
+              $("detail-title").textContent = `Rollback Preview · ${r.manifest_id}`;
+              const dBody = $("detail-body");
+              clear(dBody);
+              dBody.append(
+                kvRow("Rollback Digest", rb.plan_sha256 || "—"),
+                kvRow("Restorable Items", String((rb.items || []).length))
+              );
+              for (const it of rb.items || []) {
+                dBody.appendChild(kvRow(it.file_id, `${it.current_parent_id} → ${it.original_parent_id} (${it.restore_kind})`));
+              }
+              $("detail-modal").classList.remove("hidden");
+            } catch (err) {
+              setStatus("mr-status", `Rollback preview unavailable: ${err.message}`, "error");
+            }
+          });
+          actRow.appendChild(rbBtn);
+          if (state.liveMovesEnabled && (c.unknown || 0) > 0) {
+            const recBtn = el("button", "btn-secondary btn-sm", "Reconcile Unknown");
+            recBtn.type = "button";
+            recBtn.addEventListener("click", async () => {
+              recBtn.disabled = true;
+              try {
+                await apiPost(`/api/v1/move-review/execution/${encodeURIComponent(r.manifest_id)}/reconcile`, {});
+                await loadMoveReviewHistoryAndExports();
+              } catch (err) {
+                setStatus("mr-status", `Reconcile failed: ${err.message}`, "error");
+              } finally {
+                recBtn.disabled = false;
+              }
+            });
+            actRow.appendChild(recBtn);
+          }
+          card.appendChild(actRow);
+          hList.appendChild(card);
+        }
+      }
+    } catch (err) {
+      hList.appendChild(el("div", "alert alert-red", `History load failed: ${err.message}`));
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
   // Wiring
   // ---------------------------------------------------------------------------------------------
 
@@ -1411,6 +2433,8 @@
   }
 
   function wireEvents() {
+    if (state.wired) return;
+    state.wired = true;
     document.querySelectorAll(".nav-btn, .subnav-btn").forEach((btn) => {
       btn.addEventListener("click", () => switchView(btn.dataset.view));
     });
@@ -1496,12 +2520,177 @@
       loadOrganisation();
     });
 
+    // Move Review wiring
+    document.querySelectorAll("[data-mr-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => mrSwitchSubtab(btn.dataset.mrTab));
+    });
+    if ($("mr-btn-refresh-live")) {
+      $("mr-btn-refresh-live").addEventListener("click", async () => {
+        if (!state.reviewWritesEnabled) return;
+        setStatus("mr-status", "Refreshing live Drive + Sheets preflight…", "loading");
+        try {
+          await apiPost("/api/v1/move-review/refresh-live", {}, { timeoutMs: COLD_TIMEOUT_MS });
+          await loadMoveReview();
+        } catch (err) {
+          setStatus("mr-status", `Live refresh failed: ${err.message}`, "error");
+        }
+      });
+    }
+    if ($("mr-search")) {
+      $("mr-search").addEventListener("input", () => {
+        if (state.searchTimer) clearTimeout(state.searchTimer);
+        state.searchTimer = setTimeout(() => {
+          state.mrFilters.q = $("mr-search").value.trim();
+          state.mrPage = 1;
+          loadMoveReview();
+        }, SEARCH_DEBOUNCE_MS);
+      });
+    }
+    const mrSelectMap = [
+      ["mr-route-scope", "routeScope"],
+      ["mr-proposed-genre", "proposedGenre"],
+      ["mr-current-genre", "currentGenre"],
+      ["mr-confidence", "confidence"],
+      ["mr-provider", "provider"],
+      ["mr-missing-folder", "missingFolder"],
+      ["mr-sort", "sort"],
+      ["mr-order", "order"],
+    ];
+    for (const [id, key] of mrSelectMap) {
+      if ($(id)) {
+        $(id).addEventListener("change", (e) => {
+          state.mrFilters[key] = e.target.value;
+          state.mrPage = 1;
+          loadMoveReview();
+        });
+      }
+    }
+    if ($("mr-page-size")) {
+      $("mr-page-size").addEventListener("change", (e) => {
+        state.mrPageSize = Math.max(1, parseInt(e.target.value || "25", 10));
+        state.mrPage = 1;
+        loadMoveReview();
+      });
+    }
+    if ($("mr-prev")) {
+      $("mr-prev").addEventListener("click", () => {
+        if (state.mrPage > 1) {
+          state.mrPage -= 1;
+          loadMoveReview();
+        }
+      });
+    }
+    if ($("mr-next")) {
+      $("mr-next").addEventListener("click", () => {
+        state.mrPage += 1;
+        loadMoveReview();
+      });
+    }
+    if ($("mr-select-page")) {
+      $("mr-select-page").addEventListener("click", () => {
+        const ids = (state.mrLastData && state.mrLastData.page_file_ids) || [];
+        for (const id of ids) state.mrSelected.add(id);
+        if (state.mrLastData) mrRenderMoveReview(state.mrLastData);
+      });
+    }
+    if ($("mr-select-matching")) {
+      $("mr-select-matching").addEventListener("click", async () => {
+        try {
+          const qs = mrQueryParams({ include_matching_ids: "true", page: 1, page_size: 1 });
+          const res = await apiGet(`/api/v1/move-review/candidates?${qs}`, { timeoutMs: COLD_TIMEOUT_MS });
+          for (const id of res.matching_file_ids || []) state.mrSelected.add(id);
+          if (state.mrLastData) mrRenderMoveReview(state.mrLastData);
+        } catch (err) {
+          setStatus("mr-status", `Select all matching failed: ${err.message}`, "error");
+        }
+      });
+    }
+    if ($("mr-clear-selection")) {
+      $("mr-clear-selection").addEventListener("click", () => {
+        state.mrSelected.clear();
+        if (state.mrLastData) mrRenderMoveReview(state.mrLastData);
+      });
+    }
+    if ($("mr-tray-clear")) {
+      $("mr-tray-clear").addEventListener("click", () => {
+        state.mrSelected.clear();
+        if (state.mrLastData) mrRenderMoveReview(state.mrLastData);
+      });
+    }
+    if ($("mr-tray-approve")) {
+      $("mr-tray-approve").addEventListener("click", () => mrSubmitAction(Array.from(state.mrSelected), "approve"));
+    }
+    if ($("mr-tray-defer")) {
+      $("mr-tray-defer").addEventListener("click", () => mrSubmitAction(Array.from(state.mrSelected), "defer"));
+    }
+    if ($("mr-tray-undo")) {
+      $("mr-tray-undo").addEventListener("click", () => mrSubmitAction(Array.from(state.mrSelected), "reopen"));
+    }
+    if ($("mr-tray-reject")) {
+      $("mr-tray-reject").addEventListener("click", () => {
+        const items = (state.mrLastData && state.mrLastData.items) || [];
+        const byId = new Map(items.map((r) => [r.file_id, r]));
+        const targets = Array.from(state.mrSelected).map((id) => byId.get(id) || { file_id: id, name: id });
+        mrOpenRejectModal(targets);
+      });
+    }
+    if ($("mr-reject-close")) $("mr-reject-close").addEventListener("click", mrCloseRejectModal);
+    if ($("mr-reject-modal")) {
+      $("mr-reject-modal").addEventListener("click", (ev) => {
+        if (ev.target === $("mr-reject-modal")) mrCloseRejectModal();
+      });
+    }
+    if ($("mr-correct-parent")) $("mr-correct-parent").addEventListener("change", mrUpdateSubgenreDropdown);
+    if ($("mr-correct-preview-btn")) $("mr-correct-preview-btn").addEventListener("click", mrPreviewManualCorrection);
+    if ($("mr-reject-confirm")) {
+      $("mr-reject-confirm").addEventListener("click", async () => {
+        const ids = state.mrRejectTargets.map((r) => r.file_id);
+        const extra = {
+          rejection_category: $("mr-reject-category").value,
+          reason: $("mr-reject-reason").value.trim(),
+          suggested_parent: $("mr-correct-parent").value,
+          suggested_subgenre: $("mr-correct-subgenre").value,
+        };
+        mrCloseRejectModal();
+        await mrSubmitAction(ids, "reject", extra);
+      });
+    }
+    if ($("mr-btn-build-manifest")) {
+      $("mr-btn-build-manifest").addEventListener("click", () => mrBuildExecutionManifest([]));
+    }
+    if ($("mr-btn-select-approved-queue")) {
+      $("mr-btn-select-approved-queue").addEventListener("click", () => {
+        mrBuildExecutionManifest(Array.from(state.mrSelected));
+      });
+    }
+    document.querySelectorAll("[data-export-kind]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (!state.reviewWritesEnabled) {
+          setStatus("mr-status", "Exporting artifacts requires --enable-review-writes.", "warn");
+          return;
+        }
+        try {
+          const res = await apiPost("/api/v1/move-review/exports", {
+            kind: btn.dataset.exportKind,
+            fmt: btn.dataset.exportFmt,
+          });
+          setStatus("mr-status", `Exported ${res.filename} (${res.size_bytes} B).`, "");
+          await loadMoveReviewHistoryAndExports();
+        } catch (err) {
+          setStatus("mr-status", `Export failed: ${err.message}`, "error");
+        }
+      });
+    });
+
     $("detail-close").addEventListener("click", closeDetail);
     $("detail-modal").addEventListener("click", (ev) => {
       if (ev.target === $("detail-modal")) closeDetail();
     });
     document.addEventListener("keydown", (ev) => {
-      if (ev.key === "Escape" && !$("detail-modal").classList.contains("hidden")) closeDetail();
+      if (ev.key === "Escape") {
+        if ($("mr-reject-modal") && !$("mr-reject-modal").classList.contains("hidden")) mrCloseRejectModal();
+        else if (!$("detail-modal").classList.contains("hidden")) closeDetail();
+      }
     });
     document.addEventListener("visibilitychange", () => {
       if (document.hidden && state.detailController) state.detailController.abort();

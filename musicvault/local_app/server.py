@@ -1,14 +1,17 @@
-"""Hardened localhost-only FastAPI server & CLI launcher for MusicVault Local v0.2.0 Alpha.
+"""Hardened localhost-only FastAPI server & CLI launcher for MusicVault Local v0.3.0 Alpha.
 
 Security & read-only guarantees:
 - Binds strictly to ``127.0.0.1`` only (refuses non-loopback hosts).
-- Validates ``Host`` and ``Origin`` headers on every request; rejects hostile/non-local origins (403).
-- Rejects ALL mutating HTTP methods (POST/PUT/PATCH/DELETE -> 405).
+- Validates ``Host``, ``Origin``, and ``Sec-Fetch-Site`` headers on every request; rejects hostile
+  or cross-origin requests (403).
+- Strictly READ-ONLY by default: rejects ALL mutating HTTP methods (POST/PUT/PATCH/DELETE -> 405).
+- Explicit write opt-in (``--enable-review-writes`` or ``--enable-live-moves``) enables ONLY
+  explicitly allowlisted ``/api/v1/move-review/*`` POST endpoints, each authenticated with BOTH the
+  ``SameSite=Strict`` HttpOnly session cookie (or ``X-MusicVault-Session``) AND a per-session
+  ``X-MusicVault-CSRF`` token, plus strict typed Pydantic input validation.
 - Strict CSP (``default-src 'self'``, no CDN, no inline scripts), ``X-Content-Type-Options: nosniff``,
   ``X-Frame-Options: DENY``, ``Referrer-Policy: no-referrer``, and ``Cache-Control: no-store`` on ``/api/*``.
-- Local random session token bound via SameSite=Strict HttpOnly cookie (never in URL logs).
 - Never serves ``.env``, ``token.json``, SQLite files, or arbitrary filesystem paths.
-- Zero provider calls, zero cloud writes, zero job launches, zero DB mutations.
 """
 from __future__ import annotations
 
@@ -17,14 +20,17 @@ import pathlib
 import secrets
 import sqlite3
 import sys
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import anyio
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
 
+from ..config import Config
 from . import API_VERSION, APP_NAME, APP_VERSION, DEFAULT_HOST, DEFAULT_PORT
 from .adapter import ReadOnlyEngineAdapter
+from .move_review_service import MAX_REVIEW_PAGE_SIZE, MoveReviewService
 
 STATIC_DIR = pathlib.Path(__file__).resolve().parent / "static"
 ALLOWED_STATIC_FILES = {
@@ -46,14 +52,74 @@ _CLIENT_GONE_EXCEPTIONS = (anyio.WouldBlock, anyio.ClosedResourceError, anyio.Br
 
 _ALLOWED_HOSTS = {"127.0.0.1", "localhost", "testserver"}
 _ALLOWED_ORIGIN_PREFIXES = ("http://127.0.0.1", "http://localhost", "http://testserver")
-_ALLOWED_METHODS = {"GET", "HEAD"}
+_READ_ONLY_METHODS = {"GET", "HEAD"}
+_MOVE_REVIEW_POST_PREFIX = "/api/v1/move-review/"
+
+
+# ---------------------------------------------------------------------------
+# Strict typed request models for opt-in Move Review mutations
+# ---------------------------------------------------------------------------
+
+
+class ReviewActionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    file_ids: List[str] = Field(..., min_length=1, max_length=5000)
+    action: str = Field(..., pattern="^(approve|reject|defer|reopen|undo|clear_approval)$")
+    rejection_category: str = Field(default="", max_length=32)
+    reason: str = Field(default="", max_length=500)
+    suggested_parent: str = Field(default="", max_length=64)
+    suggested_subgenre: str = Field(default="", max_length=64)
+
+
+class CorrectionPreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    file_id: str = Field(..., min_length=1, max_length=128)
+    parent_genre: str = Field(default="", max_length=64)
+    subgenre: str = Field(default="", max_length=64)
+    allow_overwrite_locked: bool = False
+
+
+class CorrectionApplyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    preview_hash: str = Field(..., min_length=16, max_length=128)
+    confirm_apply: bool = False
+
+
+class ExecutionPlanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    file_ids: List[str] = Field(..., min_length=1, max_length=5000)
+    batch_size: int = Field(default=25, ge=1, le=25)
+    enforce_licensing: Optional[bool] = None
+    field_level: bool = True
+
+
+class ExecutionStartRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    plan_sha256: str = Field(..., min_length=16, max_length=128)
+    approve_file_ids: List[str] = Field(default_factory=list, max_length=5000)
+    approve_folder_keys: List[str] = Field(default_factory=list, max_length=500)
+    batch_size: int = Field(default=25, ge=1, le=25)
+    confirm_execute: bool = False
+    idempotency_key: str = Field(default="", max_length=128)
+    run_async: bool = False
+
+
+class ExportCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: str = Field(default="review_report", pattern="^(review_report|review_labels|approved_queue|rejected_list)$")
+    fmt: str = Field(default="json", pattern="^(json|csv)$")
 
 
 def _host_is_local(raw_host: str) -> bool:
     host = (raw_host or "").strip().lower()
     if not host:
         return False
-    # Strip optional :port (IPv4/hostname)
     hostname = host.split(":", 1)[0]
     return hostname in _ALLOWED_HOSTS
 
@@ -74,10 +140,20 @@ def create_app(
     config_dir: Optional[pathlib.Path | str] = None,
     export_dir: Optional[pathlib.Path | str] = None,
     report_dir: Optional[pathlib.Path | str] = None,
+    review_state_path: Optional[pathlib.Path | str] = None,
+    plan_path: Optional[pathlib.Path | str] = None,
     demo_mode: bool = False,
     require_session_cookie: bool = False,
+    allow_review_writes: bool = False,
+    allow_live_moves: bool = False,
+    enforce_licensing: bool = False,
+    drive_factory: Optional[Callable[[Config], Any]] = None,
+    sheets_factory: Optional[Callable[[Config], Any]] = None,
 ) -> FastAPI:
-    """Create the hardened read-only FastAPI application bound to an explicit SQLite DB."""
+    """Create the hardened localhost FastAPI application bound to an explicit SQLite DB.
+
+    Strictly read-only by default (``allow_review_writes=False``, ``allow_live_moves=False``).
+    """
     adapter = ReadOnlyEngineAdapter(
         db_path=db_path,
         config_dir=config_dir,
@@ -85,7 +161,23 @@ def create_app(
         report_dir=report_dir,
         demo_mode=demo_mode,
     )
+    writes_enabled = bool(allow_review_writes or allow_live_moves)
+    move_review = MoveReviewService(
+        adapter=adapter,
+        db_path=db_path,
+        config_dir=config_dir,
+        export_dir=export_dir,
+        review_state_path=review_state_path,
+        plan_path=plan_path,
+        allow_review_writes=writes_enabled,
+        allow_live_moves=bool(allow_live_moves),
+        demo_mode=demo_mode,
+        drive_factory=drive_factory,
+        sheets_factory=sheets_factory,
+        enforce_licensing_default=bool(enforce_licensing),
+    )
     session_token = secrets.token_urlsafe(24)
+    csrf_token = secrets.token_urlsafe(24)
 
     app = FastAPI(
         title=f"{APP_NAME} ({API_VERSION})",
@@ -95,16 +187,38 @@ def create_app(
         openapi_url=None,
     )
     app.state.adapter = adapter
+    app.state.move_review = move_review
     app.state.session_token = session_token
+    app.state.csrf_token = csrf_token
     app.state.client_disconnects = 0
+
+    def _has_valid_session(request: Request) -> bool:
+        cookie_val = request.cookies.get("mv_local_session", "")
+        hdr_val = request.headers.get("x-musicvault-session", "")
+        return bool(
+            (cookie_val and secrets.compare_digest(cookie_val, session_token))
+            or (hdr_val and secrets.compare_digest(hdr_val, session_token))
+        )
 
     @app.middleware("http")
     async def security_guard_middleware(request: Request, call_next: Any) -> Response:
-        # 1. Reject ALL mutating HTTP methods
-        if request.method.upper() not in _ALLOWED_METHODS:
+        method = request.method.upper()
+        path = request.url.path
+
+        # 1. Method guard: strictly GET/HEAD in read-only mode; POST only on allowlisted
+        #    /api/v1/move-review/* routes when write-capable mode is explicitly opted in.
+        is_allowed_post = bool(
+            writes_enabled and method == "POST" and path.startswith(_MOVE_REVIEW_POST_PREFIX)
+        )
+        if method not in _READ_ONLY_METHODS and not is_allowed_post:
+            detail = (
+                "MusicVault Local is strictly read-only (GET/HEAD only)."
+                if not writes_enabled
+                else "Only explicitly opted-in /api/v1/move-review/* POST routes allow mutations."
+            )
             return JSONResponse(
                 status_code=405,
-                content={"error": "method_not_allowed", "detail": "MusicVault Local is strictly read-only (GET/HEAD only)."},
+                content={"error": "method_not_allowed", "detail": detail},
             )
 
         # 2. Validate Host header (DNS rebinding & hostile host protection)
@@ -115,19 +229,37 @@ def create_app(
                 content={"error": "forbidden_host", "detail": "Non-local Host header rejected."},
             )
 
-        # 3. Validate Origin header when present (no permissive CORS)
+        # 3. Validate Origin and Sec-Fetch-Site headers (no permissive CORS)
         origin_hdr = request.headers.get("origin", "")
         if origin_hdr and not _origin_is_local(origin_hdr):
             return JSONResponse(
                 status_code=403,
                 content={"error": "forbidden_origin", "detail": "Cross-origin browser request rejected."},
             )
+        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
+            return JSONResponse(
+                status_code=403,
+                content={"error": "forbidden_fetch_site", "detail": "Cross-site browser request rejected."},
+            )
 
-        # 4. Optional SameSite=Strict session check on /api/*
-        if require_session_cookie and request.url.path.startswith("/api/"):
-            cookie_val = request.cookies.get("mv_local_session", "")
-            hdr_val = request.headers.get("x-musicvault-session", "")
-            if not (secrets.compare_digest(cookie_val, session_token) or secrets.compare_digest(hdr_val, session_token)):
+        # 4. Session + CSRF guard:
+        #    - Always enforced on ALL mutating POST requests (even if require_session_cookie=False).
+        #    - Enforced on /api/* GET requests when require_session_cookie=True.
+        if method == "POST":
+            if not _has_valid_session(request):
+                return JSONResponse(
+                    status_code=401,
+                    content={"error": "session_required", "detail": "Authenticated local session required for mutations."},
+                )
+            csrf_hdr = request.headers.get("x-musicvault-csrf", "")
+            if not csrf_hdr or not secrets.compare_digest(csrf_hdr, csrf_token):
+                return JSONResponse(
+                    status_code=403,
+                    content={"error": "csrf_required", "detail": "Valid X-MusicVault-CSRF token required."},
+                )
+        elif require_session_cookie and path.startswith("/api/"):
+            if not _has_valid_session(request):
                 return JSONResponse(
                     status_code=401,
                     content={"error": "session_required", "detail": "Open the local app root first to establish a session."},
@@ -136,7 +268,6 @@ def create_app(
         try:
             response: Response = await call_next(request)
         except _CLIENT_GONE_EXCEPTIONS:
-            # A cancelled/disconnected client is normal on mobile; never a 500 traceback.
             app.state.client_disconnects += 1
             return JSONResponse(
                 status_code=499,
@@ -149,18 +280,28 @@ def create_app(
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
-        if request.url.path.startswith("/api/"):
+        if path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store, max-age=0"
             response.headers["Pragma"] = "no-cache"
         return response
 
-    def _safe_api_call(fn: Any) -> Any:
+    def _safe_api_call(fn: Any, *, map_runtime_errors: bool = False) -> Any:
         try:
             return fn()
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail={"error": "write_mode_disabled", "message": str(exc)}) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=503, detail={"error": "database_missing", "message": str(exc)}) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail={"error": "not_found", "message": str(exc)}) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail={"error": "invalid_or_unsupported", "message": str(exc)}) from exc
+        except RuntimeError as exc:
+            if not map_runtime_errors:
+                raise
+            msg = str(exc)
+            code = 409 if ("lock" in msg.lower() or "concurrent" in msg.lower() or "duplicate" in msg.lower()) else 400
+            raise HTTPException(status_code=code, detail={"error": "operation_refused", "message": msg}) from exc
         except sqlite3.OperationalError as exc:
             raise HTTPException(status_code=503, detail={"error": "database_busy_or_unreadable", "message": str(exc)}) from exc
 
@@ -203,17 +344,21 @@ def create_app(
 
     # --- Versioned Read-Only JSON API (/api/v1/*) ---
     @app.get("/api/v1/health")
-    def api_health() -> Dict[str, Any]:
-        # Deliberately cheap and independent of the shared snapshot build.
+    def api_health(request: Request) -> Dict[str, Any]:
         health = adapter.get_health()
-        # The shell uses this pair to refuse to run against an incompatible server build.
         health["shell_api_contract"] = "v1"
         health["app_build"] = APP_VERSION
+        health["read_only"] = not writes_enabled
+        health["review_writes_enabled"] = writes_enabled
+        health["live_moves_enabled"] = bool(allow_live_moves)
+        # CSRF token is exposed ONLY when write mode is enabled AND the caller has a valid session
+        # (or when session cookie is not required in test client), never in URLs or cookies.
+        if writes_enabled and (_has_valid_session(request) or not require_session_cookie):
+            health["csrf_token"] = csrf_token
         return health
 
     @app.get("/api/v1/snapshot")
     def api_snapshot() -> Dict[str, Any]:
-        """Cache/as-of diagnostics only; never triggers a library build."""
         return {
             "app_version": APP_VERSION,
             "generation": adapter.generation_token(),
@@ -350,6 +495,160 @@ def create_app(
     def api_glossary() -> Dict[str, Any]:
         return adapter.get_glossary()
 
+    # --- Move Review & Guarded Batch Execution API (/api/v1/move-review/*) ---
+    @app.get("/api/v1/move-review/candidates")
+    def api_move_review_candidates(
+        q: str = Query(default="", max_length=120),
+        status: str = Query(default="", max_length=160),
+        engine_bucket: str = Query(default="", max_length=120),
+        proposed_genre: str = Query(default="", max_length=64),
+        current_genre: str = Query(default="", max_length=64),
+        route_scope: str = Query(default="", max_length=32),
+        confidence: str = Query(default="", max_length=16),
+        provider: str = Query(default="", max_length=64),
+        missing_folder: str = Query(default="", pattern="^(|only|exclude|all)$"),
+        destination: str = Query(default="", max_length=128),
+        sort: str = Query(default="destination", max_length=32),
+        order: str = Query(default="asc", pattern="^(asc|desc)$"),
+        page: int = Query(default=1, ge=1, le=10000),
+        page_size: int = Query(default=25, ge=1, le=MAX_REVIEW_PAGE_SIZE),
+        refresh_live: bool = Query(default=False),
+        include_matching_ids: bool = Query(default=False),
+    ) -> Dict[str, Any]:
+        return _safe_api_call(
+            lambda: move_review.list_candidates(
+                q=q,
+                status=status,
+                engine_bucket=engine_bucket,
+                proposed_genre=proposed_genre,
+                current_genre=current_genre,
+                route_scope=route_scope,
+                confidence=confidence,
+                provider=provider,
+                missing_folder=missing_folder,
+                destination=destination,
+                sort=sort,
+                order=order,
+                page=page,
+                page_size=page_size,
+                refresh_live=refresh_live,
+                include_matching_ids=include_matching_ids,
+            )
+        )
+
+    @app.get("/api/v1/move-review/capabilities")
+    def api_move_review_capabilities() -> Dict[str, Any]:
+        return _safe_api_call(move_review.capabilities)
+
+    @app.get("/api/v1/move-review/execution/history")
+    def api_move_review_execution_history() -> Dict[str, Any]:
+        return _safe_api_call(move_review.list_execution_history)
+
+    @app.get("/api/v1/move-review/execution/{job_id}")
+    def api_move_review_execution_job(job_id: str) -> Dict[str, Any]:
+        res = _safe_api_call(lambda: move_review.get_execution_job(job_id))
+        if res is None:
+            raise HTTPException(status_code=404, detail={"error": "job_not_found", "job_id": job_id})
+        return res
+
+    @app.get("/api/v1/move-review/execution/{manifest_id}/rollback-preview")
+    def api_move_review_rollback_preview(manifest_id: str) -> Dict[str, Any]:
+        return _safe_api_call(lambda: move_review.get_rollback_preview(manifest_id), map_runtime_errors=True)
+
+    @app.get("/api/v1/move-review/exports")
+    def api_move_review_exports_list() -> Dict[str, Any]:
+        return _safe_api_call(move_review.list_exports)
+
+    @app.get("/api/v1/move-review/exports/{filename}")
+    def api_move_review_export_download(filename: str) -> Response:
+        try:
+            target = move_review.resolve_export_file(filename)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={"error": "invalid_filename", "message": str(exc)}) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail={"error": "export_not_found", "message": str(exc)}) from exc
+        mime = "text/csv; charset=utf-8" if target.suffix == ".csv" else "application/json; charset=utf-8"
+        resp = FileResponse(target, media_type=mime, filename=target.name)
+        resp.headers["Content-Disposition"] = f'attachment; filename="{target.name}"'
+        return resp
+
+    # --- Opt-In State-Changing Move Review Endpoints (405 in default read-only mode) ---
+    @app.post("/api/v1/move-review/actions")
+    def api_move_review_actions(body: ReviewActionRequest) -> Dict[str, Any]:
+        return _safe_api_call(
+            lambda: move_review.apply_review_action(
+                file_ids=body.file_ids,
+                action=body.action,
+                rejection_category=body.rejection_category,
+                reason=body.reason,
+                suggested_parent=body.suggested_parent,
+                suggested_subgenre=body.suggested_subgenre,
+            )
+        )
+
+    @app.post("/api/v1/move-review/refresh-live")
+    def api_move_review_refresh_live() -> Dict[str, Any]:
+        return _safe_api_call(move_review.refresh_live_plan)
+
+    @app.post("/api/v1/move-review/corrections/preview")
+    def api_move_review_correction_preview(body: CorrectionPreviewRequest) -> Dict[str, Any]:
+        return _safe_api_call(
+            lambda: move_review.preview_correction(
+                file_id=body.file_id,
+                parent_genre=body.parent_genre,
+                subgenre=body.subgenre,
+                allow_overwrite_locked=body.allow_overwrite_locked,
+            )
+        )
+
+    @app.post("/api/v1/move-review/corrections/apply")
+    def api_move_review_correction_apply(body: CorrectionApplyRequest) -> Dict[str, Any]:
+        return _safe_api_call(
+            lambda: move_review.apply_correction(
+                preview_hash=body.preview_hash,
+                confirm_apply=body.confirm_apply,
+            )
+        )
+
+    @app.post("/api/v1/move-review/execution/plan")
+    def api_move_review_execution_plan(body: ExecutionPlanRequest) -> Dict[str, Any]:
+        return _safe_api_call(
+            lambda: move_review.build_execution_plan(
+                file_ids=body.file_ids,
+                batch_size=body.batch_size,
+                enforce_licensing=body.enforce_licensing,
+                field_level=body.field_level,
+            ),
+            map_runtime_errors=True,
+        )
+
+    @app.post("/api/v1/move-review/execution/start")
+    def api_move_review_execution_start(body: ExecutionStartRequest) -> Dict[str, Any]:
+        return _safe_api_call(
+            lambda: move_review.start_execution(
+                plan_sha256=body.plan_sha256,
+                approve_file_ids=body.approve_file_ids,
+                approve_folder_keys=body.approve_folder_keys,
+                batch_size=body.batch_size,
+                confirm_execute=body.confirm_execute,
+                idempotency_key=body.idempotency_key,
+                run_async=body.run_async,
+            ),
+            map_runtime_errors=True,
+        )
+
+    @app.post("/api/v1/move-review/execution/{job_id}/cancel")
+    def api_move_review_execution_cancel(job_id: str) -> Dict[str, Any]:
+        return _safe_api_call(lambda: move_review.cancel_execution(job_id), map_runtime_errors=True)
+
+    @app.post("/api/v1/move-review/execution/{manifest_id}/reconcile")
+    def api_move_review_execution_reconcile(manifest_id: str) -> Dict[str, Any]:
+        return _safe_api_call(lambda: move_review.reconcile_execution(manifest_id), map_runtime_errors=True)
+
+    @app.post("/api/v1/move-review/exports")
+    def api_move_review_exports_create(body: ExportCreateRequest) -> Dict[str, Any]:
+        return _safe_api_call(lambda: move_review.create_export(kind=body.kind, fmt=body.fmt))
+
     return app
 
 
@@ -357,34 +656,61 @@ def build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="musicvault-local",
         description=(
-            f"{APP_NAME} v{APP_VERSION} — Read-only mobile-first local web interface bound strictly to 127.0.0.1. "
-            "Opens an existing SQLite database in read-only mode (never creates or mutates DB, Sheets, or Drive)."
+            f"{APP_NAME} v{APP_VERSION} — Mobile-first local web interface bound strictly to 127.0.0.1. "
+            "Strictly read-only by default; opt in explicitly for Move Review persistence or guarded live moves."
         ),
     )
     parser.add_argument("--version", action="version", version=f"{APP_NAME} {APP_VERSION}")
-    parser.add_argument("--db", type=str, required=True, help="Explicit path to existing SQLite DB (read-only; never created)")
-    parser.add_argument("--config-dir", type=str, default="", help="Optional config directory for read-only policy & live_progress")
-    parser.add_argument("--export-dir", type=str, default="", help="Optional export directory for read-only manifest status")
+    parser.add_argument("--db", type=str, required=True, help="Explicit path to existing SQLite DB (never created)")
+    parser.add_argument("--config-dir", type=str, default="", help="Optional config directory for policy, review ledger & live_progress")
+    parser.add_argument("--export-dir", type=str, default="", help="Optional export directory for versioned manifests/journals/reports")
     parser.add_argument(
         "--report-dir",
         type=str,
         default="",
         help="Optional directory of dated benchmark JSON reports for the read-only Progress History view",
     )
+    parser.add_argument(
+        "--plan",
+        type=str,
+        default="",
+        help="Optional path to an exported canonical master/batch parent plan JSON for Move Review",
+    )
+    parser.add_argument(
+        "--review-state",
+        type=str,
+        default="",
+        help="Optional explicit path to the canonical move_review_state.json ledger",
+    )
     parser.add_argument("--host", type=str, default=DEFAULT_HOST, help="Bind host (must be 127.0.0.1)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Bind port (default: 8765)")
     parser.add_argument("--demo-mode", action="store_true", help="Label UI explicitly as synthetic demo/fixture data")
+    parser.add_argument(
+        "--enable-review-writes",
+        action="store_true",
+        help="Opt in to server-side Move Review approvals, persistent rejections, manual corrections, and exports (NO live Drive moves)",
+    )
+    parser.add_argument(
+        "--enable-live-moves",
+        action="store_true",
+        help="Opt in to guarded live Drive batch execution (implies --enable-review-writes; explicit confirmation still required per run)",
+    )
+    parser.add_argument(
+        "--enforce-licensing",
+        action="store_true",
+        help="Enforce provider licensing clearance in Move Review execution preflight",
+    )
     return parser
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = build_cli_parser().parse_args(argv)
     if args.host.strip() != "127.0.0.1":
-        sys.stderr.write("[x] Refused: MusicVault Local v0.1.1 binds strictly to 127.0.0.1 only (no LAN/public binding).\n")
+        sys.stderr.write("[x] Refused: MusicVault Local binds strictly to 127.0.0.1 only (no LAN/public binding).\n")
         return 2
     db_p = pathlib.Path(args.db).expanduser()
     if not db_p.exists() or not db_p.is_file():
-        sys.stderr.write(f"[x] Refused: SQLite database not found (read-only app never creates a DB): {db_p}\n")
+        sys.stderr.write(f"[x] Refused: SQLite database not found (never creates a DB): {db_p}\n")
         return 2
 
     import uvicorn
@@ -394,17 +720,26 @@ def main(argv: Optional[list[str]] = None) -> int:
         config_dir=pathlib.Path(args.config_dir).expanduser() if args.config_dir else None,
         export_dir=pathlib.Path(args.export_dir).expanduser() if args.export_dir else None,
         report_dir=pathlib.Path(args.report_dir).expanduser() if args.report_dir else None,
+        review_state_path=pathlib.Path(args.review_state).expanduser() if args.review_state else None,
+        plan_path=pathlib.Path(args.plan).expanduser() if args.plan else None,
         demo_mode=bool(args.demo_mode),
         require_session_cookie=True,
+        allow_review_writes=bool(args.enable_review_writes or args.enable_live_moves),
+        allow_live_moves=bool(args.enable_live_moves),
+        enforce_licensing=bool(args.enforce_licensing),
     )
-    print(f"Starting {APP_NAME} v{APP_VERSION} (read-only) at http://127.0.0.1:{args.port}/")
+    mode_label = (
+        "guarded live moves enabled"
+        if args.enable_live_moves
+        else ("review writes enabled, NO live moves" if args.enable_review_writes else "read-only")
+    )
+    print(f"Starting {APP_NAME} v{APP_VERSION} ({mode_label}) at http://127.0.0.1:{args.port}/")
     print("Press Ctrl+C to stop cleanly.")
     uvicorn.run(
         app,
         host="127.0.0.1",
         port=int(args.port),
         log_level="warning",
-        # Bounded shutdown: a slow library build can never hold the process open indefinitely.
         timeout_graceful_shutdown=5,
     )
     return 0

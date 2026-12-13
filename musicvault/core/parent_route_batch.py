@@ -49,6 +49,13 @@ from .drive_moves import (
     compute_rollback_sha256,
 )
 from .manual_state import build_manual_snapshot, snapshot_record, unavailable_snapshot
+from .move_review import (
+    compute_evidence_digest,
+    is_proposal_rejected,
+    library_scope_id,
+    load_review_state,
+    resolve_review_state_path,
+)
 from .routing import CONTRACT_VERSION, assess_route
 from .rules import hdrr_policy_from_config
 from .vault_folders import build_nested_folder_map, folder_key as canonical_folder_key, normalize_folder_mapping
@@ -271,6 +278,8 @@ def build_parent_route_batch_plan(
     master: bool = False,
     field_level_eligibility: bool = False,
     enforce_licensing: bool = False,
+    review_state: Optional[Mapping[str, Any]] = None,
+    review_state_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Build a read-only, digest-bound batch parent route plan. Never moves anything.
 
@@ -333,7 +342,9 @@ def build_parent_route_batch_plan(
 
     allowlist = {str(a).strip() for a in (allowlist_folder_ids or []) if str(a).strip()} or None
     mapping = normalize_folder_mapping(folder_mapping)
-    artist_rules = load_artist_rules(db=db, config=config, active_only=True)
+    artist_rules = load_artist_rules(
+        db=db, config=config, active_only=True, seed_defaults=False, ephemeral_defaults=True
+    )
     hdrr_policy = hdrr_policy_from_config(config)
     disabled = _disabled_families(config)
     cleared_families: Optional[set] = None
@@ -362,6 +373,14 @@ def build_parent_route_batch_plan(
     tracks = {t.file_id: t for t in db.get_all_tracks(live_only=False)}
     memberships = load_membership_contracts(db, pool)
     ancestry_cache: Dict[str, List[str]] = {}
+    lib_scope = library_scope_id(source_folder_id, vault_folder_id)
+    effective_review_state = (
+        review_state
+        if review_state is not None
+        else load_review_state(
+            review_state_path or resolve_review_state_path(config, db_path=getattr(db, "db_path", None))
+        )
+    )
 
     # v2.2.2: every in-scope track is evaluated first. ``max_items`` selects the bounded execution
     # batch afterwards; it must not hide later work behind an early loop break. All Drive reads here
@@ -446,9 +465,10 @@ def build_parent_route_batch_plan(
             )
             continue
 
+        cands = db.get_candidates(fid)
         routing = assess_route(
             track,
-            db.get_candidates(fid),
+            cands,
             disabled_families=disabled,
             cleared_families=cleared_families,
             artist_rules=artist_rules,
@@ -502,6 +522,46 @@ def build_parent_route_batch_plan(
                 }
             )
             continue
+
+        proposed_parent = str(routing["parent_route"]["parent"] or "")
+        ev_digest = compute_evidence_digest(
+            proposed_parent=proposed_parent,
+            genre_confidence=str((routing.get("metadata") or {}).get("genre_confidence") or ""),
+            genre_source_families=(routing.get("metadata") or {}).get("genre_families") or [],
+            genre_evidence_kind=str((routing.get("metadata") or {}).get("genre_evidence_kind") or ""),
+            identity_status=str((routing.get("identity") or {}).get("status") or ""),
+            candidates=cands,
+        )
+        dest_folder_key = str(destination.get("parent_folder_key") or "")
+        dest_path = f"Vault/{dest_folder_key}/" if dest_folder_key else ""
+        rejected_hit, rejected_rec = is_proposal_rejected(
+            effective_review_state,
+            lib_scope,
+            file_id=fid,
+            proposed_parent=proposed_parent,
+            destination_parent_id=destination_id,
+            destination_path=dest_path,
+            route_kind=route_kind,
+            origin_parent_id=origin_parent_id,
+            content_version=str(routing.get("version") or ""),
+            decision_digest=str(routing.get("decision_digest") or ""),
+            evidence_digest=ev_digest,
+            manual_snapshot=str((routing.get("manual") or {}).get("snapshot") or ""),
+        )
+        if rejected_hit:
+            rej_cat = str((rejected_rec or {}).get("rejection_category") or "")
+            rej_ts = str((rejected_rec or {}).get("updated_utc") or "")
+            holds.append(
+                _hold(
+                    fid,
+                    name,
+                    "review_rejected_parent_proposal",
+                    f"blocked by persistent operator rejection for parent '{proposed_parent}'"
+                    + (f" ({rej_cat})" if rej_cat else "")
+                    + (f" at {rej_ts}" if rej_ts else ""),
+                )
+            )
+            continue
         if destination.get("status") != "resolved_existing_vault_folder":
             if not vault_listing_complete:
                 holds.append(
@@ -540,8 +600,11 @@ def build_parent_route_batch_plan(
                         "version": routing["version"],
                         "source_parent_id": origin_parent_id,
                         "decision_digest": routing["decision_digest"],
+                        "evidence_digest": ev_digest,
                         "manual_snapshot": str((routing.get("manual") or {}).get("snapshot") or ""),
                         "genre_confidence": routing["metadata"]["genre_confidence"],
+                        "genre_source_families": routing["metadata"].get("genre_families") or [],
+                        "genre_evidence_kind": str(routing["metadata"].get("genre_evidence_kind") or ""),
                         "identity_verification": routing["identity"]["status"],
                         "reason": "destination_folder_missing_requires_approved_creation",
                     }
@@ -589,6 +652,8 @@ def build_parent_route_batch_plan(
                 "destination_nested": bool(destination.get("nested")),
                 "genre_confidence": metadata.get("genre_confidence"),
                 "genre_source_families": metadata.get("genre_families") or [],
+                "genre_evidence_kind": str(metadata.get("genre_evidence_kind") or ""),
+                "evidence_digest": ev_digest,
                 "identity_verification": routing["identity"]["status"],
                 "explicit_review_required": bool(routing["approval"]["explicit_review_required"]),
                 "eligibility": {
@@ -767,6 +832,8 @@ def execute_parent_route_batch_plan(
     sheets: Any = None,
     manual_snapshot: Optional[Mapping[str, Any]] = None,
     field_level_eligibility: bool = False,
+    review_state: Optional[Mapping[str, Any]] = None,
+    review_state_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Execute exactly the approved batch items, revalidating each one immediately before use.
 
@@ -840,7 +907,9 @@ def execute_parent_route_batch_plan(
 
     effective_field_level = bool(field_level_eligibility or plan.get("field_level_eligibility"))
     effective_licensing = bool(plan.get("enforce_licensing"))
-    artist_rules = load_artist_rules(db=db, config=config, active_only=True)
+    artist_rules = load_artist_rules(
+        db=db, config=config, active_only=True, seed_defaults=False, ephemeral_defaults=True
+    )
     hdrr_policy = hdrr_policy_from_config(config)
     disabled = _disabled_families(config)
     cleared_families: Optional[set] = None
@@ -1013,9 +1082,10 @@ def execute_parent_route_batch_plan(
             )
             _write_journal(db, manifest_id, journal, journal_path)
             continue
+        cands = db.get_candidates(fid)
         routing = assess_route(
             track,
-            db.get_candidates(fid),
+            cands,
             disabled_families=disabled,
             cleared_families=cleared_families,
             artist_rules=artist_rules,
@@ -1046,6 +1116,48 @@ def execute_parent_route_batch_plan(
             record.update(
                 state="held_recheck",
                 detail=f"execution re-check failed: {routing['execution']['reason']}",
+            )
+            _write_journal(db, manifest_id, journal, journal_path)
+            continue
+        live_review = (
+            review_state
+            if review_state is not None
+            else load_review_state(
+                review_state_path or resolve_review_state_path(config, db_path=getattr(db, "db_path", None))
+            )
+        )
+        live_scope = library_scope_id(str(plan.get("source_folder_id") or ""), str(plan.get("vault_folder_id") or ""))
+        live_ev_digest = compute_evidence_digest(
+            proposed_parent=str(routing["parent_route"]["parent"] or ""),
+            genre_confidence=str((routing.get("metadata") or {}).get("genre_confidence") or ""),
+            genre_source_families=(routing.get("metadata") or {}).get("genre_families") or [],
+            genre_evidence_kind=str((routing.get("metadata") or {}).get("genre_evidence_kind") or ""),
+            identity_status=str((routing.get("identity") or {}).get("status") or ""),
+            candidates=cands,
+        )
+        live_dest_key = str((routing.get("destination") or {}).get("parent_folder_key") or "")
+        live_dest_path = f"Vault/{live_dest_key}/" if live_dest_key else ""
+        blocked_rej, rej_rec = is_proposal_rejected(
+            live_review,
+            live_scope,
+            file_id=fid,
+            proposed_parent=str(routing["parent_route"]["parent"] or ""),
+            destination_parent_id=str(item.get("destination_parent_id") or ""),
+            destination_path=live_dest_path,
+            route_kind=str(item.get("route_kind") or ""),
+            origin_parent_id=str(item.get("source_parent_id") or ""),
+            content_version=str(routing.get("version") or ""),
+            decision_digest=str(routing.get("decision_digest") or ""),
+            evidence_digest=live_ev_digest,
+            manual_snapshot=str((routing.get("manual") or {}).get("snapshot") or ""),
+        )
+        if blocked_rej:
+            record.update(
+                state="held_recheck",
+                detail=(
+                    f"blocked_by_operator_review_rejection: parent '{routing['parent_route']['parent']}' "
+                    f"was rejected ({str((rej_rec or {}).get('rejection_category') or 'rejected')})"
+                ),
             )
             _write_journal(db, manifest_id, journal, journal_path)
             continue

@@ -1,0 +1,65 @@
+MUSICVAULT LOCAL v0.3.0-alpha.1 — TEST & VERIFICATION SUMMARY
+Date: 2026-12-13
+Candidate branch: app/local-v0.3.0-move-review-candidate
+Worktree: /root/mv_local_v030 (isolated; fresh .venv)
+Engine package version: 2.2.8.1 (unchanged; SCHEMA_VERSION = 4)
+Live Drive / Sheet / Paid AI mutations during testing: 0 (strictly offline fixtures & mocks)
+
+1. Full Repository Regression Suite (Engine + RC3 + Local App v0.1.0–v0.3.0)
+   Command:
+     cd /root/mv_local_v030 && .venv/bin/pytest -q
+   Result:
+     1691 passed, 0 failed, 0 skipped, 1 warning (httpx deprecation from starlette.testclient)
+     Duration: 1122.37s (18m 42s)
+
+2. Focused v0.3.0 Move Review & Approval Acceptance Suite (Acceptance Tests 1–6)
+   Command:
+     cd /root/mv_local_v030 && .venv/bin/pytest -v --tb=short tests/test_local_app_v030_move_review.py
+   Result:
+     8 passed, 0 failed in 18.56s
+     - test_acceptance_1_full_907_fixture_partitions_no_truncation_and_duplicate_remixes: PASSED
+     - test_acceptance_2_persistent_rejection_blocks_local_and_cli_and_re_reviews_on_change: PASSED
+     - test_acceptance_3_manual_correction_locks_canonical_authority_without_auto_approve: PASSED
+     - test_acceptance_4_exact_subset_drift_holds_batch_cap_folders_and_nested_preserved: PASSED
+     - test_acceptance_5_execution_backup_readback_unknown_reconcile_concurrency_and_rollback: PASSED
+     - test_acceptance_5b_safe_boundary_cancel_and_resume_no_duplicate_mutations: PASSED
+     - test_acceptance_6_security_readonly_csrf_traversal_and_no_auto_execute: PASSED
+     - test_acceptance_6_real_uvicorn_and_cli_startup_smoke_isolated: PASSED
+
+3. Prior Local App Regression Suite (v0.1.0 + v0.1.1 + v0.2.0)
+   Command:
+     cd /root/mv_local_v030 && .venv/bin/pytest -q tests/test_local_app_v010.py tests/test_local_app_v011.py tests/test_local_app_v020.py
+   Result:
+     32 passed, 0 failed
+
+4. Guarded Parent-Routing & Master-Parent Engine Regression Suite
+   Command:
+     cd /root/mv_local_v030 && .venv/bin/pytest -q tests/test_v217*.py tests/test_v222*.py tests/test_v223*.py
+   Result:
+     516 passed, 0 failed in 434.38s
+
+5. Interactive DOM & Frontend Syntax Smoke Test (Real index.html + app.js + sw.js)
+   Commands:
+     node --check /root/mv_local_v030/musicvault/local_app/static/app.js
+     node --check /root/mv_local_v030/musicvault/local_app/static/sw.js
+     NODE_PATH=/tmp/mv_v030_smoke/jsdom/node_modules node /root/mv_local_v030/tools/smoke_dom_v030.js --api /tmp/mv_v030_smoke/api
+   Result:
+     JS syntax OK
+     18/18 DOM checks PASSED, 0 errors, 0 failed (Move Review tab, provenance, KPIs, 13 status chips,
+     candidate cards, persistent selection across pagination, off-page selection callout, sticky batch
+     tray, Mark Incorrect modal, Approved Queue, Execution & Exports, Library & Organisation preserved).
+
+6. Isolated CLI Startup Smoke Checks
+   Commands:
+     /root/mv_local_v030/.venv/bin/musicvault-local --version
+     /root/mv_local_v030/.venv/bin/musicvault-local --help
+     /root/mv_local_v030/.venv/bin/musicvault --help
+   Result:
+     All exited 0; reported "MusicVault Local 0.3.0-alpha.1" and "Music Vault Manager v2.2.8.1".
+
+7. Skipped / Blocked Live Validation
+   - Live Google Drive / Google Sheets API calls: NOT RUN by policy (strictly offline mocked transports
+     during development; real live validation requires owner Stage 1 preview + Stage 2 opt-in 1–4 item pilot).
+   - Real headless Chromium visual pixel rendering: Chromium/Playwright binary not installed in container;
+     DOM interaction verified via jsdom (18/18) and layout diagrams captured in docs/ui_local_v030_*.svg.
+     Final phone Chrome visual fit check is included in the owner Stage 1 Termux validation checklist.

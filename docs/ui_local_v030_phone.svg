@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="420" height="860" viewBox="0 0 420 860" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif">
+  <rect width="420" height="860" rx="28" fill="#0d1117" stroke="#30363d" stroke-width="2"/>
+  <!-- Topbar -->
+  <rect x="12" y="14" width="396" height="92" rx="12" fill="#161b22" stroke="#30363d"/>
+  <circle cx="30" cy="36" r="5" fill="#2ea043"/>
+  <text x="42" y="41" fill="#f0f6fc" font-size="14" font-weight="700">MusicVault Local</text>
+  <rect x="166" y="25" width="96" height="20" rx="10" fill="#21262d" stroke="#30363d"/>
+  <text x="174" y="39" fill="#9aa4b2" font-size="10" font-weight="600">v0.3.0-alpha.1</text>
+  <rect x="270" y="25" width="96" height="20" rx="10" fill="rgba(88,166,255,0.16)" stroke="#58a6ff"/>
+  <text x="278" y="39" fill="#79c0ff" font-size="10" font-weight="700">REVIEW WRITES</text>
+  <text x="24" y="62" fill="#9aa4b2" font-size="10">DB: musicvault.db (a91f3c2d8e) · Schema v4 · review writes</text>
+  <!-- Subnav pills -->
+  <rect x="22" y="72" width="66" height="24" rx="12" fill="#0d1117" stroke="#30363d"/>
+  <text x="32" y="88" fill="#f0f6fc" font-size="10">Reconcile</text>
+  <rect x="94" y="72" width="48" height="24" rx="12" fill="#0d1117" stroke="#30363d"/>
+  <text x="104" y="88" fill="#f0f6fc" font-size="10">Sheet</text>
+  <rect x="148" y="72" width="54" height="24" rx="12" fill="#0d1117" stroke="#30363d"/>
+  <text x="158" y="88" fill="#f0f6fc" font-size="10">Engine</text>
+  <rect x="208" y="72" width="56" height="24" rx="12" fill="#0d1117" stroke="#30363d"/>
+  <text x="218" y="88" fill="#f0f6fc" font-size="10">Activity</text>
+  <rect x="270" y="72" width="84" height="24" rx="12" fill="#0d1117" stroke="#30363d"/>
+  <text x="280" y="88" fill="#f0f6fc" font-size="10">Info &amp; Glossary</text>
+
+  <!-- Move Review Header -->
+  <text x="18" y="132" fill="#f0f6fc" font-size="18" font-weight="700">Move Review</text>
+  <rect x="172" y="114" width="144" height="24" rx="12" fill="rgba(88,166,255,0.16)" stroke="#58a6ff"/>
+  <text x="180" y="130" fill="#79c0ff" font-size="10" font-weight="700">PREVIEW / PERSIST ONLY</text>
+  <rect x="322" y="112" width="82" height="28" rx="8" fill="#21262d" stroke="#30363d"/>
+  <text x="331" y="130" fill="#f0f6fc" font-size="10">Refresh Live</text>
+
+  <!-- Provenance Strip -->
+  <rect x="14" y="146" width="392" height="44" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="24" y="164" fill="#9aa4b2" font-size="10">Cached canonical plan · 907 unique IDs (reconciled)</text>
+  <text x="24" y="180" fill="#9aa4b2" font-size="10">ready 10 · deferred 91 · missing-folder 32 · held 774</text>
+
+  <!-- Sub-tabs -->
+  <rect x="14" y="198" width="94" height="30" rx="15" fill="#21262d" stroke="#58a6ff"/>
+  <text x="29" y="217" fill="#58a6ff" font-size="11" font-weight="600">Candidates</text>
+  <rect x="116" y="198" width="132" height="30" rx="15" fill="#21262d" stroke="#30363d"/>
+  <text x="128" y="217" fill="#f0f6fc" font-size="11">Approved Queue (4)</text>
+  <rect x="256" y="198" width="144" height="30" rx="15" fill="#21262d" stroke="#30363d"/>
+  <text x="268" y="217" fill="#f0f6fc" font-size="11">Execution &amp; Exports</text>
+
+  <!-- Search + Filter row -->
+  <rect x="14" y="238" width="392" height="36" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="26" y="261" fill="#9aa4b2" font-size="12">Search title, artist, remix, filename or exact ID</text>
+  <rect x="14" y="280" width="192" height="32" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="24" y="300" fill="#f0f6fc" font-size="11">Group by destination</text>
+  <rect x="214" y="280" width="192" height="32" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="224" y="300" fill="#f0f6fc" font-size="11">All route scopes</text>
+
+  <!-- Selection Bar -->
+  <rect x="14" y="320" width="392" height="46" rx="10" fill="#161b22" stroke="#30363d"/>
+  <rect x="22" y="328" width="122" height="28" rx="8" fill="#21262d" stroke="#30363d"/>
+  <text x="30" y="346" fill="#f0f6fc" font-size="10">Select page (25 visible)</text>
+  <rect x="150" y="328" width="126" height="28" rx="8" fill="#21262d" stroke="#30363d"/>
+  <text x="158" y="346" fill="#f0f6fc" font-size="10">Select all matching (907)</text>
+  <rect x="282" y="328" width="60" height="28" rx="8" fill="#21262d" stroke="#30363d"/>
+  <text x="296" y="346" fill="#f0f6fc" font-size="10">Clear</text>
+
+  <!-- Destination Group Header -->
+  <rect x="14" y="376" width="392" height="28" rx="8" fill="rgba(88,166,255,0.08)" stroke="rgba(88,166,255,0.35)"/>
+  <text x="24" y="394" fill="#f0f6fc" font-size="12" font-weight="600">Vault/Happy Hardcore/</text>
+  <text x="268" y="394" fill="#9aa4b2" font-size="10">Missing folder proposal</text>
+
+  <!-- Card 1 (Selected, example suspected misclassification) -->
+  <rect x="14" y="412" width="392" height="148" rx="10" fill="#21262d" stroke="#58a6ff" stroke-width="1.5"/>
+  <rect x="24" y="424" width="20" height="20" rx="4" fill="#58a6ff"/>
+  <text x="29" y="439" fill="#0d1117" font-size="14" font-weight="700">✓</text>
+  <text x="52" y="438" fill="#f0f6fc" font-size="13" font-weight="700">Vaskan — My Heart (Hardstyle Mix)</text>
+  <rect x="308" y="423" width="88" height="20" rx="10" fill="rgba(210,153,34,0.16)" stroke="#d29922"/>
+  <text x="316" y="437" fill="#f2cc60" font-size="9" font-weight="700">MISSING FOLDER</text>
+  <text x="52" y="456" fill="#9aa4b2" font-size="10">My Heart - Hardstyle Mix - Vaskan.mp3 · Mix: Hardstyle Mix</text>
+  <rect x="52" y="464" width="344" height="26" rx="6" fill="rgba(255,255,255,0.04)"/>
+  <text x="60" y="481" fill="#f0f6fc" font-size="11">Source/Unsorted/ → Vault/Happy Hardcore/</text>
+  <rect x="52" y="496" width="76" height="18" rx="9" fill="rgba(210,153,34,0.16)" stroke="#d29922"/>
+  <text x="60" y="509" fill="#f2cc60" font-size="9" font-weight="700">MEDIUM conf</text>
+  <text x="136" y="509" fill="#9aa4b2" font-size="10">Source: hdrr · Lineage: recording</text>
+  <!-- Per-track action buttons -->
+  <rect x="24" y="522" width="66" height="28" rx="8" fill="#2ea043"/>
+  <text x="36" y="540" fill="#ffffff" font-size="11" font-weight="600">Approve</text>
+  <rect x="96" y="522" width="102" height="28" rx="8" fill="rgba(248,81,73,0.16)" stroke="#f85149"/>
+  <text x="108" y="540" fill="#ffdcd7" font-size="11" font-weight="600">Mark Incorrect</text>
+  <rect x="204" y="522" width="54" height="28" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="216" y="540" fill="#f0f6fc" font-size="11">Defer</text>
+  <rect x="264" y="522" width="60" height="28" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="275" y="540" fill="#f0f6fc" font-size="11">Details</text>
+
+  <!-- Card 2 (Ready, Hardstyle) -->
+  <rect x="14" y="570" width="392" height="114" rx="10" fill="#21262d" stroke="#30363d"/>
+  <rect x="24" y="582" width="20" height="20" rx="4" fill="#0d1117" stroke="#30363d"/>
+  <text x="52" y="596" fill="#f0f6fc" font-size="13" font-weight="700">Kutski &amp; Gammer — Take Me High (Remix)</text>
+  <rect x="332" y="581" width="64" height="20" rx="10" fill="rgba(88,166,255,0.16)" stroke="#58a6ff"/>
+  <text x="348" y="595" fill="#79c0ff" font-size="9" font-weight="700">READY</text>
+  <text x="52" y="614" fill="#9aa4b2" font-size="10">Source/Unsorted/ → Vault/Hardstyle/ · HIGH conf · discogs, hdrr</text>
+  <rect x="24" y="644" width="66" height="28" rx="8" fill="#2ea043"/>
+  <text x="36" y="662" fill="#ffffff" font-size="11" font-weight="600">Approve</text>
+  <rect x="96" y="644" width="102" height="28" rx="8" fill="rgba(248,81,73,0.16)" stroke="#f85149"/>
+  <text x="108" y="662" fill="#ffdcd7" font-size="11" font-weight="600">Mark Incorrect</text>
+  <rect x="204" y="644" width="54" height="28" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="216" y="662" fill="#f0f6fc" font-size="11">Defer</text>
+  <rect x="264" y="644" width="60" height="28" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="275" y="662" fill="#f0f6fc" font-size="11">Details</text>
+
+  <!-- Sticky Batch Tray -->
+  <rect x="10" y="704" width="400" height="84" rx="14" fill="#161b22" stroke="#58a6ff" stroke-width="1.5"/>
+  <text x="22" y="724" fill="#f0f6fc" font-size="12" font-weight="700">1 track selected</text>
+  <text x="128" y="724" fill="#9aa4b2" font-size="10">Checkbox selection is not authorization</text>
+  <rect x="22" y="740" width="76" height="34" rx="8" fill="#2ea043"/>
+  <text x="36" y="761" fill="#ffffff" font-size="11" font-weight="600">Approve</text>
+  <rect x="104" y="740" width="110" height="34" rx="8" fill="rgba(248,81,73,0.16)" stroke="#f85149"/>
+  <text x="116" y="761" fill="#ffdcd7" font-size="11" font-weight="600">Mark Incorrect</text>
+  <rect x="220" y="740" width="58" height="34" rx="8" fill="#21262d" stroke="#30363d"/>
+  <text x="234" y="761" fill="#f0f6fc" font-size="11">Defer</text>
+  <rect x="284" y="740" width="56" height="34" rx="8" fill="#21262d" stroke="#30363d"/>
+  <text x="298" y="761" fill="#f0f6fc" font-size="11">Undo</text>
+  <rect x="346" y="740" width="52" height="34" rx="8" fill="#21262d" stroke="#30363d"/>
+  <text x="358" y="761" fill="#f0f6fc" font-size="11">Clear</text>
+
+  <!-- Bottom Primary Navigation -->
+  <rect x="2" y="796" width="416" height="62" rx="16" fill="#161b22" stroke="#30363d"/>
+  <text x="24" y="832" fill="#9aa4b2" font-size="11" font-weight="600">Dashboard</text>
+  <rect x="92" y="796" width="84" height="3" fill="#58a6ff"/>
+  <text x="98" y="832" fill="#58a6ff" font-size="11" font-weight="700">Move Review</text>
+  <text x="196" y="832" fill="#9aa4b2" font-size="11" font-weight="600">Library</text>
+  <text x="268" y="832" fill="#9aa4b2" font-size="11" font-weight="600">Organise</text>
+  <text x="348" y="832" fill="#9aa4b2" font-size="11" font-weight="600">History</text>
+</svg>

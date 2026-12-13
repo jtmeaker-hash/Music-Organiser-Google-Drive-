@@ -2,6 +2,33 @@
 
 This file records the independent local-app releases. The engine changelog stays in the repository root `CHANGELOG.md`.
 
+## 0.3.0-alpha.1 — 2026-12-13 (Move Review & Approval, candidate)
+
+**Engine:** unchanged (`2.2.8.1`, integrated cleanly with `release/v2.2.9-rc3` `65688ce3`). **Schema:** unchanged (`4`). **Mode:** strictly read-only by default; explicit opt-in via `--enable-review-writes` / `--enable-live-moves`. **Release gate:** HOLD until owner validation.
+
+### Added
+
+- **Canonical Move Review Ledger & Engine Integration (`musicvault/core/move_review.py`, `parent_route_batch.py`, `master_parent.py`)**:
+  - Atomic, file-locked, library-scoped `move_review_state.json` outside SQLite (`SCHEMA_VERSION = 4` unchanged).
+  - Persistent rejections survive reload, restart, refresh, replan, and new run timestamps via timestamp-free `proposal_digest` / `decision_digest` / `evidence_digest` comparison; materially changed proposals return to explicit re-review (`stale`, never silently approved).
+  - Active rejections block execution across **both** Local App and CLI (`build_parent_route_batch_plan`, `execute_parent_route_batch_plan`, `build_master_parent_plan`, `execute_master_parent_plan`).
+  - Audited undo/reopen preserves complete append-only history; rejection never edits Sheets, never auto-moves, never invents replacement metadata, and never blacklists providers/artists.
+  - Canonical manual correction preview + separate explicit confirmation via `manual_classify` (`USER_LOCKED` + fsynced JSONL journal), respecting existing manual locks, keeping subgenre optional, never overwriting Sheets silently, and never auto-approving the fresh proposal.
+- **Move Review & Guarded Batch Execution Backend (`musicvault/local_app/move_review_service.py`, `server.py`)**:
+  - Complete exact-ID candidate pool across Source-to-Vault and Vault-correction scopes with zero truncation/duplication and mutually exclusive partition reconciliation (`ready`, `deferred`, `missing_folder`, `already_correct`, `held`, `unknown`).
+  - Fresh canonical `master-parent-plan` generation at execution time for exact approved IDs, automatic drift invalidation back to review, internal batch cap (`<= 25`), separate explicit `approve_folder_keys`, pre-execution verified SQLite online backup (`quick_check` + `integrity_check` + SHA-256), OS `database_lock` concurrency protection, idempotency deduplication, safe-boundary cancel, read-back reconciliation, rollback preview, and versioned timestamped JSON/CSV artifact exports.
+  - Honest `preview_export_only` mode with CLI handoff when live Drive/Sheets transports are disabled or unavailable.
+  - Hardened opt-in security: session cookie + `X-MusicVault-CSRF` + local `Host` / `Origin` / `Sec-Fetch-Site` + strict Pydantic models + export filename allowlist; default read-only mode continues returning `405` on all non-GET/HEAD requests.
+- **Phone-First & Desktop Move Review UI (`index.html`, `styles.css`, `app.js`, `sw.js`)**:
+  - Top-level **Move Review** tab with Candidates, Approved Queue, and Execution & Exports sub-views; search, multi-facet filters, destination grouping, persistent checkbox selection across filters/pages, explicit `Select page (visible)` vs `Select all matching`, sticky batch action tray, Mark Incorrect / Manual Correction modal, final execution manifest confirmation, live journal progress, and versioned export downloads.
+- **Tests & Tooling**:
+  - `tests/test_local_app_v030_move_review.py` (8 comprehensive offline acceptance/security/concurrency/startup tests) and `tools/smoke_dom_v030.js` (18/18 interactive jsdom checks).
+
+### Fixed
+
+- **Impossible burst throughput in `MasterProgress.throughput_per_minute()` (`musicvault/core/master_plan.py`)**: avoids computing inflated items/min from microsecond burst loops; reports accurate elapsed throughput or `None` for sub-250ms instantaneous runs.
+- **Read-only artist rule seeding in `build_parent_route_batch_plan`**: passes `seed_defaults=False, ephemeral_defaults=True` so read-only SQLite handles never attempt DB writes during live preflight planning.
+
 ## 0.2.0-alpha.1 — 2026-12-12 (library intelligence & usability, candidate)
 
 **Engine:** unchanged (`2.2.8.1`). **Schema:** unchanged (`4`). **Mode:** strictly read-only.

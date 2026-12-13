@@ -107,6 +107,9 @@ def build_master_parent_plan(
     allowlist_folder_ids: Optional[Sequence[str]] = None,
     folder_mapping: Optional[Mapping[str, Any]] = None,
     field_level: bool = True,
+    enforce_licensing: bool = False,
+    review_state: Optional[Mapping[str, Any]] = None,
+    review_state_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Read-only master plan over the complete in-scope library. Never moves anything."""
     max_items = _norm_mode(mode, limit)
@@ -122,6 +125,9 @@ def build_master_parent_plan(
         folder_mapping=folder_mapping,
         master=True,
         field_level_eligibility=bool(field_level),
+        enforce_licensing=bool(enforce_licensing),
+        review_state=review_state,
+        review_state_path=review_state_path,
     )
     plan["master_plan_version"] = MASTER_PARENT_PLAN_VERSION
     plan["master_mode"] = str(mode).strip().lower()
@@ -214,6 +220,7 @@ def _batch_plan(plan: Mapping[str, Any], items: Sequence[Mapping[str, Any]]) -> 
         "items": [dict(item) for item in items],
         "execution_mode": BATCH_EXECUTION_MODE,
         "field_level_eligibility": bool(plan.get("field_level_eligibility")),
+        "enforce_licensing": bool(plan.get("enforce_licensing")),
     }
     sub["plan_sha256"] = compute_parent_batch_sha256(sub)
     return sub
@@ -269,10 +276,17 @@ def _run_batches(
     manual_snapshot: Optional[Mapping[str, Any]],
     progress: MasterProgress,
     progress_callback: Any = None,
-) -> None:
+    review_state: Optional[Mapping[str, Any]] = None,
+    review_state_path: Optional[Path] = None,
+    cancel_check: Any = None,
+) -> bool:
     pending = list(items)
     batch_index = len(journal.get("batches") or [])
+    cancelled = False
     for chunk in chunked(pending, max(1, min(int(batch_size), BATCH_HARD_CAP_ITEMS))):
+        if cancel_check is not None and cancel_check():
+            cancelled = True
+            break
         batch_index += 1
         progress.begin_batch(batch_index)
         sub_plan = _batch_plan(plan, chunk)
@@ -292,6 +306,8 @@ def _run_batches(
                 sheets=sheets,
                 manual_snapshot=snapshot,
                 field_level_eligibility=bool(plan.get("field_level_eligibility")),
+                review_state=review_state,
+                review_state_path=review_state_path,
             )
         except Exception as exc:  # a refused batch must not abort the remaining approved batches
             detail = config.redact(exc)
@@ -345,9 +361,10 @@ def _run_batches(
         if progress_callback:
             progress_callback(progress.snapshot())
 
-    if progress.completed < len(items):
+    if not cancelled and progress.completed < len(items):
         for _ in range(len(items) - progress.completed):
             progress.record("skipped")
+    return cancelled
 
 
 def _provision_folders(
@@ -480,6 +497,9 @@ def execute_master_parent_plan(
     manual_snapshot: Optional[Mapping[str, Any]] = None,
     use_database_lock: bool = True,
     progress_callback: Any = None,
+    review_state: Optional[Mapping[str, Any]] = None,
+    review_state_path: Optional[Path] = None,
+    cancel_check: Any = None,
 ) -> Dict[str, Any]:
     """Execute the approved master plan in automatic internal batches, resumably."""
     items = _validate_master_plan(plan, confirm_sha256)
@@ -508,6 +528,9 @@ def execute_master_parent_plan(
                 manual_snapshot=manual_snapshot,
                 approve_folder_keys=approve_folder_keys,
                 progress_callback=progress_callback,
+                review_state=review_state,
+                review_state_path=review_state_path,
+                cancel_check=cancel_check,
             )
     return _execute_locked(
         config,
@@ -524,6 +547,9 @@ def execute_master_parent_plan(
         manual_snapshot=manual_snapshot,
         approve_folder_keys=approve_folder_keys,
         progress_callback=progress_callback,
+        review_state=review_state,
+        review_state_path=review_state_path,
+        cancel_check=cancel_check,
     )
 
 
@@ -543,6 +569,9 @@ def _execute_locked(
     manual_snapshot: Optional[Mapping[str, Any]],
     approve_folder_keys: Optional[Sequence[str]],
     progress_callback: Any,
+    review_state: Optional[Mapping[str, Any]] = None,
+    review_state_path: Optional[Path] = None,
+    cancel_check: Any = None,
 ) -> Dict[str, Any]:
     plan_sha = str(plan["plan_sha256"])
     journal: Dict[str, Any] = {
@@ -636,6 +665,9 @@ def _execute_locked(
                     allowlist_folder_ids=plan.get("allowlist_folder_ids") or None,
                     folder_mapping=plan.get("folder_mapping") or None,
                     field_level=bool(plan.get("field_level_eligibility")),
+                    enforce_licensing=bool(plan.get("enforce_licensing")),
+                    review_state=review_state,
+                    review_state_path=review_state_path,
                 )
                 matched: List[Dict[str, Any]] = []
                 for item in replanned.get("items") or []:
@@ -686,6 +718,9 @@ def _execute_locked(
                         manual_snapshot=manual_snapshot,
                         progress=progress,
                         progress_callback=progress_callback,
+                        review_state=review_state,
+                        review_state_path=review_state_path,
+                        cancel_check=cancel_check,
                     )
             journal.setdefault("folder_creation", {}).update(folder_report)
 
@@ -704,8 +739,9 @@ def _execute_locked(
             ],
         )
     runnable = [item for item in selection["pending"]]
+    cancelled = False
     if runnable:
-        _run_batches(
+        cancelled = _run_batches(
             config,
             db,
             drive,
@@ -719,7 +755,25 @@ def _execute_locked(
             manual_snapshot=manual_snapshot,
             progress=progress,
             progress_callback=progress_callback,
+            review_state=review_state,
+            review_state_path=review_state_path,
+            cancel_check=cancel_check,
         )
+    if cancelled:
+        for item in runnable:
+            fid = str(item.get("file_id") or "")
+            if fid and fid not in item_records(journal):
+                merge_item_states(
+                    journal,
+                    [
+                        {
+                            "file_id": fid,
+                            "name": str(item.get("name") or ""),
+                            "state": "pending",
+                            "detail": "stopped at safe boundary before attempt; resumable",
+                        }
+                    ],
+                )
 
     totals = totals_from_journal(journal)
     invocation_counts = {
