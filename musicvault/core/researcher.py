@@ -26,7 +26,7 @@ from ..providers.musicbrainz import MusicBrainzProvider
 from ..providers.research import ResearchProvider
 from ..providers.sonovault import SonoVaultProvider
 from .genre import GENERIC_TAGS, canonical_genre
-from .matcher import extract_version_tokens, norm, parse_filename_identity, verify_recording_candidate, versions_compatible
+from .matcher import extract_version_tokens, match_track, norm, parse_filename_identity, verify_recording_candidate, versions_compatible
 from .progress import ResearchProgressEvent
 
 
@@ -527,6 +527,21 @@ def execute_research_batch(
                 def verify(candidates):
                     verified = []
                     for candidate in candidates:
+                        # v2.2.10: accepted Serper exact title/artist/version evidence keeps its
+                        # explicit web identity status; duration conflict alone does not erase it.
+                        smeta = getattr(candidate, "source_metadata", None) or {}
+                        if (
+                            str(getattr(candidate, "verification", "") or "") == "Exact title/artist match"
+                            and smeta.get("evidence_origin") == "serper_google_search"
+                        ):
+                            web_ok = match_track(artist, title, candidate.title, candidate.artists) and versions_compatible(title, candidate.title)
+                            local_isrc = str(t.metadata.isrc or "").strip().upper()
+                            cand_isrc = str(candidate.isrc or "").strip().upper()
+                            if web_ok and not (local_isrc and cand_isrc and local_isrc != cand_isrc):
+                                candidate.verification = "Exact title/artist match"
+                                candidate.content_version = ver
+                                verified.append(candidate)
+                            continue
                         v_state = verify_recording_candidate(
                             query_artist=artist, query_title=title,
                             identity_confidence=t.metadata.identity_confidence or "verified_embedded",
@@ -952,6 +967,25 @@ def execute_research_batch(
                 continue
 
             if not title_only_mode:
+                # v2.2.10 candidate: Serper-first external metadata discovery only under explicit
+                # SERPER_ENABLED opt-in. Missing config degrades with an explicit reason.
+                if bool(getattr(config, "serper_enabled", False)):
+                    try:
+                        from .serper_workflow import serper_candidates_for_track
+
+                        serper_cands, serper_audit = serper_candidates_for_track(config, db, t)
+                        for sc in serper_cands:
+                            sc.content_version = ver
+                        if serper_cands:
+                            track_candidates.extend(serper_cands)
+                        provider_audit["GoogleMetadataRecovery"] = serper_audit
+                    except Exception as exc:  # noqa: BLE001 - optional discovery cannot break research
+                        provider_audit["GoogleMetadataRecovery"] = {
+                            "status": "error",
+                            "reason": type(exc).__name__,
+                            "queries": 0,
+                            "matches": 0,
+                        }
                 track_candidates = verify(track_candidates)
 
                 existing_active = [

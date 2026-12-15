@@ -63,6 +63,7 @@ from .cli.commands import (
     run_validate,
 )
 from .cli.ai_verify import run_ai_status, run_ai_verify
+from .cli.serper import run_serper_research, run_serper_status
 from .cli.legacy_review import (
     run_legacy_audit,
     run_legacy_reconcile_preview,
@@ -1543,6 +1544,46 @@ def build_parser() -> argparse.ArgumentParser:
     aiv_p.add_argument("--no-export", dest="export", action="store_false", help="Skip writing export bundle")
     aiv_p.add_argument("--export-dir", type=str, default="", help="Override export root directory")
 
+    # v2.2.10 candidate (freebuff/v2210-serper): Serper-first universal metadata intelligence
+    sers_p = subparsers.add_parser(
+        "serper-status",
+        help="Show redacted Serper key presence, opt-in flags, field inventory & cache stats (offline)",
+    )
+    sers_p.add_argument("--export-dir", type=str, default="", help="Override export root for local cache lookup")
+
+    serr_p = subparsers.add_parser(
+        "serper-research",
+        help="Google Metadata Recovery (Serper-first, read-only; dry-run by default, bounded live with --allow-network)",
+        description=(
+            "Universal metadata discovery via Serper Google Search for missing/disputed fields. "
+            "Default is an offline dry-run with zero network calls, zero credits and zero production writes. "
+            "Live mode requires --allow-network and SERPER_API_KEY. No Sheet/Drive writes, no AI, no acoustic calls."
+        ),
+    )
+    serr_p.add_argument(
+        "--fields",
+        type=str,
+        default="all",
+        help="Field group/name filter: all, bpm-key, genre, release, identity, label, isrc, duration, bpm, key",
+    )
+    serr_p.add_argument("--scope", choices=("source", "vault", "all"), default="all")
+    serr_p.add_argument("--limit", type=int, default=10, help="Max eligible tracks to plan (default: 10)")
+    serr_p.add_argument("--file-id", action="append", default=[], help="Exact Drive file ID allowlist (repeatable)")
+    serr_p.add_argument("--ids-file", type=str, default="", help="UTF-8 file with one exact file ID per line")
+    serr_p.add_argument("--missing-only", action="store_true", default=True, help="Missing fields only (default ON)")
+    serr_p.add_argument("--disputed", action="store_true", help="Also include disputed/conflicted fields")
+    serr_p.add_argument("--allow-network", action="store_true", help="Explicit opt-in for live bounded Serper queries")
+    serr_p.add_argument("--offline", action="store_true", help="Force offline mode: cached results only, zero network")
+    serr_p.add_argument("--dry-run", action="store_true", help="Plan only: zero network, zero credits, zero writes")
+    serr_p.add_argument("--replay-cache", action="store_true", help="Replay cached responses offline (includes stale cache)")
+    serr_p.add_argument("--refresh", action="store_true", help="Bypass fresh cache entries for live queries")
+    serr_p.add_argument("--max-credits", "--credits", dest="max_credits", type=int, default=None, help="Per-run hard credit cap (default: config 25)")
+    serr_p.add_argument("--batch-size", type=int, default=10, help="Queries per HTTP batch (1-25, default: 10)")
+    serr_p.add_argument("--resume", type=str, default="", help="Run ID to checkpoint/resume cleanly")
+    serr_p.add_argument("--export", action="store_true", default=True, help="Auto-export JSON/CSV bundle (default: on)")
+    serr_p.add_argument("--no-export", dest="export", action="store_false", help="Skip writing export bundle")
+    serr_p.add_argument("--export-dir", type=str, default="", help="Override export root directory")
+
     return parser
 
 
@@ -1588,6 +1629,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             config,
             check_quota=bool(args.check_quota),
             allow_file_fallback=bool(args.allow_key_file),
+            export_dir=Path(args.export_dir) if args.export_dir else None,
+        )
+        return 0
+
+    if args.command == "serper-status":
+        run_serper_status(
+            config,
             export_dir=Path(args.export_dir) if args.export_dir else None,
         )
         return 0
@@ -1638,7 +1686,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 export_json=Path(args.export_json) if args.export_json else None,
                 live=bool(args.live),
             )
-        if args.command in ("legacy-audit", "legacy-reconcile-preview", "ai-verify") and Path(config.db_path).exists():
+        if args.command in ("legacy-audit", "legacy-reconcile-preview", "ai-verify", "serper-research") and Path(config.db_path).exists():
             # Strictly read-only: open SQLite mode=ro and skip database_lock so no DB write lock is ever
             # held across network calls or active jobs.
             ro_db = Database(config.db_path, initialize=False, read_only=True)
@@ -2764,6 +2812,29 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 export=bool(args.export),
                 export_dir=Path(args.export_dir) if args.export_dir else None,
                 allow_file_fallback=bool(args.allow_key_file),
+            )
+            return 0
+        elif args.command == "serper-research":
+            run_serper_research(
+                config,
+                db,
+                fields=args.fields,
+                scope=args.scope,
+                limit=args.limit,
+                file_ids=args.file_id or None,
+                ids_file=Path(args.ids_file) if args.ids_file else None,
+                include_disputed=bool(args.disputed),
+                missing_only=bool(args.missing_only),
+                allow_network=bool(args.allow_network),
+                offline=bool(args.offline),
+                dry_run=bool(args.dry_run),
+                refresh_cache=bool(args.refresh),
+                cache_replay=bool(args.replay_cache),
+                max_credits=args.max_credits,
+                batch_size=args.batch_size,
+                resume=args.resume or None,
+                export=bool(args.export),
+                export_dir=Path(args.export_dir) if args.export_dir else None,
             )
             return 0
     except KeyboardInterrupt:

@@ -54,7 +54,7 @@ _REDACTION_PATTERNS = [
     ),
     (
         re.compile(
-            r"(?i)([\"']?\b(?:SONOVAULT_API_KEY|AUDIOMETA_API_KEY|DISCOGS_TOKEN|api[_-]?key|client_secret|refresh_token|access_token|token|secret|password)\b[\"']?\s*[:=]\s*[\"']?)[^\"'\s,;}]+"
+            r"(?i)([\"']?\b(?:SONOVAULT_API_KEY|AUDIOMETA_API_KEY|DISCOGS_TOKEN|SERPER_API_KEY|api[_-]?key|client_secret|refresh_token|access_token|token|secret|password)\b[\"']?\s*[:=]\s*[\"']?)[^\"'\s,;}]+"
         ),
         r"\1<REDACTED>",
     ),
@@ -135,6 +135,7 @@ class Config:
             self.audiometa_api_key,
             self.discogs_token,
             self.getsongbpm_api_key,
+            self.serper_api_key,
         ]
         raw_contact = (self.get("MUSICBRAINZ_CONTACT") or "").strip()
         if raw_contact and raw_contact != DEFAULT_CONTACT:
@@ -153,6 +154,16 @@ class Config:
             "AUDIOMETA_API_KEY",
             "DISCOGS_TOKEN",
             "GETSONGBPM_API_KEY",
+            "SERPER_API_KEY",
+            "SERPER_ENABLED",
+            "SERPER_TERMS_CLEARED",
+            "SERPER_MAX_CREDITS",
+            "SERPER_GL",
+            "SERPER_HL",
+            "SERPER_NUM",
+            "SERPER_BATCH_SIZE",
+            "SERPER_CACHE_TTL_SECONDS",
+            "SERPER_NEGATIVE_CACHE_TTL_SECONDS",
             "SOURCE_FOLDER_ID",
             "VAULT_FOLDER_ID",
             "SHEET_ID",
@@ -171,6 +182,7 @@ class Config:
             f"AUDIOMETA_API_KEY={self._data.get('AUDIOMETA_API_KEY', '')}",
             f"DISCOGS_TOKEN={self._data.get('DISCOGS_TOKEN', '')}",
             f"GETSONGBPM_API_KEY={self._data.get('GETSONGBPM_API_KEY', '')}",
+            f"SERPER_API_KEY={self._data.get('SERPER_API_KEY', '')}",
             "",
             "# Google Drive and Sheets IDs",
             f"SOURCE_FOLDER_ID={self._data.get('SOURCE_FOLDER_ID', DEFAULT_SOURCE_FOLDER_ID)}",
@@ -183,6 +195,17 @@ class Config:
             f"ALLOW_PROVISIONAL_MOVES={self._data.get('ALLOW_PROVISIONAL_MOVES', 'False')}",
             f"PROVIDER_TERMS_CLEARED={self._data.get('PROVIDER_TERMS_CLEARED', 'False')}",
             f"SAVE_MEDIUM={self._data.get('SAVE_MEDIUM', 'True')}",
+            "",
+            "# Serper Google Metadata Recovery (v2.2.10 candidate; opt-in, read-only recovery)",
+            f"SERPER_ENABLED={self._data.get('SERPER_ENABLED', 'False')}",
+            f"SERPER_TERMS_CLEARED={self._data.get('SERPER_TERMS_CLEARED', 'False')}",
+            f"SERPER_MAX_CREDITS={self._data.get('SERPER_MAX_CREDITS', '25')}",
+            f"SERPER_GL={self._data.get('SERPER_GL', 'us')}",
+            f"SERPER_HL={self._data.get('SERPER_HL', 'en')}",
+            f"SERPER_NUM={self._data.get('SERPER_NUM', '10')}",
+            f"SERPER_BATCH_SIZE={self._data.get('SERPER_BATCH_SIZE', '10')}",
+            f"SERPER_CACHE_TTL_SECONDS={self._data.get('SERPER_CACHE_TTL_SECONDS', '604800')}",
+            f"SERPER_NEGATIVE_CACHE_TTL_SECONDS={self._data.get('SERPER_NEGATIVE_CACHE_TTL_SECONDS', '86400')}",
         ]
         extra_keys = sorted(k for k in self._data.keys() if k not in known_keys)
         if extra_keys:
@@ -222,6 +245,30 @@ class Config:
     @property
     def getsongbpm_api_key(self) -> Optional[str]:
         return self.get("GETSONGBPM_API_KEY")
+
+    @property
+    def serper_api_key(self) -> Optional[str]:
+        """Serper Google Search API key (never printed or persisted into reports)."""
+        value = self.get("SERPER_API_KEY")
+        return value.strip() if value and value.strip() else None
+
+    @property
+    def serper_enabled(self) -> bool:
+        """Feature flag: opt-in Serper-first research. Default off until benchmark approval."""
+        return self.get_bool("SERPER_ENABLED", False)
+
+    @property
+    def serper_terms_cleared(self) -> bool:
+        """Explicit operator clearance for persisting Serper-discovered public source fields."""
+        return self.get_bool("SERPER_TERMS_CLEARED", False)
+
+    @property
+    def serper_max_credits(self) -> int:
+        try:
+            value = int(str(self.get("SERPER_MAX_CREDITS", "25") or "25").strip())
+        except ValueError:
+            value = 25
+        return max(1, min(1000, value))
 
     @property
     def acousticbrainz_enabled(self) -> bool:

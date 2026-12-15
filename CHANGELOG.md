@@ -1,5 +1,52 @@
 # Changelog
 
+## v2.2.10 Candidate (`freebuff/v2210-serper`) — Serper Google Search Metadata Intelligence
+
+Read-only-first, opt-in universal metadata discovery built on `release/v2.2.9-rc2`
+(`7afa690864137fa4c002fb3fea0a6c6cb42cbb7c`). Serper is the first external discovery transport
+for missing/disputed catalogue fields when explicitly enabled (`SERPER_ENABLED=True`) and
+configured (`SERPER_API_KEY`). Package version intentionally remains `2.2.8.1`; `SCHEMA_VERSION = 4`
+and all existing queue/serialization contracts are unchanged. No new dependencies, no live Serper
+calls, 0 credits spent and no production/Sheet/Drive/AI/acoustic mutations. Live test NOT RUN.
+This is a **candidate**, not a release. See `docs/REPORT_v2.2.10_SERPER.md`.
+
+### Added
+
+- **Serper transport & credit ledger (`musicvault/providers/serper.py`)**: bounded search with
+  single-object/array batch contract mapped by `searchParameters.q` echo, explicit per-query
+  errors, stop on 401/403/402/429, bounded retries with jitter and `Retry-After`, separate
+  reported/estimated/uncertain credit counters, hard per-run cap, secret registration and
+  redaction. No live account balance is invented.
+- **Universal deterministic extraction (`musicvault/core/serper_extract.py`)**: 14-field public
+  inventory; BPM integer rules; 24 Camelot keys with musical↔Camelot cross-check and no mode
+  inference; exact title+artist+version identity; source-aware URL/domain boundaries; untrusted-text/HTML
+  parsers; untrusted-text/HTML neutralization; single exact origin capped at MEDIUM.
+- **Cache/replay/resume workflow (`musicvault/core/serper_workflow.py`)**: normalized
+  query+locale+options+policy cache key, positive/negative TTL, no caching of transient errors,
+  atomic exports/cache/checkpoint under `<export-root>/serper_metadata_ledger/`, offline replay and
+  resume, exact file-ID allowlist, membership/quarantine/identity holds, manual locks and
+  unresolved conflicts, shared field-contract Sheet-plan eligibility for only `bpm`/`key`/`genre`/
+  `subgenre`, evidence-only other fields, progress counters and JSON/CSV export via existing export
+  manager.
+- **CLI & menu**: `musicvault serper-status` and `musicvault serper-research` (dry-run default,
+  explicit `--allow-network`, SQLite `mode=ro`), plus non-colliding advanced menu options 71–72
+  (≤76 chars). `musicvault/core/researcher.py` consumes accepted Serper evidence only under
+  `SERPER_ENABLED=True`, preserving exact web verification through the existing verifier.
+- **Licensing/authority integration**: Serper capability registry entry; explicit clearance-gated
+  registry entries for Serper-discovered public sources (`tunebat`, `beatport`, `songbpm`) requiring
+  `SERPER_TERMS_CLEARED=True` before permanent Sheet planning; exact-match recording identity
+  yields MEDIUM; accepted verification label `Exact title/artist match`.
+- **Configuration/docs/tests**: `.env.example` Serper block, `config.py` Serper settings and secret
+  redaction, `tests/test_v2210_serper_metadata.py` with 23 offline tests and fixtures A–F
+  (observed vs synthetic marked), and `docs/REPORT_v2.2.10_SERPER.md` with owner Stage A/B/C steps.
+
+### Verification
+
+- Focused: 23 passed.
+- Full suite: 1658 passed, 2 failed — both pre-existing environment failures in
+  `tests/test_v206_acoustic_licensing_and_orchestration.py` requiring an ffmpeg binary absent in
+  this VM. No test was skipped or weakened.
+
 ## v2.2.9 RC2 (`release/v2.2.9-rc2`) — Targeted Corrections Only
 
 Corrective candidate on RC1 tip `b89a703e61d6d2e9fefa16e9c397a5f849fce9eb`. Two defects from the
