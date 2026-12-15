@@ -63,6 +63,8 @@ from .cli.commands import (
     run_validate,
 )
 from .cli.ai_verify import run_ai_status, run_ai_verify
+from .cli.recovery import run_recover_metadata
+from .core.metadata_recovery import DEFAULT_SELECTION_SHA256
 from .cli.serper import (
     run_serper_budget,
     run_serper_pilot_select,
@@ -1363,6 +1365,46 @@ def build_parser() -> argparse.ArgumentParser:
     kr_p.add_argument("--journal", type=str, default="", help="UTF-8 JSONL journal path (required to apply)")
     kr_p.add_argument("--export-json", type=str, default="", help="Export the key recovery report to UTF-8 JSON")
 
+    # recover-metadata (exact-ID operational BPM/key recovery; dry-run by default)
+    rm_p = subparsers.add_parser(
+        "recover-metadata",
+        help="Exact-ID BPM/key recovery from GetSongBPM (dry-run by default)",
+        description=(
+            "Verify the owner selection files and exact stable Drive IDs, show a zero-network dry-run "
+            "plan, or with --allow-network run a bounded direct GetSongBPM lookup (at most 25 initial "
+            "plus 25 refinements) and persist only strong, attributable candidates transactionally "
+            "into an isolated snapshot. Uses the existing resolver and read-only Sheet planner; never "
+            "calls Serper, Sheet, Drive, AI or acoustics and never writes production."
+        ),
+    )
+    rm_p.add_argument("--ids-file", type=str, default="", help="Exact ID list file (one stable Drive ID per line)")
+    rm_p.add_argument("--file-id", action="append", default=[], help="Exact full Drive file ID (repeatable; alternative to --ids-file)")
+    rm_p.add_argument("--selection-json", type=str, default="", help="Verified owner selection JSON")
+    rm_p.add_argument(
+        "--expected-selection-sha256",
+        type=str,
+        default=DEFAULT_SELECTION_SHA256,
+        help="Exact SHA256 expected for --selection-json",
+    )
+    rm_p.add_argument("--expected-count", type=int, default=25, help="Exact unique ID count required")
+    rm_p.add_argument("--fields", type=str, default="bpm-key", help="Fields to recover (bpm-key, bpm, key)")
+    rm_p.add_argument("--provider", type=str, default="getsongbpm", help="Only getsongbpm is supported")
+    rm_p.add_argument("--dry-run", action="store_true", help="Show the plan with zero network calls (default)")
+    rm_p.add_argument(
+        "--allow-network",
+        action="store_true",
+        help="Explicitly allow bounded direct GetSongBPM lookups on an isolated snapshot",
+    )
+    rm_p.add_argument("--max-initial", type=int, default=25, help="Maximum initial requests (0..25)")
+    rm_p.add_argument("--max-refinements", type=int, default=25, help="Maximum bounded refinements (0..25)")
+    rm_p.add_argument("--output-dir", type=str, default="", help="Directory for the context-named reports")
+    rm_p.add_argument(
+        "--copy-to-dir",
+        action="append",
+        default=[],
+        help="Copy reports without overwrite to this directory (repeatable, e.g. Downloads separators)",
+    )
+
     # key-override (manual 24-value Camelot lock)
     ko_p = subparsers.add_parser(
         "key-override",
@@ -1787,6 +1829,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 export_json=Path(args.export_json) if args.export_json else None,
                 live=bool(args.live),
             )
+        if args.command == "recover-metadata" and not Path(config.db_path).exists():
+            print("HOLD: MusicVault database not found: " + str(config.db_path))
+            print("Create an isolated snapshot/config directory first; this command never creates a database.")
+            return 1
+        if args.command == "recover-metadata" and (args.dry_run or not args.allow_network) and Path(config.db_path).exists():
+            # Dry-run is strictly read-only and never constructs a network client.
+            ro_db = Database(config.db_path, initialize=False, read_only=True)
+            return dispatch(args, config, ro_db)
         if args.command in ("legacy-audit", "legacy-reconcile-preview", "audit-reconcile", "ai-verify", "serper-research", "serper-pilot-select") and Path(config.db_path).exists():
             # Strictly read-only: open SQLite mode=ro and skip database_lock so no DB write lock is ever
             # held across network calls or active jobs.
@@ -1811,6 +1861,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 and not (args.command == "analyze-acoustic" and args.dry_run)
                 and not (args.command == "sonovault-cleanup" and not args.apply)
                 and not (args.command == "validate" and args.dry_run)
+                and args.command != "recover-metadata"
             ):
                 db._ensure_additive_v3_extensions()
             if args.command == "migrate":
@@ -2808,6 +2859,25 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 apply_res = krc_res.get("apply") or {}
                 return 1 if apply_res.get("status") in ("refused", "failed") else 0
             return 0
+        elif args.command == "recover-metadata":
+            rec_res = run_recover_metadata(
+                config,
+                db,
+                ids_file=Path(args.ids_file) if args.ids_file else None,
+                file_ids=args.file_id or None,
+                selection_json=Path(args.selection_json) if args.selection_json else None,
+                expected_selection_sha256=args.expected_selection_sha256,
+                expected_count=args.expected_count,
+                fields=args.fields,
+                provider=args.provider,
+                dry_run=bool(args.dry_run or not args.allow_network),
+                allow_network=bool(args.allow_network),
+                max_initial=args.max_initial,
+                max_refinements=args.max_refinements,
+                output_dir=Path(args.output_dir) if args.output_dir else None,
+                copy_to_dirs=[Path(p) for p in (args.copy_to_dir or [])],
+            )
+            return int(rec_res.get("exit_code") or 0)
         elif args.command == "key-override":
             run_key_override(
                 config,
