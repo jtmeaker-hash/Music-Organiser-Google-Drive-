@@ -147,6 +147,8 @@ if STATE_FILE:
 
         def batch_write_values_raw(self, spreadsheet_id, data):
             state = self._load()
+            cell_types = state.setdefault("cell_types", {})
+            raw_values = state.setdefault("raw_values", {})
             for item in data:
                 rng = item["range"]
                 val = item["values"][0][0]
@@ -157,10 +159,44 @@ if STATE_FILE:
                 row = state["rows"].setdefault(row_num, [""] * len(HEADERS))
                 while len(row) < len(HEADERS):
                     row.append("")
-                row[col] = str(val)
+                if isinstance(val, bool):
+                    cell_types[rng] = "bool"
+                    raw_values[rng] = val
+                    row[col] = str(val)
+                elif isinstance(val, (int, float)):
+                    cell_types[rng] = "number"
+                    raw_values[rng] = val
+                    row[col] = str(val)
+                else:
+                    sval = "" if val is None else str(val)
+                    cell_types[rng] = "empty" if sval == "" else "string"
+                    raw_values[rng] = sval
+                    row[col] = sval
                 state["writes"].append({"range": rng, "value": str(val)})
             self._save(state)
             return {"responses": [{"updatedCells": len(data)}]}
+
+        def read_cells_user_entered(self, spreadsheet_id, ranges, chunk_size=100):
+            state = self._load()
+            cell_types = state.get("cell_types") or {}
+            raw_values = state.get("raw_values") or {}
+            out = {}
+            for rng in ranges:
+                if rng in cell_types:
+                    out[rng] = {
+                        "raw_type": cell_types[rng],
+                        "raw_value": raw_values.get(rng, ""),
+                    }
+                    continue
+                vals = self.read_values(spreadsheet_id, rng)
+                cell = vals[0][0] if (vals and vals[0]) else ""
+                if cell == "" or cell is None:
+                    out[rng] = {"raw_type": "empty", "raw_value": ""}
+                elif isinstance(cell, (int, float)) and not isinstance(cell, bool):
+                    out[rng] = {"raw_type": "number", "raw_value": cell}
+                else:
+                    out[rng] = {"raw_type": "string", "raw_value": str(cell)}
+            return out
 
     _fake = FileBackedFakeSheets(STATE_FILE)
     _v225._resolve_sheets = lambda config, override=None: override if override is not None else _fake

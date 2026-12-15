@@ -1,0 +1,48 @@
+MusicVault v2.2.9 RC3 / Local v0.3.0 — Sheet Authority Repair Test Summary
+==========================================================================
+Date (UTC):        2026-12-15
+Candidate Branch:  candidate/v229-sheet-authority-repair
+Pinned Base:       origin/app/local-v0.3.0-move-review-candidate (f343ca60d438c79eb285c1c809f59cdec2a5c0bb)
+RC3 Ancestor:      origin/release/v2.2.9-rc3 (65688ce3fb0323082fbabb156af7752150c098e5)
+Protected main:    origin/main (1c9499000e89a5f502452a2d9f4dcf382be50b4e) [UNTOUCHED]
+Package Version:   2.2.8.1 (unchanged)
+SQLite Schema:     4 (unchanged)
+Execution Gate:    HOLD (zero live writes, zero provider/AI calls, zero DB mutations)
+
+Test Runs
+---------
+1. Pinned base baseline (`f343ca60`):
+   Command: /root/mv_sheet_authority_repair_venv/bin/python -m pytest -q --tb=short
+   Result:  1691 passed, 0 failed, 1 warning in 870.36s
+
+2. New acceptance suite (`tests/test_v229_sheet_authority_repair.py`):
+   Command: /root/mv_sheet_authority_repair_venv/bin/python -m pytest -q --tb=short tests/test_v229_sheet_authority_repair.py
+   Result:  8 passed, 0 failed in 19.69s
+
+3. Targeted regression suite (master sheets, field contract, reconciliation, v228/v2281, RC2/RC3, local app v0.3.0):
+   Result:  85 passed, 0 failed in 72.87s
+
+4. First full regression run (caught fake transport gap in v2.2.7.1 lock hotfix test):
+   Result:  1697 passed, 2 failed in 1132.84s
+   Finding: Strict P0 raw userEnteredValue.numberValue readback refused `FileBackedFakeSheets`
+            in tests/test_v2271_database_self_lock_hotfix.py because the subprocess fake
+            coerced RAW writes to str and omitted `read_cells_user_entered`.
+   Fix:     Updated `FileBackedFakeSheets` in tests/test_v2271_database_self_lock_hotfix.py
+            to preserve RAW Python types and implement `read_cells_user_entered` (zero weakened assertions).
+   Re-run:  tests/test_v2271_database_self_lock_hotfix.py + tests/test_v229_sheet_authority_repair.py -> 28 passed, 0 failed.
+
+5. Final unbroken full regression suite (exact committed tree):
+   Command: cd /root/mv_sheet_authority_repair && /root/mv_sheet_authority_repair_venv/bin/python -m pytest -q --tb=short
+   Result:  1699 passed, 0 failed, 1 warning (Starlette httpx deprecation warning in fastapi TestClient)
+            (1691 baseline + 8 new acceptance tests; wall 23m59s / pytest 3030.95s concurrent CPU)
+
+Offline Read-Only Snapshot DB Replay (NOT a Live Gate)
+------------------------------------------------------
+- metadata-report (2,365 tracks, isolated 0444 copy):
+  subgenre accepted_resolved: 241 -> 297 (+56) == write_ready (297)
+  subgenre conflicting:        60 -> 4   (-56)
+  genre / bpm / key:          unchanged (753 / 1143 / 345)
+- Master Sheet Plan delta (734 previously proposed fields):
+  Preserved & upgraded to typed_v2: 728 (646 BPM int number, 76 Key str, 1 Genre str, 5 Subgenre str)
+  Removed (held):                     6 (5 BPM tempo_conflict + 1 Key key_recovery_conflict)
+  Row 1090 (01 Come with Me.wav):   key=10B held (key_recovery_conflict); bpm=155 (number) writable

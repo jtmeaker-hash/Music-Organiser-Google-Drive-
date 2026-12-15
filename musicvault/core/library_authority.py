@@ -32,12 +32,18 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, 
 from ..providers.base import canonical_provider_family
 from .acoustic_evidence import analyzer_version_supports_field
 from .authority_contract import (
+    HOLD_KEY_RECOVERY_CONFLICT,
     HOLD_PROVIDER_DISABLED,
     HOLD_PROVIDER_TERMS,
     HOLD_STALE_ACOUSTIC,
     HOLD_TEMPO_CONFLICT,
 )
-from .field_contract import load_field_authority, values_agree
+from .field_contract import (
+    MANUAL_STATES,
+    evaluate_stored_candidate_conflicts,
+    load_field_authority,
+    values_agree,
+)
 from .library_scope import (
     MEMBERSHIP_CONFLICT,
     MEMBERSHIP_UNKNOWN,
@@ -355,6 +361,17 @@ def load_authority_records(
 
     track_objs = {t.file_id: t for t in db.get_all_tracks(live_only=False)}
     candidates_map = db.get_candidates_map(ids) if ids else {}
+    key_states_by_id: Dict[str, Any] = {}
+    if ids:
+        try:
+            from .key_recovery import collect_key_states
+
+            key_states_by_id = {
+                ks.file_id: ks
+                for ks in collect_key_states(config, db, scope=scope, file_ids=ids)
+            }
+        except Exception:  # noqa: BLE001
+            key_states_by_id = {}
 
     records: List[Dict[str, Any]] = []
     for track in tracks:
@@ -387,6 +404,7 @@ def load_authority_records(
         # Re-run the canonical resolver over ONLY eligible, cleared, current candidates so an
         # independent eligible source cleanly rescues a field and provides truthful provenance.
         eligible_decisions: Dict[str, Dict[str, Any]] = {}
+        stored_conflicts: Dict[str, Dict[str, Any]] = {}
         if track_obj is not None:
             eligible_decisions, _ = coverage_decisions(
                 track_obj,
@@ -394,6 +412,15 @@ def load_authority_records(
                 {},
                 artist_rules=artist_rules,
                 hdrr_policy=hdrr_policy,
+            )
+            stored_conflicts = evaluate_stored_candidate_conflicts(
+                track_obj,
+                raw_candidates,
+                artist_rules=artist_rules,
+                hdrr_policy=hdrr_policy,
+                sheet_genre=str(sheet_row.get("genre") or ""),
+                sheet_subgenre=str(sheet_row.get("subgenre") or ""),
+                key_recovery_state=key_states_by_id.get(fid),
             )
 
         fields: Dict[str, Dict[str, Any]] = {}
@@ -516,6 +543,40 @@ def load_authority_records(
                     allowed = False
                     block_reason = HOLD_TEMPO_CONFLICT
                     resolved = ""
+
+            # Enforce material stored-evidence / dedicated key-recovery conflicts across all
+            # non-stale stored candidates (vetoing promotion without promoting disabled providers).
+            # Authoritative explicit manual locks remain protected.
+            has_manual_lock = bool(
+                (locks.get(name) and str((locks.get(name) or {}).get("value") or "").strip())
+                or (
+                    durable
+                    and str(durable.get("value") or "").strip()
+                    and str(durable.get("state") or "").upper() in MANUAL_STATES
+                )
+            )
+            sc_for_field = stored_conflicts.get(name)
+            if (
+                name == "bpm"
+                and not sc_for_field
+                and resolved
+                and "_bpm_full_resolved" in stored_conflicts
+                and not values_agree("bpm", stored_conflicts["_bpm_full_resolved"].get("value"), resolved)
+            ):
+                sc_for_field = {
+                    "code": HOLD_TEMPO_CONFLICT,
+                    "reason": (
+                        "proposed BPM disagrees with full stored recording-supported BPM evidence "
+                        f"({resolved} vs {stored_conflicts['_bpm_full_resolved'].get('value')})"
+                    ),
+                }
+            if sc_for_field and not has_manual_lock:
+                allowed = False
+                block_reason = str(sc_for_field.get("code") or HOLD_TEMPO_CONFLICT)
+                if name == "key":
+                    block_reason = HOLD_KEY_RECOVERY_CONFLICT
+                resolved = ""
+                durable = None
 
             provenance = (
                 _provenance_for(

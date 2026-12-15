@@ -886,6 +886,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     msp_p.add_argument("--fields", type=str, default="all")
+    msp_p.add_argument("--file-id", action="append", default=[], help="Exact full Drive file ID to scope the preview (repeatable)")
     msp_p.add_argument("--catalogue-only", action="store_true")
     msp_p.add_argument("--export-json", type=str, default="")
 
@@ -2354,6 +2355,7 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 config,
                 db,
                 fields=args.fields,
+                file_ids=args.file_id or None,
                 catalogue_only=args.catalogue_only,
                 export_json=Path(args.export_json) if args.export_json else None,
             )

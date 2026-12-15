@@ -84,6 +84,7 @@ HOLD_PROVIDER_TERMS = "provider_terms_not_cleared"
 HOLD_PROVIDER_RESTRICTED = "provider_restricted"
 HOLD_STALE_ACOUSTIC = "stale_acoustic_evidence"
 HOLD_TEMPO_CONFLICT = "tempo_conflict"
+HOLD_KEY_RECOVERY_CONFLICT = "key_recovery_conflict"
 HOLD_IDENTITY = "stale_or_unverified_identity"
 HOLD_QUARANTINE = "quarantined_content"
 HOLD_AUTHORITY_UNREADABLE = "manual_authority_unreadable"
@@ -916,6 +917,7 @@ def build_live_field_plan(
                 HOLD_PROVIDER_RESTRICTED,
                 HOLD_STALE_ACOUSTIC,
                 HOLD_TEMPO_CONFLICT,
+                HOLD_KEY_RECOVERY_CONFLICT,
                 HOLD_IDENTITY,
                 HOLD_QUARANTINE,
                 HOLD_AUTHORITY_UNREADABLE,

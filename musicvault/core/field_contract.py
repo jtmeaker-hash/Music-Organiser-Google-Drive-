@@ -51,6 +51,7 @@ HOLD_METADATA_CONFLICT = "unresolved_metadata_conflict"
 HOLD_RECORDING_IDENTITY = "unresolved_recording_identity"
 HOLD_TEMPO_CONFLICT = "tempo_conflict"
 HOLD_STALE_ACOUSTIC = "stale_acoustic_evidence"
+HOLD_KEY_RECOVERY_CONFLICT = "key_recovery_conflict"
 # v2.2.4: a failed authority lookup is never read as "no locks, no conflicts". The write stops
 # with this explicit reason until the lookup succeeds.
 HOLD_AUTHORITY_LOOKUP_FAILED = "authority_lookup_failed"
@@ -63,6 +64,7 @@ HOLD_CODES = (
     HOLD_RECORDING_IDENTITY,
     HOLD_TEMPO_CONFLICT,
     HOLD_STALE_ACOUSTIC,
+    HOLD_KEY_RECOVERY_CONFLICT,
     HOLD_AUTHORITY_LOOKUP_FAILED,
     HOLD_PROVENANCE_EMPTY,
 )
@@ -202,8 +204,13 @@ def _family_set(provenance: Iterable[Any]) -> set:
 
 def provenance_classes(provenance: Iterable[Any]) -> List[str]:
     """Every evidence class present in a provenance list, sorted and de-duplicated."""
+    families = _family_set(provenance)
+    # ``durable_decision`` marks persistence provenance, not an independent catalogue provider;
+    # when paired with ``local_acoustic`` (e.g. a durable acoustic transfer), keep the true class.
+    non_meta = families - {"durable_decision"}
+    active = non_meta if non_meta else families
     out = set()
-    for family in _family_set(provenance):
+    for family in active:
         if family in _ACOUSTIC_FAMILIES:
             out.add(PROVENANCE_ACOUSTIC)
         elif family in _EMBEDDED_FAMILIES:
@@ -556,6 +563,132 @@ def _tempo_conflict(
     return {"conflict": False, "action": action, "recommended_bpm": recommended, "explanation": ""}
 
 
+def evaluate_stored_candidate_conflicts(
+    track: Any,
+    stored_candidates: Sequence[Any],
+    *,
+    artist_rules: Optional[Iterable[Any]] = None,
+    hdrr_policy: Optional[Mapping[str, Any]] = None,
+    sheet_genre: str = "",
+    sheet_subgenre: str = "",
+    key_recovery_state: Optional[Any] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Detect material unresolved conflicts across ALL non-stale stored evidence and key recovery.
+
+    Policy-disabled or licensing-restricted providers (such as SonoVault) must NEVER be promoted
+    or written to Google Sheets. However, stripping them *before* conflict detection blinds the
+    Sheet planner to genuine recording-supported contradictions (e.g., 175 BPM DnB catalogue vs
+    117 BPM acoustic, or 100 BPM Pop catalogue vs 200 BPM acoustic). This read-only check inspects
+    all non-stale, content-version-matching stored candidates strictly to *veto/hold* contradictory
+    writes — never to promote or persist a restricted provider's value.
+
+    Likewise, a dedicated key-recovery ``conflict`` (such as relative major/minor disagreement
+    between standalone acoustic DSP and an independent catalogue record) holds ``key`` even when a
+    stale provisional ``field_decisions`` row exists. Authoritative manual locks still win in
+    :func:`evaluate_change`.
+    """
+    from dataclasses import replace
+
+    from ..providers.base import canonical_provider_family
+    from .acoustic_evidence import candidate_field_compatibility
+    from .rules import build_track_proposal, cluster_bpm_candidates
+
+    track_meta = getattr(track, "metadata", None)
+    track_ver = str(getattr(track_meta, "version", "") or "").strip()
+    fid = str(getattr(track, "file_id", "") or "")
+
+    current_cands: List[Any] = []
+    for cand in stored_candidates or ():
+        if bool(getattr(cand, "is_stale", False)):
+            continue
+        cver = str(getattr(cand, "content_version", "") or "").strip()
+        if cver and track_ver and cver != track_ver:
+            continue
+        fam = canonical_provider_family(getattr(cand, "source_family", "") or getattr(cand, "provider", ""))
+        if fam == "local_acoustic":
+            meta = getattr(cand, "source_metadata", None) or {}
+            compat = candidate_field_compatibility(meta)
+            if compat["bpm"] and compat["key"]:
+                current_cands.append(cand)
+            elif compat["bpm"] and getattr(cand, "bpm", None) is not None:
+                scoped_meta = dict(meta)
+                scoped_meta["key_confidence"] = ""
+                current_cands.append(replace(cand, key=None, source_metadata=scoped_meta))
+            continue
+        current_cands.append(cand)
+
+    holds: Dict[str, Dict[str, Any]] = {}
+    if track_meta is not None and current_cands:
+        full_prop = build_track_proposal(
+            track_meta,
+            current_cands,
+            artist_rules=list(artist_rules) if artist_rules is not None else None,
+            file_id=fid,
+            hdrr_policy=dict(hdrr_policy) if hdrr_policy is not None else None,
+        )
+        eff_genre = canonical_genre(str(full_prop.get("genre") or "")) or canonical_genre(str(sheet_genre or ""))
+        eff_sub = canonical_subgenre(str(full_prop.get("subgenre") or "")) or canonical_subgenre(str(sheet_subgenre or ""))
+        bpm_info = cluster_bpm_candidates(
+            current_cands,
+            meta=track_meta,
+            parent_genre=eff_genre,
+            subgenre=eff_sub,
+            query_meta=full_prop.get("_query_meta"),
+        )
+        if bpm_info.get("status") == "conflict":
+            meas = [
+                f"{m.get('family')}:{m.get('raw_bpm')}"
+                for m in (bpm_info.get("raw_measurements") or [])
+            ]
+            detail = "contradictory recording-supported BPM candidates across stored evidence"
+            if meas:
+                detail = f"{detail} ({', '.join(meas[:6])})"
+            holds["bpm"] = {
+                "code": HOLD_TEMPO_CONFLICT,
+                "reason": detail,
+                "measurements": list(bpm_info.get("raw_measurements") or []),
+            }
+        elif bpm_info.get("status") == "resolved" and bpm_info.get("display_int") is not None:
+            holds["_bpm_full_resolved"] = {
+                "value": int(bpm_info["display_int"]),
+                "measurements": list(bpm_info.get("raw_measurements") or []),
+            }
+
+        if str(full_prop.get("key") or "").upper() == "CONFLICT":
+            holds["key"] = {
+                "code": HOLD_KEY_RECOVERY_CONFLICT,
+                "reason": str(full_prop.get("key_confidence") or "contradictory recording-supported key candidates"),
+            }
+
+    if key_recovery_state is not None:
+        kr_status = str(getattr(key_recovery_state, "status", "") or "").strip().lower()
+        if kr_status == "conflict":
+            kr_conflicts = list(getattr(key_recovery_state, "conflicts", None) or [])
+            kr_reasons = list(getattr(key_recovery_state, "reasons", None) or [])
+            detail_parts: List[str] = []
+            for item in kr_conflicts[:2]:
+                kind = str(item.get("kind") or "conflict")
+                chosen = str(item.get("chosen") or "")
+                competing = item.get("keys") or ([item.get("acoustic")] if item.get("acoustic") else [])
+                rel = str(item.get("relation") or "")
+                part = f"{kind}: {chosen} vs {','.join(str(k) for k in competing if k)}"
+                if rel:
+                    part = f"{part} ({rel})"
+                detail_parts.append(part)
+            reason = (
+                "dedicated key recovery conflict (" + "; ".join(detail_parts) + ")"
+                if detail_parts
+                else (kr_reasons[0] if kr_reasons else "dedicated key recovery reports unresolved conflict")
+            )
+            holds["key"] = {
+                "code": HOLD_KEY_RECOVERY_CONFLICT,
+                "reason": reason,
+                "key_recovery_status": kr_status,
+                "conflicts": kr_conflicts,
+            }
+    return holds
+
+
 def evaluate_change(
     field: str,
     *,
@@ -573,6 +706,7 @@ def evaluate_change(
     resolved_value: Any = "",
     provider_allowed: bool = True,
     authority_lookup_failed: bool = False,
+    stored_conflict: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Decide one proposed field write against the shared contract.
 
@@ -651,6 +785,18 @@ def evaluate_change(
             HOLD_METADATA_CONFLICT,
             f"unresolved conflict '{sample.get('existing')}' vs '{sample.get('incoming')}'",
         )
+
+    # A material unresolved conflict across stored recording-supported evidence or dedicated key
+    # recovery holds the field even when a stale/provisional durable decision or single-provider
+    # MEDIUM/HIGH proposal exists. Explicit manual user locks remain authoritative and protected.
+    has_manual_authority = bool(
+        (lock and str(lock.get("value") or "").strip())
+        or (prior_value and prior_state in MANUAL_STATES)
+    )
+    if stored_conflict and not has_manual_authority:
+        sc_code = str(stored_conflict.get("code") or HOLD_METADATA_CONFLICT)
+        sc_reason = str(stored_conflict.get("reason") or "unresolved stored evidence conflict")
+        return hold(sc_code, sc_reason)
 
     if field in ("bpm", "key") and level == "MEDIUM" and acoustic_only:
         identity = str(proposal.get("recording_identity_confidence") or "").upper()

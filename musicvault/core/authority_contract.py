@@ -61,6 +61,7 @@ HOLD_PROVIDER_DISABLED = "provider_disabled_by_policy"
 HOLD_PROVIDER_TERMS = "provider_terms_not_cleared"
 HOLD_STALE_ACOUSTIC = "stale_acoustic_evidence"
 HOLD_TEMPO_CONFLICT = "tempo_conflict"
+HOLD_KEY_RECOVERY_CONFLICT = "key_recovery_conflict"
 HOLD_ALREADY_PERSISTED = "already_persisted"
 
 HOLD_REASONS: tuple = (
@@ -75,6 +76,7 @@ HOLD_REASONS: tuple = (
     HOLD_PROVIDER_TERMS,
     HOLD_STALE_ACOUSTIC,
     HOLD_TEMPO_CONFLICT,
+    HOLD_KEY_RECOVERY_CONFLICT,
     HOLD_ALREADY_PERSISTED,
 )
 

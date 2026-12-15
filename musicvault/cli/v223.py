@@ -63,7 +63,62 @@ def _read_tracks_sheet(config: Config, sheets: Any) -> Dict[str, Any]:
         i + 2: [str(cell) if cell is not None else "" for cell in row]
         for i, row in enumerate(rows)
     }
-    return {"index": index, "raw_by_num": raw_by_num, "header": header, "rows": rows}
+    raw_cell_types_by_range: Optional[Dict[str, Dict[str, Any]]] = None
+    protected_ranges: List[Dict[str, Any]] = []
+    if index.schema_valid:
+        if callable(getattr(sheets, "get_spreadsheet_metadata", None)):
+            try:
+                from ..core.sheet_live import _protected_ranges
+
+                p_ranges, p_ok, _p_err = _protected_ranges(sheets, config.sheet_id, "Tracks")
+                if p_ok:
+                    protected_ranges = p_ranges
+            except Exception:  # noqa: BLE001
+                protected_ranges = []
+        if callable(getattr(sheets, "read_cells_user_entered", None)):
+            bpm_col_0 = int(index.columns.get(4, 4))
+            bpm_col_a1 = _col_letter(bpm_col_0 + 1)
+            populated_bpm_ranges = [
+                f"Tracks!{bpm_col_a1}{row_num}"
+                for row_num, vals in sorted(raw_by_num.items())
+                if bpm_col_0 < len(vals) and str(vals[bpm_col_0]).strip() != ""
+            ]
+            # Also check FORMULA render on the BPM column when available to catch empty-display formulas.
+            formula_bpm_ranges: List[str] = []
+            if callable(getattr(sheets, "read_values", None)):
+                try:
+                    import inspect
+
+                    if "value_render_option" in inspect.signature(sheets.read_values).parameters:
+                        f_rows = sheets.read_values(
+                            config.sheet_id,
+                            f"Tracks!{bpm_col_a1}2:{bpm_col_a1}{len(rows) + 1}",
+                            value_render_option="FORMULA",
+                        )
+                        for off, f_row in enumerate(f_rows or []):
+                            f_val = str(f_row[0]) if f_row else ""
+                            if f_val.startswith("="):
+                                formula_bpm_ranges.append(f"Tracks!{bpm_col_a1}{off + 2}")
+                except Exception:  # noqa: BLE001
+                    formula_bpm_ranges = []
+            inspect_ranges = list(dict.fromkeys(populated_bpm_ranges + formula_bpm_ranges))
+            if inspect_ranges:
+                try:
+                    raw_cell_types_by_range = sheets.read_cells_user_entered(
+                        config.sheet_id, inspect_ranges
+                    )
+                except Exception:  # noqa: BLE001
+                    raw_cell_types_by_range = None
+            else:
+                raw_cell_types_by_range = {}
+    return {
+        "index": index,
+        "raw_by_num": raw_by_num,
+        "header": header,
+        "rows": rows,
+        "raw_cell_types_by_range": raw_cell_types_by_range,
+        "protected_ranges": protected_ranges,
+    }
 
 
 def _live_track_counter(**counters: int):
@@ -377,11 +432,12 @@ def run_master_sheet_plan(
     db: Database,
     *,
     fields: str = "all",
+    file_ids: Optional[Sequence[str]] = None,
     catalogue_only: bool = False,
     export_json: Optional[Path] = None,
     sheets_override: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """One read-only whole-library Sheet write preview. Zero cloud writes."""
+    """One read-only whole-library (or exact-ID scoped) Sheet write preview. Zero cloud writes."""
     from ..core.master_sheets import build_master_sheet_plan, summarize_master_sheet_plan
 
     sheets = _resolve_sheets(config, sheets_override)
@@ -394,14 +450,22 @@ def run_master_sheet_plan(
         config,
         read["index"],
         fields=fields,
+        file_ids=list(file_ids) if file_ids else None,
         raw_rows_by_num=read["raw_by_num"],
+        raw_cell_types_by_range=read.get("raw_cell_types_by_range"),
+        protected_ranges=read.get("protected_ranges"),
         catalogue_only=catalogue_only,
         progress=_live_track_counter(planned=1),
     )
     summary = summarize_master_sheet_plan(plan)
     print("\n=== MASTER SHEET WRITE PREVIEW (READ-ONLY) ===")
+    print(f"  Plan format / version:      {plan.get('plan_format', 'typed_v2')} (v{plan.get('plan_version')}, valueInputOption={plan.get('value_input_option', 'RAW')})")
     print(f"  Field selection:            {summary['field_selection']} ({', '.join(summary['writable_fields'])})")
+    if file_ids:
+        print(f"  Scoped file IDs:            {len(list(file_ids))}")
     print(f"  Rows / cells / fields:      {summary['rows']} / {summary['cells']} / {summary['metadata_fields']}")
+    if summary.get("type_only_repairs"):
+        print(f"  BPM type-only repairs:      {summary['type_only_repairs']} (existing known-correct text -> number)")
     print(f"  Supporting review cells:    {summary['review_cells']} (not counted as metadata recovered)")
     print(f"  Internal batches (≤50):     {summary['batches']}")
     print(f"  Field counts:               {summary['field_counts']}")
@@ -513,6 +577,8 @@ def run_master_sheet_execute(
             str(confirm_sha256).strip(),
             sheet_index=read["index"],
             raw_rows_by_num=read["raw_by_num"],
+            raw_cell_types_by_range=read.get("raw_cell_types_by_range"),
+            protected_ranges=read.get("protected_ranges"),
             batch_size=int(batch_size),
             journal_path=Path(journal_path),
             use_database_lock=False,

@@ -48,8 +48,10 @@ from .field_contract import (
     FIELD_CONTRACT_VERSION,
     HOLD_AUTHORITY_LOOKUP_FAILED,
     HOLD_CODES,
+    HOLD_TEMPO_CONFLICT,
     OUTCOME_WRITE,
     evaluate_change,
+    evaluate_stored_candidate_conflicts,
     is_placeholder,
     load_field_authority,
     provenance_class,
@@ -335,8 +337,39 @@ def _apply_durable_proposal(
 def _authority_provenance(entry: Optional[Mapping[str, Any]]) -> List[str]:
     """Provenance for a durable transfer: the decision plus the families named in its reason."""
     reason = str((entry or {}).get("reason") or "")
-    families = [family for family in _PROVENANCE_FAMILIES if family in reason]
+    reason_low = reason.casefold()
+    families = [family for family in _PROVENANCE_FAMILIES if family in reason_low]
+    if "local acoustic" in reason_low and "local_acoustic" not in families:
+        families.append("local_acoustic")
     return ["durable_decision", *families]
+
+
+def normalize_bpm_write_value(value: Any) -> Tuple[int, str]:
+    """Normalize and validate an integer BPM value at the Sheet producer boundary.
+
+    Uses the existing integer rounding policy (``int(round(float(value)))``) while strictly
+    refusing booleans, non-finite floats, non-numeric text, empty values, or out-of-range BPMs.
+    """
+    if value is None or isinstance(value, bool):
+        raise ValueError(f"Invalid BPM payload: {value!r}")
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            raise ValueError("Empty BPM payload")
+        try:
+            fval = float(text)
+        except ValueError as exc:
+            raise ValueError(f"Non-numeric BPM payload: {value!r}") from exc
+    elif isinstance(value, (int, float)):
+        fval = float(value)
+    else:
+        raise ValueError(f"Unsupported BPM payload type: {type(value).__name__}")
+    if not math.isfinite(fval):
+        raise ValueError(f"Non-finite BPM payload: {value!r}")
+    ival = int(round(fval))
+    if not (40 <= ival <= 350):
+        raise ValueError(f"Out-of-range BPM payload: {value!r} -> {ival}")
+    return ival, str(ival)
 
 
 def build_tracks_write_preview(
@@ -351,6 +384,8 @@ def build_tracks_write_preview(
     catalogue_only: bool = False,
     master_preview: bool = False,
     progress: Optional[Any] = None,
+    raw_cell_types_by_range: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    protected_ranges: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Generate a complete, non-destructive before-and-after write preview for `Tracks` and `Artist_Rules`.
@@ -437,13 +472,25 @@ def build_tracks_write_preview(
     )
 
     tracks_by_id = {t.file_id: t for t in db.get_all_tracks(live_only=False)}
+    indexed_known_ids = [fid for fid in sheet_index.unique_rows_by_id if fid in tracks_by_id]
     # One read-only load of durable authority for the whole sheet. A resolved value, a manual lock or
     # an unresolved conflict must decide a field before new evidence can propose a write (v2.2.3.1).
-    authority = load_field_authority(
-        db, [fid for fid in sheet_index.unique_rows_by_id if fid in tracks_by_id]
-    )
+    authority = load_field_authority(db, indexed_known_ids)
     # v2.2.4: a failed authority lookup fails closed. It is never read as "no locks, no conflicts".
     authority_ok = bool(authority.get("complete", True))
+    # One read-only load of dedicated key recovery states so key-recovery conflicts can never
+    # become ordinary provisional Sheet writes even when a stale provisional field_decision exists.
+    key_states_by_id: Dict[str, Any] = {}
+    if indexed_known_ids:
+        try:
+            from .key_recovery import collect_key_states
+
+            key_states_by_id = {
+                ks.file_id: ks
+                for ks in collect_key_states(config, db, scope="all", file_ids=indexed_known_ids)
+            }
+        except Exception:  # noqa: BLE001 - key recovery is additive conflict defense
+            key_states_by_id = {}
 
     selected_set = set(selected_ids) if selected_ids is not None else None
     selection_missing: List[str] = []
@@ -502,9 +549,11 @@ def build_tracks_write_preview(
         "newly_resolved_metadata": 0,
         "confidence_upgrades": 0,
         "corrections": 0,
+        "type_only_repair_writes": 0,
         "supporting_review_cells": 0,
         "terms_held_by_family": {},
     }
+    bpm_type_only_repairs: List[Dict[str, Any]] = []
     held_by_field: Dict[str, int] = {f: 0 for f in FIELDS}
     terms_held_by_field: Dict[str, int] = {f: 0 for f in FIELDS}
     terms_held_hdrr_fields = 0
@@ -544,12 +593,18 @@ def build_tracks_write_preview(
                 selection_held.append(fid)
             continue
 
-        all_cands = [
+        # Keep ALL non-stale, content-version-matching stored candidates separately for material
+        # conflict detection (never for promotion/writing of disabled providers).
+        stored_cands_all = [
             c
             for c in db.get_candidates(fid)
             if not c.is_stale
             and (not c.content_version or not tr.metadata.version or c.content_version == tr.metadata.version)
-            and canonical_provider_family(c.source_family or c.provider) not in disabled
+        ]
+        all_cands = [
+            c
+            for c in stored_cands_all
+            if canonical_provider_family(c.source_family or c.provider) not in disabled
         ]
         if catalogue_only:
             acoustic_only = [
@@ -572,6 +627,15 @@ def build_tracks_write_preview(
             "conflicts": authority["conflicts"].get(fid) or {},
             "acoustic": authority["acoustic"].get(fid),
         }
+        stored_conflicts = evaluate_stored_candidate_conflicts(
+            tr,
+            stored_cands_all,
+            artist_rules=active_rules,
+            hdrr_policy=hdrr_policy_from_config(config),
+            sheet_genre=canon_row[COL["genre"]],
+            sheet_subgenre=canon_row[COL["subgenre"]],
+            key_recovery_state=key_states_by_id.get(fid),
+        )
         # Durable decisions are consumed as authority, so a resolved key/genre/subgenre is proposed
         # even when the current candidate set no longer supplies it.
         durable_decisions = usable_authority_decisions(row_authority["decisions"])
@@ -774,6 +838,7 @@ def build_tracks_write_preview(
                 continue
             phys_idx = phys_col_map[f_name]
             col_a1 = _col_letter(phys_idx + 1)
+            cell_range = f"Tracks!{col_a1}{row_num}"
             before_val = (
                 str(raw_orig[phys_idx]) if (raw_orig is not None and phys_idx < len(raw_orig))
                 else canon_row[COL[f_name]]
@@ -781,6 +846,52 @@ def build_tracks_write_preview(
             after_val = sanitize_csv_cell(new_canon_row[COL[f_name]])
             if before_val == after_val:
                 continue
+            # Inspect optional raw cell type / protection guards before emitting any write.
+            raw_cell_info = (raw_cell_types_by_range or {}).get(cell_range) or {}
+            before_raw_type = str(raw_cell_info.get("raw_type") or "").strip().lower()
+            if not before_raw_type:
+                before_raw_type = "empty" if before_val == "" else "unknown"
+            if before_raw_type == "formula":
+                contract_held_fields.add(f_name)
+                counts["authority_held_fields"] += 1
+                authority_held_by_field[f_name] += 1
+                bucket = field_outcomes[f_name]["blocked"]
+                bucket["cell_is_formula"] = bucket.get("cell_is_formula", 0) + 1
+                continue
+            if protected_ranges:
+                from .sheet_live import _is_protected
+
+                if _is_protected(row_num, phys_idx, protected_ranges):
+                    contract_held_fields.add(f_name)
+                    counts["authority_held_fields"] += 1
+                    authority_held_by_field[f_name] += 1
+                    bucket = field_outcomes[f_name]["blocked"]
+                    bucket["cell_is_protected"] = bucket.get("cell_is_protected", 0) + 1
+                    continue
+            if f_name == "bpm":
+                try:
+                    _bpm_int, after_val = normalize_bpm_write_value(after_val)
+                except ValueError:
+                    contract_held_fields.add(f_name)
+                    counts["authority_held_fields"] += 1
+                    authority_held_by_field[f_name] += 1
+                    bucket = field_outcomes[f_name]["blocked"]
+                    bucket["invalid_bpm_value"] = bucket.get("invalid_bpm_value", 0) + 1
+                    continue
+            stored_conflict_for_field = stored_conflicts.get(f_name)
+            if (
+                f_name == "bpm"
+                and not stored_conflict_for_field
+                and "_bpm_full_resolved" in stored_conflicts
+                and not values_agree("bpm", stored_conflicts["_bpm_full_resolved"].get("value"), after_val)
+            ):
+                stored_conflict_for_field = {
+                    "code": HOLD_TEMPO_CONFLICT,
+                    "reason": (
+                        "proposed BPM disagrees with full stored recording-supported BPM evidence "
+                        f"({after_val} vs {stored_conflicts['_bpm_full_resolved'].get('value')})"
+                    ),
+                }
             contract = evaluate_change(
                 f_name,
                 before=before_val,
@@ -796,6 +907,7 @@ def build_tracks_write_preview(
                 identity_known=bool(tr.metadata.artist and tr.metadata.title),
                 resolved_value=(durable_decisions.get(f_name) or {}).get("value", ""),
                 authority_lookup_failed=not authority_ok,
+                stored_conflict=stored_conflict_for_field,
             )
             if contract["outcome"] != OUTCOME_WRITE:
                 code = str(contract["code"] or "unspecified")
@@ -828,12 +940,16 @@ def build_tracks_write_preview(
             )
             if durable_transfer:
                 counts["durable_decisions_transferred"] += 1
+            value_type = "number" if f_name == "bpm" else "string"
             verified_field_changes.append({
                 "field": f_name,
                 "column": col_a1,
-                "range": f"Tracks!{col_a1}{row_num}",
+                "range": cell_range,
                 "before": before_val,
                 "after": after_val,
+                "value_type": value_type,
+                "before_value_type": before_raw_type,
+                "type_only_repair": False,
                 "confidence": lvl_f,
                 "decision_state": (
                     str(durable_decision.get("state") or "")
@@ -849,11 +965,151 @@ def build_tracks_write_preview(
                 "category": contract["category"],
             })
             cell_writes.append({
-                "range": f"Tracks!{col_a1}{row_num}",
+                "range": cell_range,
                 "col_index_0": phys_idx,
+                "field": f_name,
                 "before": before_val,
                 "after": after_val,
+                "value_type": value_type,
+                "before_value_type": before_raw_type,
+                "type_only_repair": False,
             })
+
+        # Guarded BPM type-only repair detection for existing known-correct BPMs stored as text.
+        # Runs ONLY when authoritative raw cell types are supplied, preserves numeric cells as
+        # no-ops, respects manual locks / formulas / protected ranges / conflicts, and never
+        # performs arbitrary mass conversion of unverified historical cells.
+        if (
+            raw_cell_types_by_range
+            and "bpm" in writable_set
+            and "bpm" not in {str(c.get("field") or "") for c in verified_field_changes}
+            and "bpm" not in contract_held_fields
+            and "bpm" not in stored_conflicts
+            and authority_ok
+        ):
+            bpm_phys = phys_col_map["bpm"]
+            bpm_col_a1 = _col_letter(bpm_phys + 1)
+            bpm_range = f"Tracks!{bpm_col_a1}{row_num}"
+            bpm_raw_info = raw_cell_types_by_range.get(bpm_range) or {}
+            bpm_raw_type = str(bpm_raw_info.get("raw_type") or "").strip().lower()
+            bpm_dec = str(f_decisions.get("bpm") or "").upper()
+            bpm_protected = False
+            if protected_ranges:
+                from .sheet_live import _is_protected
+
+                bpm_protected = _is_protected(row_num, bpm_phys, protected_ranges)
+            bpm_locked = bool(
+                row_authority["locks"].get("bpm")
+                or bpm_dec in ("LOCKED", "REVIEW_HOLD", "LOCK_ERROR_HOLD")
+                or str((row_authority["decisions"].get("bpm") or {}).get("state") or "").upper()
+                in ("USER_LOCKED", "MANUAL_OVERRIDE", "MANUAL")
+            )
+            if bpm_raw_type == "string" and not bpm_protected and not bpm_locked:
+                orig_raw = str(bpm_raw_info.get("raw_value") if bpm_raw_info.get("raw_value") is not None else "")
+                if orig_raw == "":
+                    orig_raw = (
+                        str(raw_orig[bpm_phys])
+                        if (raw_orig is not None and bpm_phys < len(raw_orig))
+                        else canon_row[COL["bpm"]]
+                    )
+                if re.fullmatch(r"\s*\d+\s*", orig_raw):
+                    cell_int = int(orig_raw.strip())
+                    if 40 <= cell_int <= 350:
+                        # Require a verified/accepted engine BPM that agrees with the existing text integer.
+                        known_bpm_val = ""
+                        known_bpm_lvl = ""
+                        known_bpm_prov: List[str] = []
+                        dur_bpm = durable_decisions.get("bpm") or {}
+                        if dur_bpm and values_agree("bpm", dur_bpm.get("value"), cell_int):
+                            known_bpm_val = str(cell_int)
+                            known_bpm_lvl = str(dur_bpm.get("level") or "MEDIUM").upper()
+                            known_bpm_prov = _authority_provenance(dur_bpm)
+                        else:
+                            ok_b, lvl_b, _rsn_b = evaluate_cleared_field_sufficiency(
+                                cands,
+                                "bpm",
+                                proposal,
+                                save_medium=save_medium,
+                                provider_terms_cleared=terms_cleared,
+                                cleared_families=cleared_fams,
+                            )
+                            if (
+                                ok_b
+                                and lvl_b in ("HIGH", "MEDIUM")
+                                and values_agree("bpm", proposal.get("bpm"), cell_int)
+                            ):
+                                known_bpm_val = str(cell_int)
+                                known_bpm_lvl = lvl_b
+                                cleared_cands_b = (
+                                    cands
+                                    if terms_cleared
+                                    else [
+                                        c
+                                        for c in cands
+                                        if canonical_provider_family(c.source_family or c.provider) in cleared_fams
+                                    ]
+                                )
+                                known_bpm_prov = _field_provenance_sources(tr, cleared_cands_b, "bpm", proposal)
+                        if known_bpm_val and not (catalogue_only and "local_acoustic" in known_bpm_prov):
+                            repair_contract = evaluate_change(
+                                "bpm",
+                                before=orig_raw,
+                                after=known_bpm_val,
+                                level=known_bpm_lvl,
+                                provenance=known_bpm_prov,
+                                proposal=proposal,
+                                decision=row_authority["decisions"].get("bpm"),
+                                lock=row_authority["locks"].get("bpm"),
+                                conflicts=row_authority["conflicts"].get("bpm") or [],
+                                acoustic_row=row_authority["acoustic"],
+                                candidate_bpms=candidate_bpms,
+                                identity_known=bool(tr.metadata.artist and tr.metadata.title),
+                                resolved_value=(durable_decisions.get("bpm") or {}).get("value", ""),
+                                authority_lookup_failed=not authority_ok,
+                                stored_conflict=stored_conflicts.get("bpm"),
+                            )
+                            if repair_contract["outcome"] == OUTCOME_WRITE:
+                                counts["type_only_repair_writes"] += 1
+                                repair_fc = {
+                                    "field": "bpm",
+                                    "column": bpm_col_a1,
+                                    "range": bpm_range,
+                                    "before": orig_raw,
+                                    "after": str(cell_int),
+                                    "value_type": "number",
+                                    "before_value_type": "string",
+                                    "type_only_repair": True,
+                                    "confidence": known_bpm_lvl,
+                                    "decision_state": bpm_dec or "MEDIUM_PROVISIONAL",
+                                    "provenance": known_bpm_prov,
+                                    "provenance_class": provenance_class(known_bpm_prov),
+                                    "authority_transfer": bool(dur_bpm and values_agree("bpm", dur_bpm.get("value"), cell_int)),
+                                    "reason": "type-only BPM repair: verified integer BPM stored as text string",
+                                    "category": "type_only_repair",
+                                }
+                                verified_field_changes.append(repair_fc)
+                                cell_writes.append({
+                                    "range": bpm_range,
+                                    "col_index_0": bpm_phys,
+                                    "field": "bpm",
+                                    "before": orig_raw,
+                                    "after": str(cell_int),
+                                    "value_type": "number",
+                                    "before_value_type": "string",
+                                    "type_only_repair": True,
+                                })
+                                bpm_type_only_repairs.append({
+                                    "row_num": row_num,
+                                    "file_id": fid,
+                                    "track_name": tr.name,
+                                    "range": bpm_range,
+                                    "before": orig_raw,
+                                    "after": str(cell_int),
+                                    "before_value_type": "string",
+                                    "value_type": "number",
+                                    "confidence": known_bpm_lvl,
+                                    "provenance": known_bpm_prov,
+                                })
 
         # Explain every writable field on this row: proposed, already populated in the Sheet, or held
         # for one named reason. This is what separates "already populated" from "genuinely blocked".
@@ -878,7 +1134,9 @@ def build_tracks_write_preview(
             continue
 
         # Also include provenance/lock/review audit columns Q:Z (indices 16..25) on updated rows when compatible
-        if review_cols_compatible:
+        # Do not rewrite unrelated review columns when a row has ONLY a BPM type-only repair.
+        has_non_repair_change = any(not bool(c.get("type_only_repair")) for c in verified_field_changes)
+        if review_cols_compatible and has_non_repair_change:
             for rev_idx in range(16, 27):
                 before_rev = (
                     str(raw_orig[rev_idx]) if (raw_orig is not None and rev_idx < len(raw_orig))
@@ -890,8 +1148,12 @@ def build_tracks_write_preview(
                     cell_writes.append({
                         "range": f"Tracks!{col_a1}{row_num}",
                         "col_index_0": rev_idx,
+                        "field": "",
                         "before": before_rev,
                         "after": after_rev,
+                        "value_type": "string",
+                        "before_value_type": "empty" if before_rev == "" else "string",
+                        "type_only_repair": False,
                     })
 
         counts["eligible_row_updates"] += 1
@@ -1113,6 +1375,7 @@ def build_tracks_write_preview(
         },
         "header_writes": header_writes,
         "proposed_row_updates": proposed_row_updates,
+        "bpm_type_only_repairs": bpm_type_only_repairs,
         "authority_held": authority_held,
         "terms_held_candidates": terms_held_candidates,
         "discrepancies_held_for_review": discrepancies_held,
@@ -1256,7 +1519,12 @@ def serialize_cell_value(value: Any, *, field: str = "", value_type: str = "") -
             raise PreWriteRefusalError(
                 f"Refusing integer BPM serialization for field {field!r}: value {value!r} is not an integer."
             )
-        return int(fval)
+        ival = int(fval)
+        if str(field or "").strip().lower() == "bpm" and not (40 <= ival <= 350):
+            raise PreWriteRefusalError(
+                f"Refusing integer BPM serialization for field {field!r}: value {ival} is outside valid BPM bounds (40..350)."
+            )
+        return ival
     if vtype == "float":
         try:
             return float(text)
@@ -1563,11 +1831,15 @@ def _reconcile_apply_cells(
     can NEVER be certified ``complete`` by display equality alone.
     """
     has_type_repair = any(bool(c.get("type_only_repair")) for c in cells)
+    has_numeric = any(
+        str(c.get("value_type") or "") == "number" and str(c.get("after") or "") != ""
+        for c in cells
+    )
     observed, observed_types, type_supported, err = _read_single_cells_typed(
         controlled_sheets, spreadsheet_id, [c["range"] for c in cells]
     )
     if observed is None:
-        if has_type_repair:
+        if has_type_repair or has_numeric:
             return {"status": "unknown", "detail": err or "raw-type read-back unavailable", "pending_cells": [], "observed": {}}
         observed, err = _read_cells_for_guard(controlled_sheets, spreadsheet_id, cells)
         observed_types = {}
@@ -1598,9 +1870,13 @@ def _reconcile_apply_cells(
             continue
 
         if cur == exp_after:
-            if exp_after_type == "number" and exp_after != "" and type_supported and cur_type != "number":
-                drifted.append({"range": rng, "expected": exp_after, "expected_type": "number", "found": cur, "found_type": cur_type, "reason": "type_mismatch"})
-                continue
+            if exp_after_type == "number" and exp_after != "":
+                if not type_supported or cur_type in ("", "unknown"):
+                    drifted.append({"range": rng, "expected": exp_after, "expected_type": "number", "found": cur, "found_type": cur_type, "reason": "raw_type_unavailable"})
+                    continue
+                if cur_type != "number":
+                    drifted.append({"range": rng, "expected": exp_after, "expected_type": "number", "found": cur, "found_type": cur_type, "reason": "type_mismatch"})
+                    continue
             continue
         if cur == exp_before:
             pending.append(c)
@@ -1650,7 +1926,8 @@ def _verify_applied_cells(
         exp_type = str(c.get("value_type") or "")
         val_ok = found_val == exp_val
         is_repair = bool(c.get("type_only_repair"))
-        if is_repair:
+        is_numeric = exp_type == "number" and exp_val != ""
+        if is_repair or is_numeric:
             type_ok = bool(type_supported) and found_type == (exp_type or "number")
         else:
             type_ok = (
@@ -2154,6 +2431,11 @@ def execute_approved_tracks_writes(
             expected_type = str(cw.get("value_type") or "")
             is_type_repair = bool(cw.get("type_only_repair", False))
 
+            if preflight_type_supported and cur_type == "formula":
+                raise PreWriteRefusalError(
+                    f"Refusing live Tracks write at {rng}: target cell holds a formula ({cur_typed_val!r})."
+                )
+
             if is_type_repair:
                 if not preflight_type_supported or live_typed_vals is None or cur_type in ("", "unknown"):
                     raise PreWriteRefusalError(
@@ -2193,7 +2475,9 @@ def execute_approved_tracks_writes(
                 continue
             if cur_cell != str(cw["before"]):
                 if cur_cell == str(cw["after"]) and (
-                    not expected_type or not preflight_type_supported or cur_type == expected_type
+                    not expected_type
+                    or (expected_type != "number" and not preflight_type_supported)
+                    or (preflight_type_supported and cur_type == expected_type)
                 ):
                     continue
                 raise PreWriteRefusalError(

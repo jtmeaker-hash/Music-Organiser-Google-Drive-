@@ -49,10 +49,12 @@ from .sheets_sync import (
     build_tracks_write_preview,
     execute_approved_tracks_writes,
     rollback_sheets_manifest,
+    serialize_cell_value,
 )
 
 MASTER_SHEET_PLAN_KIND = "sheets_master_write_plan"
-MASTER_SHEET_PLAN_VERSION = 1
+MASTER_SHEET_PLAN_LEGACY_VERSION = 1
+MASTER_SHEET_PLAN_VERSION = 2
 
 # Operator-facing field selections. ``parent_genre`` maps to the Sheet's ``genre`` column; review
 # cells (Q:AA) are supporting writes and are never counted as recovered metadata.
@@ -104,7 +106,42 @@ def resolve_field_selection(selection: Any) -> Dict[str, Any]:
     }
 
 
-def _row_canonical(row: Mapping[str, Any]) -> Dict[str, Any]:
+def _row_canonical(
+    row: Mapping[str, Any], *, plan_version: int = MASTER_SHEET_PLAN_VERSION
+) -> Dict[str, Any]:
+    typed = int(plan_version or 0) >= MASTER_SHEET_PLAN_VERSION
+    if not typed:
+        return {
+            "file_id": str(row.get("file_id") or ""),
+            "row_num": int(row.get("row_num") or 0),
+            "track_name": str(row.get("track_name") or ""),
+            "fields": sorted(
+                (
+                    {
+                        "field": str(change.get("field") or ""),
+                        "range": str(change.get("range") or ""),
+                        "before": str(change.get("before") or ""),
+                        "after": str(change.get("after") or ""),
+                        "confidence": str(change.get("confidence") or ""),
+                        "decision_state": str(change.get("decision_state") or ""),
+                        "provenance": sorted(str(p) for p in (change.get("provenance") or [])),
+                    }
+                    for change in (row.get("field_changes") or [])
+                ),
+                key=lambda c: (c["field"], c["range"]),
+            ),
+            "cells": sorted(
+                (
+                    {
+                        "range": str(cell.get("range") or ""),
+                        "before": str(cell.get("before") or ""),
+                        "after": str(cell.get("after") or ""),
+                    }
+                    for cell in (row.get("cell_writes") or [])
+                ),
+                key=lambda c: c["range"],
+            ),
+        }
     return {
         "file_id": str(row.get("file_id") or ""),
         "row_num": int(row.get("row_num") or 0),
@@ -116,6 +153,9 @@ def _row_canonical(row: Mapping[str, Any]) -> Dict[str, Any]:
                     "range": str(change.get("range") or ""),
                     "before": str(change.get("before") or ""),
                     "after": str(change.get("after") or ""),
+                    "value_type": str(change.get("value_type") or ""),
+                    "before_value_type": str(change.get("before_value_type") or ""),
+                    "type_only_repair": bool(change.get("type_only_repair", False)),
                     "confidence": str(change.get("confidence") or ""),
                     "decision_state": str(change.get("decision_state") or ""),
                     "provenance": sorted(str(p) for p in (change.get("provenance") or [])),
@@ -128,8 +168,12 @@ def _row_canonical(row: Mapping[str, Any]) -> Dict[str, Any]:
             (
                 {
                     "range": str(cell.get("range") or ""),
+                    "field": str(cell.get("field") or ""),
                     "before": str(cell.get("before") or ""),
                     "after": str(cell.get("after") or ""),
+                    "value_type": str(cell.get("value_type") or ""),
+                    "before_value_type": str(cell.get("before_value_type") or ""),
+                    "type_only_repair": bool(cell.get("type_only_repair", False)),
                 }
                 for cell in (row.get("cell_writes") or [])
             ),
@@ -139,13 +183,19 @@ def _row_canonical(row: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 def compute_master_sheet_sha256(plan: Mapping[str, Any]) -> str:
-    payload = {
-        "plan_version": int(plan.get("plan_version") or 0),
+    version = int(plan.get("plan_version") or 0)
+    payload: Dict[str, Any] = {
+        "plan_version": version,
         "spreadsheet_id": str(plan.get("spreadsheet_id") or ""),
         "writable_fields": list(plan.get("writable_fields") or []),
         "preview_sha256": str(plan.get("preview_sha256") or ""),
-        "rows": [_row_canonical(row) for row in (plan.get("rows") or [])],
+        "rows": [_row_canonical(row, plan_version=version) for row in (plan.get("rows") or [])],
     }
+    if version >= MASTER_SHEET_PLAN_VERSION:
+        payload["plan_format"] = str(plan.get("plan_format") or "typed_v2")
+        payload["value_input_option"] = str(plan.get("value_input_option") or "RAW")
+        if plan.get("selected_file_ids") is not None:
+            payload["selected_file_ids"] = sorted(str(x) for x in (plan.get("selected_file_ids") or []))
     return canonical_digest(MASTER_SHEET_PLAN_KIND, payload)
 
 
@@ -155,14 +205,18 @@ def build_master_sheet_plan(
     sheet_index: Any,
     *,
     fields: Any = "all",
+    file_ids: Optional[Sequence[str]] = None,
     artist_rules: Optional[Iterable[Any]] = None,
     raw_rows_by_num: Optional[Dict[int, List[str]]] = None,
+    raw_cell_types_by_range: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    protected_ranges: Optional[Sequence[Mapping[str, Any]]] = None,
     catalogue_only: bool = False,
     progress: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Build the single read-only whole-library Sheet write preview. Zero cloud writes."""
+    """Build the single read-only whole-library (or exact-ID scoped) Sheet write preview. Zero cloud writes."""
     selection = resolve_field_selection(fields)
     total_rows = len(getattr(sheet_index, "unique_rows_by_id", {}) or {})
+    selected_ids = [str(x).strip() for x in file_ids] if file_ids is not None else None
     preview = build_tracks_write_preview(
         db=db,
         config=config,
@@ -170,13 +224,18 @@ def build_master_sheet_plan(
         artist_rules=artist_rules,
         raw_rows_by_num=raw_rows_by_num,
         max_row_updates=max(1, total_rows),
+        file_ids=selected_ids,
         writable_fields=selection["writable_fields"],
         catalogue_only=bool(catalogue_only),
         master_preview=True,
         progress=progress,
+        raw_cell_types_by_range=raw_cell_types_by_range,
+        protected_ranges=protected_ranges,
     )
     rows: List[Dict[str, Any]] = []
     field_counts: Dict[str, int] = {field: 0 for field in FIELDS}
+    type_only_repair_writes = 0
+    new_metadata_field_writes = 0
     review_cells = 0
     for row in preview.get("proposed_row_updates") or []:
         compact = {
@@ -191,13 +250,20 @@ def build_master_sheet_plan(
         rows.append(compact)
         for change in compact["field_changes"]:
             field = str(change.get("field") or "")
-            field_counts[field] = field_counts.get(field, 0) + 1
+            if change.get("type_only_repair"):
+                type_only_repair_writes += 1
+            else:
+                new_metadata_field_writes += 1
+                field_counts[field] = field_counts.get(field, 0) + 1
         review_cells += max(
             0, len(compact["cell_writes"]) - len(compact["field_changes"])
         )
     summary = dict(preview.get("summary") or {})
     plan: Dict[str, Any] = {
         "plan_version": MASTER_SHEET_PLAN_VERSION,
+        "plan_format": "typed_v2",
+        "typed_bpm_contract": True,
+        "value_input_option": "RAW",
         "kind": MASTER_SHEET_PLAN_KIND,
         "mode": "sheets_master_write_plan",
         "execution_mode": "master",
@@ -208,12 +274,15 @@ def build_master_sheet_plan(
         "field_selection": selection["label"],
         "requested_fields": selection["requested"],
         "writable_fields": selection["writable_fields"],
+        "selected_file_ids": selected_ids,
         "catalogue_only": bool(catalogue_only),
         "preview_sha256": str(preview.get("preview_sha256") or ""),
         "rows": rows,
         "row_count": len(rows),
         "cell_count": sum(len(row["cell_writes"]) for row in rows),
-        "metadata_field_writes": sum(len(row["field_changes"]) for row in rows),
+        "metadata_field_writes": new_metadata_field_writes,
+        "type_only_repair_writes": type_only_repair_writes,
+        "bpm_type_only_repairs": list(preview.get("bpm_type_only_repairs") or []),
         "review_cell_writes": review_cells,
         "field_counts": field_counts,
         "summary": summary,
@@ -278,6 +347,7 @@ def summarize_master_sheet_plan(plan: Mapping[str, Any]) -> Dict[str, Any]:
         "rows": int(plan.get("row_count") or 0),
         "cells": int(plan.get("cell_count") or 0),
         "metadata_fields": int(plan.get("metadata_field_writes") or 0),
+        "type_only_repairs": int(plan.get("type_only_repair_writes") or 0),
         "review_cells": int(plan.get("review_cell_writes") or 0),
         "field_counts": dict(plan.get("field_counts") or {}),
         "outcomes": dict(plan.get("outcomes") or {}),
@@ -291,6 +361,12 @@ def _validate(plan: Mapping[str, Any], confirm_sha256: str, config: Config) -> L
         raise RuntimeError("Refusing master Sheet write: plan must be a parsed JSON object.")
     if str(plan.get("kind") or "") != MASTER_SHEET_PLAN_KIND:
         raise RuntimeError("Refusing master Sheet write: plan kind is not a master Sheet plan.")
+    version = int(plan.get("plan_version") or 0)
+    if version < MASTER_SHEET_PLAN_VERSION:
+        raise RuntimeError(
+            f"Refusing master Sheet write: stale untyped master plan (plan_version={version}). "
+            "Generate a fresh typed preview (plan_version>=2) and approve its new digest."
+        )
     expected = str(plan.get("plan_sha256") or "")
     given = str(confirm_sha256 or "").strip()
     if not expected or given != expected or compute_master_sheet_sha256(plan) != expected:
@@ -312,12 +388,63 @@ def _validate(plan: Mapping[str, Any], confirm_sha256: str, config: Config) -> L
     ids = [str(row.get("file_id") or "") for row in rows]
     if any(not fid for fid in ids) or len(set(ids)) != len(ids):
         raise RuntimeError("Refusing master Sheet write: blank or duplicate file IDs in the plan.")
+    selected_scope = plan.get("selected_file_ids")
+    if selected_scope is not None:
+        scope_set = {str(x) for x in selected_scope if str(x).strip()}
+        if any(fid not in scope_set for fid in ids):
+            raise RuntimeError(
+                "Refusing master Sheet write: plan contains row(s) outside its approved selected_file_ids scope."
+            )
     for row in rows:
+        fc_by_range = {
+            str(change.get("range") or ""): change for change in (row.get("field_changes") or [])
+        }
         for change in row.get("field_changes") or []:
-            if str(change.get("field") or "") not in fields:
+            fname = str(change.get("field") or "")
+            if fname not in fields:
                 raise RuntimeError(
                     "Refusing master Sheet write: a field outside the approved selection is present."
                 )
+            vtype = str(change.get("value_type") or "").strip().lower()
+            if fname == "bpm":
+                if vtype != "number":
+                    raise RuntimeError(
+                        f"Refusing master Sheet write: BPM change at {change.get('range')} lacks numeric value_type contract (got {vtype!r})."
+                    )
+                serialize_cell_value(change.get("after"), field="bpm", value_type="number")
+            else:
+                if vtype != "string":
+                    raise RuntimeError(
+                        f"Refusing master Sheet write: non-BPM field {fname!r} at {change.get('range')} must use string value_type (got {vtype!r})."
+                    )
+                if bool(change.get("type_only_repair", False)):
+                    raise RuntimeError(
+                        f"Refusing master Sheet write: type_only_repair is only valid for BPM (found on {fname!r})."
+                    )
+        for cell in row.get("cell_writes") or []:
+            rng = str(cell.get("range") or "")
+            vtype = str(cell.get("value_type") or "").strip().lower()
+            if vtype not in ("number", "string"):
+                raise RuntimeError(
+                    f"Refusing master Sheet write: cell write at {rng} is missing explicit value_type contract (got {vtype!r})."
+                )
+            fc = fc_by_range.get(rng) or {}
+            c_field = str(cell.get("field") or fc.get("field") or "").strip().lower()
+            if c_field == "bpm":
+                if vtype != "number":
+                    raise RuntimeError(
+                        f"Refusing master Sheet write: BPM cell write at {rng} must declare value_type='number' (got {vtype!r})."
+                    )
+                serialize_cell_value(cell.get("after"), field="bpm", value_type="number")
+            else:
+                if vtype != "string":
+                    raise RuntimeError(
+                        f"Refusing master Sheet write: non-BPM cell write at {rng} must declare value_type='string' (got {vtype!r})."
+                    )
+                if bool(cell.get("type_only_repair", False)):
+                    raise RuntimeError(
+                        f"Refusing master Sheet write: type_only_repair is forbidden on non-BPM cell {rng}."
+                    )
     return rows
 
 
@@ -358,17 +485,35 @@ def _stable_cells(cells: Iterable[Mapping[str, Any]]) -> Dict[str, tuple]:
         range_name = str(cell.get("range") or "")
         if _column_of(range_name) in _VOLATILE_REVIEW_COLUMNS:
             continue
-        out[range_name] = (str(cell.get("before") or ""), str(cell.get("after") or ""))
+        out[range_name] = (
+            str(cell.get("before") or ""),
+            str(cell.get("after") or ""),
+            str(cell.get("value_type") or ""),
+            str(cell.get("before_value_type") or ""),
+            bool(cell.get("type_only_repair", False)),
+        )
     return out
 
 
 def _row_matches_approved(approved: Mapping[str, Any], rebuilt: Mapping[str, Any]) -> bool:
     approved_fields = {
-        (str(c.get("field") or ""), str(c.get("range") or "")): (str(c.get("before") or ""), str(c.get("after") or ""))
+        (str(c.get("field") or ""), str(c.get("range") or "")): (
+            str(c.get("before") or ""),
+            str(c.get("after") or ""),
+            str(c.get("value_type") or ""),
+            str(c.get("before_value_type") or ""),
+            bool(c.get("type_only_repair", False)),
+        )
         for c in approved.get("field_changes") or []
     }
     rebuilt_fields = {
-        (str(c.get("field") or ""), str(c.get("range") or "")): (str(c.get("before") or ""), str(c.get("after") or ""))
+        (str(c.get("field") or ""), str(c.get("range") or "")): (
+            str(c.get("before") or ""),
+            str(c.get("after") or ""),
+            str(c.get("value_type") or ""),
+            str(c.get("before_value_type") or ""),
+            bool(c.get("type_only_repair", False)),
+        )
         for c in rebuilt.get("field_changes") or []
     }
     if approved_fields != rebuilt_fields:
@@ -388,6 +533,8 @@ def execute_master_sheet_plan(
     sheet_index: Any,
     artist_rules: Optional[Iterable[Any]] = None,
     raw_rows_by_num: Optional[Dict[int, List[str]]] = None,
+    raw_cell_types_by_range: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    protected_ranges: Optional[Sequence[Mapping[str, Any]]] = None,
     batch_size: int = SHEETS_BATCH_HARD_CAP,
     journal_path: Optional[Path] = None,
     use_database_lock: bool = True,
@@ -409,6 +556,8 @@ def execute_master_sheet_plan(
         sheet_index=sheet_index,
         artist_rules=artist_rules,
         raw_rows_by_num=raw_rows_by_num,
+        raw_cell_types_by_range=raw_cell_types_by_range,
+        protected_ranges=protected_ranges,
         batch_size=batch_size,
         journal_path=journal_path,
         progress_callback=progress_callback,
@@ -432,6 +581,8 @@ def _execute_locked(
     sheet_index: Any,
     artist_rules: Optional[Iterable[Any]],
     raw_rows_by_num: Optional[Dict[int, List[str]]],
+    raw_cell_types_by_range: Optional[Mapping[str, Mapping[str, Any]]],
+    protected_ranges: Optional[Sequence[Mapping[str, Any]]],
     batch_size: int,
     journal_path: Optional[Path],
     progress_callback: Any,
@@ -491,6 +642,28 @@ def _execute_locked(
         if progress_callback:
             progress_callback(progress.snapshot())
         approved_by_id = {str(row["file_id"]): row for row in chunk}
+        batch_raw_types: Optional[Dict[str, Dict[str, Any]]] = (
+            dict(raw_cell_types_by_range) if raw_cell_types_by_range is not None else None
+        )
+        if batch_raw_types is None and callable(getattr(sheets, "read_cells_user_entered", None)):
+            chunk_ranges = sorted(
+                {
+                    str(cw.get("range") or "")
+                    for row in chunk
+                    for cw in (row.get("cell_writes") or [])
+                    if str(cw.get("range") or "")
+                    and (
+                        str(cw.get("field") or "") in FIELDS
+                        or str(cw.get("value_type") or "") == "number"
+                        or bool(cw.get("type_only_repair"))
+                    )
+                }
+            )
+            if chunk_ranges:
+                try:
+                    batch_raw_types = sheets.read_cells_user_entered(config.sheet_id, chunk_ranges)
+                except Exception:  # noqa: BLE001 - preflight in executor still fails closed
+                    batch_raw_types = None
         rebuilt = build_tracks_write_preview(
             db=db,
             config=config,
@@ -501,6 +674,8 @@ def _execute_locked(
             file_ids=labels,
             writable_fields=list(plan.get("writable_fields") or []),
             catalogue_only=bool(plan.get("catalogue_only")),
+            raw_cell_types_by_range=batch_raw_types,
+            protected_ranges=protected_ranges,
         )
         rebuilt_by_id = _canonical_rows_for_ids(rebuilt, labels)
         accepted: List[str] = []
@@ -552,6 +727,8 @@ def _execute_locked(
                 file_ids=accepted,
                 writable_fields=list(plan.get("writable_fields") or []),
                 catalogue_only=bool(plan.get("catalogue_only")),
+                raw_cell_types_by_range=batch_raw_types,
+                protected_ranges=protected_ranges,
             )
         payload = dict(rebuilt)
         prior_batch = next(
@@ -564,6 +741,11 @@ def _execute_locked(
         )
         if prior_batch:
             payload["approval_id"] = str(prior_batch["approval_id"])
+        has_numeric_or_repair = any(
+            str(cw.get("value_type") or "") == "number" or bool(cw.get("type_only_repair"))
+            for row_u in (payload.get("proposed_row_updates") or [])
+            for cw in (row_u.get("cell_writes") or [])
+        )
         try:
             result = execute_approved_tracks_writes(
                 config,
@@ -574,7 +756,23 @@ def _execute_locked(
                 max_row_updates=max(1, min(len(accepted), SHEETS_BATCH_HARD_CAP)),
             )
             status = str(result.get("status") or "")
-            ok = status.startswith("applied") or status in ("noop_empty_preview",)
+            verification = dict(result.get("verification") or {})
+            if status == "applied_verification_mismatch" or verification.get("status") == "mismatch":
+                ok = False
+            elif has_numeric_or_repair and (
+                verification.get("status") != "verified" or not verification.get("type_verified")
+            ):
+                ok = False
+            else:
+                ok = status in (
+                    "applied",
+                    "applied_verified",
+                    "applied_verified_recovered",
+                    "applied_verified_recovered_partial",
+                    "already_applied",
+                    "already_applied_verified",
+                    "noop_empty_preview",
+                )
             state = "written" if ok else "failed"
             detail = status
         except Exception as exc:
@@ -609,7 +807,7 @@ def _execute_locked(
             ],
         )
         for _ in accepted:
-            progress.record("moved" if state == "written" else "held")
+            progress.record("moved" if state == "written" else ("failed" if state == "failed" else "held"))
         journal["progress"] = progress.snapshot()
         save_journal(db, manifest_id, journal, journal_path)
         if progress_callback:
@@ -626,13 +824,17 @@ def _execute_locked(
         if str(record.get("state") or "") in ("written", "already_applied")
     }
     recovered_by_field: Dict[str, int] = {field: 0 for field in FIELDS}
+    type_only_repairs_written = 0
     cells_written = 0
     for row in rows:
         if str(row.get("file_id") or "") not in written_ids:
             continue
         for change in row.get("field_changes") or []:
-            field = str(change.get("field") or "")
-            recovered_by_field[field] = recovered_by_field.get(field, 0) + 1
+            if change.get("type_only_repair"):
+                type_only_repairs_written += 1
+            else:
+                field = str(change.get("field") or "")
+                recovered_by_field[field] = recovered_by_field.get(field, 0) + 1
         cells_written += len(row.get("cell_writes") or [])
     failed = int(states.get("failed", 0) or 0)
     held = int(states.get("held_recheck", 0) or 0) + int(states.get("drift_held", 0) or 0)
@@ -653,6 +855,7 @@ def _execute_locked(
         "rows_approved": len(rows),
         "rows_written": executed,
         "metadata_fields_written": sum(recovered_by_field.values()),
+        "type_only_repairs_written": type_only_repairs_written,
         "supporting_cells_written": cells_written,
         "failed": failed,
         "held": held,
