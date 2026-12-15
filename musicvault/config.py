@@ -164,6 +164,10 @@ class Config:
             "SERPER_BATCH_SIZE",
             "SERPER_CACHE_TTL_SECONDS",
             "SERPER_NEGATIVE_CACHE_TTL_SECONDS",
+            "SERPER_CUMULATIVE_CAP",
+            "SERPER_BUDGET_BENCHMARK",
+            "SERPER_BUDGET_FILE",
+            "SERPER_CLEARED_SOURCES",
             "SOURCE_FOLDER_ID",
             "VAULT_FOLDER_ID",
             "SHEET_ID",
@@ -203,9 +207,13 @@ class Config:
             f"SERPER_GL={self._data.get('SERPER_GL', 'us')}",
             f"SERPER_HL={self._data.get('SERPER_HL', 'en')}",
             f"SERPER_NUM={self._data.get('SERPER_NUM', '10')}",
-            f"SERPER_BATCH_SIZE={self._data.get('SERPER_BATCH_SIZE', '10')}",
+            f"SERPER_BATCH_SIZE={self._data.get('SERPER_BATCH_SIZE', '1')}",
             f"SERPER_CACHE_TTL_SECONDS={self._data.get('SERPER_CACHE_TTL_SECONDS', '604800')}",
             f"SERPER_NEGATIVE_CACHE_TTL_SECONDS={self._data.get('SERPER_NEGATIVE_CACHE_TTL_SECONDS', '86400')}",
+            f"SERPER_CUMULATIVE_CAP={self._data.get('SERPER_CUMULATIVE_CAP', '6')}",
+            f"SERPER_BUDGET_BENCHMARK={self._data.get('SERPER_BUDGET_BENCHMARK', 'owner_pilot')}",
+            f"SERPER_BUDGET_FILE={self._data.get('SERPER_BUDGET_FILE', '')}",
+            f"SERPER_CLEARED_SOURCES={self._data.get('SERPER_CLEARED_SOURCES', '')}",
         ]
         extra_keys = sorted(k for k in self._data.keys() if k not in known_keys)
         if extra_keys:
@@ -269,6 +277,34 @@ class Config:
         except ValueError:
             value = 25
         return max(1, min(1000, value))
+
+    @property
+    def serper_batch_size(self) -> int:
+        """Queries per HTTP batch. Owner pilot default is 1 until batching is validated."""
+        try:
+            value = int(str(self.get("SERPER_BATCH_SIZE", "1") or "1").strip())
+        except ValueError:
+            value = 1
+        return max(1, min(25, value))
+
+    @property
+    def serper_cumulative_cap(self) -> int:
+        """Durable cumulative credit cap across runs and export directories."""
+        try:
+            value = int(str(self.get("SERPER_CUMULATIVE_CAP", "6") or "6").strip())
+        except ValueError:
+            value = 6
+        return max(0, min(10000, value))
+
+    @property
+    def serper_budget_benchmark(self) -> str:
+        return (self.get("SERPER_BUDGET_BENCHMARK", "owner_pilot") or "owner_pilot").strip() or "owner_pilot"
+
+    @property
+    def serper_cleared_sources(self) -> List[str]:
+        """Per-source operator assertions (e.g. 'tunebat' or 'tunebat:sheet_export')."""
+        raw = (self.get("SERPER_CLEARED_SOURCES", "") or "").strip()
+        return [tok.strip().lower() for tok in raw.split(",") if tok.strip()]
 
     @property
     def acousticbrainz_enabled(self) -> bool:

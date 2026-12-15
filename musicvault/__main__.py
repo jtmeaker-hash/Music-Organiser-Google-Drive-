@@ -63,7 +63,13 @@ from .cli.commands import (
     run_validate,
 )
 from .cli.ai_verify import run_ai_status, run_ai_verify
-from .cli.serper import run_serper_research, run_serper_status
+from .cli.serper import (
+    run_serper_budget,
+    run_serper_pilot_select,
+    run_serper_research,
+    run_serper_status,
+    serper_research_exit_code,
+)
 from .cli.legacy_review import (
     run_audit_reconcile,
     run_legacy_audit,
@@ -1599,6 +1605,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="Show redacted Serper key presence, opt-in flags, field inventory & cache stats (offline)",
     )
     sers_p.add_argument("--export-dir", type=str, default="", help="Override export root for local cache lookup")
+    sers_p.add_argument("--benchmark", type=str, default="", help="Benchmark name for the durable cumulative budget")
+
+    serb_p = subparsers.add_parser(
+        "serper-budget",
+        help="Show or reconcile the durable cumulative Serper credit budget (offline, no network)",
+    )
+    serb_p.add_argument("--benchmark", type=str, default="", help="Benchmark name for the durable cumulative budget")
+    serb_p.add_argument("--add-probe", action="append", default=[], help="Reconcile a manual probe as LABEL:CREDITS (repeatable)")
+    serb_p.add_argument("--note", type=str, default="", help="Optional note stored with added probes")
+    serb_p.add_argument("--cap", type=int, default=None, help="Set the cumulative credit cap for this benchmark")
+
+    serpol_p = subparsers.add_parser(
+        "serper-pilot-select",
+        help="Deterministic read-only Stage D selection of up to 25 exact IDs (no network, no credits)",
+    )
+    serpol_p.add_argument("--limit", type=int, default=25, help="Maximum exact IDs to select (default: 25)")
+    serpol_p.add_argument("--scope", choices=("source", "vault", "all"), default="all")
+    serpol_p.add_argument("--fields", type=str, default="bpm-key", help="Fields that define unresolved/held (default: bpm-key)")
+    serpol_p.add_argument("--exclude-id", action="append", default=[], help="Exact ID to exclude (repeatable; e.g. the 3 benchmark IDs)")
+    serpol_p.add_argument("--exclude-file", type=str, default="", help="UTF-8 file with IDs to exclude, one per line")
+    serpol_p.add_argument("--legacy-regression-id", action="append", default=[], help="Optional separate legacy classification regression ID (kept out of the BPM/key sample)")
+    serpol_p.add_argument("--ids-out", type=str, default="", help="Write exact IDs to this new file (refuses to overwrite)")
+    serpol_p.add_argument("--export", action="store_true", default=True, help="Write the selection report JSON/CSV (default: on)")
+    serpol_p.add_argument("--no-export", dest="export", action="store_false", help="Skip writing the selection report")
+    serpol_p.add_argument("--export-dir", type=str, default="", help="Override export root directory")
 
     serr_p = subparsers.add_parser(
         "serper-research",
@@ -1626,8 +1657,9 @@ def build_parser() -> argparse.ArgumentParser:
     serr_p.add_argument("--dry-run", action="store_true", help="Plan only: zero network, zero credits, zero writes")
     serr_p.add_argument("--replay-cache", action="store_true", help="Replay cached responses offline (includes stale cache)")
     serr_p.add_argument("--refresh", action="store_true", help="Bypass fresh cache entries for live queries")
-    serr_p.add_argument("--max-credits", "--credits", dest="max_credits", type=int, default=None, help="Per-run hard credit cap (default: config 25)")
-    serr_p.add_argument("--batch-size", type=int, default=10, help="Queries per HTTP batch (1-25, default: 10)")
+    serr_p.add_argument("--max-credits", "--credits", dest="max_credits", type=int, default=None, help="Per-run hard credit cap (default: config 25; also clamped by the durable cumulative cap)")
+    serr_p.add_argument("--batch-size", type=int, default=1, help="Queries per HTTP batch (1-25, owner pilot default: 1)")
+    serr_p.add_argument("--benchmark", type=str, default="", help="Benchmark name for the durable cumulative budget")
     serr_p.add_argument("--resume", type=str, default="", help="Run ID to checkpoint/resume cleanly")
     serr_p.add_argument("--export", action="store_true", default=True, help="Auto-export JSON/CSV bundle (default: on)")
     serr_p.add_argument("--no-export", dest="export", action="store_false", help="Skip writing export bundle")
@@ -1687,8 +1719,27 @@ def main(argv: Optional[List[str]] = None) -> int:
         run_serper_status(
             config,
             export_dir=Path(args.export_dir) if args.export_dir else None,
+            benchmark=args.benchmark or None,
         )
         return 0
+
+    if args.command == "serper-budget":
+        res = run_serper_budget(
+            config,
+            benchmark=args.benchmark or None,
+            add_probes=args.add_probe or [],
+            probe_note=args.note or "",
+            set_cap=args.cap,
+        )
+        return 1 if res.get("error") else 0
+
+    if args.command == "serper-pilot-select" and not Path(config.db_path).exists():
+        print("HOLD: MusicVault database not found: " + str(config.db_path))
+        print("This tool never creates or invents IDs. Create a read-only snapshot first, for example:")
+        print("  python3 tools/stage_a_snapshot.py backup <OWNER_STAGE_A_DB> <SAFE_SNAPSHOT_DB>")
+        print("  python3 tools/stage_a_snapshot.py check <SAFE_SNAPSHOT_DB>")
+        print("  MUSICVAULT_CONFIG_DIR=<CFG_DIR> python3 -m musicvault serper-pilot-select --limit 25 ...")
+        return 1
 
     if args.command == "legacy-review":
         res = run_legacy_review(
@@ -1736,7 +1787,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 export_json=Path(args.export_json) if args.export_json else None,
                 live=bool(args.live),
             )
-        if args.command in ("legacy-audit", "legacy-reconcile-preview", "audit-reconcile", "ai-verify", "serper-research") and Path(config.db_path).exists():
+        if args.command in ("legacy-audit", "legacy-reconcile-preview", "audit-reconcile", "ai-verify", "serper-research", "serper-pilot-select") and Path(config.db_path).exists():
             # Strictly read-only: open SQLite mode=ro and skip database_lock so no DB write lock is ever
             # held across network calls or active jobs.
             ro_db = Database(config.db_path, initialize=False, read_only=True)
@@ -2886,7 +2937,7 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
             )
             return 1 if (aiv_res.get("manifest") or {}).get("hard_failure") else 0
         elif args.command == "serper-research":
-            run_serper_research(
+            ser_res = run_serper_research(
                 config,
                 db,
                 fields=args.fields,
@@ -2906,7 +2957,28 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 resume=args.resume or None,
                 export=bool(args.export),
                 export_dir=Path(args.export_dir) if args.export_dir else None,
+                benchmark=args.benchmark or None,
             )
+            return serper_research_exit_code(ser_res)
+        elif args.command == "serper-pilot-select":
+            pol_res = run_serper_pilot_select(
+                config,
+                db,
+                limit=args.limit,
+                scope=args.scope,
+                fields=args.fields,
+                exclude_ids=args.exclude_id or None,
+                exclude_file=Path(args.exclude_file) if args.exclude_file else None,
+                legacy_regression_ids=args.legacy_regression_id or None,
+                ids_file_out=Path(args.ids_out) if args.ids_out else None,
+                export=bool(args.export),
+                export_dir=Path(args.export_dir) if args.export_dir else None,
+            )
+            if pol_res.get("error") or pol_res.get("ids_file_error") or pol_res.get("query_guard_failures"):
+                return 1
+            exported = pol_res.get("exported_files") or {}
+            if exported.get("error"):
+                return 2
             return 0
     except KeyboardInterrupt:
         print("\n[i] Interrupted cleanly (Ctrl+C). Saved checkpoints preserved.")

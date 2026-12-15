@@ -38,6 +38,7 @@ from .catalogue_authority import recording_identity, resolve_field
 from .exports import resolve_export_dir, write_export_pair
 from .field_contract import (
     HOLD_MANUAL_LOCK,
+    HOLD_PROVIDER_TERMS,
     OUTCOME_WRITE,
     evaluate_change,
     load_field_authority,
@@ -49,7 +50,7 @@ from .library_scope import (
     MEMBERSHIP_UNKNOWN,
     normalise_membership_role,
 )
-from .licensing import is_provider_field_permitted
+from .licensing import is_provider_field_permitted, serper_retention_permitted, source_permissions_report
 from .matcher import extract_version_tokens, format_display_bpm, norm
 from .rules import WEB_EXACT_VERIFICATION, field_decision
 from .serper_extract import (
@@ -65,12 +66,189 @@ from .serper_extract import (
     classify_source,
     extract_from_response,
     inventory_report,
+    minimize_evidence_for_transient,
 )
 
 SERPER_WORKFLOW_VERSION = "v2.2.10_serper_universal_v1"
 DEFAULT_POSITIVE_TTL_SECONDS = 7 * 86400
 DEFAULT_NEGATIVE_TTL_SECONDS = 1 * 86400
+DEFAULT_CUMULATIVE_CREDIT_CAP = 6
 _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+class SerperBudgetError(RuntimeError):
+    """Raised when the durable cumulative credit store cannot be read or validated."""
+
+
+class SerperBudgetStore:
+    """Durable per-benchmark cumulative credit budget outside the export directories.
+
+    A fresh ``--export-dir`` or a new run ID must never reset an approved cumulative budget. The
+    store lives under the config directory (override with ``SERPER_BUDGET_FILE``) and records
+    reported, estimated and uncertain charges plus reconciled manual probes.
+    """
+
+    VERSION = "v2.2.10_serper_budget_v1"
+
+    def __init__(self, config: Any = None, *, path: Optional[pathlib.Path | str] = None, benchmark: Optional[str] = None) -> None:
+        override = ""
+        getter = getattr(config, "get", None)
+        if callable(getter):
+            override = str(getter("SERPER_BUDGET_FILE", "") or "").strip()
+        base = getattr(config, "config_dir", None) or os.getcwd()
+        chosen = path or override or (pathlib.Path(str(base)) / "serper_budget.json")
+        self.path = pathlib.Path(chosen).expanduser()
+        self.benchmark = str(benchmark or getattr(config, "serper_budget_benchmark", "owner_pilot") or "owner_pilot").strip() or "owner_pilot"
+        if config is not None:
+            cap = int(getattr(config, "serper_cumulative_cap", DEFAULT_CUMULATIVE_CREDIT_CAP))
+        else:
+            cap = DEFAULT_CUMULATIVE_CREDIT_CAP
+        self.default_cap = max(0, cap)
+
+    def _fresh(self) -> Dict[str, Any]:
+        return {
+            "version": self.VERSION,
+            "benchmark": self.benchmark,
+            "cap": self.default_cap,
+            "reported_credits": 0,
+            "estimated_credits": 0,
+            "uncertain_credits": 0,
+            "manual_probes": [],
+            "runs": [],
+            "updated_utc": "",
+        }
+
+    def load(self) -> Dict[str, Any]:
+        if not self.path.exists():
+            return self._fresh()
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise SerperBudgetError(f"budget store unreadable: {type(exc).__name__}") from exc
+        if not isinstance(data, dict):
+            raise SerperBudgetError("budget store is not a JSON object")
+        out = self._fresh()
+        stored_benchmark = str(data.get("benchmark") or self.benchmark)
+        if stored_benchmark and stored_benchmark != self.benchmark:
+            raise SerperBudgetError(
+                f"budget store belongs to benchmark '{stored_benchmark}', not '{self.benchmark}'"
+            )
+        out["benchmark"] = stored_benchmark
+        for key in ("version", "updated_utc"):
+            if data.get(key):
+                out[key] = str(data.get(key))
+        for key in ("cap", "reported_credits", "estimated_credits", "uncertain_credits"):
+            raw = data.get(key, out[key])
+            if isinstance(raw, bool):
+                raise SerperBudgetError(f"budget store field {key} invalid")
+            try:
+                out[key] = max(0, int(raw))
+            except (TypeError, ValueError) as exc:
+                raise SerperBudgetError(f"budget store field {key} invalid") from exc
+        probes = data.get("manual_probes") or []
+        runs = data.get("runs") or []
+        out["manual_probes"] = [dict(p) for p in probes if isinstance(p, dict)] if isinstance(probes, list) else []
+        out["runs"] = [dict(r) for r in runs if isinstance(r, dict)] if isinstance(runs, list) else []
+        return out
+
+    def save(self, data: Mapping[str, Any]) -> None:
+        payload = dict(data)
+        payload["version"] = self.VERSION
+        payload["benchmark"] = self.benchmark
+        payload["updated_utc"] = _utc_now()
+        _atomic_write_text(self.path, json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n")
+
+    @staticmethod
+    def manual_probe_total(data: Mapping[str, Any]) -> int:
+        total = 0
+        for probe in data.get("manual_probes") or []:
+            if not isinstance(probe, dict):
+                continue
+            try:
+                total += max(0, int(probe.get("credits") or 0))
+            except (TypeError, ValueError):
+                continue
+        return total
+
+    @classmethod
+    def committed(cls, data: Mapping[str, Any]) -> int:
+        return (
+            int(data.get("reported_credits") or 0)
+            + int(data.get("estimated_credits") or 0)
+            + int(data.get("uncertain_credits") or 0)
+            + cls.manual_probe_total(data)
+        )
+
+    @classmethod
+    def remaining(cls, data: Mapping[str, Any]) -> int:
+        return max(0, int(data.get("cap") or 0) - cls.committed(data))
+
+    def snapshot(self) -> Dict[str, Any]:
+        data = self.load()
+        return {
+            "version": self.VERSION,
+            "path": str(self.path),
+            "benchmark": data.get("benchmark") or self.benchmark,
+            "cap": int(data.get("cap") or 0),
+            "reported_credits": int(data.get("reported_credits") or 0),
+            "estimated_credits": int(data.get("estimated_credits") or 0),
+            "uncertain_credits": int(data.get("uncertain_credits") or 0),
+            "manual_probe_credits": self.manual_probe_total(data),
+            "manual_probes": list(data.get("manual_probes") or []),
+            "committed_credits": self.committed(data),
+            "remaining_credits": self.remaining(data),
+            "runs_recorded": len(data.get("runs") or []),
+            "updated_utc": data.get("updated_utc") or "",
+        }
+
+    def record_run(
+        self,
+        *,
+        run_id: str,
+        reported_delta: int,
+        estimated_delta: int,
+        uncertain_delta: int,
+        queries_sent: int = 0,
+        note: str = "",
+    ) -> Dict[str, Any]:
+        data = self.load()
+        r = max(0, int(reported_delta))
+        e = max(0, int(estimated_delta))
+        u = max(0, int(uncertain_delta))
+        data["reported_credits"] = int(data.get("reported_credits") or 0) + r
+        data["estimated_credits"] = int(data.get("estimated_credits") or 0) + e
+        data["uncertain_credits"] = int(data.get("uncertain_credits") or 0) + u
+        data.setdefault("runs", []).append(
+            {
+                "run_id": str(run_id),
+                "utc": _utc_now(),
+                "reported_delta": r,
+                "estimated_delta": e,
+                "uncertain_delta": u,
+                "queries_sent": int(queries_sent or 0),
+                "note": str(note or "")[:200],
+            }
+        )
+        self.save(data)
+        return self.snapshot()
+
+    def record_manual_probe(self, label: str, credits: int, *, note: str = "") -> Dict[str, Any]:
+        data = self.load()
+        probe = {
+            "label": str(label or "manual_probe").strip()[:120] or "manual_probe",
+            "credits": max(0, int(credits)),
+            "note": str(note or "")[:200],
+            "utc": _utc_now(),
+        }
+        data.setdefault("manual_probes", []).append(probe)
+        self.save(data)
+        return self.snapshot()
+
+    def set_cap(self, cap: int) -> Dict[str, Any]:
+        data = self.load()
+        data["cap"] = max(0, int(cap))
+        self.save(data)
+        return self.snapshot()
 
 
 def _utc_now() -> str:
@@ -880,6 +1058,166 @@ def _batch_queries(specs: Sequence[Mapping[str, Any]], batch_size: int) -> List[
     return [list(specs[i : i + size]) for i in range(0, len(specs), size)]
 
 
+HOLD_TAXONOMY_KEYS: Tuple[str, ...] = (
+    "no_eligible_data",
+    "metadata_conflict",
+    "permission_terms",
+    "manual_or_durable_lock",
+    "already_resolved",
+    "planner_hold",
+)
+
+
+def _result_hold_taxonomy(result: Mapping[str, Any], item: Mapping[str, Any]) -> Dict[str, int]:
+    """Classify each requested field into exactly one operator-facing hold or abstention bucket."""
+    tax: Dict[str, int] = {key: 0 for key in HOLD_TAXONOMY_KEYS}
+    field_results = result.get("field_results") or {}
+    requested = list(result.get("requested_fields") or [])
+    existing = item.get("existing_values") or {}
+    locked = set(item.get("locked_fields") or [])
+    for fname in sorted(locked):
+        tax["manual_or_durable_lock"] += 1
+    for fname in requested:
+        fr = field_results.get(fname)
+        if not isinstance(fr, dict):
+            if result.get("status") not in ("held", "dry_run", "offline", "not_attempted"):
+                tax["no_eligible_data"] += 1
+            continue
+        decision = str(fr.get("resolver_decision") or "")
+        cand = str(fr.get("candidate_value") or "")
+        prior = str(existing.get(fname) or "")
+        eval_row = fr.get("sheet_evaluation") or {}
+        code = str(eval_row.get("code") or fr.get("sheet_hold_reason") or "")
+        if code == HOLD_PROVIDER_TERMS or str(fr.get("terms_status") or ""):
+            if cand:
+                tax["permission_terms"] += 1
+                continue
+        if decision in ("conflict", "held_conflict"):
+            tax["metadata_conflict"] += 1
+        elif decision == "accepted" and cand:
+            if fr.get("sheet_plan_eligible"):
+                continue
+            if HOLD_MANUAL_LOCK in [str(h) for h in (fr.get("holds") or [])] or code == HOLD_MANUAL_LOCK:
+                tax["manual_or_durable_lock"] += 1
+            elif prior and prior.strip().casefold() == cand.strip().casefold():
+                tax["already_resolved"] += 1
+            elif code in ("unresolved_metadata_conflict", "durable_conflict"):
+                tax["metadata_conflict"] += 1
+            else:
+                tax["planner_hold"] += 1
+        elif decision == "evidence_only" and cand:
+            # Non-Sheet fields are not part of the BPM/key Sheet hold taxonomy.
+            continue
+        else:
+            tax["no_eligible_data"] += 1
+    return tax
+
+
+def _safe_run_component(run_id: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(run_id or "").strip()).strip("._-")
+    return safe or "serper_run"
+
+
+def _verify_export_files(exported: Mapping[str, Any], *, expected_rows: int, raw_key: str = "") -> Dict[str, Any]:
+    """Verify the written export pair on disk and return explicit delivery status.
+
+    Distinguishes complete delivery (JSON + CSV when rows exist + manifest verified) from partial
+    delivery and failure. A zero-row report states why no CSV exists instead of a blank section.
+    """
+    info: Dict[str, Any] = dict(exported or {})
+    issues: List[str] = []
+    json_path = str(info.get("json_path") or "")
+    csv_path = str(info.get("csv_path") or "")
+    json_ok = False
+    if json_path and pathlib.Path(json_path).is_file() and os.access(json_path, os.R_OK):
+        try:
+            json.loads(pathlib.Path(json_path).read_text(encoding="utf-8"))
+            json_ok = True
+        except (OSError, ValueError) as exc:
+            issues.append(f"json_unreadable:{type(exc).__name__}")
+    elif json_path:
+        issues.append("json_missing_or_unreadable")
+    else:
+        issues.append("json_path_missing")
+    csv_ok = bool(csv_path) and pathlib.Path(csv_path).is_file() and os.access(csv_path, os.R_OK)
+    if csv_path and not csv_ok:
+        issues.append("csv_missing_or_unreadable")
+    if expected_rows > 0 and not csv_path:
+        issues.append("csv_not_written_for_rows")
+    if expected_rows == 0:
+        csv_status = "not_written_no_result_rows"
+        csv_reason = "no result rows; CSV not written"
+    elif csv_ok:
+        csv_status = "written_verified"
+        csv_reason = ""
+    else:
+        csv_status = "failed"
+        csv_reason = "CSV export failed or missing"
+    manifest_updated = bool(info.get("manifest_updated"))
+    if not manifest_updated:
+        issues.append("manifest_not_updated")
+    directory = str(info.get("directory") or "")
+    directory_ok = bool(directory) and pathlib.Path(directory).is_dir()
+    if not directory_ok:
+        issues.append("directory_missing")
+    secret_leak = False
+    if raw_key:
+        for candidate_path in (json_path, csv_path):
+            if candidate_path and pathlib.Path(candidate_path).is_file():
+                try:
+                    text = pathlib.Path(candidate_path).read_text(encoding="utf-8", errors="replace")
+                    if raw_key in text:
+                        secret_leak = True
+                except OSError:
+                    pass
+        if secret_leak:
+            issues.append("secret_detected_in_export")
+    if not json_ok or secret_leak:
+        status = "failed"
+    elif issues:
+        status = "partial"
+    else:
+        status = "success"
+    info.update(
+        {
+            "readback_verified": bool(json_ok and (expected_rows == 0 or csv_ok) and not secret_leak),
+            "json_status": "written_verified" if json_ok else "failed",
+            "csv_status": csv_status,
+            "csv_reason": csv_reason,
+            "manifest_status": "updated" if manifest_updated else "not_updated",
+            "directory_verified": directory_ok,
+            "export_status": status,
+            "issues": issues,
+            "rows": int(expected_rows),
+        }
+    )
+    return info
+
+
+def _write_latest_export_pointer(config: Any, run_id: str, exported: Mapping[str, Any]) -> None:
+    """Write one stable pointer for a copy-paste Termux download block (no secrets, no snippets)."""
+    try:
+        base = pathlib.Path(str(getattr(config, "config_dir", ".") or "."))
+        base.mkdir(parents=True, exist_ok=True)
+        pointer = base / "serper_latest_export.json"
+        payload = {
+            "version": "v2.2.10_latest_export_v1",
+            "run_id": str(run_id),
+            "updated_utc": _utc_now(),
+            "json_path": str(exported.get("json_path") or ""),
+            "csv_path": str(exported.get("csv_path") or ""),
+            "directory": str(exported.get("directory") or ""),
+            "sha256": str(exported.get("sha256") or ""),
+            "export_status": str(exported.get("export_status") or ""),
+        }
+        _atomic_write_text(pointer, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        if isinstance(exported, dict):
+            exported["latest_pointer"] = str(pointer)
+    except OSError as exc:
+        if isinstance(exported, dict):
+            exported["latest_pointer_error"] = type(exc).__name__
+
+
 def run_serper_recovery_workflow(
     db: Any,
     config: Any,
@@ -906,6 +1244,7 @@ def run_serper_recovery_workflow(
     num: Optional[int] = None,
     sleep_fn: Optional[Callable[[float], None]] = None,
     app_version: str = "2.2.8.1",
+    benchmark: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Plan or execute bounded Serper-first metadata recovery (read-only for Sheet/Drive)."""
     started_mono = time.monotonic()
@@ -926,11 +1265,29 @@ def run_serper_recovery_workflow(
     negative_ttl = int(config.get("SERPER_NEGATIVE_CACHE_TTL_SECONDS", DEFAULT_NEGATIVE_TTL_SECONDS) or DEFAULT_NEGATIVE_TTL_SECONDS)
 
     raw_key, cred_diag = resolve_serper_credential(config)
+    retention_ok = serper_retention_permitted(config)
     stop_reason = ""
     if network_enabled and not raw_key:
         stop_reason = "missing_serper_api_key"
     elif network_enabled and eff_offline:
         stop_reason = "offline_mode"
+    elif cache_replay and not retention_ok:
+        stop_reason = "replay_requires_documented_retention_permission"
+
+    # Durable cumulative benchmark budget (config directory, never reset by a fresh export dir).
+    budget_store = SerperBudgetStore(config, benchmark=benchmark)
+    budget_store_error = ""
+    effective_cap = eff_cap
+    if network_enabled and not stop_reason:
+        try:
+            stored_budget = budget_store.load()
+            cumulative_remaining = SerperBudgetStore.remaining(stored_budget)
+            effective_cap = min(eff_cap, cumulative_remaining)
+            if effective_cap <= 0:
+                stop_reason = "credit_cap_reached"
+        except SerperBudgetError as exc:
+            budget_store_error = str(exc)[:200]
+            stop_reason = "budget_store_unreadable"
 
     try:
         resolved_exp = resolve_export_dir(
@@ -942,7 +1299,8 @@ def run_serper_recovery_workflow(
             str(getattr(config, "default_export_dir", "") or "") or tempfile.gettempdir()
         ) / "musicvault_serper_dryrun"
     ledger = SerperLedger(export_root / "serper_metadata_ledger")
-    cache = ledger.load_cache()
+    # Fail-closed retention: restricted raw cache is neither written nor reused while the gate is closed.
+    cache = ledger.load_cache() if retention_ok else {}
     now_utc = datetime.now(timezone.utc)
 
     selection = select_serper_tracks(
@@ -990,7 +1348,7 @@ def run_serper_recovery_workflow(
             "key": f"{fid}:p1",
             "q": q,
             "cache_key": ckey,
-            "cached": None if refresh_cache else ledger.get_cached(
+            "cached": None if (refresh_cache or not retention_ok) else ledger.get_cached(
                 ckey, now_utc=now_utc, allow_stale=bool(cache_replay), cache=cache
             ),
         }
@@ -1007,12 +1365,16 @@ def run_serper_recovery_workflow(
 
     # Restore run checkpoint budget if resuming the same run ID.
     prev_cp = ledger.load_checkpoint(eff_run_id) if run_id else {}
-    budget = SerperCreditBudget(max_credits=eff_cap)
+    budget = SerperCreditBudget(max_credits=effective_cap)
+    restored_reported = restored_estimated = restored_uncertain = 0
     if prev_cp.get("budget"):
         prev_b = prev_cp["budget"]
-        budget.reported_credits = int(prev_b.get("reported_credits") or 0)
-        budget.estimated_credits = int(prev_b.get("estimated_credits") or 0)
-        budget.uncertain_credits = int(prev_b.get("uncertain_credits") or 0)
+        restored_reported = int(prev_b.get("reported_credits") or 0)
+        restored_estimated = int(prev_b.get("estimated_credits") or 0)
+        restored_uncertain = int(prev_b.get("uncertain_credits") or 0)
+        budget.reported_credits = restored_reported
+        budget.estimated_credits = restored_estimated
+        budget.uncertain_credits = restored_uncertain
     budget.queries_planned = sum(len(v.get("queries") or []) for v in plan_entries.values())
     cached_queries = sum(
         1 for v in plan_entries.values() for qe in (v.get("queries") or []) if qe.get("cached") is not None
@@ -1036,12 +1398,16 @@ def run_serper_recovery_workflow(
             query=entry["q"],
             retrieved_utc=str(credits_meta.get("retrieved_utc") or _utc_now()),
         )
+        if not retention_ok:
+            extraction = minimize_evidence_for_transient(extraction)
         extraction["from_cache"] = bool(from_cache)
         extraction["credits"] = dict(credits_meta)
         return extraction
 
     def handle_cached_entries() -> None:
         nonlocal cached_queries
+        if not retention_ok:
+            return
         for fid, pentry in plan_entries.items():
             for qe in pentry["queries"]:
                 cached = qe.get("cached")
@@ -1120,7 +1486,9 @@ def run_serper_recovery_workflow(
                         "negative": negative,
                         "credits": int(credits_reported) if credits_reported is not None else 1,
                     }
-                    ledger.put_cached(spec["cache_key"], entry_cache, cache=cache)
+                    # Fail-closed: no raw response/snippet cache while retention is not permitted.
+                    if retention_ok:
+                        ledger.put_cached(spec["cache_key"], entry_cache, cache=cache)
                     pentry["responses"][spec["key"]] = response
                     pentry["extractions"].append(
                         apply_response(
@@ -1148,7 +1516,7 @@ def run_serper_recovery_workflow(
     if network_enabled and raw_key and not stop_reason:
         client = SerperClient(
             raw_key,
-            max_credits=eff_cap,
+            max_credits=effective_cap,
             timeout=float(config.get("SERPER_TIMEOUT_SECONDS", 20) or 20),
             gl=eff_gl,
             hl=eff_hl,
@@ -1208,13 +1576,20 @@ def run_serper_recovery_workflow(
             and not stop_reason
             and budget.remaining_for_new_work() > 0
         ):
-            refine_queries = build_refinement_queries(item["identity"], remaining)
+            permitted_domains = ("tunebat.com",) if (retention_ok and "tunebat" in cleared_families) else ()
+            refine_queries = build_refinement_queries(
+                item["identity"],
+                remaining,
+                permitted_domains=permitted_domains,
+                isrc=str(getattr(item["track"].metadata, "isrc", "") or ""),
+                feature_credits=list(item["identity"].get("artist_tokens") or [])[1:],
+            )
             if refine_queries:
                 rq = refine_queries[0]
                 bad = _safe_query_check(rq, forbidden_tokens + [fid])
                 if not bad:
                     ckey = SerperLedger.compute_cache_key(query=rq, gl=eff_gl, hl=eff_hl, num=eff_num)
-                    cached = None if refresh_cache else ledger.get_cached(ckey, now_utc=now_utc, allow_stale=bool(cache_replay), cache=cache)
+                    cached = None if (refresh_cache or not retention_ok) else ledger.get_cached(ckey, now_utc=now_utc, allow_stale=bool(cache_replay), cache=cache)
                     rentry = {
                         "file_id": fid,
                         "pass": 2,
@@ -1264,6 +1639,11 @@ def run_serper_recovery_workflow(
     total_conflicts = 0
     total_held_fields = 0
     total_sheet_eligible = 0
+    total_requested_accepted = 0
+    total_corroborative_accepted = 0
+    total_newly_recovered = 0
+    total_terms_held = 0
+    total_taxonomy: Dict[str, int] = {key: 0 for key in HOLD_TAXONOMY_KEYS}
     per_field_counts: Dict[str, Dict[str, int]] = {
         fname: {"candidates": 0, "accepted": 0, "conflicts": 0, "held": 0, "sheet_plan_eligible": 0}
         for fname in FIELD_NAMES
@@ -1318,11 +1698,20 @@ def run_serper_recovery_workflow(
                 elif evaluation.get("held_fields"):
                     reason = "held_low_or_unsafe_evidence"
                 else:
-                    reason = "definitive_no_match"
+                    # No eligible recording-specific metadata in the returned results. This does NOT
+                    # mean the metadata is absent from the underlying catalogue.
+                    reason = "no_eligible_metadata_in_returned_results"
+            reason_detail = (
+                "No eligible recording-specific metadata appeared in the results returned for this query; "
+                "absence in the source catalogue is not implied."
+                if reason == "no_eligible_metadata_in_returned_results"
+                else ""
+            )
             result = {
                 "file_id": fid,
                 "status": status,
                 "reason": reason,
+                "reason_detail": reason_detail,
                 "requested_fields": list(item.get("requested_fields") or []),
                 "missing_fields": list(item.get("missing_fields") or []),
                 "disputed_fields": list(item.get("disputed_fields") or []),
@@ -1340,17 +1729,34 @@ def run_serper_recovery_workflow(
                 "all_evidence": evaluation.get("all_evidence") or [],
                 "prior_values": {f: str((item.get("field_info") or {}).get(f, {}).get("existing_value") or "") for f in (item.get("requested_fields") or [])},
             }
+        # Separate hold/abstention taxonomy (terms hold is never counted as a metadata conflict).
+        taxonomy_item = _result_hold_taxonomy(result, pentry["item"])
+        result["hold_taxonomy"] = taxonomy_item
+        for tax_key, tax_val in taxonomy_item.items():
+            total_taxonomy[tax_key] = total_taxonomy.get(tax_key, 0) + int(tax_val)
         item_results[fid] = result
-        # Count only requested or opportunistically recovered fields (all extracted fields).
+        # Count requested, corroborative, newly recovered, eligible and terms-held fields separately.
         for fname, fr in (result.get("field_results") or {}).items():
             if fname not in per_field_counts:
                 continue
             if int(fr.get("candidate_count") or 0) > 0:
                 per_field_counts[fname]["candidates"] += 1
                 total_fields_candidate += 1
+            is_requested = bool(fr.get("requested"))
+            prior_for_field = str((result.get("prior_values") or {}).get(fname) or "")
+            eval_row = fr.get("sheet_evaluation") or {}
+            eval_code = str(eval_row.get("code") or fr.get("sheet_hold_reason") or "")
             if fr.get("resolver_decision") == "accepted" and fr.get("candidate_value"):
                 per_field_counts[fname]["accepted"] += 1
                 total_fields_accepted += 1
+                if is_requested:
+                    total_requested_accepted += 1
+                    if not prior_for_field:
+                        total_newly_recovered += 1
+                else:
+                    total_corroborative_accepted += 1
+                if not fr.get("sheet_plan_eligible") and eval_code == HOLD_PROVIDER_TERMS:
+                    total_terms_held += 1
             elif fr.get("resolver_decision") == "evidence_only" and fr.get("candidate_value"):
                 total_fields_evidence += 1
             if fr.get("resolver_decision") == "conflict":
@@ -1390,6 +1796,31 @@ def run_serper_recovery_workflow(
                 }
             )
 
+    # Persist durable cumulative benchmark budget deltas across run IDs and export directories.
+    budget_snapshot: Dict[str, Any] = {}
+    if network_enabled and not budget_store_error:
+        delta_reported = max(0, int(budget.reported_credits) - restored_reported)
+        delta_estimated = max(0, int(budget.estimated_credits) - restored_estimated)
+        delta_uncertain = max(0, int(budget.uncertain_credits) - restored_uncertain)
+        if delta_reported or delta_estimated or delta_uncertain:
+            try:
+                budget_store.record_run(
+                    run_id=eff_run_id,
+                    reported_delta=delta_reported,
+                    estimated_delta=delta_estimated,
+                    uncertain_delta=delta_uncertain,
+                    queries_sent=attempted_queries,
+                    note="serper_recovery_workflow",
+                )
+            except Exception as exc:  # noqa: BLE001 - never hide a spend record failure
+                budget_store_error = f"budget_store_write_failed:{type(exc).__name__}"
+    try:
+        budget_snapshot = budget_store.snapshot()
+    except SerperBudgetError as exc:
+        budget_snapshot = {"error": str(exc)[:160]}
+    if budget_store_error:
+        budget_snapshot["error"] = budget_store_error
+
     elapsed = round(time.monotonic() - started_mono, 3)
     completed_count = sum(1 for r in item_results.values() if r.get("status") in ("completed", "completed_with_holds", "completed_no_match"))
     cached_count = sum(
@@ -1407,12 +1838,22 @@ def run_serper_recovery_workflow(
         "key_candidates": per_field_counts["key"]["candidates"],
         "per_field": per_field_counts,
         "accepted_by_resolver": total_fields_accepted,
+        "accepted_for_evaluation": total_fields_accepted,
+        "requested_accepted_fields": total_requested_accepted,
+        "corroborative_accepted_fields": total_corroborative_accepted,
+        "newly_recovered_candidate_fields": total_newly_recovered,
+        "durable_new_fields": 0,
+        "terms_held_fields": total_terms_held,
+        "sheet_ready_fields": total_sheet_eligible,
         "evidence_only_fields": total_fields_evidence,
         "conflicts": total_conflicts,
         "held_fields": total_held_fields,
         "sheet_plan_eligible_fields": total_sheet_eligible,
+        "hold_taxonomy": total_taxonomy,
         "credits": budget.to_dict(),
+        "cumulative_budget": budget_snapshot,
         "stop_reason": stop_reason,
+        "budget_store_error": budget_store_error,
         "held_tracks": selection["held"],
         "dropped_by_limit": selection["dropped_by_limit"],
     }
@@ -1436,6 +1877,12 @@ def run_serper_recovery_workflow(
             "hl": eff_hl,
             "num": eff_num,
             "batch_size": eff_batch,
+            "terms_cleared": bool(getattr(config, "serper_terms_cleared", False)),
+            "retention_permitted": bool(retention_ok),
+            "raw_response_retention": (
+                "enabled_by_operator_assertion" if retention_ok else "disabled_fail_closed"
+            ),
+            "source_permissions": source_permissions_report(config),
             "refine": bool(refine),
             "refresh_cache": bool(refresh_cache),
             "cache_replay": bool(cache_replay),
@@ -1470,18 +1917,39 @@ def run_serper_recovery_workflow(
     }
     exported_files: Dict[str, Any] = {}
     if export:
+        # Isolated run subfolder under the resolved export root; never overwrites old reports.
+        run_export_dir = export_root / "serper_metadata_recovery" / _safe_run_component(eff_run_id)
         try:
-            exported_files = write_export_pair(
+            written = write_export_pair(
                 "serper_metadata_recovery",
                 payload,
                 version=app_version,
                 rows=[{k: _safe_csv_cell(v) for k, v in row.items()} for row in result_rows],
                 config=config,
-                directory=export_dir,
+                directory=run_export_dir,
                 manifest=True,
             )
+            exported_files = _verify_export_files(
+                written, expected_rows=len(result_rows), raw_key=str(raw_key or "")
+            )
         except Exception as exc:  # noqa: BLE001 - export failure never hides the report
-            exported_files = {"error": f"{type(exc).__name__}: {config.redact(str(exc))}"[:300]}
+            exported_files = {
+                "error": f"{type(exc).__name__}: {config.redact(str(exc))}"[:300],
+                "export_status": "failed",
+                "readback_verified": False,
+                "issues": ["export_exception"],
+                "directory": str(run_export_dir),
+                "directory_source": "explicit_run_subfolder",
+                "rows": len(result_rows),
+            }
+        if exported_files.get("json_path") or exported_files.get("error"):
+            _write_latest_export_pointer(config, eff_run_id, exported_files)
+    manifest["report"] = {
+        "export_requested": bool(export),
+        "exported": str(exported_files.get("export_status") or "") in ("success", "partial"),
+        "export_status": str(exported_files.get("export_status") or ("not_requested" if not export else "failed")),
+        "research_success_is_independent_of_export": True,
+    }
     if run_id:
         ledger.save_checkpoint(
             eff_run_id,
@@ -1489,6 +1957,7 @@ def run_serper_recovery_workflow(
                 "run_id": eff_run_id,
                 "updated_utc": _utc_now(),
                 "budget": budget.to_dict(),
+                "cumulative_budget": budget_snapshot,
                 "completed": {fid: {"status": r.get("status"), "accepted_fields": r.get("accepted_fields", [])} for fid, r in item_results.items() if r.get("status") in ("completed", "completed_with_holds", "completed_no_match")},
             },
         )
@@ -1519,6 +1988,10 @@ def serper_candidates_for_track(
     audit: Dict[str, Any] = {"status": "skipped", "reason": "", "queries": 0, "credits_reported": 0, "credits_estimated": 0, "matches": 0}
     if not getattr(config, "serper_enabled", False):
         audit["reason"] = "serper_disabled"
+        return [], audit
+    # Fail-closed: no persistent DB candidates from web evidence while source/use permission is closed.
+    if not serper_retention_permitted(config):
+        audit["reason"] = "terms_not_cleared_no_persistent_candidates"
         return [], audit
     raw_key, _diag = resolve_serper_credential(config)
     if not raw_key:

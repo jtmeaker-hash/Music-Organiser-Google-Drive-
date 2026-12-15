@@ -56,6 +56,8 @@ HOLD_KEY_RECOVERY_CONFLICT = "key_recovery_conflict"
 # with this explicit reason until the lookup succeeds.
 HOLD_AUTHORITY_LOOKUP_FAILED = "authority_lookup_failed"
 HOLD_PROVENANCE_EMPTY = "empty_structured_provenance"
+# v2.2.10 Stage B refinement: a source/use permission hold is NOT a metadata conflict.
+HOLD_PROVIDER_TERMS = "provider_terms_not_cleared"
 
 HOLD_CODES = (
     HOLD_MANUAL_LOCK,
@@ -67,6 +69,7 @@ HOLD_CODES = (
     HOLD_KEY_RECOVERY_CONFLICT,
     HOLD_AUTHORITY_LOOKUP_FAILED,
     HOLD_PROVENANCE_EMPTY,
+    HOLD_PROVIDER_TERMS,
 )
 
 # Provenance classes. A write must state which class of evidence produced it; an acoustic reading and
@@ -753,8 +756,8 @@ def evaluate_change(
 
     if not provider_allowed:
         return hold(
-            HOLD_METADATA_CONFLICT,
-            "the provider retention terms do not allow this field to be persisted",
+            HOLD_PROVIDER_TERMS,
+            "the provider source/use permission does not allow this field to be persisted",
         )
 
     if lock and str(lock.get("value") or "").strip():

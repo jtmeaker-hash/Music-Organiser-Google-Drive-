@@ -5,7 +5,8 @@ Contract verified against the public Serper API documentation / playground obser
 
 * ``POST https://google.serper.dev/search``
 * JSON body: one query object ``{"q": "...", "gl": "us", "hl": "en", "num": 10}`` or an
-  array of query objects for a batch.
+  array of query objects for a batch. The owner pilot defaults to single-query requests
+  (``batch_size=1``) until batching is independently validated.
 * Authentication header: ``X-API-KEY: <key>``. The key is never placed in the URL, logs,
   cache keys or reports.
 * A successful response carries ``searchParameters`` (echo of the parsed query), ``organic``
@@ -38,7 +39,7 @@ SERPER_VERSION = "v2.2.10_serper_transport"
 DEFAULT_GL = "us"
 DEFAULT_HL = "en"
 DEFAULT_NUM = 10
-DEFAULT_BATCH_SIZE = 10
+DEFAULT_BATCH_SIZE = 1
 MAX_BATCH_SIZE = 100
 DEFAULT_TIMEOUT_SECONDS = 20.0
 MAX_RESPONSE_BYTES = 2_000_000

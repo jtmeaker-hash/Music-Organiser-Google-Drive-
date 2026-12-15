@@ -307,8 +307,9 @@ def _version_markers(text: str) -> Dict[str, Any]:
         "remix": ("remix", "rmx"),
         "bootleg": ("bootleg",),
         "live": ("live",),
-        "extended": ("extended",),
-        "radio": ("radio edit", "radio mix", "radio version"),
+        "extended": ("extended mix", "extended cut", "extended version", "extended edit", "extended"),
+        "radio": ("radio edit", "radio mix", "radio version", "radio cut"),
+        "cut": ("mixed cut", "short cut", "club cut", "clean cut", "radio cut"),
         "vip": ("vip",),
         "instrumental": ("instrumental",),
         "acoustic": ("acoustic",),
@@ -354,6 +355,10 @@ def version_exact_match(target_identity: Mapping[str, Any], candidate_text: str)
             target_strict.add(tok)
         elif tok in ("rework", "flip", "refix"):
             target_strict.add("rework")
+        elif tok in ("cut", "mixedcut", "shortcut", "clubcut", "cleancut", "radiocut"):
+            target_strict.add("cut")
+        elif tok in ("extendedcut",):
+            target_strict.add("extended")
 
     # Markers in the result title only; treat "edit" as a marker when an edit word appears.
     ignore = {"mix"}
@@ -404,6 +409,9 @@ def _domain_of(url: str) -> str:
 _SOURCE_CLASSES: Tuple[Tuple[Tuple[str, ...], str, str], ...] = (
     (("tunebat.com",), "tunebat", "track_database"),
     (("beatport.com",), "beatport", "track_database"),
+    # BeatStats re-publishes Beatport track data (same dataset origin).
+    (("beatstats.com",), "beatstats", "track_database"),
+    (("songdata.io",), "songdata", "track_database"),
     (("songbpm.com",), "songbpm", "track_database"),
     (("getsongbpm.com", "getsongkey.com"), "getsongbpm", "track_database"),
     (("acousticbrainz.org",), "acousticbrainz", "track_database"),
@@ -1188,21 +1196,73 @@ def build_query(identity: Mapping[str, Any], missing_fields: Sequence[str]) -> s
     return " ".join(part for part in [identity.get("query_display") or ""] + terms if part).strip()
 
 
-def build_refinement_queries(identity: Mapping[str, Any], remaining_fields: Sequence[str]) -> List[str]:
-    """Bounded targeted refinement queries for fields still missing after query one."""
+def build_refinement_queries(
+    identity: Mapping[str, Any],
+    remaining_fields: Sequence[str],
+    *,
+    permitted_domains: Sequence[str] = (),
+    isrc: str = "",
+    feature_credits: Sequence[str] = (),
+) -> List[str]:
+    """Bounded targeted refinement queries for fields still missing after query one.
+
+    One query maximum. The exact title (including its edition/remixer marker) and artist stay
+    first. Optional cues are only public identity cues: verified feature credits, a format-valid
+    public ISRC already present in local metadata, or a recording-specific domain restriction
+    ONLY when that domain's use is permitted. No local path, file ID, duration guess or owner
+    reference value ever enters a query.
+    """
     remaining = [f for f in remaining_fields if f in FIELD_INVENTORY_BY_NAME]
     out: List[str] = []
     if not remaining:
         return out
-    artist = identity.get("artist", "")
-    title = identity.get("title", "")
+    artist = str(identity.get("artist", "") or "").strip()
+    title = str(identity.get("title", "") or "").strip()
+    credits = [str(c).strip() for c in (feature_credits or ()) if str(c).strip() and str(c).strip() != artist]
+    cue_parts = list(dict.fromkeys(credits))
+    if isrc and re.fullmatch(r"[A-Z]{2}[A-Z0-9]{3}\d{7}", str(isrc).strip().upper()):
+        cue_parts.append(str(isrc).strip().upper())
+    # Exact edition marker is already inside the quoted title; keep it there, never dropped.
     if "bpm" in remaining or "key" in remaining:
         missing_terms = " ".join([t for t in (("BPM" if "bpm" in remaining else ""), ("key" if "key" in remaining else "")) if t])
-        out.append(f'"{title}" {artist} {missing_terms} site:tunebat.com'.strip())
-    release_need = any(f in remaining for f in ("release_date", "release_year", "release_title", "label", "isrc", "catalogue_number"))
-    if release_need:
-        out.append(f'"{title}" {artist} release label ISRC'.strip())
-    if ("genre" in remaining or "subgenre" in remaining) and not release_need:
-        out.append(f'"{title}" {artist} genre'.strip())
-    # Never more than one refinement query per track by default; the caller may take the first.
+        text = f'"{title}" {artist} {missing_terms}'
+    elif any(f in remaining for f in ("release_date", "release_year", "release_title", "label", "isrc", "catalogue_number")):
+        text = f'"{title}" {artist} release label ISRC'
+    elif "genre" in remaining or "subgenre" in remaining:
+        text = f'"{title}" {artist} genre'
+    else:
+        text = f'"{title}" {artist}'
+    if cue_parts:
+        text = text + " " + " ".join(cue_parts)
+    domains = [str(d).strip().lower() for d in (permitted_domains or ()) if str(d).strip()]
+    if domains:
+        text = text + " site:" + domains[0]
+    out.append(" ".join(text.split()))
+    # Never more than one refinement query per track; the caller takes the first only.
     return out[:1]
+
+
+def minimize_evidence_for_transient(extraction: Dict[str, Any]) -> Dict[str, Any]:
+    """Fail-closed minimization: remove raw snippets/titles when retention is not permitted.
+
+    Keeps permitted minimal facts, status and provenance (field, normalized/raw numeric value,
+    source family, evidence URL, query, confidence, hold reason). Excerpt/snippet text and result
+    titles are removed from every evidence record in place.
+    """
+    seen: Set[int] = set()
+    records: List[Any] = list(extraction.get("evidence") or [])
+    for field_records in (extraction.get("fields") or {}).values():
+        if isinstance(field_records, list):
+            records.extend(field_records)
+    for rec in records:
+        if not isinstance(rec, dict) or id(rec) in seen:
+            continue
+        seen.add(id(rec))
+        rec.pop("excerpt", None)
+        rec.pop("result_title", None)
+        if str(rec.get("field") or "") in ("artist", "title", "version"):
+            rec["raw_value"] = ""
+    for rejected in extraction.get("rejected_results") or []:
+        if isinstance(rejected, dict):
+            rejected.pop("title", None)
+    return extraction

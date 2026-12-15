@@ -18,6 +18,27 @@ from ..providers.base import canonical_provider_family
 SONOVAULT_FREE_TTL_DAYS = 30
 SONOVAULT_PAID_TTL_DAYS = 365
 
+# Sources discovered through the Serper search transport. Every one is gated per source and per use.
+SERPER_DISCOVERED_FAMILIES: Tuple[str, ...] = (
+    "tunebat",
+    "beatport",
+    "songbpm",
+    "getsongbpm",
+    "beatstats",
+    "songdata",
+    "spotify",
+)
+
+# Separate permission decisions. No flag is a legal conclusion and no blanket clearance is implied.
+SOURCE_USE_KEYS: Tuple[str, ...] = (
+    "lookup",
+    "transient_evaluation",
+    "cache_raw_response",
+    "store_provenance",
+    "durable_db_write",
+    "sheet_export",
+)
+
 ALWAYS_OPEN_FAMILIES: frozenset[str] = frozenset({
     "musicbrainz",
     "acousticbrainz",
@@ -117,12 +138,16 @@ PROVIDER_LICENSING_REGISTRY: Dict[str, Dict[str, Any]] = {
     },
     "tunebat": {
         "status": "SERPER_DISCOVERED_PUBLIC_SOURCE",
-        "license": "Public web search result text (Serper transport); no direct scraping",
+        "license": "Public web search result text (Serper transport); no direct scraping; database BPM/key attributed to Spotify estimation",
         "allows_raw_cache": False,
         "allows_permanent_sheet_write": True,
         "requires_explicit_clearance": True,
         "permitted_sheet_fields": ("bpm", "key"),
-        "summary": "Requires explicit SERPER_TERMS_CLEARED clearance before BPM/key Sheet writes.",
+        "summary": (
+            "TuneBat ToS prohibits robots/scrapers and copying/mirroring content; database BPM/key is "
+            "Spotify-estimated. Requires explicit per-source and per-use clearance before BPM/key "
+            "Sheet writes; raw search snippets are never cached while the gate is closed."
+        ),
     },
     "beatport": {
         "status": "SERPER_DISCOVERED_PUBLIC_SOURCE",
@@ -131,7 +156,10 @@ PROVIDER_LICENSING_REGISTRY: Dict[str, Dict[str, Any]] = {
         "allows_permanent_sheet_write": True,
         "requires_explicit_clearance": True,
         "permitted_sheet_fields": ("bpm", "key", "genre", "subgenre", "label", "isrc", "catalogue_number", "release_date", "release_title", "duration"),
-        "summary": "Requires explicit SERPER_TERMS_CLEARED clearance; direct Beatport API remains partner-only.",
+        "summary": (
+            "Requires explicit SERPER_TERMS_CLEARED clearance; direct Beatport API remains "
+            "partner-only, non-commercial/informational, and prohibits reproduction or AI/data-mining use."
+        ),
     },
     "songbpm": {
         "status": "SERPER_DISCOVERED_PUBLIC_SOURCE",
@@ -140,7 +168,43 @@ PROVIDER_LICENSING_REGISTRY: Dict[str, Dict[str, Any]] = {
         "allows_permanent_sheet_write": True,
         "requires_explicit_clearance": True,
         "permitted_sheet_fields": ("bpm", "key"),
-        "summary": "Requires explicit SERPER_TERMS_CLEARED clearance before BPM/key Sheet writes.",
+        "summary": "Requires explicit per-source and per-use clearance before BPM/key Sheet writes.",
+    },
+    "beatstats": {
+        "status": "SERPER_DISCOVERED_PUBLIC_SOURCE",
+        "license": "Unofficial Beatport-derived site; terms not retrievable (HTTP 403 during review)",
+        "allows_raw_cache": False,
+        "allows_permanent_sheet_write": True,
+        "requires_explicit_clearance": True,
+        "permitted_sheet_fields": ("bpm", "key"),
+        "summary": (
+            "BeatStats uses the Beatport API and shares the Beatport origin. No independent permission "
+            "documented; held until the owner obtains written clarification."
+        ),
+    },
+    "songdata": {
+        "status": "SERPER_DISCOVERED_PUBLIC_SOURCE",
+        "license": "Public Spotify-derived aggregator (songdata.io); terms not retrievable during review",
+        "allows_raw_cache": False,
+        "allows_permanent_sheet_write": True,
+        "requires_explicit_clearance": True,
+        "permitted_sheet_fields": ("bpm", "key"),
+        "summary": (
+            "SongData BPM/key pages share the Spotify upstream origin. No permission documented; "
+            "held until the owner obtains written clarification."
+        ),
+    },
+    "spotify": {
+        "status": "SERPER_DISCOVERED_PUBLIC_SOURCE",
+        "license": "Spotify Developer Terms/Policy: no storing/aggregating Spotify Content; audio features deprecated for new apps",
+        "allows_raw_cache": False,
+        "allows_permanent_sheet_write": False,
+        "requires_explicit_clearance": True,
+        "permitted_sheet_fields": ("bpm", "key"),
+        "summary": (
+            "Spotify Content may not be stored/aggregated into databases or cached beyond temporary "
+            "performance caching; not cleared for durable BPM/key writes."
+        ),
     },
     "wikidata": {
         "status": "VERIFIED_OPEN_CC0_HINT_ONLY",
@@ -163,6 +227,70 @@ def is_provider_field_permitted(family: str, field: str) -> bool:
     if reg is None:
         return False
     return field in set(reg.get("permitted_sheet_fields") or ())
+
+
+def serper_retention_permitted(config: Any) -> bool:
+    """Fail-closed: raw search responses/snippets are retained only after explicit terms clearance.
+
+    Default ``SERPER_TERMS_CLEARED=False`` means transient evaluation only. No raw response, snippet
+    or excerpt is cached, written to a checkpoint or included in an export while this is False.
+    """
+    return bool(getattr(config, "serper_terms_cleared", False))
+
+
+def source_use_permissions(family: str, config: Any = None) -> Dict[str, Any]:
+    """Per-source, per-use permission decisions for one Serper-discovered source family.
+
+    Returns a status for lookup, transient evaluation, raw caching, provenance storage, durable DB
+    writes and Sheet export. Lookup/transient evaluation are recorded as unresolved owner decisions
+    (not fabricated as permitted). Persistent uses are permitted only by an explicit operator
+    assertion; the default remains not permitted.
+    """
+    fam = canonical_provider_family(family)
+    reg = PROVIDER_LICENSING_REGISTRY.get(fam) or {}
+    cleared = False
+    basis = "not_cleared_default"
+    if config is not None and fam in SERPER_DISCOVERED_FAMILIES:
+        # Fail-closed per-source assertion for Serper-discovered evidence only. Do not inherit
+        # any blanket/special-case clearance from other provider paths (e.g. direct GetSongBPM).
+        if config.get_bool("SERPER_TERMS_CLEARED", False):
+            cleared = True
+            basis = f"Cleared via explicit SERPER_TERMS_CLEARED operator assertion ({fam})"
+        else:
+            listed = getattr(config, "serper_cleared_sources", None)
+            if isinstance(listed, list) and fam in {str(s).split(":", 1)[0].strip().lower() for s in listed}:
+                cleared = True
+                basis = f"Cleared via per-source SERPER_CLEARED_SOURCES operator assertion ({fam})"
+            else:
+                basis = f"Blocked: Serper-discovered source '{fam}' has no documented source/use permission"
+    decisions: Dict[str, Any] = {}
+    for use in SOURCE_USE_KEYS:
+        if use in ("lookup", "transient_evaluation"):
+            decisions[use] = {
+                "status": "owner_decision_required",
+                "permitted": None,
+                "basis": "No completed permission review; no automated scraping. A paid pilot needs owner approval.",
+            }
+        elif use == "durable_db_write" and fam == "spotify":
+            decisions[use] = {"status": "not_permitted", "permitted": False, "basis": basis}
+        else:
+            decisions[use] = {
+                "status": "operator_asserted_cleared" if cleared else "not_permitted",
+                "permitted": bool(cleared),
+                "basis": basis if cleared else "Held: source/use permission not documented.",
+            }
+    return {
+        "family": fam,
+        "registered": fam in PROVIDER_LICENSING_REGISTRY,
+        "status": reg.get("status", "UNKNOWN"),
+        "license": reg.get("license", ""),
+        "decisions": decisions,
+    }
+
+
+def source_permissions_report(config: Any = None) -> Dict[str, Dict[str, Any]]:
+    """All Serper-discovered families with their per-use decisions (read-only)."""
+    return {fam: source_use_permissions(fam, config) for fam in SERPER_DISCOVERED_FAMILIES}
 
 
 def _parse_provider_list(raw: Optional[str]) -> List[str]:
@@ -220,12 +348,15 @@ def verify_provider_licensing(
             )
         return True, "Cleared under active SonoVault Paid Plan (subject to periodic refresh)"
 
-    if fam in ("tunebat", "beatport", "songbpm"):
+    if fam in SERPER_DISCOVERED_FAMILIES:
         if config.get_bool("SERPER_TERMS_CLEARED", False):
             return True, f"Cleared via explicit SERPER_TERMS_CLEARED operator assertion ({fam})"
+        cleared_sources = getattr(config, "serper_cleared_sources", None)
+        if isinstance(cleared_sources, list) and fam in {str(s).split(":", 1)[0] for s in cleared_sources}:
+            return True, f"Cleared via per-source SERPER_CLEARED_SOURCES operator assertion ({fam})"
         return False, (
-            f"Blocked: Serper-discovered source '{fam}' needs explicit SERPER_TERMS_CLEARED=True "
-            "before permanent Sheet writes"
+            f"Blocked: Serper-discovered source '{fam}' needs explicit per-source/per-use permission "
+            "(SERPER_TERMS_CLEARED=True or SERPER_CLEARED_SOURCES) before permanent Sheet writes"
         )
 
     if fam == "audiometa":
@@ -269,9 +400,13 @@ def resolve_cleared_families(
         # v2.2.10: explicit SERPER_TERMS_CLEARED asserts operator clearance for Serper-discovered
         # public sources; each is still verified through verify_provider_licensing below.
         if bool(getattr(config, "serper_terms_cleared", False)):
-            for serper_fam in ("tunebat", "beatport", "songbpm"):
+            for serper_fam in SERPER_DISCOVERED_FAMILIES:
                 if serper_fam not in requested:
                     requested.append(serper_fam)
+        for raw_source in getattr(config, "serper_cleared_sources", None) or []:
+            serper_fam = canonical_provider_family(str(raw_source).split(":", 1)[0])
+            if serper_fam in SERPER_DISCOVERED_FAMILIES and serper_fam not in requested:
+                requested.append(serper_fam)
 
     for fam, reg in PROVIDER_LICENSING_REGISTRY.items():
         if fam in ALWAYS_OPEN_FAMILIES:

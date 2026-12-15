@@ -632,7 +632,9 @@ def test_cache_hit_replay_negative_ttl_and_resume(tmp_path: pathlib.Path) -> Non
         http_transport=neg_transport, sleep_fn=lambda _s: None, refine=False,
     )
     assert res_neg1["results"][0]["status"] == "completed_no_match"
-    assert res_neg1["results"][0]["reason"] == "definitive_no_match"
+    # Stage B refinement: never claim absence in the catalogue, only no eligible metadata in results.
+    assert res_neg1["results"][0]["reason"] == "no_eligible_metadata_in_returned_results"
+    assert "absence in the source catalogue is not implied" in res_neg1["results"][0]["reason_detail"]
     neg_ledger = SerperLedger(tmp_path / "neg_exp" / "serper_metadata_ledger")
     cache = neg_ledger.load_cache()
     assert len(cache) == 1 and next(iter(cache.values()))["negative"] is True

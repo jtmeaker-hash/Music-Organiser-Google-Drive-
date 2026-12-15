@@ -56,9 +56,15 @@ ORIGIN_GROUPS: Dict[str, str] = {
     "sonovault": "sonovault",
     "acousticbrainz": "acousticbrainz",
     "beatport": "beatport",
+    # BeatStats re-publishes Beatport track data, so it shares the Beatport origin.
+    "beatstats": "beatport",
+    # TuneBat BPM/key values come from Spotify estimation; SongData and Spotify itself are the
+    # same upstream dataset, so they are never counted as independent corroboration.
     "tunebat": "aggregator_bpm",
     "getsongbpm": "aggregator_bpm",
     "songbpm": "aggregator_bpm",
+    "songdata": "aggregator_bpm",
+    "spotify": "aggregator_bpm",
     "wikidata": "wikidata",
     "local_acoustic": "local_acoustic",
     "embedded": "embedded",

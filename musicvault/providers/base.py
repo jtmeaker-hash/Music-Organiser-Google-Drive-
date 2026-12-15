@@ -356,10 +356,16 @@ def canonical_provider_family(provider_name: str) -> str:
         return "getsongbpm"
     if "acousticbrainz" in p:
         return "acousticbrainz"
+    if "beatstats" in p:
+        return "beatstats"
+    if "songdata" in p:
+        return "songdata"
     if "beatport" in p:
         return "beatport"
     if "tunebat" in p:
         return "tunebat"
+    if "spotify" in p:
+        return "spotify"
     if "wikidata" in p or "onlineresearch" in p:
         return "wikidata"
     if "serper" in p:
