@@ -454,8 +454,20 @@ def resolve_field(
         by_origin.setdefault(entry["origin"], []).append(entry)
 
     votes: List[Dict[str, Any]] = []
+    origin_conflicts: List[Dict[str, Any]] = []
     for origin, entries in sorted(by_origin.items()):
         strongest = max(entries, key=lambda item: _LEVEL_RANK.get(item["confidence"], 0))
+        distinct_agree = all(_values_agree(name, entries[0]["value"], item["value"]) for item in entries[1:])
+        if not distinct_agree:
+            origin_conflicts.append(
+                {
+                    "origin": origin,
+                    "families": sorted({item["family"] for item in entries}),
+                    "values": sorted({str(item["value"]) for item in entries}),
+                    "urls": sorted({item["url"] for item in entries if item["url"]}),
+                    "reason": "conflicting_values_within_same_origin",
+                }
+            )
         votes.append(
             {
                 "origin": origin,
@@ -463,8 +475,30 @@ def resolve_field(
                 "confidence": strongest["confidence"],
                 "families": sorted({item["family"] for item in entries}),
                 "urls": sorted({item["url"] for item in entries if item["url"]}),
+                "origin_conflict": not distinct_agree,
             }
         )
+
+    if origin_conflicts:
+        # Two pages from one upstream dataset that disagree are a real conflict, not an arbitrary
+        # first-page win. Multiple plausible associations stay held until an independent source resolves.
+        return {
+            "field": name,
+            "value": "",
+            "confidence": "",
+            "state": STATE_CONFLICT,
+            "provenance": [],
+            "independent_origins": 0,
+            "origins": [],
+            "sources": [],
+            "rejected": rejected,
+            "conflicts": origin_conflicts,
+            "disagreements": origin_conflicts,
+            "tempo_relation": "unrelated",
+            "review_required": True,
+            "reason": "conflicting_values_within_same_origin",
+            "genre_range": list(_genre_range(genre, subgenre) or []),
+        }
 
     # Pick the value with the most independent origins; ties go to the stronger identity level.
     def support(value: Any) -> List[Dict[str, Any]]:

@@ -268,41 +268,112 @@ def strip_download_tags(value: Any) -> str:
     return text
 
 
+_DASH_SEPARATOR_RE = re.compile(r"\s*[\u2010-\u2015\u2212]\s*")
+
+
+def _compact(value: Any) -> str:
+    return re.sub(r"[^a-z0-9]+", "", normalize_text(value))
+
+
+def _normalise_title_separators(value: Any) -> str:
+    text = _DASH_SEPARATOR_RE.sub(" - ", str(value or ""))
+    return " ".join(text.replace("\u00a0", " ").split())
+
+
+def _split_artist_display(value: Any) -> List[str]:
+    raw = strip_download_tags(value)
+    if not raw:
+        return []
+    parts = re.split(
+        r"\s*(?:,|;|/|\s&\s|\band\b|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\bvs\.?\b|\bx\b|\bwith\b)\s*",
+        raw,
+        flags=re.I,
+    )
+    return [part.strip() for part in parts if normalize_text(part)]
+
+
+def _clean_query_title(title: Any) -> str:
+    """Build the title/edition part of a clean search query without artist credit clutter."""
+    text = strip_download_tags(title)
+    text = _normalise_title_separators(text)
+    # Drop featured-credit clauses from the query only; the canonical library title is untouched.
+    text = re.sub(r"(?i)\s*[\(\[]?\s*(?:feat\.?|ft\.?|featuring)\s+[^\)\]\-–—]+[\)\]]?", " ", text)
+    text = re.sub(r"[\(\)\[\]]", " ", text)
+    text = re.sub(r"\s+-\s+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip(" -–—,;")
+    return text
+
+
+def _split_title_extra_qualifiers(title: Any) -> Tuple[str, Set[str]]:
+    """Separate Pro Mix / remaster qualifiers that the base matcher does not parse."""
+    work = str(title or "")
+    extra: Set[str] = set()
+    if re.search(r"(?i)\bpro\s+(?:mix|edit|version)\b", work):
+        extra.add("pro")
+        work = re.sub(r"(?i)\s*[\(\[]?\s*\bpro\s+(?:mix|edit|version)\b\s*[\)\]]?", " ", work)
+    if re.search(r"(?i)\bremaster(?:ed)?\b", work):
+        extra.add("remaster")
+        work = re.sub(r"(?i)\s*[\(\[]?\s*\bremaster(?:ed)?\b\s*[\)\]]?", " ", work)
+    return work.strip(), extra
+
+
 def canonical_identity(artist: Any, title: Any) -> Dict[str, Any]:
     """Normalised recording identity used for query construction and exact matching."""
     clean_artist = strip_download_tags(artist)
-    clean_title = strip_download_tags(title)
-    base_norm, version_tokens, remixer_norm = extract_version_tokens(clean_title)
+    clean_title = _normalise_title_separators(strip_download_tags(title))
+    title_for_extract, extra_markers = _split_title_extra_qualifiers(clean_title)
+    base_norm, version_tokens, remixer_norm = extract_version_tokens(title_for_extract)
+    version_tokens = set(version_tokens) | set(extra_markers)
     artist_tokens = [normalize_text(a) for a in parse_artists(clean_artist) if normalize_text(a)]
+    artist_display_parts = _split_artist_display(clean_artist)
     # Keep a readable artist credit as well as the normalised tokens.
     artist_norm = normalize_text(clean_artist)
+    query_title = _clean_query_title(clean_title)
+    base_compact = _compact(base_norm)
+    primary_display = artist_display_parts[0] if artist_display_parts else clean_artist
     return {
         "artist": clean_artist,
         "title": clean_title,
         "artist_norm": artist_norm,
         "artist_tokens": artist_tokens,
         "primary_artist_norm": artist_tokens[0] if artist_tokens else artist_norm,
+        "primary_artist_display": primary_display,
         "base_norm": base_norm,
         "version_tokens": sorted(version_tokens),
         "remixer_norm": remixer_norm or "",
+        "query_title": query_title,
         "query_display": " ".join(part for part in (clean_artist, clean_title) if part).strip(),
+        "generic_title": bool(base_compact and len(base_compact) <= 3),
+        "artist_roles": {
+            "primary": artist_tokens[0] if artist_tokens else artist_norm,
+            "featured": artist_tokens[1:],
+            "remixer": remixer_norm or "",
+        },
     }
 
 
 def _version_markers(text: str) -> Dict[str, Any]:
-    """Detect explicit edition/remix markers in a result title."""
-    low = " " + normalize_text(text) + " "
+    """Detect explicit edition/remix markers in a primary-track title only."""
+    cleaned = _normalise_title_separators(text)
+    low = " " + normalize_text(cleaned) + " "
     found: Set[str] = set()
     remixer = ""
-    m = re.search(
-        r"(?i)\b(?:feat\.?|ft\.?|featuring)?\s*([a-z0-9][a-z0-9 .&'-]{1,40}?)\s+(?:remix|rmx|bootleg|rework|flip|refix)\b",
-        text,
-    )
-    if m:
-        candidate = normalize_text(m.group(1))
-        # Strip artist-prefix noise when the title has "Artist - Title (Name Remix)".
-        if candidate:
-            remixer = candidate
+    # Remixer is parsed only from a bounded qualifier segment or trailing dash segment, so
+    # credit/SEO text after a full title cannot become part of the remixer.
+    segments: List[str] = [m.group(1).strip() for m in re.finditer(r"[\(\[]([^\)\]]+)[\)\]]", cleaned)]
+    dash_parts = [p.strip() for p in re.split(r"\s+-\s+", cleaned) if p.strip()]
+    if len(dash_parts) > 1:
+        segments.append(dash_parts[-1])
+    for seg in segments:
+        m = re.match(
+            r"(?is)^\s*([A-Za-z0-9][A-Za-z0-9 .&'\-]{0,60}?)\s+(remix|rmx|bootleg|rework|flip|refix)\s*$",
+            seg,
+        )
+        if m:
+            candidate = normalize_text(m.group(1))
+            if candidate and candidate not in ("original", "extended", "radio", "club", "vocal", "instrumental", "pro"):
+                remixer = _compact(candidate)
+                break
     for marker, aliases in {
         "remix": ("remix", "rmx"),
         "bootleg": ("bootleg",),
@@ -318,23 +389,40 @@ def _version_markers(text: str) -> Dict[str, Any]:
         "mashup": ("mashup",),
         "rework": ("rework", "flip", "refix"),
         "edit": (" edit", "edit ", "radio edit"),
+        "pro": ("pro mix", "pro edit", "pro version"),
+        "remaster": ("remaster", "remastered"),
     }.items():
         if any(alias in low for alias in aliases):
             found.add(marker)
-    if " " in text and re.search(r"(?i)\s[-–]\s.+", text) and re.search(r"(?i)\b(remix|edit|mix|bootleg|vip)\b", text):
+    if " " in cleaned and re.search(r"(?i)\s-\s.+", cleaned) and re.search(r"(?i)\b(remix|edit|mix|bootleg|vip)\b", cleaned):
         if "mix" in low and not found:
             found.add("mix")
     return {"markers": found, "remixer_norm": remixer}
 
 
+def _candidate_base_compact(track_text: str) -> str:
+    """Strip edition qualifiers/feat clauses to compare the primary title base exactly."""
+    text = _normalise_title_separators(track_text)
+    base_norm, _tokens, _remixer = extract_version_tokens(text)
+    work, _extra = _split_title_extra_qualifiers(text)
+    # Remove trailing dash editions that extract_version_tokens already handles for standard cases.
+    if work != text:
+        base_norm, _tokens, _remixer = extract_version_tokens(work)
+    # Drop feat clauses that remain in the base.
+    base_norm = re.sub(r"(?i)\b(?:feat|ft|featuring)\b.*$", "", base_norm)
+    # extract_version_tokens returns a compact alphanumeric base via norm().
+    return base_norm
+
+
 def version_exact_match(target_identity: Mapping[str, Any], candidate_text: str) -> Tuple[bool, str]:
-    """Strict edition comparison: extended/radio/live/remix/edit/bootleg must agree."""
+    """Strict edition comparison: extended/radio/live/remix/edit/bootleg/pro/remaster must agree."""
     target_tokens = set(target_identity.get("version_tokens") or [])
     target_remixer = str(target_identity.get("remixer_norm") or "")
+    target_markers = _version_markers(str(target_identity.get("title") or ""))["markers"]
     markers = _version_markers(candidate_text)
     c_markers: Set[str] = set(markers["markers"])
     c_remixer = str(markers["remixer_norm"] or "")
-    low = " " + normalize_text(candidate_text) + " "
+    candidate_compact = " " + _compact(candidate_text) + " "
 
     target_strict: Set[str] = set()
     target_named_edit = ""
@@ -351,7 +439,7 @@ def version_exact_match(target_identity: Mapping[str, Any], candidate_text: str)
             target_strict.add("radio")
         elif tok in ("originalmix",):
             pass  # original/bare title are the same recording unless the result names another edition
-        elif tok in ("remix", "vip", "bootleg", "live", "instrumental", "acoustic", "spedup", "slowed", "mashup"):
+        elif tok in ("remix", "vip", "bootleg", "live", "instrumental", "acoustic", "spedup", "slowed", "mashup", "pro", "remaster"):
             target_strict.add(tok)
         elif tok in ("rework", "flip", "refix"):
             target_strict.add("rework")
@@ -359,28 +447,23 @@ def version_exact_match(target_identity: Mapping[str, Any], candidate_text: str)
             target_strict.add("cut")
         elif tok in ("extendedcut",):
             target_strict.add("extended")
+    for extra in ("pro", "remaster"):
+        if extra in target_markers:
+            target_strict.add(extra)
 
-    # Markers in the result title only; treat "edit" as a marker when an edit word appears.
     ignore = {"mix"}
     c_strict = {m for m in c_markers if m not in ignore}
-    if "remix" in c_strict and "remix" not in target_strict and target_strict:
-        # target is another version (e.g. extended) and result is remix
-        return False, "version_conflict"
     if target_strict != c_strict:
-        # Allow "remix" target when the candidate says "Hixxy Remix" (marker present both sides);
-        # any extra or missing strict marker is a different edition.
-        if not (target_strict == {"remix"} and c_strict == {"remix"}):
-            # A bare title on either side with an explicit strict marker on the other is a conflict.
-            return False, "version_conflict"
+        return False, "version_conflict"
     if target_remixer:
-        if not target_remixer or target_remixer not in low:
+        target_compact = _compact(target_remixer)
+        if not target_compact or target_compact not in candidate_compact:
             return False, "remixer_mismatch"
-        if c_remixer and c_remixer != target_remixer and target_remixer not in c_remixer:
+        if c_remixer and c_remixer != target_compact and target_compact not in c_remixer:
             return False, "remixer_mismatch"
     elif c_remixer and "remix" in c_markers:
-        # Result names a specific remixer but target did not request one.
         return False, "remixer_unexpected"
-    if target_named_edit and target_named_edit not in low:
+    if target_named_edit and _compact(target_named_edit) not in candidate_compact:
         return False, "named_edit_mismatch"
     return True, "version_exact"
 
@@ -491,52 +574,154 @@ def classify_source(url: Any) -> Dict[str, Any]:
     return info
 
 
+def _parse_result_page(raw_title: Any, identity: Mapping[str, Any]) -> Dict[str, Any]:
+    """Split page boilerplate into primary track text and credited artist text."""
+    title = _clean_result_title(raw_title)
+    cleaned = _normalise_title_separators(title)
+    truncated = bool(re.search(r"(?:\.\.\.|…)\s*$", cleaned))
+    text = cleaned
+    had_prefix = False
+    prefix = re.match(
+        r"(?is)^\s*(?:(?:song\s+)?(?:key\s*(?:&|and|\+)\s*bpm|bpm\s*(?:&|and|\+)\s*key)|(?:key|bpm))\s+for\s+",
+        text,
+    )
+    if prefix:
+        text = text[prefix.end():].strip()
+        had_prefix = True
+    credit = ""
+    track_text = text
+    lyrics_match = re.search(
+        r"(?is)\s*[-–—]?\s*(?:song\s+and\s+lyrics|song\s+lyrics|lyrics)\s+by\s+(.+)$",
+        track_text,
+    )
+    if lyrics_match:
+        credit = lyrics_match.group(1).strip()
+        track_text = track_text[:lyrics_match.start()].strip(" -–—")
+    else:
+        track_text = re.sub(
+            r"(?is)\s*[-–—]?\s*(?:song\s+and\s+lyrics|song\s+lyrics)\s*$", "", track_text
+        ).strip(" -–—")
+        primary = _compact(identity.get("primary_artist_norm") or "")
+        by_matches = list(re.finditer(r"(?i)\s+by\s+", track_text))
+        for match in reversed(by_matches):
+            left = track_text[:match.start()].strip()
+            right = track_text[match.end():].strip()
+            if not left or not right:
+                continue
+            if had_prefix or (primary and primary in _compact(right)):
+                credit = right
+                track_text = left
+                break
+    return {
+        "title": cleaned,
+        "track_text": track_text.strip(),
+        "credit_text": credit.strip(),
+        "truncated": truncated,
+        "had_key_bpm_prefix": had_prefix,
+    }
+
+
+def parse_recording_id(url: Any, source: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """Parse a validated host/path recording ID in its own provider namespace.
+
+    Never cross-maps the same token between providers and never treats a catalogue ID as an ISRC.
+    """
+    info = dict(source or classify_source(url))
+    if not info.get("safe"):
+        return {}
+    parsed = urllib.parse.urlparse(str(url or ""))
+    domain = str(info.get("domain") or "")
+    path = urllib.parse.unquote(parsed.path or "").strip("/")
+    parts = [p for p in path.split("/") if p]
+    namespace = ""
+    kind = ""
+    value = ""
+    if domain == "open.spotify.com" and len(parts) >= 2 and parts[0].lower() == "track":
+        if re.fullmatch(r"[A-Za-z0-9]{16,32}", parts[1]):
+            namespace, kind, value = "spotify", "track", parts[1]
+    elif domain in ("tunebat.com",) and len(parts) >= 3 and parts[0].lower() == "info":
+        if re.fullmatch(r"[A-Za-z0-9]{16,32}", parts[-1]):
+            namespace, kind, value = "tunebat", "track_info", parts[-1]
+    elif domain in ("www.beatport.com", "beatport.com") and len(parts) >= 3 and parts[0].lower() == "track":
+        if re.fullmatch(r"\d{4,12}", parts[-1]):
+            namespace, kind, value = "beatport", "track", parts[-1]
+    if not (namespace and kind and value):
+        return {}
+    return {
+        "namespace": namespace,
+        "kind": kind,
+        "id": value,
+        "namespace_scoped": f"{namespace}:{kind}:{value}",
+        "id_type": "catalogue_recording_id",
+        "is_isrc": False,
+    }
+
+
 def result_matches_identity(
     result: Mapping[str, Any], identity: Mapping[str, Any]
 ) -> Tuple[bool, str, Dict[str, Any]]:
-    """Return exact title + artist + version match for one organic result title."""
-    title = _clean_result_title(result.get("title"))
+    """Match the page's primary recording before any metadata extraction."""
+    raw_title = str(result.get("title") or "")
     link = str(result.get("link") or "")
-    if not title:
-        return False, "empty_result_title", {}
-    base_norm = re.sub(r"[^a-z0-9]+", "", str(identity.get("base_norm") or "").casefold())
-    title_norm = normalize_text(title)
-    title_compact = re.sub(r"[^a-z0-9]+", "", title_norm)
-    if not base_norm or base_norm not in title_compact:
-        return False, "title_not_exact", {"result_title": title}
-    # Artist must be in the result title or its URL slug; never just in a later snippet mention.
-    slug = normalize_text(urllib.parse.unquote(urllib.parse.urlparse(link).path or ""))
-    artist_text = title_compact + " " + re.sub(r"[^a-z0-9]+", "", slug)
-    primary = re.sub(r"[^a-z0-9]+", "", str(identity.get("primary_artist_norm") or "").casefold())
-    artist_tokens = [
-        re.sub(r"[^a-z0-9]+", "", str(tok or "").casefold())
-        for tok in (identity.get("artist_tokens") or [])
-    ]
-    artist_tokens = [tok for tok in artist_tokens if tok]
+    page = _parse_result_page(raw_title, identity)
+    title = page["title"]
+    track_text = page["track_text"]
+    credit_text = page["credit_text"]
+    if not title or not track_text:
+        return False, "empty_result_title", {"result_title": title}
+    base_norm = _compact(identity.get("base_norm") or "")
+    title_compact = _compact(track_text)
+    candidate_base = _candidate_base_compact(track_text)
+    source = classify_source(link)
+    slug_compact = _compact(urllib.parse.unquote(urllib.parse.urlparse(link).path or "")) if source.get("safe") else ""
+    if not base_norm:
+        return False, "title_not_exact", {"result_title": title, "reason_detail": "target_base_missing"}
+    if candidate_base != base_norm:
+        # Only a visibly truncated search title may use the validated URL slug as a base fallback.
+        if not (page["truncated"] and base_norm in slug_compact):
+            return False, "title_not_exact", {"result_title": title, "candidate_base": candidate_base}
+    primary = _compact(identity.get("primary_artist_norm") or "")
+    artist_tokens = [_compact(tok) for tok in (identity.get("artist_tokens") or []) if _compact(tok)]
     if not primary:
         return False, "target_artist_missing", {"result_title": title}
+    credit_compact = _compact(credit_text)
+    artist_text = title_compact + " " + credit_compact + " " + slug_compact
+    if credit_text and primary not in credit_compact and primary not in title_compact:
+        return False, "artist_credit_mismatch", {"result_title": title, "credit": credit_compact}
     if primary not in artist_text:
         return False, "artist_not_exact", {"result_title": title}
-    # If the title explicitly says "Title by Artist", the credited artist must match the
-    # target's primary artist; a different "by X" credit is a different recording.
-    m_by = re.match(r"(?is)^(.*?)\s+by\s+(.+)$", title)
-    if m_by:
-        credit = re.sub(r"[^a-z0-9]+", "", normalize_text(m_by.group(2)))
-        # credit may include "- Tunebat" remnants; require primary present, and reject if
-        # another clearly different artist is the only credit.
-        if primary not in credit:
-            return False, "artist_credit_mismatch", {"result_title": title, "credit": credit}
-    ok_ver, ver_reason = version_exact_match(identity, title)
+    ok_ver, ver_reason = version_exact_match(identity, track_text)
     if not ok_ver:
-        return False, ver_reason, {"result_title": title}
-    # Also ensure the full canonical artist string is not contradicted by a different credit.
+        return False, ver_reason, {"result_title": title, "track_text": track_text}
     if len(artist_tokens) > 1 and not all(tok in artist_text for tok in artist_tokens):
-        # Documented high-quality equivalence: the primary artist credit matches and no
-        # contradictory "by X" credit was found. Record the reason.
         match_reason = "normalized_primary_artist_title_version_exact"
     else:
         match_reason = "normalized_artist_title_version_exact"
-    return True, match_reason, {"result_title": title, "match_reason": match_reason}
+    return True, match_reason, {
+        "result_title": title,
+        "track_text": track_text,
+        "credit_text": credit_text,
+        "match_reason": match_reason,
+    }
+
+
+def _primary_snippet_text(snippet: Any, identity: Mapping[str, Any]) -> Dict[str, Any]:
+    """Keep only primary-track snippet text; isolate recommendation/related-track tails."""
+    raw = str(snippet or "")
+    marker = re.search(
+        r"(?i)\b(?:recommend(?:ed|ations?)?|related(?:\s+tracks?)?|similar(?:\s+tracks?)?|"
+        r"you\s+may\s+also\s+like|people\s+also(?:\s+search|\s+listened)?|more\s+tracks?|"
+        r"other\s+tracks?|playlist|albums?\s+by)\b\s*[:\-–]?",
+        raw,
+    )
+    if not marker:
+        return {"text": raw, "ownership": "primary_track", "recommendation_tail_ignored": False}
+    prefix = raw[:marker.start()].strip()
+    suffix = raw[marker.start():].strip()
+    # A recommendation tail never supplies or corroborates target metadata.
+    if not re.search(r"(?i)\b(?:bpm|tempo|camelot|key|minor|major)\b|\b\d{2,3}\s*bpm\b", prefix):
+        return {"text": "", "ownership": "recommendation_only_ignored", "recommendation_tail_ignored": bool(suffix)}
+    return {"text": prefix, "ownership": "primary_track_text", "recommendation_tail_ignored": bool(suffix)}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -608,6 +793,8 @@ def _evidence(
         "retrieved_utc": retrieved_utc,
         "parser_version": SERPER_EXTRACT_VERSION,
         "matched_identity": dict(matched_identity),
+        "field_ownership": str((matched_identity or {}).get("field_ownership") or ""),
+        "source_recording_id": str((matched_identity or {}).get("source_recording_id") or ""),
         "match_reason": match_reason,
         "provenance": provenance,
         "confidence": confidence if not hold_reason else "LOW",
@@ -925,27 +1112,64 @@ def extract_from_response(
         "retrieved_utc": now,
         "accepted_results": [],
         "rejected_results": [],
+        "ownership_holds": [],
         "fields": {name: [] for name in FIELD_NAMES},
         "conflicts": {},
         "evidence": [],
         "results_considered": 0,
+        "diagnostics": {
+            "results_considered": 0,
+            "accepted_primary_results": 0,
+            "rejected_results": 0,
+            "rejection_reasons": {},
+            "field_ownership": {
+                "primary_track": 0,
+                "primary_track_text": 0,
+                "recommendation_only_ignored": 0,
+                "ambiguous_hold": 0,
+            },
+        },
     }
+
+    def _diag_reject(reason: str) -> None:
+        out["diagnostics"]["rejected_results"] += 1
+        counts = out["diagnostics"]["rejection_reasons"]
+        counts[reason] = int(counts.get(reason, 0)) + 1
+
     if not isinstance(organic, list):
         return out
     for pos, result in enumerate(organic):
         if not isinstance(result, Mapping):
             continue
         out["results_considered"] += 1
+        out["diagnostics"]["results_considered"] += 1
         link = str(result.get("link") or "")
         source = classify_source(link)
         title = str(result.get("title") or "")
         if not source.get("safe"):
-            out["rejected_results"].append({"title": title, "link": link, "reason": f"unsafe_url:{source.get('safe_error')}"})
+            reason = f"unsafe_url:{source.get('safe_error')}"
+            out["rejected_results"].append({"title": title, "link": link, "reason": reason})
+            _diag_reject("unsafe_url")
             continue
         ok_identity, reason, detail = result_matches_identity(result, identity)
         if not ok_identity:
             out["rejected_results"].append({"title": title, "link": link, "reason": reason})
+            _diag_reject(reason)
             continue
+        snippet_info = _primary_snippet_text(result.get("snippet"), identity)
+        ownership = str(snippet_info.get("ownership") or "primary_track")
+        out["diagnostics"]["field_ownership"][ownership] = (
+            int(out["diagnostics"]["field_ownership"].get(ownership, 0)) + 1
+        )
+        out["diagnostics"]["accepted_primary_results"] += 1
+        if ownership == "recommendation_only_ignored":
+            out["ownership_holds"].append(
+                {"title": title, "link": link, "reason": "wrong_field_ownership:recommendation_or_related_not_primary"}
+            )
+            out["diagnostics"]["rejection_reasons"]["wrong_field_ownership"] = (
+                int(out["diagnostics"]["rejection_reasons"].get("wrong_field_ownership", 0)) + 1
+            )
+        recording_id = parse_recording_id(link, source)
         matched_identity = {
             "artist": identity.get("artist", ""),
             "title": identity.get("title", ""),
@@ -953,6 +1177,8 @@ def extract_from_response(
             "version_tokens": list(identity.get("version_tokens") or []),
             "remixer": identity.get("remixer_norm", ""),
             "result_title": detail.get("result_title", title),
+            "field_ownership": ownership,
+            "source_recording_id": str(recording_id.get("namespace_scoped") or ""),
         }
         allowed = set(source.get("allowed_fields") or [])
         out["accepted_results"].append(
@@ -964,11 +1190,16 @@ def extract_from_response(
                 "source_family": source.get("source_family"),
                 "domain_class": source.get("domain_class"),
                 "match_reason": reason,
+                "field_ownership": ownership,
+                "recommendation_tail_ignored": bool(snippet_info.get("recommendation_tail_ignored")),
+                "recording_id": recording_id,
             }
         )
-        snippet = str(result.get("snippet") or "")
-        text = title + "\n" + snippet
-        base_extra = {"match_reason": reason}
+        track_text = str(detail.get("track_text") or title)
+        primary_snippet = str(snippet_info.get("text") or "")
+        text = track_text + "\n" + primary_snippet
+        # Retain only the primary-track snippet portion; recommendation/related tails are dropped.
+        result = {**dict(result), "snippet": primary_snippet}
 
         def add(field: str, rec: Dict[str, Any]) -> None:
             if field in allowed:
@@ -1168,6 +1399,7 @@ def extract_from_response(
                        "duration_corroborated": corroborated,
                        "local_duration_authoritative": True},
             ))
+    out["diagnostics"]["conflict_fields"] = sorted(out["conflicts"])
     return out
 
 
@@ -1196,6 +1428,65 @@ def build_query(identity: Mapping[str, Any], missing_fields: Sequence[str]) -> s
     return " ".join(part for part in [identity.get("query_display") or ""] + terms if part).strip()
 
 
+def build_targeted_query(
+    identity: Mapping[str, Any],
+    missing_fields: Sequence[str],
+    *,
+    cleared_domains: Sequence[str] = (),
+    known_recording_id: str = "",
+) -> str:
+    """Build the clean source-targeted query for owner-cleared sources.
+
+    For TuneBat BPM/key pages the page already exposes the fields, so no mandatory BPM/key words
+    are added. Artist/featured clutter stays out unless a very short generic title needs its
+    primary artist to disambiguate.
+    """
+    missing = [f for f in missing_fields if f in FIELD_INVENTORY_BY_NAME]
+    domains = [str(d).strip().lower() for d in (cleared_domains or ()) if str(d).strip()]
+    if not domains:
+        return build_query(identity, missing)
+    title = str(identity.get("query_title") or "").strip() or _clean_query_title(identity.get("title"))
+    base_compact = _compact(identity.get("base_norm") or "")
+    primary_display = str(identity.get("primary_artist_display") or "").strip()
+    if title and primary_display and base_compact:
+        # Strip an artist prefix only when the same title still carries the target base.
+        prefix_re = r"(?is)^\s*" + re.escape(primary_display) + r"\s*(?:[-–—:]\s*)?(.+)$"
+        match = re.match(prefix_re, title)
+        if match and base_compact in _compact(match.group(1)):
+            title = match.group(1).strip()
+    is_generic = bool(identity.get("generic_title")) or (bool(base_compact) and len(base_compact) <= 3)
+    if is_generic and primary_display and _compact(primary_display) not in _compact(title):
+        title = " ".join(part for part in (title, primary_display) if part).strip()
+    parts: List[str] = [title]
+    known_id = str(known_recording_id or "").strip()
+    if known_id and re.fullmatch(r"[A-Za-z0-9:_-]{4,80}", known_id):
+        parts.append(known_id)
+    bpm_key_missing = any(f in ("bpm", "key") for f in missing)
+    tunebat_target = "tunebat.com" in domains and bpm_key_missing
+    if not tunebat_target:
+        # Preserve explicit field terms only when the target page does not already expose them.
+        if "bpm" in missing and "key" in missing:
+            parts.extend(["BPM", "key"])
+        elif "bpm" in missing:
+            parts.append("BPM")
+        elif "key" in missing:
+            parts.append("key")
+        if any(f in missing for f in ("release_date", "release_year", "release_title")):
+            parts.append("release")
+        if "label" in missing:
+            parts.append("label")
+        if "isrc" in missing:
+            parts.append("ISRC")
+        if "catalogue_number" in missing:
+            parts.append("catalogue number")
+        if any(f in missing for f in ("genre", "subgenre")):
+            parts.append("genre")
+        if "duration" in missing and len(parts) == 1:
+            parts.append("duration")
+    parts.append("site:" + domains[0])
+    return " ".join(" ".join(parts).split())
+
+
 def build_refinement_queries(
     identity: Mapping[str, Any],
     remaining_fields: Sequence[str],
@@ -1203,6 +1494,8 @@ def build_refinement_queries(
     permitted_domains: Sequence[str] = (),
     isrc: str = "",
     feature_credits: Sequence[str] = (),
+    avoid_queries: Sequence[str] = (),
+    known_recording_id: str = "",
 ) -> List[str]:
     """Bounded targeted refinement queries for fields still missing after query one.
 
@@ -1234,10 +1527,18 @@ def build_refinement_queries(
         text = f'"{title}" {artist}'
     if cue_parts:
         text = text + " " + " ".join(cue_parts)
+    known_id = str(known_recording_id or "").strip()
+    if known_id and re.fullmatch(r"[A-Za-z0-9:_-]{4,80}", known_id):
+        text = text + " " + known_id
     domains = [str(d).strip().lower() for d in (permitted_domains or ()) if str(d).strip()]
     if domains:
         text = text + " site:" + domains[0]
-    out.append(" ".join(text.split()))
+    candidate = " ".join(text.split())
+    avoided = {" ".join(str(q or "").split()).casefold() for q in (avoid_queries or ()) if str(q or "").strip()}
+    if candidate.casefold() in avoided:
+        # Never send a near-duplicate refinement of the first-pass query.
+        return []
+    out.append(candidate)
     # Never more than one refinement query per track; the caller takes the first only.
     return out[:1]
 

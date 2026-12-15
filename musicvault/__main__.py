@@ -65,6 +65,7 @@ from .cli.commands import (
 from .cli.ai_verify import run_ai_status, run_ai_verify
 from .cli.serper import (
     run_serper_budget,
+    run_serper_import,
     run_serper_pilot_select,
     run_serper_research,
     run_serper_status,
@@ -1665,6 +1666,21 @@ def build_parser() -> argparse.ArgumentParser:
     serr_p.add_argument("--no-export", dest="export", action="store_false", help="Skip writing export bundle")
     serr_p.add_argument("--export-dir", type=str, default="", help="Override export root directory")
 
+    serimp_p = subparsers.add_parser(
+        "serper-import",
+        help="Preview/apply approved Serper evidence on an isolated SQLite snapshot (local only, no Sheet/Drive/network)",
+        description=(
+            "Import a validated evidence report into an isolated snapshot copy. Preview is the default and "
+            "never changes the snapshot. --apply requires --confirm-sha256 equal to the preview report_digest. "
+            "Refuses the production/config database; never writes a Sheet, never moves Drive files."
+        ),
+    )
+    serimp_p.add_argument("--report", type=str, required=True, help="Approved evidence report JSON path")
+    serimp_p.add_argument("--db", type=str, required=True, help="Isolated SQLite snapshot path (never the production DB)")
+    serimp_p.add_argument("--file-id", action="append", default=[], help="Exact Drive file ID allowlist (repeatable)")
+    serimp_p.add_argument("--apply", action="store_true", help="Apply writes to the isolated snapshot (default is preview)")
+    serimp_p.add_argument("--confirm-sha256", type=str, default="", help="Exact report_digest printed by preview; required for --apply")
+
     return parser
 
 
@@ -2979,6 +2995,21 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
             exported = pol_res.get("exported_files") or {}
             if exported.get("error"):
                 return 2
+            return 0
+        elif args.command == "serper-import":
+            imp_res = run_serper_import(
+                config,
+                report_path=Path(args.report),
+                snapshot_db_path=Path(args.db),
+                file_ids=args.file_id or None,
+                apply=bool(args.apply),
+                confirm_sha256=args.confirm_sha256 or "",
+            )
+            status = str(imp_res.get("status") or "")
+            if status in ("rejected", "refused") or imp_res.get("error"):
+                return 1
+            if imp_res.get("integrity_rejected"):
+                return 1
             return 0
     except KeyboardInterrupt:
         print("\n[i] Interrupted cleanly (Ctrl+C). Saved checkpoints preserved.")

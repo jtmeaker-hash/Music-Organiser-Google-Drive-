@@ -264,12 +264,24 @@ def source_use_permissions(family: str, config: Any = None) -> Dict[str, Any]:
             else:
                 basis = f"Blocked: Serper-discovered source '{fam}' has no documented source/use permission"
     decisions: Dict[str, Any] = {}
+    global_retention = bool(config.get_bool("SERPER_TERMS_CLEARED", False)) if config is not None else False
     for use in SOURCE_USE_KEYS:
         if use in ("lookup", "transient_evaluation"):
             decisions[use] = {
                 "status": "owner_decision_required",
                 "permitted": None,
                 "basis": "No completed permission review; no automated scraping. A paid pilot needs owner approval.",
+            }
+        elif use == "cache_raw_response":
+            # Per-source targeted query/storage clearance never enables global raw-response caching.
+            decisions[use] = {
+                "status": "operator_asserted_cleared" if global_retention else "not_permitted",
+                "permitted": bool(global_retention),
+                "basis": (
+                    "Global raw-response retention enabled by explicit SERPER_TERMS_CLEARED assertion."
+                    if global_retention
+                    else "Held: global raw search response retention stays off unless SERPER_TERMS_CLEARED is explicitly set."
+                ),
             }
         elif use == "durable_db_write" and fam == "spotify":
             decisions[use] = {"status": "not_permitted", "permitted": False, "basis": basis}
@@ -291,6 +303,22 @@ def source_use_permissions(family: str, config: Any = None) -> Dict[str, Any]:
 def source_permissions_report(config: Any = None) -> Dict[str, Dict[str, Any]]:
     """All Serper-discovered families with their per-use decisions (read-only)."""
     return {fam: source_use_permissions(fam, config) for fam in SERPER_DISCOVERED_FAMILIES}
+
+
+def serper_targeted_query_domains(config: Any = None) -> Tuple[str, ...]:
+    """Narrowly scoped target domains allowed for clean source-specific query construction.
+
+    Depends on explicit per-source clearance, not on the global raw-response retention flag.
+    """
+    if config is None:
+        return ()
+    listed = getattr(config, "serper_cleared_sources", None) or []
+    narrow = {str(item).split(":", 1)[0].strip().lower() for item in listed if str(item).strip()}
+    if "tunebat" in narrow:
+        decisions = source_use_permissions("tunebat", config).get("decisions") or {}
+        if (decisions.get("sheet_export") or {}).get("permitted") and (decisions.get("durable_db_write") or {}).get("permitted"):
+            return ("tunebat.com",)
+    return ()
 
 
 def _parse_provider_list(raw: Optional[str]) -> List[str]:

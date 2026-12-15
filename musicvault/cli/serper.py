@@ -522,3 +522,86 @@ def run_serper_pilot_select(
     if ids_error:
         print(f"[!] IDs file not written: {ids_error}")
     return report
+
+
+def run_serper_import(
+    config: Any,
+    *,
+    report_path: pathlib.Path | str,
+    snapshot_db_path: pathlib.Path | str,
+    file_ids: Optional[Sequence[str]] = None,
+    apply: bool = False,
+    confirm_sha256: str = "",
+) -> Dict[str, Any]:
+    """Preview/apply approved Serper evidence on one isolated SQLite snapshot (local only)."""
+    from ..core.serper_import import import_serper_evidence
+
+    snap = pathlib.Path(snapshot_db_path).expanduser().resolve()
+    prod = pathlib.Path(str(getattr(config, "db_path", "") or "")).expanduser().resolve()
+    if snap == prod:
+        print("HOLD: refusing to import into the production/config database.")
+        print("Pass an isolated snapshot copied for this test with --db PATH; no file was changed.")
+        return {"status": "refused", "error": "production_database_refused", "network_calls": 0}
+    if not snap.is_file():
+        print(f"HOLD: isolated snapshot database not found: {snap}")
+        return {"status": "refused", "error": "snapshot_not_found", "network_calls": 0}
+    result = import_serper_evidence(
+        config,
+        report_path=report_path,
+        snapshot_path=snap,
+        file_ids=file_ids,
+        apply=bool(apply),
+        confirm_sha256=confirm_sha256,
+    )
+    print("\n=== SERPER EVIDENCE IMPORT / REPLAY (ISOLATED SNAPSHOT, LOCAL ONLY) ===")
+    print(f"  Mode:                   {result.get('mode')} (preview default; apply requires exact digest)")
+    print(f"  Status:                 {result.get('status')}")
+    if result.get("error"):
+        print(f"  Error:                  {result.get('error')}")
+    print(f"  Report ID:              {result.get('report_id') or '-'}")
+    print(f"  Report digest:          {result.get('report_digest') or '-'}")
+    print(f"  Isolated snapshot:      {result.get('snapshot_path') or '-'}")
+    print(f"  Production mutation:    {result.get('production_mutation')} | Sheet writes: {result.get('sheet_writes')} | Drive moves: {result.get('drive_moves')}")
+    print(f"  Network/AI/acoustic:    {result.get('network_calls')}/{result.get('ai_calls')}/{result.get('acoustic_calls')}")
+    counts = result.get("counts") or {}
+    if counts:
+        print(
+            "  Counts:                 "
+            f"items={counts.get('report_items', 0)}, validated={counts.get('validated_items', 0)}, "
+            f"rejected={counts.get('rejected_items', 0)}, already_imported={counts.get('already_imported_items', 0)}, "
+            f"candidate_groups_written={counts.get('candidate_groups_written', 0)}, "
+            f"durable_written={counts.get('durable_decisions_written', 0)}, "
+            f"accepted_fields={counts.get('accepted_fields_in_authority', 0)}, "
+            f"sheet_plan_ready={counts.get('sheet_plan_ready_fields', 0)}, "
+            f"parent_route_ready={counts.get('parent_routing_eligible_tracks', 0)}"
+        )
+    accepted = result.get("accepted") or []
+    if accepted:
+        print("  Accepted evidence:")
+        for row in accepted[:25]:
+            print(
+                f"    - {row.get('file_id')} {row.get('field')}={row.get('value')} "
+                f"family={row.get('source_family')} evidence_id={row.get('evidence_id')} "
+                f"outcome={row.get('resolver_outcome') or '-'}"
+            )
+    rejected = result.get("rejected") or []
+    if rejected:
+        print("  Rejected evidence (reason codes only; no snippets):")
+        for row in rejected[:25]:
+            print(
+                f"    - item#{row.get('index')} {row.get('file_id') or '-'} "
+                f"{row.get('field') or '-'}: {row.get('reason')}"
+            )
+    planner = result.get("planner") or {}
+    if planner:
+        print(
+            "  Planner:                "
+            f"target_writes={planner.get('target_write_proposals', 0)}, "
+            f"target_holds={planner.get('target_hold_proposals', 0)}, "
+            f"full_writes={planner.get('planner_writes_full', 0)}, "
+            f"parent_routing_eligible_tracks={planner.get('parent_routing_eligible_tracks', 0)}"
+        )
+    print("  Sheet/Drive writes:     0 | AI calls: 0 | Acoustic calls: 0 | Raw snippets stored: 0")
+    print("  Next step for apply:    re-run with --apply --confirm-sha256 <report_digest> on the isolated snapshot copy")
+    print()
+    return result

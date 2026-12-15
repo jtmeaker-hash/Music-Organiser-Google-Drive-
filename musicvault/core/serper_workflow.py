@@ -50,7 +50,14 @@ from .library_scope import (
     MEMBERSHIP_UNKNOWN,
     normalise_membership_role,
 )
-from .licensing import is_provider_field_permitted, serper_retention_permitted, source_permissions_report
+from .licensing import (
+    SERPER_DISCOVERED_FAMILIES,
+    is_provider_field_permitted,
+    serper_retention_permitted,
+    serper_targeted_query_domains,
+    source_permissions_report,
+    source_use_permissions,
+)
 from .matcher import extract_version_tokens, format_display_bpm, norm
 from .rules import WEB_EXACT_VERIFICATION, field_decision
 from .serper_extract import (
@@ -62,6 +69,7 @@ from .serper_extract import (
     SHEET_WRITABLE_FIELDS,
     build_query,
     build_refinement_queries,
+    build_targeted_query,
     canonical_identity,
     classify_source,
     extract_from_response,
@@ -476,6 +484,15 @@ def _readonly_db_view(db: Any) -> Any:
     return db
 
 
+def _serper_durable_sources(config: Any) -> List[str]:
+    out: List[str] = []
+    for fam in SERPER_DISCOVERED_FAMILIES:
+        decisions = source_use_permissions(fam, config).get("decisions") or {}
+        if (decisions.get("durable_db_write") or {}).get("permitted"):
+            out.append(fam)
+    return out
+
+
 def select_serper_tracks(
     db: Any,
     config: Any,
@@ -491,6 +508,8 @@ def select_serper_tracks(
     read_db = _readonly_db_view(db)
     authority_bundle = load_authority_records(read_db, config, scope=scope)
     records = list(authority_bundle.get("tracks") or [])
+    cleared_families_set = set(authority_bundle.get("cleared_families") or [])
+    targeted_domains = serper_targeted_query_domains(config) if "tunebat" in cleared_families_set else ()
     track_objs = {t.file_id: t for t in read_db.get_all_tracks(live_only=False)}
     explicit = {str(f).strip() for f in (file_ids or []) if str(f).strip()}
     if explicit:
@@ -582,7 +601,10 @@ def select_serper_tracks(
         if not requested:
             held.append({"file_id": fid, "reason": "no_eligible_missing_or_disputed_fields", "locked_fields": locked_fields})
             continue
-        query = build_query(identity, requested)
+        if targeted_domains and requested and set(requested).issubset({"bpm", "key"}):
+            query = build_targeted_query(identity, requested, cleared_domains=targeted_domains)
+        else:
+            query = build_query(identity, requested)
         if not query:
             held.append({"file_id": fid, "reason": "empty_query"})
             continue
@@ -777,6 +799,9 @@ def _observations_for_field(
 ) -> List[Dict[str, Any]]:
     observations: List[Dict[str, Any]] = []
     for ev in evidence_for_field:
+        ownership = str(ev.get("field_ownership") or (ev.get("matched_identity") or {}).get("field_ownership") or "")
+        if ownership in ("recommendation_only_ignored", "ambiguous_hold"):
+            continue
         if ev.get("hold_reason") or not ev.get("normalized_value"):
             continue
         observations.append(
@@ -1056,6 +1081,34 @@ def load_field_authority_cache(authority_bundle: Mapping[str, Any], file_id: str
 def _batch_queries(specs: Sequence[Mapping[str, Any]], batch_size: int) -> List[List[Mapping[str, Any]]]:
     size = max(1, min(25, int(batch_size or DEFAULT_BATCH_SIZE)))
     return [list(specs[i : i + size]) for i in range(0, len(specs), size)]
+
+
+def _aggregate_extraction_diagnostics(extractions: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "results_considered": 0,
+        "accepted_primary_results": 0,
+        "rejected_results": 0,
+        "rejection_reasons": {},
+        "field_ownership": {},
+        "ownership_holds": [],
+        "conflict_fields": [],
+    }
+    for extraction in extractions or []:
+        diag = extraction.get("diagnostics") or {}
+        out["results_considered"] += int(diag.get("results_considered") or 0)
+        out["accepted_primary_results"] += int(diag.get("accepted_primary_results") or 0)
+        out["rejected_results"] += int(diag.get("rejected_results") or 0)
+        for reason, count in (diag.get("rejection_reasons") or {}).items():
+            out["rejection_reasons"][str(reason)] = out["rejection_reasons"].get(str(reason), 0) + int(count or 0)
+        for ownership, count in (diag.get("field_ownership") or {}).items():
+            out["field_ownership"][str(ownership)] = out["field_ownership"].get(str(ownership), 0) + int(count or 0)
+        for hold in extraction.get("ownership_holds") or []:
+            out["ownership_holds"].append(dict(hold))
+        for field in diag.get("conflict_fields") or []:
+            if field not in out["conflict_fields"]:
+                out["conflict_fields"].append(str(field))
+    out["conflict_fields"].sort()
+    return out
 
 
 HOLD_TAXONOMY_KEYS: Tuple[str, ...] = (
@@ -1538,6 +1591,7 @@ def run_serper_recovery_workflow(
     item_results: Dict[str, Dict[str, Any]] = {}
     refine_specs: List[Dict[str, Any]] = []
     cleared_families = set(selection.get("cleared_families") or [])
+    targeted_domains = serper_targeted_query_domains(config) if "tunebat" in cleared_families else ()
     for fid, pentry in plan_entries.items():
         item = pentry["item"]
         if pentry.get("state") == "held":
@@ -1576,17 +1630,27 @@ def run_serper_recovery_workflow(
             and not stop_reason
             and budget.remaining_for_new_work() > 0
         ):
-            permitted_domains = ("tunebat.com",) if (retention_ok and "tunebat" in cleared_families) else ()
+            initial_queries = [str(qe.get("q") or "") for qe in pentry.get("queries") or [] if qe.get("q")]
+            initial_was_targeted = any("site:tunebat.com" in q.casefold() for q in initial_queries)
+            # One bounded alternative: if the targeted first pass missed, drop the site restriction and
+            # add only the missing field terms. Per-source clearance is independent of raw retention.
+            permitted_domains = () if initial_was_targeted else targeted_domains
             refine_queries = build_refinement_queries(
                 item["identity"],
                 remaining,
                 permitted_domains=permitted_domains,
                 isrc=str(getattr(item["track"].metadata, "isrc", "") or ""),
                 feature_credits=list(item["identity"].get("artist_tokens") or [])[1:],
+                avoid_queries=initial_queries,
             )
             if refine_queries:
                 rq = refine_queries[0]
-                bad = _safe_query_check(rq, forbidden_tokens + [fid])
+                rq_norm = " ".join(rq.split()).casefold()
+                duplicate_query = any(
+                    " ".join(str(qe.get("q") or "").split()).casefold() == rq_norm
+                    for qe in pentry.get("queries") or []
+                )
+                bad = "duplicate_query" if duplicate_query else _safe_query_check(rq, forbidden_tokens + [fid])
                 if not bad:
                     ckey = SerperLedger.compute_cache_key(query=rq, gl=eff_gl, hl=eff_hl, num=eff_num)
                     cached = None if (refresh_cache or not retention_ok) else ledger.get_cached(ckey, now_utc=now_utc, allow_stale=bool(cache_replay), cache=cache)
@@ -1729,6 +1793,7 @@ def run_serper_recovery_workflow(
                 "all_evidence": evaluation.get("all_evidence") or [],
                 "prior_values": {f: str((item.get("field_info") or {}).get(f, {}).get("existing_value") or "") for f in (item.get("requested_fields") or [])},
             }
+        result["diagnostics"] = _aggregate_extraction_diagnostics(pentry.get("extractions") or [])
         # Separate hold/abstention taxonomy (terms hold is never counted as a metadata conflict).
         taxonomy_item = _result_hold_taxonomy(result, pentry["item"])
         result["hold_taxonomy"] = taxonomy_item
@@ -1827,6 +1892,35 @@ def run_serper_recovery_workflow(
         1 for p in plan_entries.values() for qe in (p.get("queries") or []) if qe.get("cached") is not None or qe.get("from_cache")
     )
     planned_queries = sum(len(p.get("queries") or []) for p in plan_entries.values())
+    stage_rejections: Dict[str, int] = {}
+    stage_ownership: Dict[str, int] = {}
+    stage_conflict_fields: Dict[str, int] = {}
+    ownership_holds_total = 0
+    for result in item_results.values():
+        diag = result.get("diagnostics") or {}
+        for reason, count in (diag.get("rejection_reasons") or {}).items():
+            stage_rejections[reason] = stage_rejections.get(reason, 0) + int(count or 0)
+        for ownership, count in (diag.get("field_ownership") or {}).items():
+            stage_ownership[ownership] = stage_ownership.get(ownership, 0) + int(count or 0)
+        for field in diag.get("conflict_fields") or []:
+            stage_conflict_fields[field] = stage_conflict_fields.get(field, 0) + 1
+        ownership_holds_total += len(diag.get("ownership_holds") or [])
+    first_pass_queries = sum(1 for p in plan_entries.values() for q in (p.get("queries") or []) if q.get("pass") == 1)
+    refinement_queries = sum(1 for p in plan_entries.values() for q in (p.get("queries") or []) if q.get("pass") == 2)
+    stage_diagnostics = {
+        "rejection_reasons": stage_rejections,
+        "field_ownership": stage_ownership,
+        "conflict_fields": stage_conflict_fields,
+        "ownership_holds": ownership_holds_total,
+        "query_stage_counts": {
+            "first_pass_planned": first_pass_queries,
+            "refinement_planned": refinement_queries,
+            "net_sent": attempted_queries,
+            "cached": cached_count,
+        },
+        "target_domains": list(targeted_domains),
+        "raw_response_retention_independent_of_target_query": True,
+    }
     progress = {
         "eligible_tracks": selection["eligible"],
         "planned_tracks": len(plan_entries),
@@ -1850,6 +1944,7 @@ def run_serper_recovery_workflow(
         "held_fields": total_held_fields,
         "sheet_plan_eligible_fields": total_sheet_eligible,
         "hold_taxonomy": total_taxonomy,
+        "stage_diagnostics": stage_diagnostics,
         "credits": budget.to_dict(),
         "cumulative_budget": budget_snapshot,
         "stop_reason": stop_reason,
@@ -1989,8 +2084,10 @@ def serper_candidates_for_track(
     if not getattr(config, "serper_enabled", False):
         audit["reason"] = "serper_disabled"
         return [], audit
-    # Fail-closed: no persistent DB candidates from web evidence while source/use permission is closed.
-    if not serper_retention_permitted(config):
+    # Fail-closed: a source needs durable-write permission. Narrow per-source clearance is enough
+    # for its permitted BPM/key fields; global raw response retention stays independent and off.
+    durable_sources = _serper_durable_sources(config)
+    if not durable_sources:
         audit["reason"] = "terms_not_cleared_no_persistent_candidates"
         return [], audit
     raw_key, _diag = resolve_serper_credential(config)
@@ -2017,7 +2114,12 @@ def serper_candidates_for_track(
     if not missing:
         audit["reason"] = "no_missing_fields"
         return [], audit
-    query = build_query(identity, missing)
+    targeted_domains = serper_targeted_query_domains(config)
+    if targeted_domains and ("bpm" in missing and "key" in missing):
+        # Owner-cleared TuneBat exposes BPM/key directly; use the clean targeted query first.
+        query = build_targeted_query(identity, missing, cleared_domains=targeted_domains)
+    else:
+        query = build_query(identity, missing)
     bad = _safe_query_check(query, [str(raw_key), str(getattr(config, "sheet_id", "") or ""), str(getattr(config, "source_folder_id", "") or ""), str(getattr(config, "vault_folder_id", "") or ""), str(track.file_id)])
     if bad:
         audit["reason"] = bad
@@ -2030,9 +2132,10 @@ def serper_candidates_for_track(
     gl = str(config.get("SERPER_GL", DEFAULT_GL) or DEFAULT_GL).lower()
     hl = str(config.get("SERPER_HL", DEFAULT_HL) or DEFAULT_HL).lower()
     num = int(config.get("SERPER_NUM", DEFAULT_NUM) or DEFAULT_NUM)
+    retention_ok = serper_retention_permitted(config)
     ckey = SerperLedger.compute_cache_key(query=query, gl=gl, hl=hl, num=num)
-    cache = ledger.load_cache()
-    cached = ledger.get_cached(ckey, cache=cache)
+    cache = ledger.load_cache() if retention_ok else {}
+    cached = ledger.get_cached(ckey, cache=cache) if retention_ok else None
     if cached is not None:
         response = cached.get("response") or {}
         audit.update(status="cache_hit", queries=0, credits_reported=0)
@@ -2052,15 +2155,16 @@ def serper_candidates_for_track(
             audit["reason"] = str(qres.get("error") or res.get("error") or "")[:160]
             return [], audit
         response = qres["response"]
-        ledger.put_cached(
-            ckey,
-            {
-                "q": query, "gl": gl, "hl": hl, "num": num, "policy_version": SERPER_EXTRACT_VERSION,
-                "response": response, "cached_utc": _utc_now(), "ttl_seconds": int(config.get("SERPER_CACHE_TTL_SECONDS", DEFAULT_POSITIVE_TTL_SECONDS) or DEFAULT_POSITIVE_TTL_SECONDS),
-                "negative": not bool(response.get("organic")), "credits": 1,
-            },
-            cache=cache,
-        )
+        if retention_ok:
+            ledger.put_cached(
+                ckey,
+                {
+                    "q": query, "gl": gl, "hl": hl, "num": num, "policy_version": SERPER_EXTRACT_VERSION,
+                    "response": response, "cached_utc": _utc_now(), "ttl_seconds": int(config.get("SERPER_CACHE_TTL_SECONDS", DEFAULT_POSITIVE_TTL_SECONDS) or DEFAULT_POSITIVE_TTL_SECONDS),
+                    "negative": not bool(response.get("organic")), "credits": 1,
+                },
+                cache=cache,
+            )
         audit["status"] = "ok"
     extraction = extract_from_response(
         response,
@@ -2069,7 +2173,34 @@ def serper_candidates_for_track(
         query=query,
     )
     candidates = candidates_from_extraction(extraction, identity, content_version=str(getattr(meta, "version", "") or ""))
+    allowed_families = set(durable_sources)
+    filtered: List[Candidate] = []
+    for cand in candidates:
+        fam = canonical_provider_family(cand.source_family or cand.provider)
+        if fam not in allowed_families:
+            continue
+        supplies = []
+        if cand.bpm is not None:
+            supplies.append("bpm")
+        if str(cand.key or "").strip():
+            supplies.append("key")
+        if cand.genre:
+            supplies.extend(["genre", "subgenre"])
+        if cand.isrc:
+            supplies.append("isrc")
+        if cand.release_year is not None:
+            supplies.append("release_year")
+        if cand.labels:
+            supplies.append("label")
+        if str((cand.source_metadata or {}).get("catalogue_number") or "").strip():
+            supplies.append("catalogue_number")
+        if any(is_provider_field_permitted(fam, field) for field in supplies):
+            filtered.append(cand)
+    candidates = filtered
     audit["matches"] = len(candidates)
     audit["accepted_results"] = len(extraction.get("accepted_results") or [])
     audit["rejected_results"] = len(extraction.get("rejected_results") or [])
+    audit["durable_sources"] = sorted(allowed_families)
+    audit["raw_response_retention"] = bool(retention_ok)
+    audit["diagnostics"] = dict(extraction.get("diagnostics") or {})
     return candidates, audit
