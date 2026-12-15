@@ -6,6 +6,7 @@ the menu audit meaningful: a menu action and its CLI subcommand cannot drift apa
 """
 from __future__ import annotations
 
+import csv
 import json
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
@@ -126,6 +127,147 @@ def _write_json(path: Optional[Path], payload: Any, config: Config) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _load_ids_from_manifest(manifest_path: Path, disposition: str = "") -> List[str]:
+    """Load exact Drive file IDs from an owner approval manifest JSON (read-only)."""
+    raw = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    records = raw.get("records") if isinstance(raw, dict) else raw
+    if not isinstance(records, list):
+        raise ValueError(f"Manifest {manifest_path} does not contain a records list.")
+    wanted_disp = str(disposition or "").strip()
+    ids: List[str] = []
+    seen = set()
+    for rec in records:
+        if not isinstance(rec, Mapping):
+            continue
+        if wanted_disp and str(rec.get("disposition") or "").strip() != wanted_disp:
+            continue
+        fid = str(rec.get("file_id") or rec.get("drive_id") or "").strip()
+        if fid and fid not in seen:
+            seen.add(fid)
+            ids.append(fid)
+    return ids
+
+
+def _export_plan_csv(path: Optional[Path], plan: Mapping[str, Any]) -> None:
+    if not path:
+        return
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fields = [
+        "file_id",
+        "name",
+        "status",
+        "route_kind",
+        "musical_parent",
+        "subgenre",
+        "owner_taxonomy_applied",
+        "destination_path",
+        "destination_parent_id",
+        "source_parent_id",
+        "reason",
+    ]
+    rows: List[Dict[str, Any]] = []
+    for item in plan.get("items") or []:
+        rows.append(
+            {
+                "file_id": item.get("file_id", ""),
+                "name": item.get("name", ""),
+                "status": "ready",
+                "route_kind": item.get("route_kind", ""),
+                "musical_parent": item.get("parent_genre", ""),
+                "subgenre": item.get("subgenre", ""),
+                "owner_taxonomy_applied": bool(item.get("owner_taxonomy_applied")),
+                "destination_path": item.get("destination_path") or item.get("destination_name") or "",
+                "destination_parent_id": item.get("destination_parent_id", ""),
+                "source_parent_id": item.get("source_parent_id", ""),
+                "reason": (item.get("eligibility") or {}).get("execution", ""),
+            }
+        )
+    for item in plan.get("already_correct") or []:
+        rows.append(
+            {
+                "file_id": item.get("file_id", ""),
+                "name": item.get("name", ""),
+                "status": "already_correct",
+                "route_kind": item.get("placement", ""),
+                "musical_parent": item.get("parent_genre", ""),
+                "subgenre": "",
+                "owner_taxonomy_applied": False,
+                "destination_path": "",
+                "destination_parent_id": item.get("destination_parent_id", ""),
+                "source_parent_id": item.get("current_parent_id", ""),
+                "reason": item.get("placement", "already_correct"),
+            }
+        )
+    for item in plan.get("folder_proposals") or []:
+        rows.append(
+            {
+                "file_id": item.get("file_id", ""),
+                "name": item.get("name", ""),
+                "status": "missing_folder_proposal",
+                "route_kind": item.get("route_kind", ""),
+                "musical_parent": item.get("parent_genre", ""),
+                "subgenre": item.get("subgenre", ""),
+                "owner_taxonomy_applied": False,
+                "destination_path": item.get("folder_path", ""),
+                "destination_parent_id": "",
+                "source_parent_id": item.get("source_parent_id", ""),
+                "reason": item.get("reason", ""),
+            }
+        )
+    for hold in plan.get("holds") or []:
+        rows.append(
+            {
+                "file_id": hold.get("file_id", ""),
+                "name": hold.get("name", ""),
+                "status": "held",
+                "route_kind": "",
+                "musical_parent": "",
+                "subgenre": "",
+                "owner_taxonomy_applied": False,
+                "destination_path": "",
+                "destination_parent_id": "",
+                "source_parent_id": "",
+                "reason": f"{hold.get('reason', '')}: {hold.get('detail', '')}".strip(": "),
+            }
+        )
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+    print(f"[✓] Wrote CSV {path}")
+
+
+def _planner_progress_printer(show_progress: bool):
+    def _cb(snap: Mapping[str, Any]) -> None:
+        live = live_progress.current()
+        if live is not None:
+            live.set_progress(
+                processed=int(snap.get("evaluated") or 0),
+                total=int(snap.get("total") or 0),
+                counters={
+                    "ready": int(snap.get("ready") or 0),
+                    "held": int(snap.get("held") or 0),
+                    "skipped": int(snap.get("already_correct") or 0),
+                },
+                name=str(snap.get("current_file_id") or ""),
+            )
+        if not show_progress:
+            return
+        evaluated = int(snap.get("evaluated") or 0)
+        total = int(snap.get("total") or 0)
+        if evaluated == total or evaluated == 1 or evaluated % 10 == 0:
+            rate = snap.get("throughput_per_minute")
+            rate_str = f"{rate}/min" if rate is not None else "n/a"
+            print(
+                f"  [plan {evaluated}/{total}] ready={snap.get('ready', 0)} "
+                f"held={snap.get('held', 0)} already_correct={snap.get('already_correct', 0)} "
+                f"elapsed={snap.get('elapsed_seconds', 0)}s rate={rate_str}"
+            )
+
+    return _cb
+
+
 @progress_operation("Parent planning", operation_name="parent_plan")
 def run_master_parent_plan(
     config: Config,
@@ -136,14 +278,22 @@ def run_master_parent_plan(
     scope: str = "all",
     field_level: bool = True,
     file_ids: Optional[Sequence[str]] = None,
+    ids_file: str = "",
+    manifest_path: Optional[Path] = None,
+    manifest_disposition: str = "",
+    owner_taxonomy_policy: Optional[str] = None,
+    enforce_licensing: bool = False,
     export_json: Optional[Path] = None,
+    export_csv: Optional[Path] = None,
     verbose: bool = False,
+    show_progress: bool = True,
     drive_override: Optional[Any] = None,
     sheets_override: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Read-only whole-library parent organisation preview (one approval, internal batches)."""
     from ..core.manual_state import build_manual_snapshot
     from ..core.master_parent import build_master_parent_plan
+    from .commands import _load_exact_ids
 
     drive = _resolve_drive(config, drive_override)
     if drive is None:
@@ -155,11 +305,20 @@ def run_master_parent_plan(
             "Google authentication is required to read the Tracks sheet; manual authority is never "
             "assumed from an unread Sheet."
         )
+    wanted: List[str] = _load_exact_ids(list(file_ids or []), ids_file)
+    if manifest_path is not None:
+        m_ids = _load_ids_from_manifest(Path(manifest_path), disposition=manifest_disposition)
+        seen = set(wanted)
+        for fid in m_ids:
+            if fid not in seen:
+                seen.add(fid)
+                wanted.append(fid)
+    exact_ids = wanted or None
     manual_snapshot = build_manual_snapshot(
         db,
         sheets=sheets,
         spreadsheet_id=config.sheet_id,
-        file_ids=list(file_ids) if file_ids else None,
+        file_ids=exact_ids,
     )
     plan = build_master_parent_plan(
         config,
@@ -168,30 +327,46 @@ def run_master_parent_plan(
         mode=mode,
         limit=limit,
         scope=scope,
-        file_ids=list(file_ids) if file_ids else None,
+        file_ids=exact_ids,
         manual_snapshot=manual_snapshot,
         field_level=field_level,
+        owner_taxonomy_policy=owner_taxonomy_policy,
+        enforce_licensing=bool(enforce_licensing),
+        progress_callback=_planner_progress_printer(show_progress),
     )
     counts = plan.get("counts") or {}
+    org_policy = str(plan.get("owner_taxonomy_policy") or "default")
+    org_version = str(plan.get("owner_taxonomy_policy_version") or "")
     print("\n=== MASTER PARENT ORGANISATION PLAN (READ-ONLY) ===")
     print(f"  Mode / scope:               {mode} / {scope}")
+    print(f"  Owner taxonomy policy:      {org_policy}" + (f" ({org_version})" if org_version else ""))
+    print(f"  Licensing enforcement:      {'on' if plan.get('enforce_licensing') else 'off (disclosed)'}")
     print(f"  Evaluated candidates:       {counts.get('evaluated', 0)}")
     print(f"  Eligible / listed:          {counts.get('eligible', 0)} / {counts.get('items', 0)}")
     print(f"  Source→Vault / Vault fix:   {counts.get('source_to_vault', 0)} / {counts.get('vault_correction', 0)}")
+    print(f"  Owner taxonomy overrides:   {counts.get('owner_taxonomy_overrides', 0)}")
     print(f"  Already correct:            {counts.get('already_correct', 0)}")
     print(f"  Holds / deferred:           {counts.get('holds', 0)} / {counts.get('deferred', 0)}")
     print(f"  Missing folders proposed:   {counts.get('proposed_folders', 0)}")
     print(f"  Field-level eligibility:    {'on' if field_level else 'off (legacy gate)'}")
+    telemetry = plan.get("planner_telemetry") or {}
+    if telemetry:
+        print(
+            f"  Planner elapsed / rate:     {telemetry.get('elapsed_seconds', 0)}s / "
+            f"{telemetry.get('throughput_per_minute') or 'n/a'} tracks/min"
+        )
     print(f"  Master digest:              {plan.get('plan_sha256')}")
     print(f"  Internal batch size:        {plan.get('hard_cap_items')} files (automatic)")
-    for item in (plan.get("items") or [])[:15]:
+    for item in (plan.get("items") or [])[:25]:
+        org_tag = " [owner-taxonomy]" if item.get("owner_taxonomy_applied") else ""
+        dest_disp = item.get("destination_path") or item.get("destination_name") or item.get("destination_parent_id")
         print(
-            f"    {item.get('route_kind')}: {_mask(item.get('file_id'), verbose)} → "
-            f"{item.get('destination_name') or item.get('destination_parent_id')}"
+            f"    {item.get('route_kind')}: {_mask(item.get('file_id'), verbose)} "
+            f"[{item.get('parent_genre')}] → {dest_disp}{org_tag}"
         )
     for folder in plan.get("proposed_folders") or []:
         print(f"    folder to create (approval required): {folder.get('path')} ({len(folder.get('file_ids') or [])} file(s))")
-    for hold in (plan.get("holds") or [])[:8]:
+    for hold in (plan.get("holds") or [])[:12]:
         print(f"    held {_mask(hold.get('file_id'), verbose)}: {hold.get('reason')}")
     if counts.get("holds_by_reason"):
         print("  Primary hold reasons:")
@@ -199,7 +374,68 @@ def run_master_parent_plan(
             print(f"    {reason}: {number}")
     print("  [!] Preview only. Approval is bound to the digest and the exact file IDs.")
     _write_json(export_json, plan, config)
+    _export_plan_csv(export_csv, plan)
     return plan
+
+
+def run_audit_legacy_nested_folder(
+    config: Config,
+    *,
+    parent_name: str = "Hardcore",
+    child_name: str = "Happy Hardcore",
+    export_json: Optional[Path] = None,
+    export_csv: Optional[Path] = None,
+    drive_override: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Read-only audit of a legacy nested Vault folder (e.g. Hardcore/Happy Hardcore).
+
+    Never relocates, renames, creates, or deletes any Drive object.
+    """
+    from ..core.vault_folders import audit_legacy_nested_folder
+
+    drive = _resolve_drive(config, drive_override)
+    if drive is None:
+        print("[✗] Google authentication is required for legacy folder audit.")
+        return {"mode": "error", "error": "authentication_required"}
+    vault_id = str(getattr(config, "vault_folder_id", "") or "").strip()
+    if not vault_id:
+        raise RuntimeError("VAULT_FOLDER_ID must be configured.")
+    report = audit_legacy_nested_folder(
+        drive,
+        vault_id,
+        parent_name=parent_name,
+        child_name=child_name,
+    )
+    print(f"\n=== LEGACY NESTED FOLDER AUDIT (READ-ONLY): {report.get('target_path')} ===")
+    print(f"  Status:                     {report.get('status')}")
+    print(f"  Parent folder IDs:          {report.get('parent_folder_ids')}")
+    print(f"  Legacy folder IDs:          {report.get('legacy_folder_ids')}")
+    print(
+        f"  Direct files / subfolders:  {report.get('child_files_count', 0)} / "
+        f"{report.get('child_folders_count', 0)}"
+    )
+    print("  [!] Read-only audit only. Zero files moved or modified.")
+    _write_json(export_json, report, config)
+    if export_csv is not None:
+        csv_path = Path(export_csv)
+        csv_path.parent.mkdir(parents=True, exist_ok=True)
+        with csv_path.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(
+                handle, fieldnames=["file_id", "name", "kind", "mime_type", "parent_folder_id"]
+            )
+            writer.writeheader()
+            for item in report.get("children") or []:
+                writer.writerow(
+                    {
+                        "file_id": item.get("id", item.get("file_id", "")),
+                        "name": item.get("name", ""),
+                        "kind": item.get("kind", ""),
+                        "mime_type": item.get("mime_type", item.get("mimeType", "")),
+                        "parent_folder_id": item.get("parent_folder_id", ""),
+                    }
+                )
+        print(f"[✓] Wrote CSV {csv_path}")
+    return report
 
 
 @progress_operation("Parent execution", operation_name="parent_execute")

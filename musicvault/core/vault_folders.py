@@ -72,6 +72,41 @@ def folder_key(parent_id: str, folder_name: str) -> str:
     return f"{str(parent_id or '').strip()}:{_norm(canonical_folder_name(folder_name) or folder_name)}"
 
 
+def build_nested_folder_map_verified(
+    drive: Any, parent_folders: Mapping[str, Sequence[str]], *, limit: int = 40
+) -> Tuple[Dict[str, Dict[str, List[str]]], Dict[str, bool]]:
+    """Read direct children of Vault's top-level folders AND track listing completeness per parent.
+
+    Returns ``(nested_map, listing_complete_by_parent_id)``. A failed or ``None`` read marks that
+    parent folder's listing as ``False`` so strict nested policies fail closed instead of mistaking
+    an unreadable folder for an empty one.
+    """
+    nested: Dict[str, Dict[str, List[str]]] = {}
+    complete: Dict[str, bool] = {}
+    checked = 0
+    for _name, ids in (parent_folders or {}).items():
+        for folder_id in list(ids)[:limit]:
+            fid = str(folder_id)
+            if checked >= limit:
+                complete.setdefault(fid, False)
+                return nested, complete
+            checked += 1
+            try:
+                children = drive.get_children_folders(fid)
+            except Exception:
+                complete[fid] = False
+                continue
+            if children is None:
+                complete[fid] = False
+                continue
+            nested[fid] = {
+                str(child_name): [str(i) for i in child_ids if str(i)]
+                for child_name, child_ids in (children or {}).items()
+            }
+            complete[fid] = True
+    return nested, complete
+
+
 def build_nested_folder_map(
     drive: Any, parent_folders: Mapping[str, Sequence[str]], *, limit: int = 40
 ) -> Dict[str, Dict[str, List[str]]]:
@@ -81,22 +116,144 @@ def build_nested_folder_map(
     are omitted rather than guessed; the parent folder remains a valid destination when a subgenre
     folder cannot be proven. At most ``limit`` top-level folders are read.
     """
-    nested: Dict[str, Dict[str, List[str]]] = {}
-    checked = 0
-    for _name, ids in (parent_folders or {}).items():
-        for folder_id in list(ids)[:limit]:
-            if checked >= limit:
-                return nested
-            checked += 1
-            try:
-                children = drive.get_children_folders(str(folder_id)) or {}
-            except Exception:
-                continue
-            nested[str(folder_id)] = {
-                str(child_name): [str(i) for i in child_ids if str(i)]
-                for child_name, child_ids in (children or {}).items()
-            }
+    nested, _complete = build_nested_folder_map_verified(drive, parent_folders, limit=limit)
     return nested
+
+
+def audit_legacy_nested_folder(
+    drive: Any,
+    vault_folder_id: str,
+    *,
+    parent_name: str = "Hardcore",
+    child_name: str = "Happy Hardcore",
+) -> Dict[str, Any]:
+    """Strictly read-only audit of a legacy nested Vault folder (e.g. ``Hardcore/Happy Hardcore``).
+
+    Never creates, moves, renames, or deletes any folder or file. Reports exact folder IDs,
+    ambiguity, completeness, and child file/folder inventory so the operator can inspect legacy
+    placements separately from any active route plan.
+    """
+    root = str(vault_folder_id or "").strip()
+    out: Dict[str, Any] = {
+        "read_only": True,
+        "relocations_performed": 0,
+        "vault_folder_id": root,
+        "target_path": f"{parent_name}/{child_name}",
+        "status": "unknown",
+        "parent_folder_ids": [],
+        "legacy_folder_ids": [],
+        "children": [],
+        "child_files_count": 0,
+        "child_folders_count": 0,
+        "error": "",
+    }
+    if not root:
+        out["status"] = "invalid_vault_root"
+        out["error"] = "vault_folder_id is empty"
+        return out
+    try:
+        top = drive.get_children_folders(root)
+    except Exception as exc:  # noqa: BLE001
+        out["status"] = "read_failed"
+        out["error"] = f"{type(exc).__name__}: {exc}"[:300]
+        return out
+    if top is None:
+        out["status"] = "listing_incomplete"
+        out["error"] = "Vault root folder listing returned None"
+        return out
+
+    parent_matches: List[str] = []
+    for name, ids in top.items():
+        if _norm(name) == _norm(parent_name):
+            parent_matches.extend(str(i) for i in (ids or []) if str(i))
+    parent_matches = list(dict.fromkeys(parent_matches))
+    out["parent_folder_ids"] = parent_matches
+    if not parent_matches:
+        out["status"] = "parent_not_found"
+        return out
+    if len(parent_matches) > 1:
+        out["status"] = "parent_ambiguous"
+        return out
+
+    parent_id = parent_matches[0]
+    try:
+        sub_folders = drive.get_children_folders(parent_id)
+    except Exception as exc:  # noqa: BLE001
+        out["status"] = "read_failed"
+        out["error"] = f"{type(exc).__name__}: {exc}"[:300]
+        return out
+    if sub_folders is None:
+        out["status"] = "listing_incomplete"
+        out["error"] = f"child listing for {parent_name} ({parent_id}) returned None"
+        return out
+
+    legacy_matches: List[str] = []
+    for name, ids in sub_folders.items():
+        if _norm(name) == _norm(child_name):
+            legacy_matches.extend(str(i) for i in (ids or []) if str(i))
+    legacy_matches = list(dict.fromkeys(legacy_matches))
+    out["legacy_folder_ids"] = legacy_matches
+    if not legacy_matches:
+        out["status"] = "legacy_folder_absent"
+        return out
+    if len(legacy_matches) > 1:
+        out["status"] = "legacy_folder_ambiguous"
+        return out
+
+    legacy_id = legacy_matches[0]
+    children_list: List[Dict[str, Any]] = []
+    try:
+        if callable(getattr(drive, "list_children", None)):
+            raw_children = drive.list_children(legacy_id) or []
+            for ch in raw_children:
+                if isinstance(ch, Mapping):
+                    children_list.append(
+                        {
+                            "id": str(ch.get("id") or ""),
+                            "name": str(ch.get("name") or ""),
+                            "mimeType": str(ch.get("mimeType") or ""),
+                        }
+                    )
+        elif callable(getattr(drive, "list_folder_files", None)):
+            raw_children = drive.list_folder_files(legacy_id) or []
+            for ch in raw_children:
+                if isinstance(ch, Mapping):
+                    children_list.append(
+                        {
+                            "id": str(ch.get("id") or ""),
+                            "name": str(ch.get("name") or ""),
+                            "mimeType": str(ch.get("mimeType") or ""),
+                        }
+                    )
+        elif callable(getattr(drive, "list_audio_children", None)):
+            sub_sub = drive.get_children_folders(legacy_id) or {}
+            for sname, sids in sub_sub.items():
+                for sid in sids:
+                    children_list.append({"id": str(sid), "name": str(sname), "mimeType": FOLDER_MIME})
+            for ch in drive.list_audio_children(legacy_id) or []:
+                if isinstance(ch, Mapping):
+                    children_list.append(
+                        {
+                            "id": str(ch.get("id") or ""),
+                            "name": str(ch.get("name") or ""),
+                            "mimeType": str(ch.get("mimeType") or "audio/unknown"),
+                        }
+                    )
+        else:
+            sub_sub = drive.get_children_folders(legacy_id) or {}
+            for sname, sids in sub_sub.items():
+                for sid in sids:
+                    children_list.append({"id": str(sid), "name": str(sname), "mimeType": FOLDER_MIME})
+    except Exception as exc:  # noqa: BLE001
+        out["status"] = "contents_read_failed"
+        out["error"] = f"{type(exc).__name__}: {exc}"[:300]
+        return out
+
+    out["children"] = sorted(children_list, key=lambda x: (x["name"].casefold(), x["id"]))
+    out["child_folders_count"] = sum(1 for c in children_list if c["mimeType"] == FOLDER_MIME)
+    out["child_files_count"] = len(children_list) - out["child_folders_count"]
+    out["status"] = "audited"
+    return out
 
 
 def canonical_destination(parent: str, subgenre: str = "") -> Dict[str, Any]:

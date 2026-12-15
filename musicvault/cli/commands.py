@@ -3224,6 +3224,9 @@ def run_manual_classify(
     config: Config,
     db: Database,
     *,
+    file_ids: Optional[List[str]] = None,
+    ids_file: str = "",
+    owner_taxonomy_policy: Optional[str] = None,
     apply: bool = False,
     approval_hash: str = "",
     journal_path: Optional[Path] = None,
@@ -3251,6 +3254,7 @@ def run_manual_classify(
     if not index.schema_valid:
         raise RuntimeError(f"Tracks schema is not classification-compatible: {index.schema_error}")
 
+    wanted = _load_exact_ids(file_ids, ids_file)
     plan = plan_manual_classification(
         db,
         config,
@@ -3259,9 +3263,17 @@ def run_manual_classify(
         unique_rows_by_id=index.unique_rows_by_id,
         duplicate_ids=index.duplicate_ids,
         missing_id_rows=index.missing_id_rows,
+        file_ids=wanted if (file_ids or ids_file) else None,
+        owner_taxonomy_policy=owner_taxonomy_policy,
     )
     print("\n=== MANUAL CLASSIFICATION (preview only unless --apply) ===")
     print(f"  Rows indexed:               {len(index.unique_rows_by_id)}")
+    if plan.get("allowlist_file_ids") is not None:
+        print(f"  Exact ID allowlist:         {len(plan['allowlist_file_ids'])} ID(s)")
+        print(
+            f"  Other pending rows skipped: "
+            f"{plan['counts'].get('skipped_unselected_intent_rows', 0)}"
+        )
     print(f"  Rows with user intent:      {plan['counts']['rows_with_intent']}")
     print(
         f"  Parent changes / pairs:     {plan['counts']['parent_changes']} / "
@@ -3364,6 +3376,120 @@ def run_manual_subgenre_confirmation(
     if export_json is not None:
         export_safe_json(export_json, payload, config.known_secrets())
         print(f"[\u2713] Exported subgenre confirmation report to {export_json}")
+    return payload
+
+
+def run_manual_parent_confirmation(
+    config: Config,
+    db: Database,
+    *,
+    file_ids: Optional[List[str]] = None,
+    genre: str = "",
+    expected_before_genre: str = "",
+    expected_sheet_row: int = 0,
+    owner_taxonomy_policy: Optional[str] = None,
+    check_sheet: bool = True,
+    apply: bool = False,
+    approval_hash: str = "",
+    journal_path: Optional[Path] = None,
+    export_json: Optional[Path] = None,
+    sheets_override: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Preview (default) or apply a narrow exact-ID parent genre confirmation.
+
+    Reads the live Tracks sheet by default to verify the exact row and current Genre/User Genre
+    before-value, never silently applies other pending manual Sheet choices, preserves original
+    provider evidence, writes only ``USER_LOCKED`` ``genre`` for the allowlisted IDs, and never
+    writes Sheet cells or moves Drive files.
+    """
+    from ..core.manual_classify import (
+        apply_manual_parent_confirmation,
+        plan_manual_parent_confirmation,
+    )
+    from ..services.sheets import SheetsService, _col_letter, validate_and_index_tracks_sheet
+
+    wanted = [str(fid).strip() for fid in (file_ids or []) if str(fid).strip()]
+    if not wanted:
+        raise RuntimeError("At least one exact --file-id is required for manual-parent-confirm.")
+    headers = None
+    raw_rows = None
+    unique_rows_by_id = None
+    if check_sheet:
+        ro_sh = sheets_override
+        if ro_sh is None:
+            creds = GoogleAuthManager(config).get_credentials()
+            if not creds:
+                raise RuntimeError(
+                    "Google authentication is required to verify the exact Tracks row and "
+                    "before-value for manual-parent-confirm."
+                )
+            ro_sh = SheetsService(creds)
+        headers = ro_sh.fetch_header_row(config.sheet_id, "Tracks!1:1")
+        last_col = _col_letter(max(27, len(headers)))
+        raw_rows = ro_sh.fetch_master_rows(config.sheet_id, f"Tracks!A2:{last_col}")
+        index = validate_and_index_tracks_sheet(headers, raw_rows)
+        if not index.schema_valid:
+            raise RuntimeError(f"Tracks schema is not classification-compatible: {index.schema_error}")
+        unique_rows_by_id = index.unique_rows_by_id
+
+    confirmations = [
+        {
+            "file_id": fid,
+            "genre": str(genre).strip(),
+            "expected_before_genre": str(expected_before_genre or "").strip(),
+            "expected_sheet_row": int(expected_sheet_row or 0),
+        }
+        for fid in wanted
+    ]
+    plan = plan_manual_parent_confirmation(
+        db,
+        confirmations,
+        config=config,
+        headers=headers,
+        data_rows=raw_rows,
+        unique_rows_by_id=unique_rows_by_id,
+        allowlist_file_ids=wanted,
+        owner_taxonomy_policy=owner_taxonomy_policy,
+    )
+    print("\n=== MANUAL PARENT CONFIRMATION (preview only unless --apply) ===")
+    print(f"  Allowlisted file IDs:       {len(wanted)}")
+    print(f"  Target parent genre:        {genre}")
+    print(f"  Tracks sheet verified:      {'yes' if plan.get('sheet_checked') else 'no'}")
+    print(
+        f"  Changes / holds:            {plan.get('counts', {}).get('changes', 0)} / "
+        f"{plan.get('counts', {}).get('held', 0)}"
+    )
+    print(f"  Preview hash:               {plan.get('preview_hash')}")
+    for change in plan.get("changes") or []:
+        row_info = f"row {change.get('sheet_row')}" if change.get("sheet_row") else "sheet=n/a"
+        print(
+            f"  [~] {change.get('file_id')} ({row_info}): "
+            f"db={change.get('previous_genre') or '(none)'} "
+            f"sheet={change.get('sheet_genre_before') or '(none)'} "
+            f"-> {change.get('new_parent')} "
+            f"[preview: {(change.get('destination_preview') or {}).get('path') or '(none)'}]"
+        )
+    for hold in plan.get("holds") or []:
+        print(f"  [!] {hold.get('file_id')}: {hold.get('reason')} - {hold.get('detail', '')}")
+    payload: Dict[str, Any] = plan
+    if apply:
+        result = apply_manual_parent_confirmation(
+            db,
+            config,
+            plan,
+            approval_hash=approval_hash,
+            journal_path=str(journal_path) if journal_path else "",
+        )
+        payload = {"plan": plan, "apply": result}
+        if not result.get("applied"):
+            print(f"  [\u2717] Apply refused: {result.get('refused')} - {result.get('detail', '')}")
+        else:
+            print(f"  [\u2713] Locked {result.get('applied_count', 0)} USER_LOCKED parent genre decision(s)")
+            print("      Original provider evidence, other IDs, Sheet cells and Drive files are untouched.")
+            print(f"      Journal: {result.get('journal')}")
+    if export_json is not None:
+        export_safe_json(export_json, payload, config.known_secrets())
+        print(f"[\u2713] Exported parent confirmation report to {export_json}")
     return payload
 
 
@@ -4261,6 +4387,7 @@ def run_routing_explain(
     *,
     file_ids: Optional[List[str]] = None,
     ids_file: str = "",
+    owner_taxonomy_policy: Optional[str] = None,
     export_json: Optional[Path] = None,
     verbose: bool = False,
     quiet: bool = False,
@@ -4269,6 +4396,10 @@ def run_routing_explain(
     from ..core.artist_rules import load_artist_rules as _load_rules
     from ..core.coverage import _disabled_families
     from ..core.manual_state import build_manual_snapshot, snapshot_record
+    from ..core.owner_taxonomy import (
+        normalize_owner_taxonomy_policy,
+        owner_taxonomy_policy_from_config,
+    )
     from ..core.routing import CONTRACT_VERSION, assess_route, explain_route
     from ..core.rules import hdrr_policy_from_config
     from ..core.validation import DEFAULT_MAX_ATTEMPTS, research_state
@@ -4281,6 +4412,11 @@ def run_routing_explain(
     disabled = _disabled_families(config)
     artist_rules = _load_rules(db=db, config=config, active_only=True)
     hdrr_policy = hdrr_policy_from_config(config)
+    eff_org_policy = (
+        normalize_owner_taxonomy_policy(owner_taxonomy_policy)
+        if owner_taxonomy_policy is not None
+        else owner_taxonomy_policy_from_config(config)
+    )
     # Offline surface: durable USER_LOCKED decisions are read, the Tracks sheet is not. The digest
     # therefore explains a route; it is explicitly not an approval digest.
     manual_snapshot = build_manual_snapshot(db, file_ids=wanted)
@@ -4301,6 +4437,7 @@ def run_routing_explain(
                 hdrr_policy=hdrr_policy,
                 manual_state=snapshot_record(manual_snapshot, fid),
                 research_state=state,
+                owner_taxonomy_policy=eff_org_policy,
             )
         except Exception as exc:  # a resolver failure must be reported, never hidden
             records.append(
@@ -4317,6 +4454,7 @@ def run_routing_explain(
     payload = {
         "mode": "read_only_routing_explain",
         "contract_version": CONTRACT_VERSION,
+        "owner_taxonomy_policy": eff_org_policy,
         "network_requests": 0,
         "db_mutations": 0,
         "disabled_provider_families": sorted(disabled),
@@ -4912,8 +5050,11 @@ def run_parent_route_batch_plan(
     max_items: int = 10,
     allowlist_folder_ids: Optional[List[str]] = None,
     mapping_path: Optional[str] = None,
+    owner_taxonomy_policy: Optional[str] = None,
+    enforce_licensing: bool = False,
     export_json: Optional[Path] = None,
     verbose: bool = False,
+    show_progress: bool = True,
     drive_override: Optional[Any] = None,
     sheets_override: Optional[Any] = None,
 ) -> Dict[str, Any]:
@@ -4923,6 +5064,7 @@ def run_parent_route_batch_plan(
         BATCH_HARD_CAP_ITEMS,
         build_parent_route_batch_plan,
     )
+    from .v223 import _planner_progress_printer
 
     if not (1 <= int(max_items) <= BATCH_HARD_CAP_ITEMS):
         raise RuntimeError(f"--max-items must be between 1 and {BATCH_HARD_CAP_ITEMS}.")
@@ -4958,18 +5100,27 @@ def run_parent_route_batch_plan(
         manual_snapshot=manual_snapshot,
         allowlist_folder_ids=allowlist_folder_ids or None,
         folder_mapping=folder_mapping,
+        owner_taxonomy_policy=owner_taxonomy_policy,
+        enforce_licensing=bool(enforce_licensing),
+        progress_callback=_planner_progress_printer(show_progress),
     )
     counts = plan.get("counts") or {}
+    org_policy = str(plan.get("owner_taxonomy_policy") or "default")
+    org_version = str(plan.get("owner_taxonomy_policy_version") or "")
     print("\n=== BULK PARENT ROUTE PLAN (READ-ONLY) ===")
     print(f"  Scope:                      {plan.get('scope', scope)}")
+    print(f"  Owner taxonomy policy:      {org_policy}" + (f" ({org_version})" if org_version else ""))
+    print(f"  Licensing enforcement:      {'on' if plan.get('enforce_licensing') else 'off (disclosed)'}")
     print(f"  Items / already correct:    {counts.get('items', 0)} / {counts.get('already_correct', 0)}")
+    print(f"  Owner taxonomy overrides:   {counts.get('owner_taxonomy_overrides', 0)}")
     print(f"  Holds / deferred:           {counts.get('holds', 0)} / {counts.get('deferred', 0)}")
     print(f"  Batch cap:                  {plan.get('max_items')} (hard cap 25)")
     print(f"  Plan digest:                {plan.get('plan_sha256')}")
     for item in (plan.get("items") or [])[:10]:
         fid = item.get("file_id") if verbose else _mask_file_id(item.get("file_id"))
+        dest_disp = item.get("destination_path") or item.get("destination_name") or item.get("destination_parent_id")
         print(
-            f"    {item.get('route_kind')}: {fid} -> {item.get('destination_name') or item.get('destination_parent_id')}"
+            f"    {item.get('route_kind')}: {fid} [{item.get('parent_genre')}] -> {dest_disp}"
         )
     for hold in (plan.get("holds") or [])[:5]:
         print(f"    held {hold.get('file_id')}: {hold.get('reason')}")

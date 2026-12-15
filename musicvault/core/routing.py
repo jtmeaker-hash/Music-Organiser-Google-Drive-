@@ -37,6 +37,11 @@ from .manual_state import (
     snapshot_gate,
 )
 from .organizer import _vault_parent_folder_key, safe_segment
+from .owner_taxonomy import (
+    POLICY_DEFAULT,
+    normalize_owner_taxonomy_policy,
+    resolve_organisation_route,
+)
 from .progress import DisplayField, STATE_CONFLICT, STATE_MISSING
 from .rules import independent_genre_family_count, is_fuzzy_or_unverified_match
 from .validation import parent_route_eligibility
@@ -177,14 +182,24 @@ def destination_layer(
     subgenre: str = "",
     nested_folders: Optional[Mapping[str, Mapping[str, Sequence[str]]]] = None,
     parent_folder_id_map: Optional[Mapping[str, str]] = None,
+    require_exact_nested: bool = False,
+    vault_listing_complete: bool = True,
+    nested_listing_complete: Optional[Mapping[str, bool]] = None,
+    vault_folder_id: str = "",
 ) -> Dict[str, Any]:
     """Resolve an existing ``Vault/<Parent>`` or ``Vault/<Parent>/<Subgenre>`` folder.
 
     ``vault_folders`` is the Vault root's direct children. ``nested_folders`` optionally maps a
     resolved parent folder id to that folder's direct children, so a matching subgenre folder can be
-    used when it exists. The subgenre is optional: when it is absent, ambiguous or not present, the
-    verified parent folder remains the destination and the file is never flattened out of a correct
-    nested placement. No folder is created, renamed or guessed here.
+    used when it exists. When ``require_exact_nested=False`` (the default), subgenre is optional:
+    when absent or not present, the verified parent folder remains the destination and the file is
+    never flattened out of a correct nested placement.
+
+    When ``require_exact_nested=True`` (e.g. opt-in owner organisation taxonomy routing to
+    ``Hardstyle/Happy Hardcore``), both the unique parent direct child of Vault AND the unique
+    nested child of that exact parent must be proven from complete listings with non-overlapping
+    ancestry; missing, ambiguous, or incomplete folders hold closed and NEVER fall back to root,
+    the parent alone, or any other branch. No folder is created, renamed or guessed here.
     """
     if vault_folders is None:
         return {
@@ -192,8 +207,29 @@ def destination_layer(
             "status": "not_checked",
             "parent_folder_key": "",
             "folder_ids": [],
+            "parent_folder_id": "",
             "destination_id": "",
+            "nested": False,
+            "subgenre": str(subgenre or ""),
+            "require_exact_nested": bool(require_exact_nested),
+            "destination_path": "",
+            "resolved_via_user_map": False,
             "reason": "no live Vault folder map was supplied",
+        }
+    if not vault_listing_complete and require_exact_nested:
+        return {
+            "checked": True,
+            "status": "held_incomplete_vault_listing",
+            "parent_folder_key": "",
+            "folder_ids": [],
+            "parent_folder_id": "",
+            "destination_id": "",
+            "nested": False,
+            "subgenre": str(subgenre or ""),
+            "require_exact_nested": True,
+            "destination_path": f"{parent}/{subgenre}" if (parent and subgenre) else str(parent or ""),
+            "resolved_via_user_map": False,
+            "reason": "Vault root folder listing was incomplete; cannot prove unique custom nested destination",
         }
     if not parent or not safe_segment(parent):
         return {
@@ -201,14 +237,35 @@ def destination_layer(
             "status": "unresolved_parent",
             "parent_folder_key": "",
             "folder_ids": [],
+            "parent_folder_id": "",
             "destination_id": "",
+            "nested": False,
+            "subgenre": str(subgenre or ""),
+            "require_exact_nested": bool(require_exact_nested),
+            "destination_path": "",
+            "resolved_via_user_map": False,
             "reason": "no canonical parent genre to map to a folder",
+        }
+    if require_exact_nested and (not subgenre or not safe_segment(subgenre)):
+        return {
+            "checked": True,
+            "status": "held_missing_custom_nested_destination",
+            "parent_folder_key": _vault_parent_folder_key(parent),
+            "folder_ids": [],
+            "parent_folder_id": "",
+            "destination_id": "",
+            "nested": False,
+            "subgenre": str(subgenre or ""),
+            "require_exact_nested": True,
+            "destination_path": str(parent),
+            "resolved_via_user_map": False,
+            "reason": "custom nested organisation policy requires a valid subgenre folder segment",
         }
     key = _vault_parent_folder_key(parent)
     folder_ids: List[str] = []
     for folder_name, ids in (vault_folders or {}).items():
         if _vault_parent_folder_key(folder_name) == key:
-            folder_ids.extend(str(i) for i in ids)
+            folder_ids.extend(str(i) for i in ids if str(i))
     folder_ids = list(dict.fromkeys(folder_ids))
     # Explicit user-approved parent_folder_id_map may disambiguate multiple verified Vault root-child folders.
     # Never accepts an ID that is not in the live verified direct-child folder_ids list!
@@ -228,24 +285,60 @@ def destination_layer(
     nested_id = ""
     nested_status = ""
     nested_reason = ""
-    if parent_folder_id and subgenre and nested_folders:
-        wanted = _folder_norm(subgenre)
-        matches: List[str] = []
-        for child_name, ids in (nested_folders.get(parent_folder_id) or {}).items():
-            if _folder_norm(child_name) == wanted:
-                matches.extend(str(i) for i in ids if str(i))
-        if len(matches) > 1:
-            nested_status = "held_ambiguous_destination"
-            nested_reason = f"{len(matches)} nested Vault folders match {parent}/{subgenre}"
-        elif matches:
-            nested_id = matches[0]
+    if parent_folder_id and subgenre:
+        if require_exact_nested:
+            parent_children_complete = (
+                nested_folders is not None
+                and parent_folder_id in nested_folders
+                and (
+                    nested_listing_complete is None
+                    or bool(nested_listing_complete.get(parent_folder_id, False))
+                )
+            )
+            if not parent_children_complete:
+                nested_status = "held_incomplete_nested_listing"
+                nested_reason = (
+                    f"direct child listing for {parent!r} ({parent_folder_id}) was unavailable or incomplete; "
+                    f"cannot prove unique {parent}/{subgenre} destination"
+                )
+        if not nested_status and nested_folders:
+            wanted = _folder_norm(subgenre)
+            matches: List[str] = []
+            for child_name, ids in (nested_folders.get(parent_folder_id) or {}).items():
+                if _folder_norm(child_name) == wanted:
+                    matches.extend(str(i) for i in ids if str(i))
+            matches = list(dict.fromkeys(matches))
+            if len(matches) > 1:
+                nested_status = "held_ambiguous_destination"
+                nested_reason = f"{len(matches)} nested Vault folders match {parent}/{subgenre}"
+            elif matches:
+                cand_nested_id = matches[0]
+                if cand_nested_id in (parent_folder_id, str(vault_folder_id or "")):
+                    nested_status = "held_overlapping_ancestry"
+                    nested_reason = (
+                        f"nested destination {cand_nested_id} overlaps with parent or Vault root ancestry"
+                    )
+                else:
+                    nested_id = cand_nested_id
+            elif require_exact_nested:
+                nested_status = "held_missing_custom_nested_destination"
+                nested_reason = (
+                    f"no unique existing {subgenre!r} direct child found under Vault/{parent} "
+                    f"({parent_folder_id}); refusing fallback to parent or root"
+                )
 
     if nested_status:
         status, reason, destination = nested_status, nested_reason, ""
     elif len(folder_ids) > 1:
         status, reason, destination = "held_ambiguous_destination", f"{len(folder_ids)} Vault folders match {parent!r}", ""
     elif not folder_ids:
-        status, reason, destination = "held_missing_destination", f"no existing Vault folder for {parent!r}", ""
+        status = "held_missing_custom_parent" if require_exact_nested else "held_missing_destination"
+        reason = f"no existing Vault folder for {parent!r}"
+        destination = ""
+    elif require_exact_nested and not nested_id:
+        status = "held_missing_custom_nested_destination"
+        reason = f"no verified nested Vault folder for {parent}/{subgenre}"
+        destination = ""
     else:
         target = nested_id or parent_folder_id
         if target in current:
@@ -258,6 +351,7 @@ def destination_layer(
             status, reason, destination = "held_not_allowlisted", "destination is outside the supplied folder allowlist", target
         else:
             status, reason, destination = _DESTINATION_RESOLVED, "", target
+    is_nested = bool(nested_id) and destination == nested_id
     return {
         "checked": True,
         "status": status,
@@ -265,8 +359,10 @@ def destination_layer(
         "folder_ids": folder_ids,
         "parent_folder_id": parent_folder_id,
         "destination_id": destination,
-        "nested": bool(nested_id) and destination == nested_id,
+        "nested": is_nested,
         "subgenre": str(subgenre or ""),
+        "require_exact_nested": bool(require_exact_nested),
+        "destination_path": f"{parent}/{subgenre}" if (is_nested or require_exact_nested) else str(parent),
         "resolved_via_user_map": resolved_via_user_map,
         "reason": reason,
     }
@@ -310,6 +406,19 @@ def _digest_payload(routing: Mapping[str, Any]) -> Dict[str, Any]:
                 (research.get("field_level_detail") or {}).get("parent_evidence_complete")
             ),
         }
+    org = routing.get("organisation") or {}
+    if str(org.get("policy") or POLICY_DEFAULT) != POLICY_DEFAULT or bool(org.get("override_applied")):
+        payload["owner_taxonomy"] = {
+            "policy": str(org.get("policy") or ""),
+            "policy_version": str(org.get("policy_version") or ""),
+            "override_applied": bool(org.get("override_applied")),
+            "org_parent": str(org.get("org_parent") or ""),
+            "org_subgenre": str(org.get("org_subgenre") or ""),
+            "org_path": str(org.get("org_path") or ""),
+            "require_exact_nested": bool(org.get("require_exact_nested")),
+            "parent_folder_id": str(destination.get("parent_folder_id") or ""),
+            "destination_id": str(destination.get("destination_id") or ""),
+        }
     return payload
 
 
@@ -341,6 +450,10 @@ def assess_route(
     nested_folders: Optional[Mapping[str, Mapping[str, Sequence[str]]]] = None,
     folder_mapping: Optional[Mapping[str, Any]] = None,
     parent_folder_id_map: Optional[Mapping[str, str]] = None,
+    owner_taxonomy_policy: Optional[str] = None,
+    vault_listing_complete: bool = True,
+    nested_listing_complete: Optional[Mapping[str, bool]] = None,
+    vault_folder_id: str = "",
 ) -> Dict[str, Any]:
     """Return the layered, read-only routing decision for one track.
 
@@ -498,10 +611,31 @@ def assess_route(
         },
     }
 
+    # Separate musical classification from optional opt-in owner organisation routing.
+    # Original provider evidence and musical labels in ``metadata`` are never relabeled.
+    norm_org_policy = normalize_owner_taxonomy_policy(owner_taxonomy_policy)
+    organisation = resolve_organisation_route(
+        policy=norm_org_policy,
+        parent_eligible=bool(parent_ok),
+        musical_parent=parent,
+        musical_subgenre=str(subgenre_entry.get("value") or ""),
+        raw_genre_label=str(genre_entry.get("value") or ""),
+        manual_locked_genre=manual_layer.get("locked_genre") or "",
+        manual_locked_subgenre=manual_layer.get("locked_subgenre") or "",
+        manual_ok=bool(manual_ok),
+    )
+    routing["organisation"] = organisation
+
     # An operator-approved mapping resolves an ambiguous raw label to a canonical destination. It
     # affects only where the file would go; parent-route eligibility still uses the stored evidence.
-    destination_parent, destination_subgenre = parent, str(subgenre_entry.get("value") or "")
-    if folder_mapping:
+    destination_parent = str(organisation["org_parent"]) if organisation["override_applied"] else parent
+    destination_subgenre = (
+        str(organisation["org_subgenre"])
+        if organisation["override_applied"]
+        else str(subgenre_entry.get("value") or "")
+    )
+    require_exact_nested = bool(organisation.get("require_exact_nested"))
+    if folder_mapping and not organisation["override_applied"]:
         from .vault_folders import normalize_folder_mapping
 
         normalized_mapping = normalize_folder_mapping(folder_mapping)
@@ -524,6 +658,10 @@ def assess_route(
         subgenre=destination_subgenre,
         nested_folders=nested_folders,
         parent_folder_id_map=parent_folder_id_map,
+        require_exact_nested=require_exact_nested,
+        vault_listing_complete=bool(vault_listing_complete),
+        nested_listing_complete=nested_listing_complete,
+        vault_folder_id=str(vault_folder_id or ""),
     )
     routing["destination"] = destination
 
@@ -589,6 +727,13 @@ def explain_route(routing: Mapping[str, Any]) -> List[str]:
         f"approval: {'eligible' if approval.get('eligible') else 'held'} ({approval.get('reason') or '-'})",
         f"execution: {'eligible' if execution.get('eligible') else 'held'} ({execution.get('reason') or '-'})",
     ]
+    org = routing.get("organisation") or {}
+    if org.get("override_applied"):
+        lines.append(
+            f"organisation: policy={org.get('policy')} ({org.get('policy_version')}) "
+            f"musical={org.get('musical_parent') or '-'}/{org.get('musical_subgenre') or '-'} -> "
+            f"org_path={org.get('org_path') or '-'}"
+        )
     excluded = evidence.get("excluded") or {}
     if excluded.get("total"):
         reasons = ", ".join(f"{k}={v}" for k, v in (excluded.get("by_reason") or {}).items())

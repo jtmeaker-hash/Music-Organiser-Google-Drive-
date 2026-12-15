@@ -33,6 +33,7 @@ from .cli.commands import (
     run_parent_route_plan,
     run_sheet_row_repair,
     run_manual_classify,
+    run_manual_parent_confirmation,
     run_manual_subgenre_confirmation,
     run_metadata_report,
     run_pilot_reconcile,
@@ -88,6 +89,7 @@ from .cli.v225 import (
 )
 from .cli.wizard import run_setup_wizard
 from .cli.v223 import (
+    run_audit_legacy_nested_folder,
     run_completion_dashboard,
     run_eligibility_comparison,
     run_evidence_recovery_apply,
@@ -426,10 +428,44 @@ def build_parser() -> argparse.ArgumentParser:
             "cell and moves no file."
         ),
     )
+    mc_p.add_argument("--file-id", action="append", default=[], help="Restrict to exact Drive file IDs (repeatable)")
+    mc_p.add_argument("--ids-file", type=str, default="", help="UTF-8 file with one exact file ID per line")
+    mc_p.add_argument(
+        "--owner-taxonomy-policy",
+        choices=("default", "hardstyle_happy_hardcore"),
+        default=None,
+        help="Optional opt-in owner organisation taxonomy policy for destination preview",
+    )
     mc_p.add_argument("--apply", action="store_true", help="Persist previewed classifications as USER_LOCKED decisions")
     mc_p.add_argument("--approval-hash", type=str, default="", help="Exact preview hash printed by the preview")
     mc_p.add_argument("--journal", type=str, default="", help="UTF-8 JSONL journal path (required to apply)")
     mc_p.add_argument("--export-json", type=str, default="", help="Export the preview/apply report to UTF-8 JSON")
+
+    # manual-parent-confirm (narrow exact-ID operator confirmation of parent genre without touching other rows)
+    mpc_p = subparsers.add_parser(
+        "manual-parent-confirm",
+        help="Preview or lock an explicit manual parent genre for exact allowlisted file IDs",
+        description=(
+            "Narrow exact-ID parent genre confirmation workflow. Reads the Tracks sheet to check "
+            "the exact row and current before-value, never silently applies other pending manual "
+            "Sheet rows, keeps original provider evidence untouched, writes only USER_LOCKED genre "
+            "for allowlisted IDs, and never writes Sheet cells or moves Drive files."
+        ),
+    )
+    mpc_p.add_argument("--file-id", action="append", default=[], help="Exact full Drive file ID (repeatable, allowlisted)")
+    mpc_p.add_argument("--genre", type=str, required=True, help="Configured canonical parent genre to confirm")
+    mpc_p.add_argument("--expected-before-genre", type=str, default="", help="Fail-closed check against observed before-genre")
+    mpc_p.add_argument("--expected-sheet-row", type=int, default=0, help="Fail-closed check against exact Tracks row number")
+    mpc_p.add_argument(
+        "--owner-taxonomy-policy",
+        choices=("default", "hardstyle_happy_hardcore"),
+        default=None,
+        help="Optional opt-in owner organisation taxonomy policy for destination preview",
+    )
+    mpc_p.add_argument("--apply", action="store_true", help="Persist previewed parent genre as USER_LOCKED")
+    mpc_p.add_argument("--approval-hash", type=str, default="", help="Exact preview hash being approved")
+    mpc_p.add_argument("--journal", type=str, default="", help="UTF-8 JSONL journal path (required to apply)")
+    mpc_p.add_argument("--export-json", type=str, default="", help="Export the preview/apply report")
 
     # manual-subgenre-confirm (general operator confirmation of one subgenre without touching genre)
     msc_p = subparsers.add_parser(
@@ -662,6 +698,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rex_p.add_argument("--file-id", action="append", default=[], help="Exact full Drive file ID (repeatable)")
     rex_p.add_argument("--ids-file", type=str, default="", help="UTF-8 file with one exact file ID per line")
+    rex_p.add_argument(
+        "--owner-taxonomy-policy",
+        choices=("default", "hardstyle_happy_hardcore"),
+        default=None,
+        help="Optional opt-in owner organisation taxonomy policy (default: config or 'default')",
+    )
     rex_p.add_argument("--export-json", type=str, default="", help="Export the explanation to UTF-8 JSON")
     rex_p.add_argument("--verbose", action="store_true", help="Show full Drive file IDs")
     rex_p.add_argument("--quiet", action="store_true", help="Suppress per-track rendering (exports unchanged)")
@@ -789,6 +831,17 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="Operator-approved alias mapping JSON for ambiguous destinations (bound into the plan digest)",
     )
+    prb_p.add_argument(
+        "--owner-taxonomy-policy",
+        choices=("default", "hardstyle_happy_hardcore"),
+        default=None,
+        help="Opt-in owner organisation taxonomy policy (default preserves existing behaviour)",
+    )
+    prb_p.add_argument(
+        "--enforce-licensing",
+        action="store_true",
+        help="Enforce cleared provider licensing gates when planning (disclosed in preview)",
+    )
     prb_p.add_argument("--export-json", type=str, default="", help="Save the exact plan to review and approve")
     prb_p.add_argument("--verbose", action="store_true", help="Show full Drive file IDs")
 
@@ -836,6 +889,25 @@ def build_parser() -> argparse.ArgumentParser:
     mpp_p.add_argument("--limit", type=int, default=0, help="Item cap for pilot/custom mode (0 = all)")
     mpp_p.add_argument("--scope", choices=("source", "vault", "all"), default="all")
     mpp_p.add_argument("--file-id", action="append", default=[], help="Restrict to exact Drive IDs (repeatable)")
+    mpp_p.add_argument("--ids-file", type=str, default="", help="UTF-8 file with one exact file ID per line")
+    mpp_p.add_argument("--manifest", type=str, default="", help="Owner approval manifest JSON supplying exact file IDs")
+    mpp_p.add_argument(
+        "--manifest-disposition",
+        type=str,
+        default="",
+        help="Optional disposition filter when loading IDs from --manifest (e.g. hold_custom_nested_route)",
+    )
+    mpp_p.add_argument(
+        "--owner-taxonomy-policy",
+        choices=("default", "hardstyle_happy_hardcore"),
+        default=None,
+        help="Opt-in owner organisation taxonomy policy (default preserves existing behaviour)",
+    )
+    mpp_p.add_argument(
+        "--enforce-licensing",
+        action="store_true",
+        help="Enforce cleared provider licensing gates when planning (disclosed in preview)",
+    )
     mpp_p.add_argument(
         "--legacy-eligibility",
         dest="field_level",
@@ -843,7 +915,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Require terminal research (v2.2.2 behaviour) instead of field-level eligibility",
     )
     mpp_p.add_argument("--export-json", type=str, default="", help="Save the exact master plan for review")
+    mpp_p.add_argument("--export-csv", type=str, default="", help="Save a flat UTF-8 CSV summary of the master plan")
     mpp_p.add_argument("--verbose", action="store_true")
+
+    alnf_p = subparsers.add_parser(
+        "audit-legacy-nested-folder",
+        help="Read-only audit of a legacy nested Vault folder (e.g. Hardcore/Happy Hardcore)",
+        description=(
+            "Inspects a legacy nested Vault folder (default: Hardcore/Happy Hardcore) strictly "
+            "read-only and reports exact folder IDs, direct files and subfolders. Never relocates, "
+            "renames, creates or deletes any Drive object."
+        ),
+    )
+    alnf_p.add_argument("--parent-name", type=str, default="Hardcore", help="Parent Vault folder name (default: Hardcore)")
+    alnf_p.add_argument("--child-name", type=str, default="Happy Hardcore", help="Nested child folder name (default: Happy Hardcore)")
+    alnf_p.add_argument("--export-json", type=str, default="", help="Export read-only audit JSON")
+    alnf_p.add_argument("--export-csv", type=str, default="", help="Export read-only audit CSV")
 
     mpe_p = subparsers.add_parser(
         "master-parent-execute",
@@ -1956,12 +2043,32 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
             mc_res = run_manual_classify(
                 config,
                 db,
+                file_ids=args.file_id or None,
+                ids_file=args.ids_file,
+                owner_taxonomy_policy=args.owner_taxonomy_policy,
                 apply=args.apply,
                 approval_hash=args.approval_hash,
                 journal_path=Path(args.journal) if args.journal else None,
                 export_json=Path(args.export_json) if args.export_json else None,
             )
             if args.apply and not (mc_res.get("apply") or {}).get("applied"):
+                return 1
+            return 0
+        elif args.command == "manual-parent-confirm":
+            mpc_res = run_manual_parent_confirmation(
+                config,
+                db,
+                file_ids=args.file_id or None,
+                genre=args.genre,
+                expected_before_genre=args.expected_before_genre,
+                expected_sheet_row=args.expected_sheet_row,
+                owner_taxonomy_policy=args.owner_taxonomy_policy,
+                apply=args.apply,
+                approval_hash=args.approval_hash,
+                journal_path=Path(args.journal) if args.journal else None,
+                export_json=Path(args.export_json) if args.export_json else None,
+            )
+            if args.apply and not (mpc_res.get("apply") or {}).get("applied"):
                 return 1
             return 0
         elif args.command == "manual-subgenre-confirm":
@@ -2182,6 +2289,7 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 db,
                 file_ids=args.file_id,
                 ids_file=args.ids_file,
+                owner_taxonomy_policy=args.owner_taxonomy_policy,
                 export_json=Path(args.export_json) if args.export_json else None,
                 verbose=args.verbose,
                 quiet=args.quiet,
@@ -2270,6 +2378,8 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 max_items=args.max_items,
                 allowlist_folder_ids=args.allow_folder_id or None,
                 mapping_path=args.mapping or None,
+                owner_taxonomy_policy=args.owner_taxonomy_policy,
+                enforce_licensing=bool(args.enforce_licensing),
                 export_json=Path(args.export_json) if args.export_json else None,
                 verbose=args.verbose,
             )
@@ -2310,12 +2420,27 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 scope=args.scope,
                 field_level=args.field_level,
                 file_ids=args.file_id or None,
+                ids_file=args.ids_file,
+                manifest_path=Path(args.manifest) if args.manifest else None,
+                manifest_disposition=args.manifest_disposition,
+                owner_taxonomy_policy=args.owner_taxonomy_policy,
+                enforce_licensing=bool(args.enforce_licensing),
                 export_json=Path(args.export_json) if args.export_json else None,
+                export_csv=Path(args.export_csv) if args.export_csv else None,
                 verbose=args.verbose,
             )
             if mpp_res.get("mode") == "error":
                 return 1
             return 0 if (mpp_res.get("counts") or {}).get("items") else 1
+        elif args.command == "audit-legacy-nested-folder":
+            alnf_res = run_audit_legacy_nested_folder(
+                config,
+                parent_name=args.parent_name,
+                child_name=args.child_name,
+                export_json=Path(args.export_json) if args.export_json else None,
+                export_csv=Path(args.export_csv) if args.export_csv else None,
+            )
+            return 1 if alnf_res.get("mode") == "error" else 0
         elif args.command == "master-parent-execute":
             mpe_res = run_master_parent_execute(
                 config,
