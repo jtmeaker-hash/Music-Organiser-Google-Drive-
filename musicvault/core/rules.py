@@ -77,7 +77,10 @@ def is_fuzzy_or_unverified_match(candidate: Candidate) -> bool:
     return bool(mk.startswith("fuzzy") or mk in _FUZZY_OR_UNVERIFIED_MATCH_KINDS)
 
 
-RECORDING_IDENTITY_ACCEPTED = frozenset({"ISRC supported", "Duration supported"})
+WEB_EXACT_VERIFICATION = "Exact title/artist match"
+RECORDING_IDENTITY_ACCEPTED = frozenset(
+    {"ISRC supported", "Duration supported", WEB_EXACT_VERIFICATION}
+)
 
 
 def candidate_identity_rejected(candidate: Candidate) -> bool:
@@ -307,7 +310,7 @@ def enrich_candidate_evidence_metadata(
     }
     ev_origin = str(smeta.get("evidence_origin") or origin_defaults.get(fam, f"{fam}_catalogue"))
     m_conf = (candidate.match_confidence or "").strip() or (
-        "exact" if (candidate.verification or "") in ("ISRC supported", "Duration supported") else "text_only"
+        "exact" if (candidate.verification or "") in RECORDING_IDENTITY_ACCEPTED else "text_only"
     )
     return {
         "provider": candidate.provider,
@@ -871,7 +874,7 @@ def candidate_field_values(
             and v_status.casefold() == "identity mismatch"
         )
         if (
-            v_status not in ("ISRC supported", "Duration supported")
+            v_status not in RECORDING_IDENTITY_ACCEPTED
             and not track_level_hdrr_genre
             and not local_acoustic_self
         ):
@@ -1179,7 +1182,7 @@ def build_track_proposal(
                     "source_family": fam, "genre": cg, "subgenre": cs, "raw": ev_rec["raw_labels"],
                     "reason": "unknown_genre_provenance_hint_only",
                 })
-            elif (c.verification or "") not in ("ISRC supported", "Duration supported"):
+            elif (c.verification or "") not in RECORDING_IDENTITY_ACCEPTED:
                 non_promotion_hints.append({
                     "source_family": fam, "genre": cg, "subgenre": cs, "raw": ev_rec["raw_labels"],
                     "reason": f"identity_unverified_{c.verification or 'text_only'}",
@@ -1463,7 +1466,7 @@ def build_track_proposal(
     # Recording identity confidence evaluated separately from genre provenance
     rec_verified_ev = [
         ev for ev in candidate_evidence_records
-        if ev["identity_verification"] in ("ISRC supported", "Duration supported")
+        if ev["identity_verification"] in RECORDING_IDENTITY_ACCEPTED
         and ev["source_family"] != "wikidata"
         and ev["version_compatible"]
         and ev["match_confidence"] not in _FUZZY_OR_UNVERIFIED_MATCH_KINDS
@@ -1701,7 +1704,7 @@ def field_decision(candidates: List[Candidate], field: str, proposed_value: Any)
                 # proposed at MEDIUM for review. Without catalogue corroboration it is never HIGH.
                 return ("MEDIUM", "standalone local acoustic key above standalone certainty gate (no catalogue corroboration)")
             return ("LOW", "standalone or embedded-only acoustic key held awaiting independent reliable corroboration")
-        if len(families) >= 2 and all(x[2] in ("ISRC supported", "Duration supported") for x in matched):
+        if len(families) >= 2 and all(x[2] in RECORDING_IDENTITY_ACCEPTED for x in matched):
             return ("HIGH", "independent recording-supported agreement: " + ", ".join(sorted(families)))
         return ("MEDIUM", "single matched provider: " + ", ".join(sorted(families)))
 
@@ -1813,7 +1816,7 @@ def field_decision(candidates: List[Candidate], field: str, proposed_value: Any)
         indep_count = independent_genre_family_count(families)
         # Also block promotion if any recording-verified candidate carries a contradictory subgenre under parent_g
         for c in candidates:
-            if (c.verification or "") not in ("ISRC supported", "Duration supported"):
+            if (c.verification or "") not in RECORDING_IDENTITY_ACCEPTED:
                 continue
             if not _candidate_version_compatible(query_meta, c):
                 continue

@@ -115,6 +115,33 @@ PROVIDER_LICENSING_REGISTRY: Dict[str, Dict[str, Any]] = {
             "external dataset export. Paid Tier permits ongoing personal retention while subscription is active."
         ),
     },
+    "tunebat": {
+        "status": "SERPER_DISCOVERED_PUBLIC_SOURCE",
+        "license": "Public web search result text (Serper transport); no direct scraping",
+        "allows_raw_cache": False,
+        "allows_permanent_sheet_write": True,
+        "requires_explicit_clearance": True,
+        "permitted_sheet_fields": ("bpm", "key"),
+        "summary": "Requires explicit SERPER_TERMS_CLEARED clearance before BPM/key Sheet writes.",
+    },
+    "beatport": {
+        "status": "SERPER_DISCOVERED_PUBLIC_SOURCE",
+        "license": "Public web search result text (Serper transport); no direct API or scraping",
+        "allows_raw_cache": False,
+        "allows_permanent_sheet_write": True,
+        "requires_explicit_clearance": True,
+        "permitted_sheet_fields": ("bpm", "key", "genre", "subgenre", "label", "isrc", "catalogue_number", "release_date", "release_title", "duration"),
+        "summary": "Requires explicit SERPER_TERMS_CLEARED clearance; direct Beatport API remains partner-only.",
+    },
+    "songbpm": {
+        "status": "SERPER_DISCOVERED_PUBLIC_SOURCE",
+        "license": "Public web search result text (Serper transport); no direct scraping",
+        "allows_raw_cache": False,
+        "allows_permanent_sheet_write": True,
+        "requires_explicit_clearance": True,
+        "permitted_sheet_fields": ("bpm", "key"),
+        "summary": "Requires explicit SERPER_TERMS_CLEARED clearance before BPM/key Sheet writes.",
+    },
     "wikidata": {
         "status": "VERIFIED_OPEN_CC0_HINT_ONLY",
         "license": "CC0 1.0 Universal",
@@ -193,6 +220,14 @@ def verify_provider_licensing(
             )
         return True, "Cleared under active SonoVault Paid Plan (subject to periodic refresh)"
 
+    if fam in ("tunebat", "beatport", "songbpm"):
+        if config.get_bool("SERPER_TERMS_CLEARED", False):
+            return True, f"Cleared via explicit SERPER_TERMS_CLEARED operator assertion ({fam})"
+        return False, (
+            f"Blocked: Serper-discovered source '{fam}' needs explicit SERPER_TERMS_CLEARED=True "
+            "before permanent Sheet writes"
+        )
+
     if fam == "audiometa":
         if config.get_bool("ALLOW_UNVERIFIED_TERMS_OVERRIDE", False):
             return True, "Cleared via explicit ALLOW_UNVERIFIED_TERMS_OVERRIDE operator assertion"
@@ -231,6 +266,12 @@ def resolve_cleared_families(
                 requested.append(fam)
     elif config is not None:
         requested = _parse_provider_list(config.get("TERMS_CLEARED_PROVIDERS", ""))
+        # v2.2.10: explicit SERPER_TERMS_CLEARED asserts operator clearance for Serper-discovered
+        # public sources; each is still verified through verify_provider_licensing below.
+        if bool(getattr(config, "serper_terms_cleared", False)):
+            for serper_fam in ("tunebat", "beatport", "songbpm"):
+                if serper_fam not in requested:
+                    requested.append(serper_fam)
 
     for fam, reg in PROVIDER_LICENSING_REGISTRY.items():
         if fam in ALWAYS_OPEN_FAMILIES:

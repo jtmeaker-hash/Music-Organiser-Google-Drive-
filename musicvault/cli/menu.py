@@ -87,6 +87,7 @@ from .v225 import (
     run_work_report,
 )
 from .ai_verify import run_ai_status, run_ai_verify
+from .serper import run_serper_research, run_serper_status
 from .legacy_review import (
     run_legacy_audit,
     run_legacy_reconcile_preview,
@@ -973,6 +974,9 @@ def _print_advanced_menu(width: int) -> None:
     print("  AI KEY VERIFICATION (optional, free-only, read-only)")
     print("  69. AI status: OpenRouter key/quota diagnostics & cache stats")
     print("  70. AI verify: key-first offline preview / bounded free-only run")
+    print("  GOOGLE METADATA RECOVERY (Serper, read-only)")
+    print("  71. Google metadata status: key presence & cache stats")
+    print("  72. Google metadata recovery: dry-run / bounded research")
     print("-" * width)
 
 
@@ -1007,14 +1011,14 @@ def main_menu(config: Config, db: Database) -> None:
             print("  25. Routing: Execute approved parent batch (<=25 files, read-back)")
             print("  20. Backup: Verified SQLite database backup (non-destructive)")
             print("  19. Status, licensing & exports diagnostics")
-            print("   a. Advanced / legacy tools (1-70: 66-68 Legacy, 69-70 AI Verify)")
+            print("   a. Advanced / legacy tools (1-72: 71-72 Google Metadata)")
             print("   0. Exit")
             print("=" * width)
 
-            choice = input("Select an option [60/61/62/56/25/20/19/a/0 or 1-70]: ").strip().lower()
+            choice = input("Select an option [60/61/62/56/25/20/19/a/0 or 1-72]: ").strip().lower()
             if choice == "a":
                 _print_advanced_menu(width)
-                choice = input("Select legacy/advanced option [0-70]: ").strip().lower()
+                choice = input("Select legacy/advanced option [0-72]: ").strip().lower()
             if choice in ("0", "q", "exit"):
                 print("\nExiting MusicVault. Checkpoints are preserved.\n")
                 break
@@ -1465,8 +1469,32 @@ def main_menu(config: Config, db: Database) -> None:
                     config,
                 )
                 _pause()
+            elif choice == "71":
+                _safe("Google metadata status", lambda: run_serper_status(config), config)
+                _pause()
+            elif choice == "72":
+                fld = _ask("Fields: all / bpm-key / genre / release / bpm / key", "all").lower()
+                scp = _ask("Scope: all / source / vault", "all").lower()
+                lim = int(_ask("Limit (default 10)", "10") or "10")
+                net = _confirm("Allow bounded Serper Google network calls (default No = dry-run)")
+                cap = int(_ask("Per-run credit cap (default 25)", "25") or "25")
+                _safe(
+                    "Google metadata recovery",
+                    lambda: run_serper_research(
+                        config,
+                        db,
+                        fields=fld,
+                        scope=scp,
+                        limit=lim,
+                        allow_network=net,
+                        max_credits=cap,
+                        export=True,
+                    ),
+                    config,
+                )
+                _pause()
             else:
-                print("[!] Enter a valid option number (0-70).")
+                print("[!] Enter a valid option number (0-72).")
         except (KeyboardInterrupt, EOFError):
             print("\n[i] Interrupted cleanly. Checkpoints preserved.\n")
             break

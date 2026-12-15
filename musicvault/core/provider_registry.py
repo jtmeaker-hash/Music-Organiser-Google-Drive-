@@ -306,6 +306,30 @@ PROVIDERS: Tuple[ProviderCapability, ...] = (
         ),
     ),
     ProviderCapability(
+        key="serper",
+        label="Serper Google Search (discovery transport)",
+        source_family="serper",
+        fields=(FIELD_GENRE, FIELD_SUBGENRE, FIELD_BPM, FIELD_KEY, FIELD_ISRC, FIELD_DURATION, FIELD_IDENTITY),
+        availability=AVAILABILITY_AVAILABLE,
+        persistence=PERSISTENCE_TERMS_GATED,
+        coverage_hard_dance=COVERAGE_UNKNOWN,
+        identity="search_transport",
+        licence="Serper API returns public Google result text; underlying source is the provenance",
+        requires_credential=True,
+        credential_setting="SERPER_API_KEY",
+        credential_attribute="serper_api_key",
+        rate_limit="Credits per individual query; configurable batch and per-run cap",
+        docs_url="https://serper.dev/",
+        key_confidence_ceiling="MEDIUM",
+        notes=(
+            "Default first EXTERNAL discovery provider when SERPER_ENABLED is on. Serper is a "
+            "transport, not an independent metadata authority: provenance is the underlying source "
+            "domain, and a single exact source yields a MEDIUM candidate at best. Direct scrapers "
+            "for Beatport/TuneBat remain unavailable."
+        ),
+        caution="Underlying source clearance (SERPER_TERMS_CLEARED) is required for permanent Sheet writes.",
+    ),
+    ProviderCapability(
         key="tunebat",
         label="TuneBat",
         source_family="tunebat",

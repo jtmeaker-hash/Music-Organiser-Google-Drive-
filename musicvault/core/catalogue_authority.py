@@ -58,6 +58,7 @@ ORIGIN_GROUPS: Dict[str, str] = {
     "beatport": "beatport",
     "tunebat": "aggregator_bpm",
     "getsongbpm": "aggregator_bpm",
+    "songbpm": "aggregator_bpm",
     "wikidata": "wikidata",
     "local_acoustic": "local_acoustic",
     "embedded": "embedded",
@@ -194,11 +195,13 @@ def recording_identity(
     mbid: Any = "",
     duration: Any = None,
     release_duration: Any = None,
+    exact_match: bool = False,
 ) -> Dict[str, Any]:
     """Assess recording identity for one observation.
 
     A verified identifier (ISRC or MBID) is HIGH. An exact artist/title/version match corroborated by
-    duration is MEDIUM. Anything else is LOW and cannot resolve a field.
+    duration is MEDIUM. A documented exact artist/title/version match from an accepted track-specific
+    source (``exact_match=True``) is also MEDIUM, never HIGH. Anything else is LOW.
     """
     isrc_text = str(isrc or "").strip().upper()
     mbid_text = str(mbid or "").strip().lower()
@@ -210,6 +213,9 @@ def recording_identity(
     elif artist_norm and title_norm and corroboration is True:
         level = LEVEL_MEDIUM
         reason = "exact_artist_title_version_with_duration"
+    elif artist_norm and title_norm and exact_match:
+        level = LEVEL_MEDIUM
+        reason = "exact_artist_title_version_match"
     elif artist_norm and title_norm:
         level = LEVEL_LOW
         reason = "artist_title_without_duration_corroboration"

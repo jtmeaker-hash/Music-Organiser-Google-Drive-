@@ -1,5 +1,79 @@
 # Changelog
 
+## v2.2.10 RC3 Integration Candidate (`candidate/v2210-rc3-serper-integration`)
+
+Offline integration candidate on the verified Sheet authority repair tree
+(`candidate/v229-sheet-authority-repair`, `26ee0abb00840a7e59559d407359004065806557`), which
+contains `release/v2.2.9-rc3` (`65688ce3fb0323082fbabb156af7752150c098e5`) and the local v0.3.0
+move-review work. The Serper delta from `freebuff/v2210-serper`
+(`59d0edfb127c9f6fb047bdff5d9fe53a6c24f315`) is ported onto that tree. Package version remains
+`2.2.8.1`; schema remains `4`; no new dependency and no production write. Live Serper validation
+is **NOT RUN**; 0 credits were spent. Production gate remains **HOLD**. See
+`docs/REPORT_v2210_RC3_SERPER_INTEGRATION.md`.
+
+### Added
+
+- Serper transport, universal extraction, cache/ledger/checkpoint workflow, CLI commands
+  `serper-status` / `serper-research` and advanced menu options 71–72, with the same read-only and
+  credit-cap rules as the RC2-based candidate.
+- RC3 integration tests for the terms gate, typed BPM/key planning, manual key locks and the
+  disabled feature flag (`tests/test_v2210_rc3_serper_integration.py`).
+
+### Verification
+
+- Serper focused: 23 passed. RC3+Serper integration: 4 passed. Sheet authority: 8 passed. Local app
+  v0.3.0: 8 passed. Acoustic/ffmpeg: 8 passed.
+- Full integrated suite: **1726 passed, 0 failed, 1 warning in 285.60s** with ffmpeg 9.0.2. The
+  warning is the existing FastAPI/Starlette `httpx` deprecation warning. No test was skipped or
+  weakened.
+
+## v2.2.10 Candidate (`freebuff/v2210-serper`) — Serper Google Search Metadata Intelligence
+
+Read-only-first, opt-in universal metadata discovery built on `release/v2.2.9-rc2`
+(`7afa690864137fa4c002fb3fea0a6c6cb42cbb7c`). Serper is the first external discovery transport
+for missing/disputed catalogue fields when explicitly enabled (`SERPER_ENABLED=True`) and
+configured (`SERPER_API_KEY`). Package version intentionally remains `2.2.8.1`; `SCHEMA_VERSION = 4`
+and all existing queue/serialization contracts are unchanged. No new dependencies, no live Serper
+calls, 0 credits spent and no production/Sheet/Drive/AI/acoustic mutations. Live test NOT RUN.
+This is a **candidate**, not a release. See `docs/REPORT_v2.2.10_SERPER.md`.
+
+### Added
+
+- **Serper transport & credit ledger (`musicvault/providers/serper.py`)**: bounded search with
+  single-object/array batch contract mapped by `searchParameters.q` echo, explicit per-query
+  errors, stop on 401/403/402/429, bounded retries with jitter and `Retry-After`, separate
+  reported/estimated/uncertain credit counters, hard per-run cap, secret registration and
+  redaction. No live account balance is invented.
+- **Universal deterministic extraction (`musicvault/core/serper_extract.py`)**: 14-field public
+  inventory; BPM integer rules; 24 Camelot keys with musical↔Camelot cross-check and no mode
+  inference; exact title+artist+version identity; source-aware URL/domain boundaries; strict
+  deterministic parsers; untrusted-text/HTML neutralization; single exact origin capped at MEDIUM.
+- **Cache/replay/resume workflow (`musicvault/core/serper_workflow.py`)**: normalized
+  query+locale+options+policy cache key, positive/negative TTL, no caching of transient errors,
+  atomic exports/cache/checkpoint under `<export-root>/serper_metadata_ledger/`, offline replay and
+  resume, exact file-ID allowlist, membership/quarantine/identity holds, manual locks and
+  unresolved conflicts, shared field-contract Sheet-plan eligibility for only `bpm`/`key`/`genre`/
+  `subgenre`, evidence-only other fields, progress counters and JSON/CSV export via existing export
+  manager.
+- **CLI & menu**: `musicvault serper-status` and `musicvault serper-research` (dry-run default,
+  explicit `--allow-network`, SQLite `mode=ro`), plus non-colliding advanced menu options 71–72
+  (≤76 chars). `musicvault/core/researcher.py` consumes accepted Serper evidence only under
+  `SERPER_ENABLED=True`, preserving exact web verification through the existing verifier.
+- **Licensing/authority integration**: Serper capability registry entry; explicit clearance-gated
+  registry entries for Serper-discovered public sources (`tunebat`, `beatport`, `songbpm`) requiring
+  `SERPER_TERMS_CLEARED=True` before permanent Sheet planning; exact-match recording identity
+  yields MEDIUM; accepted verification label `Exact title/artist match`.
+- **Configuration/docs/tests**: `.env.example` Serper block, `config.py` Serper settings and secret
+  redaction, `tests/test_v2210_serper_metadata.py` with 23 offline tests and fixtures A–F
+  (observed vs synthetic marked), and `docs/REPORT_v2.2.10_SERPER.md` with owner Stage A/B/C steps.
+
+### Verification
+
+- Focused: 23 passed.
+- Full suite: 1658 passed, 2 failed — both pre-existing environment failures in
+  `tests/test_v206_acoustic_licensing_and_orchestration.py` requiring an ffmpeg binary absent in
+  this VM. No test was skipped or weakened.
+
 ## v2.2.9 RC2 (`release/v2.2.9-rc2`) — Targeted Corrections Only
 
 Corrective candidate on RC1 tip `b89a703e61d6d2e9fefa16e9c397a5f849fce9eb`. Two defects from the
