@@ -485,9 +485,9 @@ class V3Service:
         with self.db(read_only=False) as db:
             return ensure_sheet_v2(db, self.config, transport, parent_folder_id=parent_folder_id)
 
-    def sync_sheet(self, transport: Any) -> Dict[str, Any]:
+    def sync_sheet(self, transport: Any, *, canary_file_ids: Optional[Sequence[str]] = None) -> Dict[str, Any]:
         with self.db(read_only=False) as db:
-            return sync_sheet_v2(db, self.config, transport)
+            return sync_sheet_v2(db, self.config, transport, exact_file_ids=canary_file_ids)
 
     # -- jobs -------------------------------------------------------------
     def start_job(self, job_type: str, params: Optional[Mapping[str, Any]] = None, *, wait: bool = False) -> Dict[str, Any]:

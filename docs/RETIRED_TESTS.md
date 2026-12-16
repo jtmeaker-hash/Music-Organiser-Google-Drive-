@@ -6,7 +6,11 @@ tests were moved to the private external archive instead of keeping acoustic-cou
 the V3 package. No legacy test is skipped or xfailed: the modules were removed from the active
 test tree and archived with this manifest.
 
-- Active V3 test suite: `tests/` (V3-only; no skips/xfails).
+- Active V3 test suite: `tests/` (V3-only; no skips/xfails) — 24 tests across 4 files on branch
+  `candidate/v300-operational-validation` (latest: 24 passed, 1 warning; see `docs/SAFETY_PARITY_V3.md`).
+- Detailed per-module safety parity matrix (126 retired modules mapped to specific retained/new tests or
+  explicit retirement rationale): `docs/SAFETY_PARITY_V3.md` and artifact
+  `safety_parity_matrix_r01.csv` / `.json`.
 - Archived legacy test modules: `126` under `.v3-artifacts/legacy_v2_archive/tests/`
 - Additional archived support files: none.
 - Reason for all entries: legacy V2 runtime modules (`musicvault/core`, `musicvault/cli`,

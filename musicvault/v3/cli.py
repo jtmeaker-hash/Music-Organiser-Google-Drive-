@@ -133,6 +133,7 @@ def add_v3_parser(subparsers: Any) -> argparse.ArgumentParser:
     p.add_argument("--owner-move-confirm", default="", help="Must equal 'EXECUTE ORGANISATION MOVES'")
     p.add_argument("--token-path", default="")
     p.add_argument("--batch-size", type=int, default=50)
+    p.add_argument("--canary-file-ids", default="", help="Optional comma-separated exact Drive IDs (max 3) for a fail-closed, fail-fast canary subset; no folder creation")
     p.add_argument("--simulate", action="store_true", help="Offline simulated transport for tests/fixtures only (never live)")
 
     p = sub.add_parser("rollback-organisation", help="Rollback an applied organisation manifest by exact IDs (owner gate only)")
@@ -159,6 +160,7 @@ def add_v3_parser(subparsers: Any) -> argparse.ArgumentParser:
     p.add_argument("--sheet-id", default="")
     p.add_argument("--live", action="store_true")
     p.add_argument("--token-path", default="")
+    p.add_argument("--canary-file-ids", default="", help="Optional comma-separated exact Drive IDs (max 5) to restrict Sheet sync to a canary scope; holds on out-of-scope edits or outbox rows")
 
     p = sub.add_parser("reports", help="Export coverage, dashboard, benchmark, taxonomy, schema, conflicts and ledger JSON/CSV")
     _add_common(p)
@@ -405,9 +407,11 @@ def _run(args: argparse.Namespace) -> int:
                 return 2
             token_path = _resolve_token_path(args, svc.config)
             transport = GoogleDriveTransport(token_path)
+            canary_ids = [x.strip() for x in str(getattr(args, "canary_file_ids", "") or "").split(",") if x.strip()] or None
             res = execute_organisation(
                 db, args.plan_digest, transport=transport, vault_root_id=args.vault_root_id or svc.config.vault_folder_id,
                 source_root_id=args.source_root_id or svc.config.source_folder_id, confirm=True, batch_size=args.batch_size,
+                canary_file_ids=canary_ids,
             )
         _print_json(res)
         return 0 if res.get("status") == "completed" else 2
@@ -463,7 +467,8 @@ def _run(args: argparse.Namespace) -> int:
             return 2
         svc.config.set("V3_SHEET_ID", sid, save=True)
         transport = GoogleSheetTransport(token_path=_resolve_token_path(args, svc.config), legacy_sheet_id=svc.config.legacy_sheet_id)
-        res = svc.sync_sheet(transport)
+        canary_ids = [x.strip() for x in str(getattr(args, "canary_file_ids", "") or "").split(",") if x.strip()] or None
+        res = svc.sync_sheet(transport, canary_file_ids=canary_ids)
         _print_json(res)
         return 0
     if cmd == "reports":

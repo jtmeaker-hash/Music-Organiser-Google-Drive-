@@ -131,6 +131,22 @@ def validate_target_sheet_id(spreadsheet_id: str, *, legacy_sheet_id: str = LEGA
         raise SheetV2Error("Refusing legacy Sheet ID as V3 target.")
 
 
+MAX_CANARY_SHEET_IDS = 5
+
+
+def _normalise_canary_sheet_ids(exact_file_ids: Optional[Sequence[str]]) -> Optional[List[str]]:
+    if exact_file_ids is None:
+        return None
+    raw = [str(x).strip() for x in exact_file_ids]
+    if not raw or any(not x for x in raw):
+        raise SheetV2Hold("canary_file_ids_empty")
+    if len(set(raw)) != len(raw):
+        raise SheetV2Hold("canary_file_ids_duplicate")
+    if len(raw) > MAX_CANARY_SHEET_IDS:
+        raise SheetV2Hold(f"canary_cap_exceeded:max_{MAX_CANARY_SHEET_IDS}")
+    return sorted(set(raw))
+
+
 class SheetV2Error(RuntimeError):
     pass
 
@@ -951,6 +967,321 @@ def _native_setup_requests(spreadsheet_id: str, tab_meta: Sequence[Mapping[str, 
     return requests
 
 
+def _val_str(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def _sheet_cell(values: Dict[str, List[List[Any]]], rng: str) -> Any:
+    rows = values.get(rng) or []
+    if not rows:
+        return ""
+    first = rows[0] or []
+    return first[0] if first else ""
+
+
+def _diff_grid_count(actual: Sequence[Sequence[Any]], desired: Sequence[Sequence[Any]]) -> int:
+    maxr = max(len(actual), len(desired))
+    maxc = max([len(r) for r in list(actual) + list(desired)] + [0])
+    diffs = 0
+    for ri in range(maxr):
+        ar = actual[ri] if ri < len(actual) else []
+        dr = desired[ri] if ri < len(desired) else []
+        for ci in range(maxc):
+            a = ar[ci] if ci < len(ar) else ""
+            d = dr[ci] if ci < len(dr) else ""
+            if _val_str(a) != _val_str(d):
+                diffs += 1
+    return diffs
+
+
+def _resync_existing_sheet_v2(
+    db: V3Database,
+    transport: SheetTransport,
+    spreadsheet_id: str,
+    rows: Sequence[SheetProjectionRow],
+    *,
+    legacy_sheet_id: str = LEGACY_SHEET_ID,
+    batch_size: int = 100,
+) -> Dict[str, Any]:
+    """Incrementally reconcile an existing Sheet V2 with the DB using exact IDs and CAS.
+
+    User-editable columns (genre/subgenre/bpm/key/locks/notes/energy/filth) are read for
+    comparison only and are never written here.  Engine-owned Track cells and the
+    Organisation plan/state tab are updated cell-by-cell with precondition checks,
+    bounded batches, per-cell journaling and readback.  Missing/duplicate IDs hold;
+    extra sheet rows are preserved and reported.  The sequence is idempotent.
+    """
+    validate_target_sheet_id(spreadsheet_id, legacy_sheet_id=legacy_sheet_id)
+    batch_size = max(1, min(int(batch_size or 100), 500))
+    info = transport.get_spreadsheet(spreadsheet_id)
+    if str(info.get("title") or "") != TITLE:
+        raise SheetV2Hold("existing_sheet_title_mismatch")
+    tabs = set(info.get("tabs") or [])
+    if not all(t in tabs for t in REQUIRED_TABS + [TAB_SYSTEM_LISTS]):
+        raise SheetV2Hold("existing_sheet_missing_required_tabs")
+    grid = projection_grid(rows)
+    row_by_id = {r.file_id: (r, g) for r, g in zip(rows, grid)}
+    max_row = max(200, len(rows) + 50)
+    got = transport.get_values(spreadsheet_id, [f"'{TAB_TRACKS}'!A1:W{max_row}"])
+    values = list(got.values())[0] if got else []
+    if not values or [str(x) for x in values[0][:len(HEADERS)]] != HEADERS:
+        raise SheetV2Hold("tracks_headers_mismatch_on_resync")
+    sheet_by_id: Dict[str, Tuple[int, List[Any]]] = {}
+    for idx, srow in enumerate(values[1:], start=2):
+        fid = str(srow[KEY_TO_COL["file_id"]] if len(srow) > KEY_TO_COL["file_id"] else "").strip()
+        if not fid:
+            continue
+        if fid in sheet_by_id:
+            raise SheetV2Hold(f"duplicate_drive_id_in_sheet:{fid}")
+        sheet_by_id[fid] = (idx, srow)
+    extra_ids = sorted(set(sheet_by_id) - set(row_by_id))
+    missing_ids = sorted(set(row_by_id) - set(sheet_by_id))
+    if missing_ids:
+        raise SheetV2Hold(f"sheet_missing_db_rows_resync_hold:{len(missing_ids)}:{missing_ids[:5]}")
+    # Preserve a snapshot of all user-editable cells to prove they are untouched.
+    editable_keys = [c["key"] for c in COLUMNS if c["editable"]]
+    editable_snapshot: Dict[Tuple[str, str], Any] = {}
+    editable_db_diffs = 0
+    for fid, (ridx, srow) in sheet_by_id.items():
+        r, g = row_by_id[fid]
+        for key in editable_keys:
+            ci = KEY_TO_COL[key]
+            cur = srow[ci] if len(srow) > ci else ""
+            editable_snapshot[(fid, key)] = cur
+            desired = r.values.get(key, "")
+            if key == "bpm" and desired not in ("", None):
+                desired = int(desired)
+            if _val_str(cur) != _val_str(desired):
+                editable_db_diffs += 1
+    # 1) Engine-owned Tracks cells: exact-ID CAS batches, journal and readback.
+    tracks_changes: List[Dict[str, Any]] = []
+    for r, g in zip(rows, grid):
+        if r.file_id not in sheet_by_id:
+            continue
+        ridx, srow = sheet_by_id[r.file_id]
+        for ci, col in enumerate(COLUMNS):
+            key = col["key"]
+            if col["editable"] or key in ("file_id", "revision"):
+                continue
+            desired = g[ci]
+            current_raw = srow[ci] if len(srow) > ci else ""
+            if _val_str(current_raw) == _val_str(desired):
+                continue
+            tracks_changes.append({
+                "file_id": r.file_id, "row": ridx, "col": ci, "key": key,
+                "old": current_raw, "new": desired, "revision": int(r.revision),
+            })
+
+    def _apply_cells(tab: str, changes: Sequence[Dict[str, Any]], command_type: str) -> Tuple[int, int]:
+        applied = 0
+        batches = 0
+        for start in range(0, len(changes), batch_size):
+            chunk = changes[start:start + batch_size]
+            ranges = [f"'{tab}'!{_col_letter(c['col'] + 1)}{c['row']}" for c in chunk]
+            pre = transport.get_values(spreadsheet_id, ranges)
+            stale = []
+            for c, rng in zip(chunk, ranges):
+                cur = _sheet_cell(pre, rng)
+                if _val_str(cur) != _val_str(c["old"]):
+                    stale.append({"file_id": c["file_id"], "key": c["key"], "expected": c["old"], "current": cur})
+            if stale:
+                with db.writer() as conn:
+                    for s in stale[:50]:
+                        now2 = utc_iso()
+                        conn.execute(
+                            """INSERT INTO sheet_edit_journal(spreadsheet_id, tab_name, row_file_id, column_name, old_value_json,
+                               new_value_json, command_type, revision, actor, result, detail_json, created_utc)
+                               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                            (spreadsheet_id, tab, s["file_id"], s["key"], canonical_json(s["expected"]), canonical_json(s["expected"]),
+                             command_type, 0, "sync", "conflict", canonical_json({"reason": "cas_mismatch", **s}), now2),
+                        )
+                raise SheetV2Hold(f"{tab}_cas_mismatch:{stale[:3]}")
+            updates = [{"range": rng, "values": [[c["new"]]]} for c, rng in zip(chunk, ranges)]
+            transport.batch_update_values(spreadsheet_id, updates)
+            batches += 1
+            back = transport.get_values(spreadsheet_id, ranges)
+            bad = []
+            for c, rng in zip(chunk, ranges):
+                gotv = _sheet_cell(back, rng)
+                if _val_str(gotv) != _val_str(c["new"]):
+                    bad.append({"file_id": c["file_id"], "key": c["key"], "expected": c["new"], "readback": gotv})
+            with db.writer() as conn:
+                for c, rng in zip(chunk, ranges):
+                    now2 = utc_iso()
+                    ok = not any(b["file_id"] == c["file_id"] and b["key"] == c["key"] for b in bad)
+                    conn.execute(
+                        """INSERT INTO sheet_edit_journal(spreadsheet_id, tab_name, row_file_id, column_name, old_value_json,
+                           new_value_json, command_type, revision, actor, result, detail_json, created_utc)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (spreadsheet_id, tab, c["file_id"], c["key"], canonical_json(c["old"]), canonical_json(c["new"]),
+                         command_type, int(c.get("revision") or 0), "sync", "applied" if ok else "uncertain",
+                         canonical_json({"row": c["row"], "range": rng}), now2),
+                    )
+            if bad:
+                raise SheetV2Hold(f"{tab}_readback_mismatch:{bad[:3]}")
+            applied += len(chunk)
+        return applied, batches
+
+    tracks_applied, tracks_batches = _apply_cells(TAB_TRACKS, tracks_changes, "staging_plan_state_sync")
+    # 2) Organisation plan/state tab: per-cell CAS, bounded batches, journal, readback.
+    org_grid = _build_org_grid(db)
+    org_headers = [str(x) for x in (org_grid[0] if org_grid else [])]
+    if org_headers != ORGANISATION_HEADERS:
+        raise SheetV2Hold("organisation_tab_headers_invalid")
+    org_vals_res = transport.get_values(spreadsheet_id, [f"'{TAB_ORGANISATION}'!A1:H{max(2, len(org_grid) + 5)}"])
+    org_vals = list(org_vals_res.values())[0] if org_vals_res else []
+    if not org_vals or [str(x) for x in org_vals[0][:len(ORGANISATION_HEADERS)]] != ORGANISATION_HEADERS:
+        raise SheetV2Hold("organisation_tab_headers_mismatch")
+    org_sheet: Dict[str, Tuple[int, List[Any]]] = {}
+    for idx, srow in enumerate(org_vals[1:], start=2):
+        fid = str(srow[0] if len(srow) > 0 else "").strip()
+        if not fid:
+            continue
+        if fid in org_sheet:
+            raise SheetV2Hold(f"duplicate_drive_id_in_organisation_tab:{fid}")
+        org_sheet[fid] = (idx, srow)
+    org_desired = {str(r[0]): r for r in org_grid[1:] if r}
+    org_missing = sorted(set(org_desired) - set(org_sheet))
+    org_extra = sorted(set(org_sheet) - set(org_desired))
+    if org_missing:
+        raise SheetV2Hold(f"organisation_tab_missing_rows_hold:{len(org_missing)}:{org_missing[:5]}")
+    org_cols = ["file_id", "desired_parent", "desired_subgenre", "desired_path", "observed_path", "physical_status", "plan_digest", "updated_utc"]
+    org_changes: List[Dict[str, Any]] = []
+    for fid, drow in org_desired.items():
+        ridx, srow = org_sheet[fid]
+        for i, key in enumerate(org_cols):
+            if key == "file_id":
+                continue
+            cur = srow[i] if len(srow) > i else ""
+            des = drow[i] if len(drow) > i and drow[i] is not None else ""
+            if _val_str(cur) != _val_str(des):
+                org_changes.append({"file_id": fid, "row": ridx, "col": i, "key": key, "old": cur, "new": des})
+    org_applied, org_batches = _apply_cells(TAB_ORGANISATION, org_changes, "staging_plan_state_sync")
+    # 3) Full readback verification and preservation check.
+    got2 = transport.get_values(spreadsheet_id, [f"'{TAB_TRACKS}'!A1:W{max(2, len(rows) + 5)}"])
+    values2 = list(got2.values())[0] if got2 else []
+    sheet2: Dict[str, Tuple[int, List[Any]]] = {}
+    for idx, srow in enumerate(values2[1:], start=2):
+        fid = str(srow[KEY_TO_COL["file_id"]] if len(srow) > KEY_TO_COL["file_id"] else "").strip()
+        if fid:
+            sheet2[fid] = (idx, srow)
+    editable_changed_after = 0
+    engine_remaining = 0
+    for fid, (r, g) in row_by_id.items():
+        if fid not in sheet2:
+            continue
+        ridx, srow = sheet2[fid]
+        for key in editable_keys:
+            ci = KEY_TO_COL[key]
+            cur = srow[ci] if len(srow) > ci else ""
+            if _val_str(cur) != _val_str(editable_snapshot.get((fid, key), "")):
+                editable_changed_after += 1
+        for ci, col in enumerate(COLUMNS):
+            key = col["key"]
+            if col["editable"] or key in ("file_id", "revision"):
+                continue
+            cur = srow[ci] if len(srow) > ci else ""
+            if _val_str(cur) != _val_str(g[ci]):
+                engine_remaining += 1
+    org_back_res = transport.get_values(spreadsheet_id, [f"'{TAB_ORGANISATION}'!A1:H{max(2, len(org_grid) + 5)}"])
+    org_back = list(org_back_res.values())[0] if org_back_res else []
+    org_sheet2 = {str(r[0]): r for r in org_back[1:] if r and str(r[0]).strip()}
+    org_remaining = 0
+    for fid, drow in org_desired.items():
+        srow = org_sheet2.get(fid)
+        if not srow:
+            org_remaining += 1
+            continue
+        for i, key in enumerate(org_cols):
+            if key == "file_id":
+                continue
+            cur = srow[i] if len(srow) > i else ""
+            des = drow[i] if len(drow) > i and drow[i] is not None else ""
+            if _val_str(cur) != _val_str(des):
+                org_remaining += 1
+    # Compare supporting tabs read-only (no writes here).
+    support: Dict[str, Dict[str, Any]] = {}
+    for tab, desired_grid in (
+        (TAB_REVIEW, _build_review_grid(db, list(rows))),
+        (TAB_DUPLICATES, _build_duplicates_grid(db)),
+        (TAB_ARTIST_RULES, _build_artist_rules_grid(db)),
+        (TAB_MOVE_HISTORY, _build_move_history_grid(db)),
+    ):
+        rng = f"'{tab}'!A1:K{max(2, len(desired_grid) + 5)}"
+        rr = transport.get_values(spreadsheet_id, [rng])
+        actual = list(rr.values())[0] if rr else []
+        support[tab] = {"diffs": _diff_grid_count(actual, desired_grid)}
+    # 4) Seed sync_state from the actual post-sync Sheet values (baseline for future syncs).
+    state_rows = 0
+    now = utc_iso()
+    with db.writer() as conn:
+        before_changes = conn.total_changes
+        for r, _g in zip(rows, grid):
+            if r.file_id not in sheet2:
+                continue
+            _ridx, srow = sheet2[r.file_id]
+            for ci, col in enumerate(COLUMNS):
+                key = col["key"]
+                raw = srow[ci] if len(srow) > ci else ""
+                if raw in (None, ""):
+                    last_val, typ = "", "empty"
+                else:
+                    last_val = _val_str(raw)
+                    typ = "number" if isinstance(raw, (int, float)) and not isinstance(raw, bool) else "string"
+                conn.execute(
+                    """INSERT INTO sync_state(spreadsheet_id, tab_name, file_id, column_name,
+                       last_observed_value, last_observed_type, last_observed_revision, updated_utc)
+                       VALUES (?,?,?,?,?,?,?,?)
+                       ON CONFLICT(spreadsheet_id, tab_name, file_id, column_name) DO UPDATE SET
+                         last_observed_value=excluded.last_observed_value,
+                         last_observed_type=excluded.last_observed_type,
+                         last_observed_revision=excluded.last_observed_revision,
+                         updated_utc=excluded.updated_utc
+                       WHERE sync_state.last_observed_value <> excluded.last_observed_value
+                          OR sync_state.last_observed_type <> excluded.last_observed_type
+                          OR sync_state.last_observed_revision <> excluded.last_observed_revision""",
+                    (spreadsheet_id, TAB_TRACKS, r.file_id, key, last_val, typ, int(r.revision), now),
+                )
+                state_rows += 1
+        state_changed = conn.total_changes - before_changes
+    report = verify_sheet_readback(transport, spreadsheet_id, expected_rows=len(rows))
+    parity_ok = (
+        editable_changed_after == 0 and engine_remaining == 0 and org_remaining == 0
+        and all(int(v["diffs"]) == 0 for v in support.values())
+    )
+    return {
+        "resumed": True,
+        "created": False,
+        "tracks_engine_cells_candidates": len(tracks_changes),
+        "tracks_engine_cells_applied": tracks_applied,
+        "tracks_engine_batches": tracks_batches,
+        "tracks_engine_cells_remaining": engine_remaining,
+        "editable_user_cells_preserved": len(editable_snapshot),
+        "editable_cells_different_from_db_projection": editable_db_diffs,
+        "editable_cells_changed_by_resync": editable_changed_after,
+        "extra_tracks_rows_preserved": len(extra_ids),
+        "extra_tracks_row_ids": extra_ids[:20],
+        "organisation_rows_total": len(org_desired),
+        "organisation_rows_updated": len({c["file_id"] for c in org_changes}),
+        "organisation_cells_applied": org_applied,
+        "organisation_batches": org_batches,
+        "organisation_extra_rows_preserved": len(org_extra),
+        "organisation_cells_remaining": org_remaining,
+        "supporting_tab_diffs": support,
+        "sync_state_rows_seeded": state_rows,
+        "sync_state_rows_changed": state_changed,
+        "parity_ok": bool(parity_ok),
+        "readback_ok": bool(report.get("ok")),
+        "readback": report,
+    }
+
+
 def ensure_sheet_v2(
     db: V3Database,
     config: Any,
@@ -993,24 +1324,22 @@ def ensure_sheet_v2(
     tab_meta = info.get("sheet_properties") or [{"title": t} for t in info.get("tabs") or []]
     rows = build_projection_rows(db)
     if not created and all(t in (info.get("tabs") or []) for t in REQUIRED_TABS + [TAB_SYSTEM_LISTS]):
-        with db.reader() as rcon:
-            seeded = int(rcon.execute(
-                "SELECT COUNT(DISTINCT file_id) FROM sync_state WHERE spreadsheet_id=? AND tab_name=?",
-                (sid, TAB_TRACKS),
-            ).fetchone()[0] or 0)
-        if seeded >= len(rows):
-            report = verify_sheet_readback(transport, sid, expected_rows=len(rows))
-            return {
-                "status": "completed" if report["ok"] else "hold",
-                "spreadsheet_id": sid,
-                "url": url,
-                "title": title,
-                "created": False,
-                "resumed": True,
-                "distinct_from_legacy": sid != legacy_id,
-                "rows": len(rows),
-                "readback": report,
-            }
+        resync = _resync_existing_sheet_v2(
+            db, transport, sid, rows, legacy_sheet_id=legacy_id, batch_size=400,
+        )
+        report = resync.get("readback") or {}
+        return {
+            "status": "completed" if resync.get("parity_ok") and report.get("ok") else "hold",
+            "spreadsheet_id": sid,
+            "url": url,
+            "title": title,
+            "created": False,
+            "resumed": True,
+            "distinct_from_legacy": sid != legacy_id,
+            "rows": len(rows),
+            "resync": {k: v for k, v in resync.items() if k != "readback"},
+            "readback": report,
+        }
     requests = _native_setup_requests(sid, tab_meta, len(rows))
     if requests:
         transport.execute_batch_update(sid, requests)
@@ -1304,10 +1633,18 @@ def _enqueue_outbox(
     )
 
 
-def enqueue_projection_diff(db: V3Database, transport: SheetTransport, spreadsheet_id: str, *, sheet_values: Optional[List[List[Any]]] = None) -> Dict[str, Any]:
+def enqueue_projection_diff(db: V3Database, transport: SheetTransport, spreadsheet_id: str, *, sheet_values: Optional[List[List[Any]]] = None,
+                            exact_file_ids: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     """Compare DB projection with the current Sheet by exact ID and enqueue only safe diffs."""
     validate_target_sheet_id(spreadsheet_id)
+    canary_ids = _normalise_canary_sheet_ids(exact_file_ids)
     rows = build_projection_rows(db)
+    if canary_ids is not None:
+        allowed_ids = set(canary_ids)
+        missing_canary = sorted(allowed_ids - {r.file_id for r in rows})
+        if missing_canary:
+            raise SheetV2Hold("canary_sheet_ids_missing:" + ",".join(missing_canary[:10]))
+        rows = [r for r in rows if r.file_id in allowed_ids]
     by_id = {r.file_id: r for r in rows}
     max_row = max(100, len(rows) + 20)
     if sheet_values is None:
@@ -1429,24 +1766,46 @@ def flush_outbox(
     *,
     batch_size: int = 100,
     max_attempts: int = 3,
+    exact_file_ids: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Flush pending outbox cells with CAS re-read, bounded batches and per-cell journal."""
     validate_target_sheet_id(spreadsheet_id)
+    canary_ids = _normalise_canary_sheet_ids(exact_file_ids)
+    allowed_ids = set(canary_ids) if canary_ids is not None else None
     batch_size = max(1, min(int(batch_size or 100), 500))
-    # Resume any interrupted in-flight rows.
+    # Resume any interrupted in-flight rows (within the exact canary scope when bounded).
     with db.writer() as conn:
-        conn.execute(
-            "UPDATE sync_outbox SET status='pending', updated_utc=? WHERE target_spreadsheet_id=? AND status='in_flight'",
-            (utc_iso(), spreadsheet_id),
-        )
+        if allowed_ids is None:
+            conn.execute(
+                "UPDATE sync_outbox SET status='pending', updated_utc=? WHERE target_spreadsheet_id=? AND status='in_flight'",
+                (utc_iso(), spreadsheet_id),
+            )
+        else:
+            rows = conn.execute(
+                "SELECT outbox_id, file_id FROM sync_outbox WHERE target_spreadsheet_id=? AND status='in_flight'",
+                (spreadsheet_id,),
+            ).fetchall()
+            for row in rows:
+                if str(row["file_id"]) in allowed_ids:
+                    conn.execute(
+                        "UPDATE sync_outbox SET status='pending', updated_utc=? WHERE outbox_id=?",
+                        (utc_iso(), int(row["outbox_id"])),
+                    )
     applied = conflicts = failed = 0
     processed = 0
     while True:
         with db.reader() as conn:
-            pending = [dict(r) for r in conn.execute(
-                "SELECT * FROM sync_outbox WHERE target_spreadsheet_id=? AND status='pending' ORDER BY outbox_id LIMIT ?",
-                (spreadsheet_id, batch_size),
+            all_pending = [dict(r) for r in conn.execute(
+                "SELECT * FROM sync_outbox WHERE target_spreadsheet_id=? AND status='pending' ORDER BY outbox_id",
+                (spreadsheet_id,),
             ).fetchall()]
+            if allowed_ids is not None:
+                outside = sorted({str(r["file_id"]) for r in all_pending if str(r["file_id"]) not in allowed_ids})
+                if outside:
+                    raise SheetV2Hold("canary_outbox_scope_violation:" + ",".join(outside[:10]))
+                pending = [r for r in all_pending if str(r["file_id"]) in allowed_ids][:batch_size]
+            else:
+                pending = all_pending[:batch_size]
         if not pending:
             break
         # Re-read current sheet rows by exact ID for CAS.
@@ -1566,9 +1925,12 @@ def sync_user_edits(
     spreadsheet_id: str,
     *,
     actor: str = "sheet_user",
+    exact_file_ids: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Detect and apply user-edited cells as explicit DB commands with CAS and journals."""
     validate_target_sheet_id(spreadsheet_id)
+    canary_ids = _normalise_canary_sheet_ids(exact_file_ids)
+    allowed_ids = set(canary_ids) if canary_ids is not None else None
     rows = build_projection_rows(db)
     by_id = {r.file_id: r for r in rows}
     got = transport.get_values(spreadsheet_id, [f"'{TAB_TRACKS}'!A1:W{max(200, len(rows) + 50)}"])
@@ -1583,6 +1945,10 @@ def sync_user_edits(
         if fid in sheet_rows:
             raise SheetV2Hold(f"duplicate_drive_id_in_sheet:{fid}")
         sheet_rows[fid] = (idx, r)
+    if allowed_ids is not None:
+        missing_canary = sorted(allowed_ids - set(sheet_rows))
+        if missing_canary:
+            raise SheetV2Hold("canary_sheet_ids_missing:" + ",".join(missing_canary[:10]))
 
     editable_fields = {
         "genre": "genre", "subgenre": "subgenre", "bpm": "bpm", "key": "key",
@@ -1597,7 +1963,22 @@ def sync_user_edits(
             (str(r["file_id"]), str(r["column_name"])): str(r["last_observed_value"])
             for r in conn.execute("SELECT * FROM sync_state WHERE spreadsheet_id=? AND tab_name=?", (spreadsheet_id, TAB_TRACKS)).fetchall()
         }
+    if allowed_ids is not None:
+        outside_changed: List[str] = []
+        editable_scan = [c["key"] for c in COLUMNS if c["editable"]]
+        for fid, (ridx, srow) in sorted(sheet_rows.items()):
+            if fid in allowed_ids or fid not in by_id:
+                continue
+            for key in editable_scan:
+                ci = KEY_TO_COL[key]
+                cur = str(srow[ci] if len(srow) > ci and srow[ci] is not None else "")
+                if cur != observed.get((fid, key), ""):
+                    outside_changed.append(f"{fid}:{key}")
+        if outside_changed:
+            raise SheetV2Hold("canary_sheet_scope_violation:" + ",".join(outside_changed[:10]))
     for fid in sorted(sheet_rows):
+        if allowed_ids is not None and fid not in allowed_ids:
+            continue
         ridx, srow = sheet_rows[fid]
         row_obj = by_id.get(fid)
         if not row_obj:
@@ -1849,16 +2230,19 @@ def sync_sheet_v2(
     transport: SheetTransport,
     *,
     apply_full_projection: bool = False,
+    exact_file_ids: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Coordinated sync: read user commands, then safely project DB diffs via outbox."""
     sid = str(getattr(config, "sheet_id_v2", "") or "").strip()
     validate_target_sheet_id(sid, legacy_sheet_id=str(getattr(config, "legacy_sheet_id", LEGACY_SHEET_ID) or LEGACY_SHEET_ID))
-    edits = sync_user_edits(db, transport, sid)
-    flush1 = flush_outbox(db, transport, sid)
-    projection = enqueue_projection_diff(db, transport, sid)
-    flush2 = flush_outbox(db, transport, sid)
+    canary_ids = _normalise_canary_sheet_ids(exact_file_ids)
+    edits = sync_user_edits(db, transport, sid, exact_file_ids=canary_ids)
+    flush1 = flush_outbox(db, transport, sid, exact_file_ids=canary_ids)
+    projection = enqueue_projection_diff(db, transport, sid, exact_file_ids=canary_ids)
+    flush2 = flush_outbox(db, transport, sid, exact_file_ids=canary_ids)
     return {
         "spreadsheet_id": sid,
+        "canary_file_ids": canary_ids or [],
         "user_edits": edits,
         "outbox_before": flush1,
         "projection": projection,

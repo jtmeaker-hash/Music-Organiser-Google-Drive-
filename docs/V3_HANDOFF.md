@@ -1,7 +1,48 @@
 # MusicVault v3.0.0 — Final Candidate Handoff
 
-Status: **CANDIDATE READY; PRODUCTION CUTOVER = HOLD (owner gate not exercised)**
+Status: **CANDIDATE READY; OPERATIONAL VALIDATION COMPLETE; PRODUCTION CUTOVER = HOLD (owner gate not exercised)**
 Date: 2026-12-16
+
+## Operational validation delta (branch `candidate/v300-operational-validation`)
+
+Base branch `candidate/v300-clean-foundation` at `cbbaf381779b0b5d29741631dc2767543f17aa02` is preserved. New
+code and documentation are on `candidate/v300-operational-validation` (not pushed).
+
+- Immutable original DB remains unchanged: `.v3-artifacts/v3_candidate/musicvault_v3.db` (SHA-256 `5d91a6f...`).
+- Working copy for staging validation: `.v3-artifacts/v3_candidate/operational/musicvault_v3_operational.db`
+  (SHA-256 `7a00d644eba85b8fd2225cecfb1258e4b431782a49ef99fdc3cbd7906320d6c5`; integrity `ok`; FK 0).
+  Pre-staging consistent snapshot: `operational/musicvault_v3_pre_staging_sync.sqlite`.
+- Live staging Sheet V2 `1JmcicILgWOTl0JdU6EM5kDWiLwEW3YA-QyPg2mRnFGM` was re-synced with guarded incremental
+  engine-owned-cell updates only: 355 Tracks engine cells and 4245 Organisation cells applied; 26015 editable
+  user cells preserved, 0 changed. A second live pass was a true no-op (0 writes; DB SHA unchanged).
+  Legacy Sheet `1Dl1UR35uyECg7lHKYL1gEbxu7LV2I1t6mHw2QSWUPE` was never written.
+- Token path must be passed explicitly when the isolated config has no token copy:
+  `--token-path /root/.config/musicvault/token.json`. The token later returned `invalid_grant`
+  (expired/revoked), so fresh live Drive/Sheet readback and approved live canary execution are blocked until
+  the owner re-authorizes OAuth. No token was modified or fabricated.
+- Code added on this branch: guarded incremental staging resync; exact-ID bounded move canary
+  (`execute-organisation --canary-file-ids`, max 3, no folder creation, fail-fast, rollback manifest);
+  exact-ID bounded Sheet sync (`sheet-sync --canary-file-ids`, max 5, scope hold).
+- Tests: `24 passed, 0 failed, 0 skipped, 0 xfailed, 1 warning` (Starlette httpx deprecation); log
+  `.v3-artifacts/pytest_operational_r02_full.log`. Detailed retired-test parity: `docs/SAFETY_PARITY_V3.md`.
+- Local app/API validated on loopback with mutations OFF; visual/mobile browser tests NOT RUN (no browser).
+- Taxonomy audit and exact-ID canary plans are HOLD in
+  `/root/storage/downloads/MusicVault/3.0.0/operational_validation_20261216T143411Z/`
+  (`canary_plan_r01.json/.md/.csv`, `live_precondition_r01.json`, `live_api_token_blocker_r01.json`).
+- Zero physical moves; no production/legacy mutation. Production cutover remains HOLD for separate owner approval.
+- Existing legacy Vault folder findings for owner decision (no auto-rename): legacy `Hardstyle/Slowtempo` exists
+  (planner uses `Hardcore/Slowtempo`); one plan alias collision `Hardcore/HappyHardcore` vs existing
+  `Hardcore/Happy Hardcore` (58 planned files) will fail closed as `folder_alias_collision` until owner decides.
+
+Canary execution commands (HOLD only; after separate owner approval and OAuth re-authorization):
+
+1. Re-read exact preconditions and confirm plan digest `9277b42377bcfa43f60c5e63a627698ca322c2d93476f2cfd2cf498969c5ecf0` and DB SHA above.
+2. Sheet V2 5-ID field canary (owner edits only the listed cells, then):
+   `musicvault v3 sheet-sync --config-dir ../.v3-artifacts/v3_candidate/cfg --db ../.v3-artifacts/v3_candidate/operational/musicvault_v3_operational.db --live --sheet-id 1JmcicILgWOTl0JdU6EM5kDWiLwEW3YA-QyPg2mRnFGM --token-path /root/.config/musicvault/token.json --canary-file-ids <5 comma-separated IDs>`
+3. Physical 3-ID move canary:
+   `musicvault v3 execute-organisation --config-dir ../.v3-artifacts/v3_candidate/cfg --db ../.v3-artifacts/v3_candidate/operational/musicvault_v3_operational.db --vault-root-id 1qqzURCAV4CYCs1xmYHQv0nZXhmfLCxmi --source-root-id 1m5jXhGCESHVcwXbAgAcbuuAPVI0Dt7j_ --plan-digest 9277b42377bcfa43f60c5e63a627698ca322c2d93476f2cfd2cf498969c5ecf0 --confirm-execute --owner-move-confirm "EXECUTE ORGANISATION MOVES" --canary-file-ids <3 comma-separated IDs> --token-path /root/.config/musicvault/token.json --batch-size 1`
+4. Rollback (if needed):
+   `musicvault v3 rollback-organisation --config-dir ../.v3-artifacts/v3_candidate/cfg --db ../.v3-artifacts/v3_candidate/operational/musicvault_v3_operational.db --manifest-id <rollback_manifest_id> --confirm-rollback --token-path /root/.config/musicvault/token.json`
 
 No production DB, legacy Sheet, Drive file, or legacy config was modified. No physical file was moved.
 The live Sheet V2 is a separate, new staging spreadsheet only. `cutover-preflight` is PASS, but the

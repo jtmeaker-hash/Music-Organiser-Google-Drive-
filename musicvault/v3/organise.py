@@ -20,6 +20,7 @@ from .util import canonical_json, norm, stable_fingerprint, utc_iso
 
 ORGANISER_VERSION = "v3_organisation_1"
 MAX_BATCH = 100
+MAX_CANARY_MOVES = 3
 
 
 class OrganisationError(RuntimeError):
@@ -369,6 +370,7 @@ def _resolve_or_create_folder(
     job_id: str,
     journal: List[Dict[str, Any]],
     folder_records: List[Dict[str, Any]],
+    allow_create: bool = True,
 ) -> Tuple[str, List[Dict[str, Any]]]:
     """Find exact canonical folder path under vault (create only when uniquely missing)."""
     created: List[Dict[str, Any]] = []
@@ -386,6 +388,8 @@ def _resolve_or_create_folder(
             folder = exact[0]
             fid = str(folder["id"])
         else:
+            if not allow_create:
+                raise OrganisationHold(f"canary_folder_creation_not_authorized:{segment}")
             folder = transport.create_folder(parent_id, segment)
             fid = str(folder["id"])
             created.append({"folder_id": fid, "parent_id": parent_id, "name": segment})
@@ -421,13 +425,29 @@ def execute_organisation(
     actor: str = "owner",
     batch_size: int = 50,
     job_id: Optional[str] = None,
+    canary_file_ids: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
-    """Execute the exact canonical plan.  Requires explicit confirm=True."""
+    """Execute the exact canonical plan.  Requires explicit confirm=True.
+
+    ``canary_file_ids`` optionally restricts execution to an exact-ID subset (max 3),
+    refuses folder creation, and stops immediately on the first failed item while keeping
+    a rollback manifest for any item already moved.
+    """
     if not confirm:
         raise OrganisationHold("execution_requires_explicit_confirmation")
     if not str(plan_digest or "").strip():
         raise OrganisationHold("missing_plan_digest")
     batch_size = max(1, min(int(batch_size or 50), MAX_BATCH))
+    canary_ids: List[str] = []
+    if canary_file_ids is not None:
+        raw_ids = [str(x).strip() for x in canary_file_ids]
+        if not raw_ids or any(not x for x in raw_ids):
+            raise OrganisationHold("canary_file_ids_empty")
+        if len(set(raw_ids)) != len(raw_ids):
+            raise OrganisationHold("canary_file_ids_duplicate")
+        if len(raw_ids) > MAX_CANARY_MOVES:
+            raise OrganisationHold(f"canary_cap_exceeded:max_{MAX_CANARY_MOVES}")
+        canary_ids = sorted(set(raw_ids))
 
     fresh_plan = plan_organisation(db, vault_root_id=vault_root_id, source_root_id=source_root_id, include_verified=True)
     if fresh_plan.get("plan_digest") != plan_digest:
@@ -439,18 +459,37 @@ def execute_organisation(
         if not anc or vault_root_id not in anc:
             raise OrganisationHold("vault_root_unreachable")
 
+    all_runnable = [i for i in fresh_plan["items"] if i["status"] == "planned" and not i["blockers"]]
+    if canary_ids:
+        item_by_id = {str(i["file_id"]): i for i in fresh_plan["items"]}
+        bad: List[str] = []
+        for fid in canary_ids:
+            item = item_by_id.get(fid)
+            if not item:
+                bad.append(f"{fid}:not_in_plan")
+            elif item.get("status") != "planned":
+                bad.append(f"{fid}:status_{item.get('status')}")
+            elif item.get("blockers"):
+                bad.append(f"{fid}:blockers_{len(item.get('blockers') or [])}")
+            elif not item.get("desired_path") or not item.get("observed_parent_id"):
+                bad.append(f"{fid}:missing_route_or_parent")
+        if bad:
+            raise OrganisationHold("canary_file_ids_not_runnable:" + ",".join(bad))
+        canary_set = set(canary_ids)
+        runnable = [i for i in all_runnable if str(i["file_id"]) in canary_set]
+    else:
+        runnable = all_runnable
+    skipped_already = [i for i in fresh_plan["items"] if i["status"] == "verified"]
+
     now = utc_iso()
     job_id = job_id or f"org-{now.replace(':', '').replace('-', '')}-{stable_fingerprint(plan_digest)[:8]}"
     with db.writer() as conn:
         conn.execute(
             """INSERT OR IGNORE INTO jobs(job_id, job_type, status, stage, total, created_utc, updated_utc, last_heartbeat_utc)
                VALUES (?,?,?,?,?,?,?,?)""",
-            (job_id, "organisation_execute", "running", "preflight", int(fresh_plan["counts"]["planned"]), now, now, now),
+            (job_id, "organisation_execute", "running", "preflight", int(len(runnable)), now, now, now),
         )
-        conn.execute("UPDATE jobs SET status='running', stage='preflight', updated_utc=?, last_heartbeat_utc=? WHERE job_id=?", (now, now, job_id))
-
-    runnable = [i for i in fresh_plan["items"] if i["status"] == "planned" and not i["blockers"]]
-    skipped_already = [i for i in fresh_plan["items"] if i["status"] == "verified"]
+        conn.execute("UPDATE jobs SET status='running', stage='preflight', total=?, updated_utc=?, last_heartbeat_utc=? WHERE job_id=?", (int(len(runnable)), now, now, job_id))
     moved_items: List[Dict[str, Any]] = []
     journal_rows: List[Dict[str, Any]] = []
     folder_records: List[Dict[str, Any]] = []
@@ -458,8 +497,8 @@ def execute_organisation(
     processed = 0
     failed = 0
 
-    def record_journal(conn: sqlite3.Connection, entry: Mapping[str, Any]) -> None:
-        conn.execute(
+    def record_journal(conn: sqlite3.Connection, entry: Mapping[str, Any]) -> int:
+        cur = conn.execute(
             """INSERT INTO operation_journal(job_id, operation, file_id, before_parent_id, after_parent_id,
                before_path, after_path, status, detail_json, created_utc, updated_utc)
                VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
@@ -470,6 +509,7 @@ def execute_organisation(
                 str(entry.get("status") or "recorded"), canonical_json(entry.get("detail") or {}), utc_iso(), utc_iso(),
             ),
         )
+        return int(cur.lastrowid or 0)
 
     try:
         for start in range(0, len(runnable), batch_size):
@@ -490,6 +530,7 @@ def execute_organisation(
                         target_folder_id, created = _resolve_or_create_folder(
                             conn, transport, vault_root_id, segments, job_id=job_id,
                             journal=journal_rows, folder_records=folder_records,
+                            allow_create=not bool(canary_ids),
                         )
                         for j in journal_rows:
                             if not j.get("_persisted"):
@@ -510,6 +551,14 @@ def execute_organisation(
                             })
                         skipped_already.append({**item, "status": "verified", "already_at_target": True})
                         continue
+                    # Durable pre-mutation journal entry before the Drive move.
+                    with db.writer() as conn:
+                        inflight_journal_id = record_journal(conn, {
+                            "operation": "move_file", "file_id": fid, "before_parent_id": current_parent,
+                            "after_parent_id": target_folder_id, "before_path": item.get("observed_path") or "",
+                            "after_path": item["desired_path"], "status": "in_flight",
+                            "detail": {"plan_digest": plan_digest, "target_folder_id": target_folder_id, "canary": bool(canary_ids)},
+                        })
                     # Idempotent move and fresh readback.
                     transport.move_file(fid, target_folder_id)
                     readback = transport.get_file(fid)
@@ -534,12 +583,10 @@ def execute_organisation(
                                VALUES ('vault',?,?,?,?,0,0,?)""",
                             (vault_root_id, fid, target_folder_id, canonical_json(item["desired_path"].split("/") + [item.get("file_name") or fid]), utc_iso()),
                         )
-                        record_journal(conn, {
-                            "operation": "move_file", "file_id": fid, "before_parent_id": current_parent,
-                            "after_parent_id": target_folder_id, "before_path": item.get("observed_path") or "",
-                            "after_path": item["desired_path"], "status": "verified",
-                            "detail": {"plan_digest": plan_digest, "readback_verified": True},
-                        })
+                        conn.execute(
+                            "UPDATE operation_journal SET status='verified', detail_json=?, updated_utc=? WHERE journal_id=?",
+                            (canonical_json({"plan_digest": plan_digest, "readback_verified": True, "target_folder_id": target_folder_id}), utc_iso(), inflight_journal_id),
+                        )
                 except Exception as exc:
                     failed += 1
                     held_items.append({"file_id": fid, "reason": str(exc), "status": "held"})
@@ -548,6 +595,8 @@ def execute_organisation(
                             "operation": "move_file", "file_id": fid, "before_parent_id": item.get("observed_parent_id") or "",
                             "after_parent_id": "", "status": "held", "detail": {"reason": str(exc), "plan_digest": plan_digest},
                         })
+                    if canary_ids:
+                        raise OrganisationHold(f"canary_stopped:{fid}:{exc}") from exc
             with db.writer() as conn:
                 conn.execute(
                     """UPDATE jobs SET processed=?, succeeded=?, failed=?, held=?, stage=?, updated_utc=?, last_heartbeat_utc=?,
@@ -575,6 +624,7 @@ def execute_organisation(
             "created_utc": utc_iso(),
             "moved_files": moved_items,
             "folder_creations": folder_records,
+            "canary_file_ids": canary_ids,
             "note": "Rollback moves files back by exact ID; folders are never deleted.",
         }
         status = "completed" if failed == 0 else "held"
@@ -601,13 +651,29 @@ def execute_organisation(
             "held_items": held_items,
             "folder_creations": folder_records,
             "rollback_manifest_id": manifest_id,
+            "canary_file_ids": canary_ids,
         }
     except Exception as exc:
         with db.writer() as conn:
             conn.execute("UPDATE jobs SET status='failed', error_text=?, updated_utc=? WHERE job_id=?", (str(exc)[:500], utc_iso(), job_id))
+            checkpoint = {"processed": processed, "moved": len(moved_items), "held": len(held_items), "error": str(exc)}
+            if canary_ids and moved_items:
+                stopped_manifest_id = "rb-" + stable_fingerprint("organisation_rollback", job_id, plan_digest)[:24]
+                stopped_manifest = {
+                    "manifest_id": stopped_manifest_id, "job_id": job_id, "organiser_version": ORGANISER_VERSION,
+                    "plan_digest": plan_digest, "vault_root_id": vault_root_id, "actor": actor, "created_utc": utc_iso(),
+                    "moved_files": moved_items, "folder_creations": folder_records, "canary_file_ids": canary_ids,
+                    "note": "Canary stopped early; rollback manifest retained for already-moved exact IDs.",
+                }
+                conn.execute(
+                    """INSERT INTO rollback_manifests(manifest_id, job_id, status, created_utc, manifest_json)
+                       VALUES (?,?,?,?,?) ON CONFLICT(manifest_id) DO UPDATE SET status=excluded.status, manifest_json=excluded.manifest_json""",
+                    (stopped_manifest_id, job_id, "applied", stopped_manifest["created_utc"], canonical_json(stopped_manifest)),
+                )
+                checkpoint["rollback_manifest_id"] = stopped_manifest_id
             conn.execute(
                 "INSERT OR REPLACE INTO job_checkpoints(job_id, checkpoint_name, state_json, updated_utc) VALUES (?,?,?,?)",
-                (job_id, "interrupted", canonical_json({"processed": processed, "moved": len(moved_items), "held": len(held_items), "error": str(exc)}), utc_iso()),
+                (job_id, "interrupted", canonical_json(checkpoint), utc_iso()),
             )
         raise
 
