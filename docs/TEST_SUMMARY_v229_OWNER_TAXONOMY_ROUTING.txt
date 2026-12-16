@@ -1,0 +1,30 @@
+MusicVault v2.2.9 RC3 Follow-Up — Owner Taxonomy Routing Test Summary
+=====================================================================
+Date (UTC):        2026-12-15
+Candidate Branch:  routing/v229-rc3-owner-taxonomy
+Pinned Base:       origin/release/v2.2.9-rc3 (65688ce3fb0323082fbabb156af7752150c098e5)
+Protected main:    origin/main (1c9499000e89a5f502452a2d9f4dcf382be50b4e) [UNTOUCHED]
+Package Version:   2.2.8.1 (unchanged)
+SQLite Schema:     4 (unchanged)
+Execution Gate:    HOLD (zero live moves, zero folder creations, zero Sheet/DB writes)
+
+Test Runs
+---------
+1. New acceptance & CLI smoke suite (`tests/test_v229_owner_taxonomy_routing.py`):
+   Command: cd /root/mv_owner_taxonomy && /root/mv_owner_taxonomy_venv/bin/python -m pytest -q --tb=short tests/test_v229_owner_taxonomy_routing.py
+   Result:  11 passed, 0 failed in 18.89s
+
+2. Final unbroken full RC3 regression suite (exact committed tree):
+   Command: cd /root/mv_owner_taxonomy && /root/mv_owner_taxonomy_venv/bin/python -m pytest -q --tb=short
+   Result:  1662 passed, 0 failed, 0 warnings (wall 28m13s / pytest 3098.03s concurrent CPU)
+            (1651 RC3 baseline tests + 11 new owner-taxonomy acceptance tests)
+
+Offline Read-Only Snapshot DB Replay (NOT a Live Gate)
+------------------------------------------------------
+- 23 Happy Hardcore IDs (manifest disposition=hold_custom_nested_route):
+  23/23 resolved with metadata.genre='Happy Hardcore' (unchanged),
+  organisation.override_applied=True, destination='Hardstyle/Happy Hardcore'
+  (19LXSZguwzK3r_Hn8wlhNVi4onSyZA0Dz) against synthetic observed folder map.
+- 1 Tunnel Vision ID (17UJ1PxWmXridEArHBVAt0wA8Qrd7alRX, disposition=hold_genre_correction):
+  resolved to 'Hardstyle' pending owner's separate exact-ID `manual-parent-confirm` -> 'Techno'.
+- 26 unselected IDs and 63 already-verified moved IDs: excluded by manifest disposition.

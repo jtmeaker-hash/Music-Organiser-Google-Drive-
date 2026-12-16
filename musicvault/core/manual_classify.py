@@ -31,6 +31,12 @@ from .genre import (
     canonical_subgenre,
     subgenre_review_marker,
 )
+from .owner_taxonomy import (
+    POLICY_DEFAULT,
+    normalize_owner_taxonomy_policy,
+    owner_taxonomy_policy_from_config,
+    resolve_organisation_route,
+)
 from .sheet_setup import (
     MANUAL_HEADERS,
     USER_GENRE_HEADER,
@@ -45,8 +51,10 @@ from .validation import plan_validation
 
 MANUAL_CLASSIFY_VERSION = "v2.2.2"
 MANUAL_SUBGENRE_MODE = "manual_subgenre_confirmation"
+MANUAL_PARENT_MODE = "manual_parent_confirmation"
 MANUAL_CLASSIFY_APPLY_ENABLED = "MANUAL_CLASSIFY_APPLY_ENABLED"
 GENRE_CONFIRMED_REASON = "user_confirmed_sheet_genre"
+PARENT_CONFIRMED_REASON = "user_confirmed_manual_parent"
 SUBGENRE_CONFIRMED_REASON = "user_confirmed_manual_subgenre"
 
 # A parent genre may come from an explicit user lock, a verified/high decision or a provisional
@@ -130,7 +138,12 @@ def _locked_value(record: Dict[str, Any], name: str) -> str:
     return str(_field(record, name).get("value") or "").strip()
 
 
-def destination_preview(parent: str, subgenre: str = "") -> Dict[str, Any]:
+def destination_preview(
+    parent: str,
+    subgenre: str = "",
+    *,
+    owner_taxonomy_policy: Any = POLICY_DEFAULT,
+) -> Dict[str, Any]:
     """Read-only destination preview. It never creates a folder or authorizes a move."""
     if not parent:
         return {
@@ -140,8 +153,20 @@ def destination_preview(parent: str, subgenre: str = "") -> Dict[str, Any]:
             "authorizes_move": False,
             "note": "no accepted or explicit parent; nothing can be routed",
         }
-    segments = ["Vault", parent] + ([subgenre] if subgenre else [])
-    return {
+    norm_policy = normalize_owner_taxonomy_policy(owner_taxonomy_policy)
+    org = resolve_organisation_route(
+        policy=norm_policy,
+        parent_eligible=True,
+        musical_parent=parent,
+        musical_subgenre=subgenre,
+        raw_genre_label=parent,
+        manual_ok=True,
+    )
+    if org["override_applied"]:
+        segments = ["Vault", str(org["org_parent"]), str(org["org_subgenre"])]
+    else:
+        segments = ["Vault", parent] + ([subgenre] if subgenre else [])
+    preview: Dict[str, Any] = {
         "path": "/".join(segments) + "/",
         "segments": segments,
         "status": "preview_only",
@@ -153,6 +178,9 @@ def destination_preview(parent: str, subgenre: str = "") -> Dict[str, Any]:
             "identity/version/root/collision checks and a separately approved move execution still apply"
         ),
     }
+    if norm_policy != POLICY_DEFAULT:
+        preview["organisation"] = org
+    return preview
 
 
 def plan_manual_classification(
@@ -167,17 +195,34 @@ def plan_manual_classification(
     sheet_title: str = "Tracks",
     now: Optional[datetime] = None,
     max_rows: Optional[int] = None,
+    file_ids: Optional[Sequence[str]] = None,
+    owner_taxonomy_policy: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Build a pure read-only plan for explicit parent and/or subgenre intent."""
+    """Build a pure read-only plan for explicit parent and/or subgenre intent.
+
+    When ``file_ids`` is provided, only those exact Drive file IDs are eligible to be planned;
+    pending manual selections on other rows in the Tracks sheet are explicitly left untouched.
+    """
     columns = resolve_manual_columns(headers)
     validation = plan_validation(db, config, scope="library", sample_limit=0)
     records = {str(r.get("file_id") or ""): r for r in validation.get("records") or []}
+    eff_org_policy = (
+        normalize_owner_taxonomy_policy(owner_taxonomy_policy)
+        if owner_taxonomy_policy is not None
+        else owner_taxonomy_policy_from_config(config)
+    )
+    allowlist: Optional[List[str]] = None
+    allowlist_set: Optional[set] = None
+    if file_ids is not None:
+        allowlist = sorted({str(f).strip() for f in file_ids if str(f).strip()})
+        allowlist_set = set(allowlist)
 
     changes: List[Dict[str, Any]] = []
     holds: List[Dict[str, Any]] = []
     unchanged = 0
     rows_with_intent = 0
     rows_considered = 0
+    skipped_unselected_intent_rows = 0
 
     for name, positions in sorted(columns["duplicates"].items()):
         holds.append(
@@ -192,6 +237,13 @@ def plan_manual_classification(
         )
 
     for file_id in sorted(unique_rows_by_id):
+        if allowlist_set is not None and file_id not in allowlist_set:
+            row_num_skip, canonical_row_skip = unique_rows_by_id[file_id]
+            ug_skip = _raw_cell(data_rows, row_num_skip, columns["user_genre_col"], canonical_row_skip)
+            us_skip = _raw_cell(data_rows, row_num_skip, columns["user_subgenre_col"], canonical_row_skip)
+            if ug_skip or us_skip:
+                skipped_unselected_intent_rows += 1
+            continue
         if max_rows is not None and rows_considered >= max_rows:
             break
         row_num, canonical_row = unique_rows_by_id[file_id]
@@ -369,12 +421,29 @@ def plan_manual_classification(
                 "reason": (
                     "explicit user classification; the pair is validated before either half is locked"
                 ),
-                "destination_preview": destination_preview(target_parent, target_sub),
+                "destination_preview": destination_preview(
+                    target_parent, target_sub, owner_taxonomy_policy=eff_org_policy
+                ),
             }
         )
         rows_considered += 1
 
+    if allowlist is not None:
+        dup_map = duplicate_ids or {}
+        for req_fid in allowlist:
+            if req_fid not in unique_rows_by_id and req_fid not in dup_map:
+                holds.append(
+                    {
+                        "file_id": req_fid,
+                        "row": 0,
+                        "action": "not_in_tracks_sheet",
+                        "reason": "allowlisted Drive ID is not present in the Tracks sheet",
+                    }
+                )
+
     for file_id, rows in sorted((duplicate_ids or {}).items()):
+        if allowlist_set is not None and file_id not in allowlist_set:
+            continue
         holds.append(
             {
                 "file_id": file_id,
@@ -384,15 +453,16 @@ def plan_manual_classification(
                 "reason": "ambiguous Drive ID appears on multiple rows; no row can be selected safely",
             }
         )
-    for row_num in missing_id_rows or []:
-        holds.append(
-            {
-                "file_id": "",
-                "row": int(row_num),
-                "action": "missing_drive_id",
-                "reason": "row has no Drive ID and cannot be joined to a decision",
-            }
-        )
+    if allowlist_set is None:
+        for row_num in missing_id_rows or []:
+            holds.append(
+                {
+                    "file_id": "",
+                    "row": int(row_num),
+                    "action": "missing_drive_id",
+                    "reason": "row has no Drive ID and cannot be joined to a decision",
+                }
+            )
 
     counts = {
         "rows_with_intent": rows_with_intent,
@@ -402,7 +472,10 @@ def plan_manual_classification(
         "unchanged": unchanged,
         "holds": len(holds),
     }
-    payload = {
+    if allowlist is not None:
+        counts["allowlist_requested"] = len(allowlist)
+        counts["skipped_unselected_intent_rows"] = skipped_unselected_intent_rows
+    payload: Dict[str, Any] = {
         "version": MANUAL_CLASSIFY_VERSION,
         "sheet_title": sheet_title,
         "rows": rows_considered,
@@ -421,7 +494,9 @@ def plan_manual_classification(
         "holds": [{k: h.get(k) for k in ("file_id", "row", "action")} for h in holds],
         "taxonomy": sorted(SUBGENRE_PARENT.items()),
     }
-    return {
+    if allowlist is not None:
+        payload["allowlist_file_ids"] = allowlist
+    result: Dict[str, Any] = {
         "version": MANUAL_CLASSIFY_VERSION,
         "generated_utc": _utc_iso(now),
         "preview_only": True,
@@ -437,6 +512,7 @@ def plan_manual_classification(
             "accepted_parent_without_subgenre": "Vault/<Parent>/",
             "accepted_parent_with_compatible_subgenre": "Vault/<Parent>/<Subgenre>/",
             "missing_key_does_not_block_parent_only": True,
+            "owner_taxonomy_policy": eff_org_policy,
             "preview_only": True,
             "authorizes_move": False,
         },
@@ -446,6 +522,9 @@ def plan_manual_classification(
             "never": "deletes rows, writes Sheet cells, creates folders or moves files",
         },
     }
+    if allowlist is not None:
+        result["allowlist_file_ids"] = allowlist
+    return result
 
 
 def _classification_state(db: Any, file_id: str) -> Dict[str, Dict[str, str]]:
@@ -885,6 +964,19 @@ def apply_manual_classification(
             "writes": 0,
         }
     changes = [c for c in plan.get("changes") or [] if c.get("changed_fields")]
+    plan_allowlist = plan.get("allowlist_file_ids")
+    if plan_allowlist is not None:
+        allowed_set = {str(f).strip() for f in plan_allowlist if str(f).strip()}
+        for change in changes:
+            fid = str(change.get("file_id") or "").strip()
+            if fid not in allowed_set:
+                return {
+                    "applied": False,
+                    "refused": "unallowlisted_file_id",
+                    "file_id": fid,
+                    "detail": "file_id is not in the plan's exact allowlist",
+                    "writes": 0,
+                }
     if changes and not journal_path:
         return {
             "applied": False,
@@ -1003,6 +1095,481 @@ def apply_manual_classification(
         "routing": {
             "preview_only": True,
             "note": "re-run validate/move-plan after this lock; a separate move approval is still required",
+        },
+        "journal": str(journal_path) if journal_path else "",
+    }
+
+
+def _parent_confirmation_items(confirmations: Any) -> List[Dict[str, Any]]:
+    """Normalise ``[(file_id, genre)]`` or record mappings without inventing an ID/value."""
+    items: List[Dict[str, Any]] = []
+    for raw in confirmations or []:
+        if isinstance(raw, Mapping):
+            file_id = str(raw.get("file_id") or raw.get("drive_id") or "").strip()
+            genre = str(raw.get("genre") or raw.get("new_parent") or raw.get("parent") or "").strip()
+            expected_before = str(raw.get("expected_before_genre") or "").strip()
+            expected_row = int(raw.get("expected_sheet_row") or 0)
+        else:
+            try:
+                file_id, genre = raw[0], raw[1]
+            except Exception:
+                continue
+            file_id, genre, expected_before, expected_row = str(file_id).strip(), str(genre).strip(), "", 0
+        items.append(
+            {
+                "file_id": file_id,
+                "genre": genre,
+                "expected_before_genre": expected_before,
+                "expected_sheet_row": expected_row,
+            }
+        )
+    return items
+
+
+def _resolve_genre_header_col(headers: Sequence[Any]) -> Optional[int]:
+    for i, h in enumerate(headers or []):
+        if _norm(h) == "genre":
+            return i
+    return None
+
+
+def plan_manual_parent_confirmation(
+    db: Any,
+    confirmations: Any,
+    *,
+    config: Any = None,
+    headers: Optional[Sequence[Any]] = None,
+    data_rows: Optional[Sequence[Sequence[Any]]] = None,
+    unique_rows_by_id: Optional[Mapping[str, Tuple[int, Sequence[Any]]]] = None,
+    allowlist_file_ids: Optional[Sequence[str]] = None,
+    owner_taxonomy_policy: Optional[str] = None,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Preview a narrow, exact-ID parent genre confirmation without touching unrelated tracks.
+
+    Validates the exact Drive ID allowlist, configured parent taxonomy, optional Tracks sheet row
+    and before-value check, and existing ``USER_LOCKED`` subgenre compatibility. Never modifies
+    provider evidence, never writes unrelated fields, never writes Sheet cells, and never moves
+    files.
+    """
+    items = _parent_confirmation_items(confirmations)
+    eff_org_policy = (
+        normalize_owner_taxonomy_policy(owner_taxonomy_policy)
+        if owner_taxonomy_policy is not None
+        else owner_taxonomy_policy_from_config(config)
+    )
+    allowlist = (
+        sorted({str(f).strip() for f in allowlist_file_ids if str(f).strip()})
+        if allowlist_file_ids is not None
+        else sorted({i["file_id"] for i in items if i["file_id"]})
+    )
+    allowlist_set = set(allowlist)
+
+    sheet_checked = headers is not None and unique_rows_by_id is not None
+    sheet_cols = resolve_manual_columns(headers or []) if sheet_checked else {}
+    sheet_genre_col = _resolve_genre_header_col(headers or []) if sheet_checked else None
+
+    seen: Dict[str, int] = {}
+    changes: List[Dict[str, Any]] = []
+    holds: List[Dict[str, Any]] = []
+
+    for item in items:
+        file_id = item["file_id"]
+        raw_genre = item["genre"]
+        expected_before = item["expected_before_genre"]
+        expected_row = item["expected_sheet_row"]
+        if not file_id:
+            holds.append({"file_id": "", "reason": "missing_file_id", "detail": "an exact Drive ID is required"})
+            continue
+        if file_id in seen:
+            holds.append(
+                {
+                    "file_id": file_id,
+                    "reason": "duplicate_file_id",
+                    "detail": f"the exact Drive ID appears more than once (positions {seen[file_id]}, {len(changes) + len(holds) + 1})",
+                }
+            )
+            continue
+        seen[file_id] = len(changes) + len(holds) + 1
+
+        if file_id not in allowlist_set:
+            holds.append(
+                {
+                    "file_id": file_id,
+                    "reason": "unallowlisted_file_id",
+                    "detail": "file_id is outside the explicit exact-ID allowlist",
+                }
+            )
+            continue
+
+        canonical = canonical_genre(raw_genre)
+        if not canonical:
+            holds.append(
+                {
+                    "file_id": file_id,
+                    "reason": "unknown_parent_genre",
+                    "detail": (
+                        f"{raw_genre!r} is not a configured parent genre; extend the reviewed "
+                        "taxonomy explicitly rather than inventing a folder"
+                    ),
+                }
+            )
+            continue
+
+        track = db.get_track(file_id) if hasattr(db, "get_track") else None
+        if track is None:
+            holds.append(
+                {
+                    "file_id": file_id,
+                    "reason": "not_in_inventory",
+                    "detail": "Drive ID has no stored track record in the database",
+                }
+            )
+            continue
+        if getattr(track, "quarantined", False) or getattr(track, "content_stale", False):
+            holds.append(
+                {
+                    "file_id": file_id,
+                    "reason": "stale_or_quarantined",
+                    "detail": "track is quarantined or content_stale; refresh before locking",
+                }
+            )
+            continue
+
+        sheet_row = 0
+        sheet_genre_before = ""
+        sheet_user_genre_before = ""
+        if sheet_checked:
+            row_entry = (unique_rows_by_id or {}).get(file_id)
+            if row_entry is None:
+                holds.append(
+                    {
+                        "file_id": file_id,
+                        "reason": "not_in_tracks_sheet",
+                        "detail": "Drive ID was not uniquely found in the Tracks sheet",
+                    }
+                )
+                continue
+            sheet_row, canonical_row = int(row_entry[0]), row_entry[1]
+            if expected_row and sheet_row != expected_row:
+                holds.append(
+                    {
+                        "file_id": file_id,
+                        "reason": "sheet_row_mismatch",
+                        "detail": f"expected Tracks row {expected_row}, found row {sheet_row}",
+                        "sheet_row": sheet_row,
+                    }
+                )
+                continue
+            sheet_genre_before = _raw_cell(data_rows or [], sheet_row, sheet_genre_col, canonical_row)
+            sheet_user_genre_before = _raw_cell(
+                data_rows or [], sheet_row, sheet_cols.get("user_genre_col"), canonical_row
+            )
+
+        state = _classification_state(db, file_id)
+        existing_genre = state.get("genre") or {}
+        existing_value = str(existing_genre.get("value") or "")
+        existing_state = str(existing_genre.get("state") or "")
+        existing_locked_genre = canonical_genre(existing_value) if existing_state.upper() == "USER_LOCKED" else ""
+        locked_sub = _locked_subgenre(state)
+
+        if expected_before:
+            norm_exp = canonical_genre(expected_before) or expected_before
+            observed = {
+                v
+                for v in (
+                    canonical_genre(existing_value) or existing_value,
+                    canonical_genre(sheet_genre_before) or sheet_genre_before,
+                    canonical_genre(sheet_user_genre_before) or sheet_user_genre_before,
+                )
+                if v
+            }
+            if observed and norm_exp not in observed:
+                holds.append(
+                    {
+                        "file_id": file_id,
+                        "reason": "before_value_mismatch",
+                        "detail": (
+                            f"expected before-genre {expected_before!r}, observed {sorted(observed)}"
+                        ),
+                        "sheet_row": sheet_row,
+                        "sheet_genre_before": sheet_genre_before,
+                        "previous_genre": existing_value,
+                    }
+                )
+                continue
+
+        if locked_sub and SUBGENRE_PARENT.get(locked_sub) != canonical:
+            holds.append(
+                {
+                    "file_id": file_id,
+                    "reason": "locked_subgenre_conflicts_with_parent",
+                    "detail": (
+                        f"existing USER_LOCKED subgenre {locked_sub!r} belongs to "
+                        f"{SUBGENRE_PARENT.get(locked_sub, '')!r}, not {canonical!r}; coordinate "
+                        "both fields via manual-classify instead"
+                    ),
+                    "locked_subgenre": locked_sub,
+                    "new_parent": canonical,
+                }
+            )
+            continue
+
+        if existing_locked_genre and existing_locked_genre == canonical:
+            holds.append(
+                {
+                    "file_id": file_id,
+                    "reason": "already_confirmed",
+                    "detail": f"the USER_LOCKED parent genre is already {canonical}",
+                    "genre": canonical,
+                    "sheet_row": sheet_row,
+                }
+            )
+            continue
+
+        meta = getattr(track, "metadata", None)
+        changes.append(
+            {
+                "file_id": file_id,
+                "name": str(getattr(track, "name", "") or ""),
+                "artist": str(getattr(meta, "artist", "") or ""),
+                "title": str(getattr(meta, "title", "") or ""),
+                "action": "set_parent",
+                "new_parent": canonical,
+                "raw_genre": raw_genre,
+                "previous_genre": existing_value,
+                "previous_genre_state": existing_state,
+                "locked_subgenre": locked_sub,
+                "sheet_checked": sheet_checked,
+                "sheet_row": sheet_row,
+                "sheet_genre_before": sheet_genre_before,
+                "sheet_user_genre_before": sheet_user_genre_before,
+                "destination_preview": destination_preview(
+                    canonical, locked_sub, owner_taxonomy_policy=eff_org_policy
+                ),
+                "reason": (
+                    "explicit exact-ID operator parent genre confirmation; only the durable "
+                    "USER_LOCKED genre decision is written, provider evidence stays intact"
+                ),
+            }
+        )
+
+    counts = {
+        "requested": len(items),
+        "changes": len(changes),
+        "held": len(holds),
+        "already_confirmed": sum(1 for h in holds if h["reason"] == "already_confirmed"),
+    }
+    payload = {
+        "version": MANUAL_CLASSIFY_VERSION,
+        "mode": MANUAL_PARENT_MODE,
+        "allowlist_file_ids": allowlist,
+        "sheet_checked": sheet_checked,
+        "changes": [
+            {
+                key: change.get(key)
+                for key in (
+                    "file_id",
+                    "action",
+                    "new_parent",
+                    "raw_genre",
+                    "previous_genre",
+                    "previous_genre_state",
+                    "sheet_row",
+                    "sheet_genre_before",
+                    "sheet_user_genre_before",
+                )
+            }
+            for change in changes
+        ],
+        "holds": holds,
+        "counts": counts,
+    }
+    return {
+        "version": MANUAL_CLASSIFY_VERSION,
+        "mode": MANUAL_PARENT_MODE,
+        "generated_utc": _utc_iso(now),
+        "preview_only": True,
+        "allowlist_file_ids": allowlist,
+        "sheet_checked": sheet_checked,
+        "changes": changes,
+        "holds": holds,
+        "counts": counts,
+        "preview_hash": _digest(payload),
+        "apply_contract": {
+            "requires": (
+                "matching preview_hash, exact allowlist, DRY_RUN=false, "
+                "MANUAL_CLASSIFY_APPLY_ENABLED=true (or SUBGENRE_SYNC_APPLY_ENABLED=true), and a journal"
+            ),
+            "writes": "only field_decisions genre USER_LOCKED rows for allowlisted file IDs",
+            "never": "modifies provider candidates, touches unrelated IDs/fields, writes Sheet cells or moves files",
+            "idempotent": True,
+        },
+    }
+
+
+def apply_manual_parent_confirmation(
+    db: Any,
+    config: Any,
+    plan: Dict[str, Any],
+    *,
+    approval_hash: str,
+    journal_path: Optional[str] = None,
+    allow_writes: bool = False,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Lock only the previewed exact-ID parent genre decisions after exact approval."""
+    expected = str(plan.get("preview_hash") or "")
+    supplied = str(approval_hash or "").strip()
+    if not expected or supplied != expected:
+        return {
+            "applied": False,
+            "refused": "approval_hash_mismatch",
+            "expected_preview_hash": expected,
+            "supplied": supplied,
+            "writes": 0,
+        }
+    if str(plan.get("mode") or "") != MANUAL_PARENT_MODE:
+        return {"applied": False, "refused": "wrong_plan_mode", "writes": 0}
+    if not _gate(config, allow_writes):
+        return {
+            "applied": False,
+            "refused": "apply_disabled",
+            "detail": (
+                f"Set {MANUAL_CLASSIFY_APPLY_ENABLED}=true (or {SUBGENRE_SYNC_APPLY_ENABLED}=true) "
+                "and DRY_RUN=false, and pass the explicit apply switch"
+            ),
+            "writes": 0,
+        }
+    changes = list(plan.get("changes") or [])
+    allowlist_set = {str(f).strip() for f in (plan.get("allowlist_file_ids") or []) if str(f).strip()}
+    if changes and not allowlist_set:
+        return {
+            "applied": False,
+            "refused": "allowlist_required",
+            "detail": "exact-ID parent confirmation requires an explicit allowlist_file_ids",
+            "writes": 0,
+        }
+    if changes and not journal_path:
+        return {
+            "applied": False,
+            "refused": "journal_required",
+            "detail": "refusing an unauditable write; supply a journal path",
+            "writes": 0,
+        }
+
+    stamp = _utc_iso(now)
+    journal = Path(journal_path) if journal_path else None
+    if journal is not None:
+        journal.parent.mkdir(parents=True, exist_ok=True)
+    applied: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+
+    with closing(db._get_connection()) as conn:
+        for change in changes:
+            file_id = str(change.get("file_id") or "").strip()
+            target = canonical_genre(str(change.get("new_parent") or ""))
+            if not file_id or not target:
+                return {
+                    "applied": False,
+                    "refused": "invalid_plan_change",
+                    "file_id": file_id,
+                    "writes": 0,
+                }
+            if file_id not in allowlist_set:
+                return {
+                    "applied": False,
+                    "refused": "unallowlisted_file_id",
+                    "file_id": file_id,
+                    "writes": 0,
+                }
+            state = _classification_state(db, file_id)
+            locked_sub = _locked_subgenre(state)
+            if locked_sub and SUBGENRE_PARENT.get(locked_sub) != target:
+                return {
+                    "applied": False,
+                    "refused": "locked_subgenre_conflicts_with_parent",
+                    "file_id": file_id,
+                    "locked_subgenre": locked_sub,
+                    "new_parent": target,
+                    "writes": 0,
+                }
+
+        for change in changes:
+            file_id = str(change["file_id"]).strip()
+            target = canonical_genre(str(change.get("new_parent") or ""))
+            state = _classification_state(db, file_id)
+            before_row = state.get("genre") or {}
+            if (
+                str(before_row.get("state") or "").upper() == "USER_LOCKED"
+                and canonical_genre(str(before_row.get("value") or "")) == target
+            ):
+                skipped.append(
+                    {
+                        "file_id": file_id,
+                        "field": "genre",
+                        "value": target,
+                        "reason": "already_confirmed",
+                    }
+                )
+                continue
+            before = (
+                {
+                    "value": str(before_row.get("value") or ""),
+                    "level": str(before_row.get("level") or ""),
+                    "state": str(before_row.get("state") or ""),
+                    "reason": str(before_row.get("reason") or ""),
+                }
+                if before_row
+                else None
+            )
+            conn.execute(
+                "INSERT INTO field_decisions (file_id, field_name, value, level, state, reason, updated_utc) "
+                "VALUES (?, 'genre', ?, 'USER', 'USER_LOCKED', ?, ?) "
+                "ON CONFLICT(file_id, field_name) DO UPDATE SET "
+                "value=excluded.value, level=excluded.level, state=excluded.state, "
+                "reason=excluded.reason, updated_utc=excluded.updated_utc",
+                (file_id, target, PARENT_CONFIRMED_REASON, stamp),
+            )
+            entry = {
+                "utc": stamp,
+                "file_id": file_id,
+                "field": "genre",
+                "before": before,
+                "after": {
+                    "value": target,
+                    "level": "USER",
+                    "state": "USER_LOCKED",
+                    "reason": PARENT_CONFIRMED_REASON,
+                },
+                "sheet_row": int(change.get("sheet_row") or 0),
+                "sheet_genre_before": str(change.get("sheet_genre_before") or ""),
+                "approval_hash": expected,
+                "outcome": "applied",
+            }
+            applied.append(entry)
+            if journal is not None:
+                with closing(journal.open("a", encoding="utf-8")) as handle:
+                    handle.write(json.dumps(entry, sort_keys=True) + "\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+        conn.commit()
+
+    return {
+        "applied": True,
+        "preview_hash": expected,
+        "applied_count": len(applied),
+        "skipped_count": len(skipped),
+        "noop": not applied,
+        "entries": applied,
+        "skipped": skipped,
+        "sheet": {
+            "state": "skipped_no_writer",
+            "detail": "provider evidence and Sheet cells are untouched; only the durable USER_LOCKED genre changed",
+        },
+        "routing": {
+            "preview_only": True,
+            "note": "re-run master-parent-plan / parent-route-batch-plan for this ID; separate move approval required",
         },
         "journal": str(journal_path) if journal_path else "",
     }

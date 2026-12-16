@@ -280,3 +280,9 @@ class Config:
     @property
     def save_medium(self) -> bool:
         return self.get_bool("SAVE_MEDIUM", True)
+
+    @property
+    def owner_taxonomy_policy(self) -> str:
+        from .core.owner_taxonomy import owner_taxonomy_policy_from_config
+
+        return owner_taxonomy_policy_from_config(self)

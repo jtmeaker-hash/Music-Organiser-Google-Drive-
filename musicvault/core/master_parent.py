@@ -110,6 +110,8 @@ def build_master_parent_plan(
     enforce_licensing: bool = False,
     review_state: Optional[Mapping[str, Any]] = None,
     review_state_path: Optional[Path] = None,
+    owner_taxonomy_policy: Optional[str] = None,
+    progress_callback: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Read-only master plan over the complete in-scope library. Never moves anything."""
     max_items = _norm_mode(mode, limit)
@@ -128,6 +130,8 @@ def build_master_parent_plan(
         enforce_licensing=bool(enforce_licensing),
         review_state=review_state,
         review_state_path=review_state_path,
+        owner_taxonomy_policy=owner_taxonomy_policy,
+        progress_callback=progress_callback,
     )
     plan["master_plan_version"] = MASTER_PARENT_PLAN_VERSION
     plan["master_mode"] = str(mode).strip().lower()
@@ -221,6 +225,8 @@ def _batch_plan(plan: Mapping[str, Any], items: Sequence[Mapping[str, Any]]) -> 
         "execution_mode": BATCH_EXECUTION_MODE,
         "field_level_eligibility": bool(plan.get("field_level_eligibility")),
         "enforce_licensing": bool(plan.get("enforce_licensing")),
+        "owner_taxonomy_policy": str(plan.get("owner_taxonomy_policy") or "default"),
+        "owner_taxonomy_policy_version": str(plan.get("owner_taxonomy_policy_version") or ""),
     }
     sub["plan_sha256"] = compute_parent_batch_sha256(sub)
     return sub

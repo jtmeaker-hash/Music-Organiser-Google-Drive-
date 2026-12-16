@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -56,9 +57,20 @@ from .move_review import (
     load_review_state,
     resolve_review_state_path,
 )
+from .owner_taxonomy import (
+    OWNER_TAXONOMY_POLICY_VERSION,
+    POLICY_DEFAULT,
+    normalize_owner_taxonomy_policy,
+    owner_taxonomy_policy_from_config,
+)
 from .routing import CONTRACT_VERSION, assess_route
 from .rules import hdrr_policy_from_config
-from .vault_folders import build_nested_folder_map, folder_key as canonical_folder_key, normalize_folder_mapping
+from .vault_folders import (
+    build_nested_folder_map,
+    build_nested_folder_map_verified,
+    folder_key as canonical_folder_key,
+    normalize_folder_mapping,
+)
 
 PARENT_ROUTE_BATCH_MODE = "drive_parent_route_batch_plan"
 PARENT_ROUTE_BATCH_ROLLBACK_MODE = "drive_parent_route_batch_rollback"
@@ -113,7 +125,7 @@ def _research_state_and_reason(track: Any) -> tuple:
 
 def _batch_item_canonical(item: Mapping[str, Any]) -> Dict[str, Any]:
     """Exactly the parent-only action a human approves; no timestamps or counts."""
-    return {
+    out: Dict[str, Any] = {
         "file_id": str(item.get("file_id") or ""),
         "name": str(item.get("name") or ""),
         "route_kind": str(item.get("route_kind") or ""),
@@ -124,13 +136,19 @@ def _batch_item_canonical(item: Mapping[str, Any]) -> Dict[str, Any]:
         "destination_parent_id": str(item.get("destination_parent_id") or ""),
         "decision_digest": str(item.get("decision_digest") or ""),
     }
+    if item.get("owner_taxonomy_applied"):
+        out["owner_taxonomy_applied"] = True
+        out["destination_path"] = str(item.get("destination_path") or "")
+        out["destination_parent_folder_id"] = str(item.get("destination_parent_folder_id") or "")
+    return out
 
 
 def compute_parent_batch_sha256(plan: Mapping[str, Any]) -> str:
     """Digest of the approved batch: scope, cap, allowlist and every exact item.
 
-    ``field_level_eligibility`` and ``proposed_folders`` are only added when they are actually in
-    use, so a plan produced under the legacy contract keeps exactly the digest it had in 2.2.2.1.
+    ``field_level_eligibility``, ``owner_taxonomy_policy`` and ``proposed_folders`` are only added
+    when they are actually in use, so a plan produced under the legacy contract keeps exactly the
+    digest it had in 2.2.2.1.
     """
     payload = {
         "plan_version": int(plan.get("plan_version") or 0),
@@ -148,6 +166,10 @@ def compute_parent_batch_sha256(plan: Mapping[str, Any]) -> str:
         payload["field_level_eligibility"] = True
     if plan.get("enforce_licensing"):
         payload["enforce_licensing"] = True
+    org_policy = str(plan.get("owner_taxonomy_policy") or POLICY_DEFAULT)
+    if org_policy != POLICY_DEFAULT:
+        payload["owner_taxonomy_policy"] = org_policy
+        payload["owner_taxonomy_policy_version"] = str(plan.get("owner_taxonomy_policy_version") or "")
     proposed = plan.get("proposed_folders") or []
     if proposed:
         payload["proposed_folders"] = [
@@ -280,6 +302,8 @@ def build_parent_route_batch_plan(
     enforce_licensing: bool = False,
     review_state: Optional[Mapping[str, Any]] = None,
     review_state_path: Optional[Path] = None,
+    owner_taxonomy_policy: Optional[str] = None,
+    progress_callback: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Build a read-only, digest-bound batch parent route plan. Never moves anything.
 
@@ -342,6 +366,14 @@ def build_parent_route_batch_plan(
 
     allowlist = {str(a).strip() for a in (allowlist_folder_ids or []) if str(a).strip()} or None
     mapping = normalize_folder_mapping(folder_mapping)
+    eff_org_policy = (
+        normalize_owner_taxonomy_policy(owner_taxonomy_policy)
+        if owner_taxonomy_policy is not None
+        else owner_taxonomy_policy_from_config(config)
+    )
+    eff_org_version = (
+        OWNER_TAXONOMY_POLICY_VERSION if eff_org_policy != POLICY_DEFAULT else ""
+    )
     artist_rules = load_artist_rules(
         db=db, config=config, active_only=True, seed_defaults=False, ephemeral_defaults=True
     )
@@ -365,11 +397,12 @@ def build_parent_route_batch_plan(
         vault_listing_complete = False
         vault_folders: Optional[Dict[str, List[str]]] = None
         nested_folders: Dict[str, Dict[str, List[str]]] = {}
+        nested_listing_complete: Dict[str, bool] = {}
     else:
         vault_folders = dict(raw_vault_folders)
-        # Bounded read of second-level folders so an existing Vault/<Parent>/<Subgenre> can be the
-        # destination. A missing/failed read falls back to the verified parent folder.
-        nested_folders = build_nested_folder_map(drive, vault_folders)
+        # Bounded read of second-level folders with per-parent completeness tracking so strict
+        # nested policies fail closed when a child listing fails.
+        nested_folders, nested_listing_complete = build_nested_folder_map_verified(drive, vault_folders)
     tracks = {t.file_id: t for t in db.get_all_tracks(live_only=False)}
     memberships = load_membership_contracts(db, pool)
     ancestry_cache: Dict[str, List[str]] = {}
@@ -389,8 +422,31 @@ def build_parent_route_batch_plan(
     holds: List[Dict[str, Any]] = []
     already_correct: List[Dict[str, Any]] = []
     folder_proposals: List[Dict[str, Any]] = []
+    t_start = time.monotonic()
 
-    for fid in pool:
+    def _emit_progress(evaluated_count: int, current_fid: str) -> None:
+        if not callable(progress_callback):
+            return
+        elapsed = max(0.0, time.monotonic() - t_start)
+        rate = round(60.0 * evaluated_count / elapsed, 2) if elapsed >= 0.05 and evaluated_count > 0 else None
+        progress_callback(
+            {
+                "evaluated": evaluated_count,
+                "total": len(pool),
+                "ready": len(eligible_items),
+                "held": len(holds),
+                "already_correct": len(already_correct),
+                "current_file_id": current_fid,
+                "elapsed_seconds": round(elapsed, 2),
+                "throughput_per_minute": rate,
+            }
+        )
+
+    _prev_fid = ""
+    for _eval_idx, fid in enumerate(pool, start=1):
+        if _prev_fid:
+            _emit_progress(_eval_idx - 1, _prev_fid)
+        _prev_fid = fid
         track = tracks.get(fid)
         if track is None:
             holds.append(_hold(fid, "", "not_in_inventory", "file is not present in the stored inventory"))
@@ -487,6 +543,10 @@ def build_parent_route_batch_plan(
             allowlist_folder_ids=sorted(allowlist) if allowlist else None,
             nested_folders=nested_folders,
             folder_mapping=mapping,
+            owner_taxonomy_policy=eff_org_policy,
+            vault_listing_complete=bool(vault_listing_complete),
+            nested_listing_complete=nested_listing_complete,
+            vault_folder_id=vault_folder_id,
         )
         excluded = (routing.get("evidence") or {}).get("excluded") or {}
         detail = (
@@ -575,6 +635,7 @@ def build_parent_route_batch_plan(
                 continue
             if (
                 master
+                and not bool((routing.get("organisation") or {}).get("override_applied"))
                 and destination.get("status") == "held_missing_destination"
                 and routing["approval"]["eligible"]
                 and routing["execution"]["reason"] == "held_missing_destination"
@@ -627,6 +688,8 @@ def build_parent_route_batch_plan(
             continue
 
         metadata = routing["metadata"]
+        organisation = dict(routing.get("organisation") or {})
+        org_applied = bool(organisation.get("override_applied"))
         eligible_items.append(
             {
                 "file_id": fid,
@@ -634,9 +697,8 @@ def build_parent_route_batch_plan(
                 "route_kind": route_kind,
                 "origin_root": origin,
                 "version": routing["version"],
-                # ``parent_genre`` is the native routing name. The two aliases make the exported
-                # route plan directly consumable by the shared folder-planning contract, which
-                # accepts ``parent``/``accepted_parent`` rather than ``parent_genre``.
+                # ``parent_genre`` is the native musical parent; organisation override is reported
+                # separately so provider evidence is never relabeled.
                 "parent_genre": routing["parent_route"]["parent"],
                 "parent": routing["parent_route"]["parent"],
                 "accepted_parent": routing["parent_route"]["parent"],
@@ -644,10 +706,14 @@ def build_parent_route_batch_plan(
                 "subgenre_review_outstanding": bool(
                     routing["parent_route"]["subgenre_review_outstanding"]
                 ),
+                "organisation": organisation,
+                "owner_taxonomy_applied": org_applied,
                 "source_parent_id": origin_parent_id,
                 "source_parent_chain": list(lineage.get("chain") or []),
                 "destination_parent_id": destination_id,
+                "destination_parent_folder_id": str(destination.get("parent_folder_id") or ""),
                 "destination_name": destination.get("parent_folder_key"),
+                "destination_path": str(destination.get("destination_path") or destination.get("parent_folder_key") or ""),
                 "destination_status": destination.get("status"),
                 "destination_nested": bool(destination.get("nested")),
                 "genre_confidence": metadata.get("genre_confidence"),
@@ -677,6 +743,8 @@ def build_parent_route_batch_plan(
                 "executable": False,
             }
         )
+    if _prev_fid:
+        _emit_progress(len(pool), _prev_fid)
 
     # Selection happens only after every in-scope track has been classified above. Eligible work
     # beyond a pilot/custom bound is retained explicitly so a later plan can advance to it.
@@ -709,6 +777,7 @@ def build_parent_route_batch_plan(
         )
     declared_max = int(selection_cap) if selection_cap is not None else max(len(items), 1)
 
+    plan_elapsed = max(0.0, time.monotonic() - t_start)
     plan: Dict[str, Any] = {
         "plan_version": BATCH_PLAN_VERSION,
         "mode": PARENT_ROUTE_BATCH_MODE,
@@ -724,7 +793,18 @@ def build_parent_route_batch_plan(
         "master": bool(master),
         "field_level_eligibility": bool(field_level_eligibility),
         "enforce_licensing": bool(enforce_licensing),
+        "owner_taxonomy_policy": eff_org_policy,
+        "owner_taxonomy_policy_version": eff_org_version,
         "vault_listing_complete": bool(vault_listing_complete),
+        "planner_telemetry": {
+            "evaluated": len(pool),
+            "total": len(pool),
+            "ready": len(eligible_items),
+            "held": len(holds),
+            "already_correct": len(already_correct),
+            "elapsed_seconds": round(plan_elapsed, 3),
+            "throughput_per_minute": round(60.0 * len(pool) / plan_elapsed, 2) if plan_elapsed >= 0.01 and pool else None,
+        },
         "proposed_folders": proposed_folders,
         "folder_proposals": folder_proposals,
         "allowlist_folder_ids": sorted(allowlist) if allowlist else [],
@@ -907,6 +987,14 @@ def execute_parent_route_batch_plan(
 
     effective_field_level = bool(field_level_eligibility or plan.get("field_level_eligibility"))
     effective_licensing = bool(plan.get("enforce_licensing"))
+    plan_org_policy = normalize_owner_taxonomy_policy(plan.get("owner_taxonomy_policy"))
+    if plan_org_policy != POLICY_DEFAULT:
+        plan_org_ver = str(plan.get("owner_taxonomy_policy_version") or "")
+        if plan_org_ver != OWNER_TAXONOMY_POLICY_VERSION:
+            raise RuntimeError(
+                f"Refusing parent-route batch: stale/incompatible owner taxonomy policy version "
+                f"{plan_org_ver!r} (expected {OWNER_TAXONOMY_POLICY_VERSION!r}); generate a fresh preview."
+            )
     artist_rules = load_artist_rules(
         db=db, config=config, active_only=True, seed_defaults=False, ephemeral_defaults=True
     )
@@ -923,18 +1011,55 @@ def execute_parent_route_batch_plan(
             "Refusing parent-route batch: Vault folder listing was incomplete/unavailable at execution preflight."
         )
     vault_folders = dict(raw_vault_folders)
-    nested_folders = build_nested_folder_map(drive, vault_folders)
+    nested_folders, nested_listing_complete = build_nested_folder_map_verified(drive, vault_folders)
     live_folder_ids = {str(fid) for ids in vault_folders.values() for fid in ids}
     for children in nested_folders.values():
         for ids in children.values():
             live_folder_ids.update(str(fid) for fid in ids)
     plan_allowlist = [str(a) for a in (plan.get("allowlist_folder_ids") or []) if str(a)] or None
     for item in items:
-        if str(item.get("destination_parent_id")) not in live_folder_ids:
+        dest_id = str(item.get("destination_parent_id") or "")
+        if dest_id not in live_folder_ids:
             raise RuntimeError(
-                f"Refusing parent-route batch: destination {item.get('destination_parent_id')} for "
+                f"Refusing parent-route batch: destination {dest_id} for "
                 f"{item.get('file_id')} no longer exists in the Vault (stale plan)."
             )
+        if item.get("owner_taxonomy_applied"):
+            parent_fid = str(item.get("destination_parent_folder_id") or "")
+            if not parent_fid or not nested_listing_complete.get(parent_fid, False):
+                raise RuntimeError(
+                    f"Refusing parent-route batch: nested parent folder {parent_fid!r} for "
+                    f"{item.get('file_id')} failed completeness verification at execution preflight."
+                )
+            direct_children_ids = {
+                str(cid)
+                for cids in (nested_folders.get(parent_fid) or {}).values()
+                for cid in cids
+            }
+            if dest_id not in direct_children_ids or dest_id in (parent_fid, str(plan["vault_folder_id"])):
+                raise RuntimeError(
+                    f"Refusing parent-route batch: nested destination {dest_id} is not a verified direct "
+                    f"child of {parent_fid} under Vault (stale plan)."
+                )
+            # Live non-trashed folder identity verification when inspect_file is available
+            if callable(getattr(drive, "inspect_file", None)):
+                try:
+                    d_info = drive.inspect_file(dest_id)
+                except Exception as exc:  # noqa: BLE001
+                    raise RuntimeError(
+                        f"Refusing parent-route batch: could not inspect nested destination {dest_id}: {config.redact(exc)}"
+                    ) from exc
+                if isinstance(d_info, Mapping) and d_info:
+                    if d_info.get("trashed"):
+                        raise RuntimeError(
+                            f"Refusing parent-route batch: nested destination {dest_id} is trashed."
+                        )
+                    d_parents = [str(p) for p in (d_info.get("parents") or []) if str(p)]
+                    if d_parents and parent_fid not in d_parents:
+                        raise RuntimeError(
+                            f"Refusing parent-route batch: live parents {d_parents} of destination {dest_id} "
+                            f"do not match expected parent {parent_fid}."
+                        )
     if manual_snapshot is None:
         manual_snapshot = build_manual_snapshot(
             db,
@@ -1101,6 +1226,10 @@ def execute_parent_route_batch_plan(
             allowlist_folder_ids=plan_allowlist,
             nested_folders=nested_folders,
             folder_mapping=plan.get("folder_mapping") or None,
+            owner_taxonomy_policy=plan_org_policy,
+            vault_listing_complete=True,
+            nested_listing_complete=nested_listing_complete,
+            vault_folder_id=str(plan["vault_folder_id"]),
         )
         if str(routing["decision_digest"]) != str(item.get("decision_digest") or ""):
             record.update(
