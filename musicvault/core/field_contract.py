@@ -29,6 +29,17 @@ from __future__ import annotations
 
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from .acoustic_retirement import (
+    HOLD_ACOUSTIC_MIXED,
+    HOLD_ACOUSTIC_RETIRED,
+    HOLD_UNKNOWN_PROVENANCE,
+    KNOWN_INDEPENDENT_FAMILIES,
+    META_FAMILIES,
+    classify_durable_decision,
+    classify_provenance,
+    is_acoustic_evidence_token,
+    provenance_hold,
+)
 from .genre import canonical_subgenre
 from .rules import (
     canonical_genre,
@@ -56,6 +67,9 @@ HOLD_KEY_RECOVERY_CONFLICT = "key_recovery_conflict"
 # with this explicit reason until the lookup succeeds.
 HOLD_AUTHORITY_LOOKUP_FAILED = "authority_lookup_failed"
 HOLD_PROVENANCE_EMPTY = "empty_structured_provenance"
+HOLD_ACOUSTIC_RETIRED = HOLD_ACOUSTIC_RETIRED
+HOLD_ACOUSTIC_MIXED = HOLD_ACOUSTIC_MIXED
+HOLD_UNKNOWN_PROVENANCE = HOLD_UNKNOWN_PROVENANCE
 
 HOLD_CODES = (
     HOLD_MANUAL_LOCK,
@@ -67,6 +81,9 @@ HOLD_CODES = (
     HOLD_KEY_RECOVERY_CONFLICT,
     HOLD_AUTHORITY_LOOKUP_FAILED,
     HOLD_PROVENANCE_EMPTY,
+    HOLD_ACOUSTIC_RETIRED,
+    HOLD_ACOUSTIC_MIXED,
+    HOLD_UNKNOWN_PROVENANCE,
 )
 
 # Provenance classes. A write must state which class of evidence produced it; an acoustic reading and
@@ -77,6 +94,7 @@ PROVENANCE_EMBEDDED = "embedded"
 PROVENANCE_ARTIST_RULE = "artist_rule"
 PROVENANCE_NONE = "none"
 PROVENANCE_MIXED = "mixed"
+PROVENANCE_UNKNOWN = "unknown"
 
 _ACOUSTIC_FAMILIES = frozenset({"local_acoustic"})
 _EMBEDDED_FAMILIES = frozenset({"embedded", "embedded_tag", "local_tag"})
@@ -203,22 +221,34 @@ def _family_set(provenance: Iterable[Any]) -> set:
 
 
 def provenance_classes(provenance: Iterable[Any]) -> List[str]:
-    """Every evidence class present in a provenance list, sorted and de-duplicated."""
+    """Every evidence class present in a provenance list, sorted and de-duplicated.
+
+    Acoustic evidence (including old analyzer versions and AcousticBrainz) is classified as
+    ``acoustic`` and retired. Persistence-only labels (``durable_decision``) never make a value
+    independent. An unrecognised token is classified as ``unknown`` instead of being silently
+    assumed catalogue evidence.
+    """
     families = _family_set(provenance)
+    if not families:
+        return []
     # ``durable_decision`` marks persistence provenance, not an independent catalogue provider;
     # when paired with ``local_acoustic`` (e.g. a durable acoustic transfer), keep the true class.
-    non_meta = families - {"durable_decision"}
+    non_meta = families - META_FAMILIES
     active = non_meta if non_meta else families
     out = set()
     for family in active:
-        if family in _ACOUSTIC_FAMILIES:
+        if is_acoustic_evidence_token(family) or family in _ACOUSTIC_FAMILIES:
             out.add(PROVENANCE_ACOUSTIC)
+        elif family in META_FAMILIES:
+            out.add(PROVENANCE_UNKNOWN)
         elif family in _EMBEDDED_FAMILIES:
             out.add(PROVENANCE_EMBEDDED)
         elif family in _ARTIST_RULE_FAMILIES:
             out.add(PROVENANCE_ARTIST_RULE)
-        else:
+        elif family in _CATALOGUE_FAMILIES or family in KNOWN_INDEPENDENT_FAMILIES:
             out.add(PROVENANCE_CATALOGUE)
+        else:
+            out.add(PROVENANCE_UNKNOWN)
     return sorted(out)
 
 
@@ -233,9 +263,9 @@ def provenance_class(provenance: Iterable[Any]) -> str:
 
 
 def is_acoustic_only(provenance: Iterable[Any]) -> bool:
-    """True when the only evidence behind a value is a local acoustic measurement."""
-    families = _family_set(provenance)
-    return bool(families) and families <= _ACOUSTIC_FAMILIES
+    """True when the only evidence behind a value is acoustic (all acoustic is retired)."""
+    classes = provenance_classes(provenance)
+    return classes == [PROVENANCE_ACOUSTIC]
 
 
 def classify_recovery(
@@ -376,12 +406,14 @@ def load_field_authority(
                     f"FROM field_decisions WHERE file_id IN ({placeholders})",
                     tuple(chunk),
                 ).fetchall():
-                    decisions.setdefault(str(row["file_id"]), {})[str(row["field_name"])] = {
+                    decision_entry = {
                         "value": str(row["value"] or ""),
                         "level": str(row["level"] or "").upper(),
                         "state": str(row["state"] or "").upper(),
                         "reason": str(row["reason"] or ""),
                     }
+                    decision_entry["acoustic_retirement"] = classify_durable_decision(decision_entry)["status"]
+                    decisions.setdefault(str(row["file_id"]), {})[str(row["field_name"])] = decision_entry
                 tables["field_decisions"] = "ok"
             except Exception as exc:  # noqa: BLE001 - recorded, never ignored
                 tables["field_decisions"] = "failed"
@@ -434,6 +466,8 @@ def load_field_authority(
                         tuple(chunk),
                     ).fetchall():
                         acoustic[str(row["file_id"])] = {
+                            "acoustic_retired": True,
+                            "acoustic_eligible": False,
                             "status": str(row["status"] or ""),
                             "bpm": row["bpm"],
                             "raw_bpm": row["raw_bpm"],
@@ -757,15 +791,16 @@ def evaluate_change(
             "the provider retention terms do not allow this field to be persisted",
         )
 
-    if lock and str(lock.get("value") or "").strip():
+    locked_value = str((lock or {}).get("value") or "").strip()
+    prior_value = str((decision or {}).get("value") or "").strip()
+    prior_state = str((decision or {}).get("state") or "").upper()
+    manual_authority = bool(locked_value) or bool(prior_value and prior_state in MANUAL_STATES)
+    if locked_value:
         if not values_agree(field, lock.get("value"), after_text):
             return hold(
                 HOLD_MANUAL_LOCK,
                 f"manual lock keeps '{lock.get('value')}'",
             )
-
-    prior_value = str((decision or {}).get("value") or "").strip()
-    prior_state = str((decision or {}).get("state") or "").upper()
     if prior_value:
         if not values_agree(field, prior_value, after_text):
             if prior_state in MANUAL_STATES:
@@ -773,11 +808,30 @@ def evaluate_change(
                     HOLD_MANUAL_LOCK,
                     f"durable {prior_state} decision keeps '{prior_value}'",
                 )
+            # A durable value that was itself derived from acoustic evidence is retired; the
+            # disagreement is reported as a conflict for review either way.
+            if classify_durable_decision(decision).get("hold"):
+                return hold(
+                    HOLD_DURABLE_CONFLICT,
+                    f"durable {prior_state or 'resolved'} decision holds '{prior_value}'; "
+                    f"proposed '{after_text}' needs review",
+                )
             return hold(
                 HOLD_DURABLE_CONFLICT,
                 f"durable {prior_state or 'resolved'} decision holds '{prior_value}'; "
                 f"proposed '{after_text}' needs review",
             )
+
+    # Hard retirement of all acoustic evidence (v2.2.10). Explicit owner/manual authority is
+    # preserved above; every other value must prove independent, non-acoustic provenance. Unknown
+    # provenance is held, never silently assumed non-acoustic.
+    retirement_hold = provenance_hold(
+        provenance,
+        manual_authority=manual_authority,
+        analyzer_version=proposal.get("analyzer_version") or proposal.get("acoustic_analyzer_version") or "",
+    )
+    if retirement_hold is not None:
+        return hold(str(retirement_hold["code"]), str(retirement_hold["detail"]))
 
     if conflicts:
         sample = conflicts[0]

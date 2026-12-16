@@ -44,6 +44,7 @@ from ..core.authority_contract import (
 )
 from ..core.camelot import canonical_camelot
 from ..core.completion import build_completion_report
+from ..core.acoustic_retirement import is_acoustic_evidence_token
 from ..core.exports import read_manifest as read_export_manifest, resolve_export_dir
 from ..core.field_contract import MANUAL_STATES, values_agree
 from ..core.genre import canonical_genre, canonical_subgenre, is_genre_placeholder, is_subgenre_placeholder
@@ -694,6 +695,10 @@ class ReadOnlyEngineAdapter:
                     "sheet_observed_value": _text(raw_f.get("sheet_value")),
                     "hold_reason": hold,
                     "hold_explanation": REASON_EXPLANATIONS.get(hold, hold.replace("_", " ")) if hold else "",
+                    "trust": _text(fa.get("trust")),
+                    "provenance_status": _text(fa.get("provenance_status")),
+                    "acoustic_retired": bool(fa.get("acoustic_retired", True)),
+                    "retired_evidence": bool(fa.get("retired_evidence")),
                     "has_conflict": bool(fa.get("conflicts")),
                     "sheet_update_eligible_local_only": bool(fa.get("sheet_update_eligible")),
                     "excluded_candidates": list(raw_f.get("excluded_candidates") or []),
@@ -733,7 +738,7 @@ class ReadOnlyEngineAdapter:
                     placement = "vault_wrong_parent"
 
             # Reconciliation status for this track across its 4 fields
-            recon_fields = self._reconcile_track_fields(fid, f_summary, emb, candidates_raw.get(fid) or [], rec.get("acoustic") or {})
+            recon_fields = self._reconcile_track_fields(fid, f_summary, emb, candidates_raw.get(fid) or [], {})
             recon_buckets = sorted({rf["bucket"] for rf in recon_fields})
             primary_recon = _pick_primary_recon_bucket(recon_buckets)
 
@@ -760,6 +765,13 @@ class ReadOnlyEngineAdapter:
                     "observed_placement": placement,
                     "parent_routing_eligible_local": parent_ready,
                     "parent_routing_hold": parent_hold,
+                    "trust": {
+                        "genre": _text(f_summary["genre"].get("trust")),
+                        "subgenre": _text(f_summary["subgenre"].get("trust")),
+                        "bpm": _text(f_summary["bpm"].get("trust")),
+                        "key": _text(f_summary["key"].get("trust")),
+                    },
+                    "acoustic_policy": "RETIRED_all_acoustic_evidence",
                     "parent_routing_hold_explanation": REASON_EXPLANATIONS.get(parent_hold, parent_hold.replace("_", " ")) if parent_hold else "",
                     "fields": f_summary,
                     "embedded_tags": emb,
@@ -811,6 +823,9 @@ class ReadOnlyEngineAdapter:
             if locked:
                 bucket = "protected_manual"
                 reason = "Explicit manual lock protects this field."
+            elif hold in ("acoustic_evidence_retired", "mixed_acoustic_evidence_retired") or fs.get("retired_evidence"):
+                bucket = "conflicts_review"
+                reason = "Retired acoustic or unknown-provenance evidence is held for review; it cannot support or correct this field."
             elif has_conf or hold in (HOLD_CONFLICT, HOLD_TEMPO_CONFLICT):
                 bucket = "conflicts_review"
                 reason = REASON_EXPLANATIONS.get(hold, "Conflicting evidence requires manual review.")
@@ -1243,11 +1258,7 @@ class ReadOnlyEngineAdapter:
             )
 
         with closing(open_readonly_sqlite(self.db_path)) as conn:
-            ac_row = conn.execute(
-                "SELECT status, bpm, bpm_confidence, key, key_confidence, analyzer_version, analyzed_utc "
-                "FROM acoustic_analyses WHERE file_id = ?",
-                (stable_id,),
-            ).fetchone()
+            # v2.2.10: stored acoustic rows are retired history; Local never displays or uses them.
             audit_rows = [
                 dict(r)
                 for r in conn.execute(
@@ -1256,12 +1267,18 @@ class ReadOnlyEngineAdapter:
                 ).fetchall()
             ]
 
-        acoustic = dict(ac_row) if ac_row else None
+        formatted_cands = [
+            c for c in formatted_cands
+            if not is_acoustic_evidence_token(c.get("source_family"))
+            and not is_acoustic_evidence_token(c.get("provider"))
+        ]
         return self._snapshot_envelope(copy.deepcopy({
             **match,
             "candidates": formatted_cands,
-            "field_alternatives": _field_alternatives(match, formatted_cands, acoustic),
-            "acoustic_analysis": acoustic,
+            "field_alternatives": _field_alternatives(match, formatted_cands, None),
+            "acoustic_analysis": None,
+            "acoustic_policy": "RETIRED_all_acoustic_evidence",
+            "acoustic_retired": True,
             "processing_history": audit_rows,
             "organisation_holds": match.get("organisation_holds") or [],
             "sheet_observation": {
@@ -1739,13 +1756,9 @@ def _field_alternatives(
             _add("bpm", cand.get("bpm"), provider, verification, created, "candidate_bpm")
         if cand.get("key"):
             _add("key", cand.get("key"), provider, verification, created, "candidate_key")
+    # v2.2.10: acoustic readings are retired history and never offered as alternatives/evidence.
     if acoustic:
-        analyzer = f"acoustic {_text(acoustic.get('analyzer_version')) or 'unknown analyzer'}"
-        created = _text(acoustic.get("analyzed_utc"))
-        if acoustic.get("bpm") is not None:
-            _add("bpm", acoustic.get("bpm"), analyzer, _text(acoustic.get("status")), created, "acoustic_bpm")
-        if acoustic.get("key"):
-            _add("key", acoustic.get("key"), analyzer, _text(acoustic.get("status")), created, "acoustic_key")
+        pass
     for fname, items in out.items():
         accepted = _text(view.get("fields", {}).get(fname, {}).get("accepted_value"))
         for item in items:

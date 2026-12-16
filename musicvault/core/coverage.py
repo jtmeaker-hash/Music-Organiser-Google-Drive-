@@ -12,6 +12,7 @@ from ..cli.formatting import _redact_json_tree, sanitize_csv_cell, short_file_id
 from ..providers.base import canonical_provider_family
 from ..services.sheets import _DRIVE_ID_TOKEN_RE, normalize_tracks_row, resolve_tracks_headers
 from .acoustic import ACOUSTIC_ANALYZER_VERSION
+from .acoustic_retirement import candidate_provenance_status
 from .artist_rules import DEFAULT_PEYGAN_RULE, _classification_matches_list, load_artist_rules
 from .licensing import resolve_cleared_families
 from .genre import (
@@ -176,6 +177,9 @@ def _resolve_col_provenance(candidates, field, proposal, parent_g, q_meta):
 
 def decisions(track, candidates, manual, artist_rules=None, save_medium=True, hdrr_policy=None):
     """Return a field view from a materialized track and permitted candidates."""
+    # v2.2.10 hard acoustic retirement: retired acoustic and unknown-provenance candidates are
+    # excluded centrally before any resolution.
+    candidates = [c for c in (candidates or []) if not candidate_provenance_status(c).get("hold")]
     proposal = build_track_proposal(
         track.metadata,
         candidates,

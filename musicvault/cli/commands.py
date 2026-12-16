@@ -8,7 +8,7 @@ import json
 import logging
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from .. import __version__
 from ..auth import GoogleAuthManager
@@ -2458,155 +2458,18 @@ def run_replay_research(
     return export_payload
 
 
-@progress_operation("Acoustic analysis", operation_name="acoustic")
 def run_analyze_acoustic(
     config: Config,
     db: Database,
-    *,
-    scope: str = "source",
-    folder_id: str = "",
-    file_ids: Optional[List[str]] = None,
-    limit: int = 10,
-    max_mib: float = 64.0,
-    max_file_mib: float = 10.0,
-    force: bool = False,
-    reanalyze_outdated: bool = False,
-    hydrate_headers: bool = True,
-    header_cap_kib: int = 128,
-    dry_run: bool = False,
-    plan_only: bool = False,
-    verbose: bool = False,
-    export_json: Optional[Path] = None,
-    export_csv: Optional[Path] = None,
+    *args: Any,
+    **kwargs: Any,
 ) -> Dict[str, Any]:
-    """Run bounded, resumable first-party local acoustic BPM + Camelot key analysis or stage readiness plan."""
-    from tempfile import TemporaryDirectory
-    from ..core.process import snapshot_database
-    from ..core.scan_orchestrator import build_resumable_scan_plan, execute_acoustic_batch
+    """Legacy acoustic entry point — RETIRED (v2.2.10). No audio read, no job created."""
+    from ..core.acoustic_retirement import LEGACY_RETIRED_MESSAGE, retired_noop
 
-    if plan_only:
-        plan = build_resumable_scan_plan(db, config, scope=scope, folder_id=folder_id, file_ids=file_ids)
-        print(f"\n=== RESUMABLE SCAN & ENRICHMENT STAGE PLAN (0 Network Requests, analyzer={plan.get('analyzer_version','')}) ===")
-        print(f"  Scope: {plan['scope']} | Folder ID: {plan['folder_id'] or '(all)'} | Selected tracks: {plan['total_selected']}")
-        for st in plan["stages"]:
-            extra = ""
-            if "bpm_promoted" in st:
-                extra = (
-                    f" (bpm_promoted={st['bpm_promoted']}, key_promoted={st['key_promoted']}, "
-                    f"outdated_version={st.get('outdated_version', 0)})"
-                )
-            print(f"    - {st['stage']:12s}: completed={st['completed']:4d} | pending={st['pending']:4d}{extra}")
-        print()
-        if export_json:
-            export_safe_json(export_json, plan, config.known_secrets())
-        return plan
-
-    creds = GoogleAuthManager(config).get_credentials(
-        allow_interactive=not dry_run, persist_refresh=not dry_run
-    )
-    if not creds:
-        print("[✗] Google authentication is required to stream bounded audio ranges from Google Drive.")
-        return {"mode": "error", "error": "missing_google_credentials"}
-    drive = DriveService(creds)
-
-    def _on_acoustic(index: int, total: int, track: Any, result: Any) -> None:
-        live = live_progress.current()
-        if live is None:
-            return
-        if live.total != total:
-            live.set_total(total)
-        status = str(getattr(result, "status", "") or "").lower()
-        failed = status not in ("completed", "ok", "success", "")
-        live.item(
-            getattr(track, "name", "") or str(getattr(result, "file_id", "") or ""),
-            counters={"failed": 1} if failed else {"recovered": 1},
-        )
-
-    def _exec(work_db: Database) -> Dict[str, Any]:
-        return execute_acoustic_batch(
-            config,
-            work_db,
-            drive,
-            scope=scope,
-            folder_id=folder_id,
-            file_ids=file_ids,
-            limit=limit,
-            max_mib=max_mib,
-            max_file_mib=max_file_mib,
-            force=force,
-            reanalyze_outdated=reanalyze_outdated,
-            hydrate_headers=hydrate_headers,
-            header_cap_kib=header_cap_kib,
-            progress_callback=_on_acoustic,
-        )
-
-    if dry_run:
-        with TemporaryDirectory(prefix="musicvault-acoustic-dry-") as td:
-            snap_p = Path(td) / "acoustic_dry.sqlite"
-            snapshot_database(db.db_path, snap_p)
-            summary = _exec(Database(snap_p))
-            summary["mode"] = "dry_run_disposable_db"
-    else:
-        summary = _exec(db)
-        summary["mode"] = "applied_checkpointed"
-
-    b_c = summary["bpm_confidence_counts"]
-    k_c = summary["key_confidence_counts"]
-    mib_used = summary["bytes_transferred"] / (1024.0 * 1024.0)
-    hyd_kib = summary.get("hydration_bytes", 0) / 1024.0
-    print(f"\n=== FIRST-PARTY LOCAL ACOUSTIC ANALYSIS ({summary['mode'].upper()} | v={summary.get('analyzer_version','')}) ===")
-    print(f"  Tracks attempted:     {summary['attempted']} / {summary['selected_count']} (promoted={summary['candidates_promoted']})")
-    print(
-        f"  Planned/eligible:     planned={summary.get('planned_count', 0)} | "
-        f"eligible={summary.get('eligible_count', 0)} | completed={summary.get('completed', 0)} | "
-        f"failed={summary.get('failed', 0)} | skipped={summary.get('skipped', 0)} | "
-        f"deferred={summary.get('deferred', 0)}"
-    )
-    skip_reasons = summary.get("skip_reason_counts") or {}
-    if skip_reasons:
-        print("  Reasons:              " + ", ".join(f"{k}={v}" for k, v in sorted(skip_reasons.items())))
-    if summary.get("planned_count") and not summary.get("attempted"):
-        print("  No-op:                every planned ID is skipped or deferred with an explicit reason above.")
-    print(
-        f"  Header hydration:     hydrated={summary.get('hydrated_tracks', 0)} | cached_reused={summary.get('cached_hydration_reused', 0)} | "
-        f"header_data={hyd_kib:.1f} KiB"
-    )
-    print(
-        f"  BPM confidence:       HIGH={b_c['HIGH']} | MEDIUM={b_c['MEDIUM']} | LOW={b_c['LOW']} "
-        f"(octave_corrected={summary['octave_corrected_count']}, disagreements={summary.get('bpm_disagreements', 0)})"
-    )
-    print(
-        f"  Key confidence:       HIGH={k_c['HIGH']} | MEDIUM={k_c['MEDIUM']} | LOW={k_c['LOW']} "
-        f"(disagreements={summary.get('key_disagreements', 0)})"
-    )
-    print(
-        f"  Bandwidth & timing:   {mib_used:.2f} MiB / {max_mib:.1f} MiB cap | range_reqs={summary.get('range_requests', 0)} | "
-        f"{summary['elapsed_seconds']:.2f}s ({summary['avg_ms_per_track']:.0f} ms/track) | 0 external provider calls\n"
-    )
-
-    if not verbose:
-        summary = {
-            **summary,
-            "results": [
-                {**r, "file_id": short_file_id(r["file_id"], verbose=False)}
-                for r in summary.get("results", [])
-            ],
-        }
-    secrets = config.known_secrets()
-    if export_json:
-        export_safe_json(export_json, summary, secrets)
-        print(f"[✓] Exported acoustic analysis JSON to {export_json}")
-    if export_csv and summary.get("results"):
-        cols = [
-            "file_id", "name", "status", "analyzer_version", "raw_bpm", "bpm_display", "bpm_confidence",
-            "octave_corrected", "bpm_disagreement", "raw_key", "key", "key_confidence", "key_disagreement",
-            "embedded_bpm_ref", "embedded_key_ref", "seconds_analyzed", "range_requests", "hydration_bytes",
-            "bytes_transferred", "analysis_ms", "decode_method",
-        ]
-        export_safe_csv(export_csv, cols, summary["results"], secrets)
-        print(f"[✓] Exported acoustic analysis CSV to {export_csv}")
-    return summary
-
+    payload = retired_noop("analyze-acoustic")
+    print(LEGACY_RETIRED_MESSAGE)
+    return payload
 
 def run_sonovault_cleanup(
     config: Config,
@@ -2666,46 +2529,15 @@ def run_sonovault_cleanup(
 def run_acoustic_audit(
     config: Config,
     db: Database,
-    sample_limit: int = 100,
-    export_json: Optional[Path] = None,
+    *args: Any,
+    **kwargs: Any,
 ) -> Dict[str, Any]:
-    """
-    Read-only audit of stored first-party acoustic evidence.
+    """Legacy acoustic audit entry point — RETIRED (v2.2.10). Returns a no-op payload."""
+    from ..core.acoustic_retirement import LEGACY_RETIRED_MESSAGE, retired_noop
 
-    Reports which analyses came from an older analyzer and which stored acoustic candidates are
-    therefore excluded from live Tracks write previews. Performs no network access and no writes.
-    """
-    from ..core.acoustic_audit import audit_acoustic_evidence
-
-    db._ensure_additive_v3_extensions()
-    with db._get_connection() as conn:
-        payload = audit_acoustic_evidence(conn, sample_limit=sample_limit)
-
-    analyses = payload["analyses"]
-    candidates = payload["candidates"]
-    reanalysis = payload["reanalysis"]
-    print(f"\n=== ACOUSTIC EVIDENCE AUDIT (analyzer {payload['analyzer_version']}) ===")
-    print(f"  Stored analyses:            {analyses['total']} (current: {analyses['current_analyzer_version']}, stale: {analyses['stale_analyzer_version']})")
-    currency = analyses.get("by_currency") or {}
-    if currency:
-        print(
-            "  Evidence currency:          "
-            + " | ".join(
-                f"{name}={currency.get(name, 0)}"
-                for name in ("current", "stale_analyzer", "stale_content", "failed", "missing")
-            )
-        )
-    print(f"  Key confidence:             {analyses['by_key_confidence']}")
-    print(f"  BPM confidence:             {analyses['by_bpm_confidence']}")
-    print(f"  Acoustic candidates:        {candidates['total']} (current: {candidates['current_analyzer_version']}, stale: {candidates['stale_or_missing_version']})")
-    print(f"  Blocked from live writes:   {candidates['stale_or_missing_version']} stale candidate(s)")
-    print(f"  Targeted reanalysis:        {reanalysis['files_requiring_targeted_reanalysis']} file(s) (~{reanalysis['batches_of_25']} batch(es) of 25)")
-    print("  [i] Stored chroma is not persisted, so rows cannot be re-scored offline; only re-analysis can re-derive mode/fold decisions.")
-    if export_json:
-        export_safe_json(export_json, payload, config.known_secrets())
-        print(f"[✓] Exported acoustic audit to {export_json}")
+    payload = retired_noop("acoustic-audit")
+    print(LEGACY_RETIRED_MESSAGE)
     return payload
-
 
 def _resolve_drive_service(config: Config, override: Optional[Any] = None) -> Optional[Any]:
     if override is not None:
@@ -3757,101 +3589,15 @@ def run_move_repair_membership(
 
 def run_benchmark_key(
     config: Config,
-    *,
-    labels_path: Path,
-    measurements_path: Path,
-    export_json: Optional[Path] = None,
-    export_csv: Optional[Path] = None,
-    quiet: bool = False,
+    *args: Any,
+    **kwargs: Any,
 ) -> Dict[str, Any]:
-    """Score existing raw acoustic measurements against independent reference labels (offline)."""
-    import csv
+    """Legacy acoustic key benchmark — RETIRED (v2.2.10). No measurements are scored."""
+    from ..core.acoustic_retirement import LEGACY_RETIRED_MESSAGE, retired_noop
 
-    from ..core.key_benchmark import extract_measurements, parse_label_rows, score_benchmark
-
-    label_rows: List[Dict[str, Any]] = []
-    measurements_payload: Dict[str, Any] = {}
-    errors: List[str] = []
-    try:
-        with Path(labels_path).open("r", encoding="utf-8-sig", newline="") as fh:
-            label_rows = [dict(row) for row in csv.DictReader(fh)]
-    except OSError as exc:
-        errors.append(f"labels_unreadable:{exc}")
-    try:
-        raw = json.loads(Path(measurements_path).read_text(encoding="utf-8"))
-        measurements_payload = raw if isinstance(raw, dict) else {}
-    except (OSError, ValueError) as exc:
-        errors.append(f"measurements_unreadable:{exc}")
-
-    if errors:
-        for message in errors:
-            print(f"[✗] {message}")
-        print("[i] Nothing was scored, contacted or written.")
-        return {"schema": "v2.1.3_key_benchmark", "mode": "error", "errors": errors}
-
-    labels, problems = parse_label_rows(label_rows)
-    measurements = extract_measurements(measurements_payload)
-    report = score_benchmark(labels, measurements, problems)
-    report["mode"] = "offline_scoring"
-    report["inputs"] = {"labels": str(labels_path), "measurements": str(measurements_path)}
-    report["network_requests"] = 0
-    report["db_mutations"] = 0
-    report["audio_bytes_downloaded"] = 0
-
-    key = report["key"]
-    bpm = report["bpm"]
-    prov = report["label_provenance"]
-
-    def _pct(num: Optional[int], den: Optional[int]) -> str:
-        if not den:
-            return "unmeasured"
-        return f"{num}/{den} ({(num or 0) / den * 100:.1f}%)"
-
-    if not quiet:
-        print("\n=== KEY / BPM BENCHMARK (offline scoring; 0 network, 0 audio, 0 DB writes) ===")
-        print(f"  Labels:            {report['labels']} (provenance declared: {'yes' if prov['declared'] else 'NO'})")
-        if prov["sources"]:
-            print(f"  Label sources:     {', '.join(prov['sources'])}")
-        print(f"  Measured:          {_pct(report['measured'], report['labels'])} coverage")
-        print(f"  Key (raw exact):   {_pct(key['raw_exact'], key['raw_measured'])}")
-        print(
-            f"  Key (accepted):    {_pct(key['accepted_exact'], key['accepted_measured'])} "
-            f"| wrong_accepted={key['wrong_accepted']} | unresolved={key['unresolved']}"
-        )
-        relations = key["relations"]
-        print(
-            "  Error patterns:    "
-            f"relative={relations.get('relative_major_minor', 0)} | "
-            f"parallel={relations.get('parallel_major_minor', 0)} | "
-            f"other={relations.get('other', 0)}"
-        )
-        print(
-            f"  BPM:               exact={bpm['exact']} | within_1={bpm['within_1']} | "
-            f"octave_errors={bpm['octave_errors']}"
-        )
-        print(f"  Bytes / runtime:   {report['bytes_transferred']} bytes | {report['analysis_ms']:.0f} ms")
-        if report["missing_or_not_completed"]:
-            print(f"  Missing/incomplete: {', '.join(report['missing_or_not_completed'])}")
-        for problem in report["label_problems"]:
-            print(f"  [!] label {problem}")
-        if not prov["declared"]:
-            print("  [!] label_source is missing for at least one reference: accuracy is provisional, not verified.")
-        print("  [i] Accuracy is only as independent as the supplied labels; predictions and provider tags are not ground truth.\n")
-
-    secrets = config.known_secrets()
-    if export_json:
-        export_safe_json(export_json, report, secrets)
-        print(f"[✓] Exported benchmark report JSON to {export_json}")
-    if export_csv and report["rows"]:
-        cols = [
-            "file_id", "expected_key", "predicted_key", "key_relation", "key_confidence",
-            "accepted_key", "accepted_key_confidence", "expected_bpm", "measured_bpm",
-            "bpm_relation", "analyzer_version",
-        ]
-        export_safe_csv(export_csv, cols, report["rows"], secrets)
-        print(f"[✓] Exported benchmark rows CSV to {export_csv}")
-    return report
-
+    payload = retired_noop("benchmark-key-bpm")
+    print(LEGACY_RETIRED_MESSAGE)
+    return payload
 
 def run_resolve_preview(
     config: Config,
@@ -5621,3 +5367,163 @@ def run_vault_folder_execute(
         print(f"  [!] {result['reason']}")
     print("  [i] No file is moved here; moves remain a separately approved route execution.")
     return result
+
+
+# ---------------------------------------------------------------------------
+# v2.2.10 Phase 02: one read-only owner reconciliation flow + Vault integrity
+# ---------------------------------------------------------------------------
+
+def run_owner_reconcile_command(
+    config: Config,
+    db: Database,
+    *,
+    export_dir: Optional[Path] = None,
+    file_ids: Optional[Sequence[str]] = None,
+    no_export: bool = False,
+    sheet_inventory: Optional[dict] = None,
+    drive_inventory: Optional[dict] = None,
+    vault_records: Optional[Sequence[dict]] = None,
+) -> Dict[str, Any]:
+    """ONE read-only owner operation: reconcile, audit, classify and export automatically.
+
+    Default mode writes nothing to Drive/Sheets/DB. It never asks for nine commands: it prints a
+    concise status and the exact exported file paths directly in the owner Download folder.
+    """
+    from ..core.owner_reconcile import run_owner_reconcile
+
+    payload = run_owner_reconcile(
+        config,
+        db,
+        export_dir=export_dir,
+        sheet_inventory=sheet_inventory,
+        drive_inventory=drive_inventory,
+        file_ids=file_ids,
+        vault_records=vault_records,
+        write_exports=not no_export,
+    )
+    counts = payload.get("counts") or {}
+    print("\n=== OWNER RECONCILIATION (v2.2.10 Phase 02 — READ-ONLY PREVIEW) ===")
+    print(f"  Status:                         {payload.get('status')}")
+    print(f"  Exact-ID union:                 {counts.get('exact_id_union', 0)}")
+    print(f"  DB / Sheet / Drive:             {counts.get('database_tracks', 0)} / {counts.get('sheet_tracks', 0)} / {counts.get('drive_tracks', 0)}")
+    print(f"  Missing Sheet-row preview:      {counts.get('missing_sheet_row_registrations', 0)} (registration preview only; not blocked by research)")
+    print(f"  Stale cached path/status flags: {counts.get('stale_cached_flags', 0)} (DB-only refresh candidates only, no moves)")
+    print(f"  Retired/unknown durable held:   {counts.get('durable_decisions_excluded', 0)}")
+    print(f"  Manual owner locks preserved:   {counts.get('manual_owner_preserved', 0)}")
+    print(f"  Vault review cases:             {counts.get('vault_review_cases', 0)}")
+    print("  Acoustic policy:                RETIRED — zero acoustic evidence active, zero audio read")
+    print("  Mutations:                      Sheet 0 | Drive moves 0 | folders 0 | DB 0 | registrations 0")
+    print("  Approval surfaces:              separate and unapproved (metadata, registration, moves, folders, DB refresh)")
+    print("  Production status:              HOLD")
+    export = payload.get("export") or {}
+    if export:
+        print(f"  Export directory:               {export.get('directory')} (source={export.get('directory_source')})")
+        print(f"  JSON:                           {export.get('json_path')}")
+        print(f"  CSV:                            {export.get('csv_path')}")
+        print(f"  Summary:                        {export.get('summary_path')}")
+        print(f"  Manifest:                       {export.get('manifest_path')}")
+        print(f"  Verified files exist + size:    {export.get('all_files_exist')} / {export.get('verified')}")
+    else:
+        print("  Exports:                        skipped (--no-export); nothing written to Drive/Sheets/DB")
+    return payload
+
+
+def run_vault_integrity_command(
+    config: Config,
+    db: Database,
+    *,
+    records_json: str = "",
+    export_dir: Optional[Path] = None,
+    no_export: bool = False,
+) -> Dict[str, Any]:
+    """Read-only Vault placement integrity report (canonical classifications + review holds)."""
+    import json
+
+    from ..core.exports import write_owner_export_bundle
+    from ..core.vault_placement import build_vault_integrity_report, classify_vault_track
+
+    supplied: List[dict] = []
+    if records_json:
+        loaded = json.loads(Path(records_json).read_text(encoding="utf-8"))
+        raw_records = loaded.get("records") if isinstance(loaded, dict) else loaded
+        for item in raw_records or []:
+            if not isinstance(item, dict):
+                continue
+            if "classification" in item:
+                supplied.append(item)
+            else:
+                supplied.append(classify_vault_track(**item))
+    elif Path(getattr(db, "db_path", "") or "").exists():
+        # DB-only fallback: no live Drive ancestry => never verified_correct.
+        try:
+            from ..core.field_contract import load_field_authority
+            from ..core.owner_reconcile import _db_track_rows
+
+            rows = _db_track_rows(db)
+            ids = [r["file_id"] for r in rows]
+            auth = load_field_authority(db, ids, include_acoustic=False) if ids else {}
+            decisions = dict(auth.get("decisions") or {})
+            locks = dict(auth.get("locks") or {})
+            for row in rows:
+                fid = row["file_id"]
+                dec = decisions.get(fid) or {}
+                genre_dec = (dec.get("genre") or {}) if isinstance(dec, dict) else {}
+                # decisions may be nested by field or keyed field; keep best-effort.
+                provenance = list(genre_dec.get("provenance") or []) if isinstance(genre_dec, dict) else []
+                lock_row = (locks.get(fid) or {}) if isinstance(locks, dict) else {}
+                supplied.append(
+                    classify_vault_track(
+                        file_id=fid,
+                        name=row.get("name") or "",
+                        current_role="unknown",
+                        live_ancestry_verified=False,
+                        parent_value=(genre_dec.get("value") if isinstance(genre_dec, dict) else ""),
+                        parent_provenance=provenance,
+                        parent_manual_lock=(lock_row.get("genre") if isinstance(lock_row, dict) else None),
+                    )
+                )
+        except Exception as exc:
+            supplied = []
+            print(f"[!] DB-only Vault classification unavailable: {config.redact(str(exc))}")
+    report = build_vault_integrity_report(supplied)
+    report["status"] = "evaluated" if supplied else "not_run_no_live_drive_or_records"
+    report["note"] = (
+        "Folder agreement is not verification. Missing verified folders are proposals only; "
+        "no folder is created and no move is authorized by this report."
+    )
+    counts = report.get("classification_counts") or {}
+    print("\n=== VAULT INTEGRITY (v2.2.10 Phase 02 — READ-ONLY) ===")
+    print(f"  Tracks classified: {report.get('total', 0)}")
+    for key in (
+        "verified_correct", "already_correctly_placed", "historical_agreement_unverified",
+        "wrong_parent_suspect", "wrong_subgenre_suspect", "alias_only", "pending_subgenre",
+        "unknown", "ambiguous", "missing_destination", "conflict",
+    ):
+        if counts.get(key):
+            print(f"  {key:36s}: {counts.get(key)}")
+    print("  Folder moves authorized: 0 | folders created: 0 | writes: 0")
+    if not no_export:
+        export = write_owner_export_bundle(
+            "vault_integrity",
+            report,
+            rows=[
+                {
+                    "file_id": r.get("file_id"),
+                    "name": r.get("name"),
+                    "classification": r.get("classification"),
+                    "readiness": r.get("readiness"),
+                    "review_required": r.get("review_required"),
+                    "reasons": "; ".join(r.get("reasons") or []),
+                    "suggested_action": r.get("suggested_action"),
+                }
+                for r in supplied
+            ],
+            config=config,
+            directory=export_dir,
+        )
+        report["export"] = export
+        print(f"  JSON:     {export.get('json_path')}")
+        print(f"  CSV:      {export.get('csv_path')}")
+        print(f"  Summary:  {export.get('summary_path')}")
+        print(f"  Manifest: {export.get('manifest_path')}")
+    return report

@@ -40,6 +40,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from ..config import Config
 from ..db import Database
+from .acoustic_retirement import ACOUSTIC_RETIREMENT_VERSION
 from .coverage import _disabled_families
 from .library_scope import membership_sql_literal
 from .drive_moves import (
@@ -166,6 +167,9 @@ def compute_parent_batch_sha256(plan: Mapping[str, Any]) -> str:
         payload["field_level_eligibility"] = True
     if plan.get("enforce_licensing"):
         payload["enforce_licensing"] = True
+    if plan.get("acoustic_retired"):
+        payload["acoustic_retired"] = True
+        payload["acoustic_retirement_version"] = str(plan.get("acoustic_retirement_version") or "")
     org_policy = str(plan.get("owner_taxonomy_policy") or POLICY_DEFAULT)
     if org_policy != POLICY_DEFAULT:
         payload["owner_taxonomy_policy"] = org_policy
@@ -793,6 +797,8 @@ def build_parent_route_batch_plan(
         "master": bool(master),
         "field_level_eligibility": bool(field_level_eligibility),
         "enforce_licensing": bool(enforce_licensing),
+        "acoustic_retired": True,
+        "acoustic_retirement_version": ACOUSTIC_RETIREMENT_VERSION,
         "owner_taxonomy_policy": eff_org_policy,
         "owner_taxonomy_policy_version": eff_org_version,
         "vault_listing_complete": bool(vault_listing_complete),
@@ -933,6 +939,14 @@ def execute_parent_route_batch_plan(
     if str(plan.get("contract_version") or "") != CONTRACT_VERSION:
         raise RuntimeError(
             "Refusing parent-route batch: plan was built under a different routing contract."
+        )
+    # v2.2.10: historical plans are superseded and never execute. Acoustic evidence is retired, so
+    # only a plan generated after the retirement gate can be approved and executed.
+    if plan.get("acoustic_retired") is not True or str(plan.get("acoustic_retirement_version") or "") != ACOUSTIC_RETIREMENT_VERSION:
+        raise RuntimeError(
+            "Refusing parent-route batch: historical/superseded plan refused; acoustic evidence is "
+            f"retired ({ACOUSTIC_RETIREMENT_VERSION}). Generate a fresh read-only preview and approve "
+            "its new digest."
         )
     if plan.get("move_authorized") is not False or plan.get("executable") is not False:
         raise RuntimeError(

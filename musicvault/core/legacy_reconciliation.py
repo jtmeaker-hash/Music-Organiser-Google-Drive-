@@ -43,6 +43,11 @@ from .authority_contract import (
     track_authority,
 )
 from .camelot import camelot_relation, canonical_camelot, is_canonical_camelot
+from .acoustic_retirement import (
+    classify_durable_decision,
+    classify_provenance,
+    is_acoustic_evidence_token,
+)
 from .field_contract import MANUAL_STATES, load_field_authority, values_agree
 from .genre import (
     HARD_DANCE_PARENT_GENRES,
@@ -68,7 +73,7 @@ from .matcher import norm, versions_compatible
 from .sheet_live import CELL_FORMULA, CELL_PROTECTED, CELL_UNKNOWN
 from .tempo_resolution import REVIEW_CLASSES, resolve_tempo
 
-LEGACY_RECONCILIATION_VERSION = "v2.2.9_legacy_reconciliation"
+LEGACY_RECONCILIATION_VERSION = "v2.2.10_legacy_reconciliation"
 
 CORE_FIELDS: Tuple[str, ...] = ("genre", "subgenre", "bpm", "key")
 
@@ -128,6 +133,11 @@ _NON_INDEPENDENT_FAMILIES: Set[str] = {
     "ai",
     "llm",
     "ai_unverified",
+    "retired_acoustic",
+    "local_acoustic",
+    "acousticbrainz",
+    "acoustic_brainz",
+    "unknown_provenance",
 }
 
 _AI_FAMILIES: Set[str] = {"openrouter", "ai", "llm", "ai_unverified"}
@@ -137,7 +147,6 @@ _CATALOGUE_FAMILIES: Set[str] = {
     "sonovault",
     "audiometa",
     "getsongbpm",
-    "acousticbrainz",
     "catalogue",
 }
 
@@ -210,6 +219,8 @@ def _normalize_lineage_family(raw_family: Any) -> str:
         return ""
     if s in _AI_FAMILIES:
         return "ai_unverified"
+    if is_acoustic_evidence_token(s) or "acoustic" in s or "dsp" in s:
+        return "retired_acoustic"
     if s in _NON_INDEPENDENT_FAMILIES:
         return s
     fam = canonical_provider_family(s)
@@ -667,10 +678,54 @@ def reconcile_field(
         sheet_row=sheet_row,
     )
 
+    # v2.2.10 hard acoustic retirement: acoustic or unknown-provenance evidence can never
+    # support, correct or veto a legacy field. History is preserved on the record.
+    prov_klass = classify_provenance(
+        resolved_prov,
+        reason=_text((durable or {}).get("reason")),
+        manual_authority=bool(lock_info["locked"]),
+        analyzer_version=_text((durable or {}).get("analyzer_version")),
+    )
+    retirement_flags: List[str] = []
+    retired_evidence = False
+    if prov_klass.get("hold") and not lock_info["locked"]:
+        retired_evidence = True
+        retirement_flags.append(str(prov_klass.get("code") or "acoustic_evidence_retired"))
+        retirement_flags.append(f"provenance_classification:{prov_klass.get('status')}")
+        flags.extend(f for f in retirement_flags if f not in flags)
+        reasons.append(str(prov_klass.get("detail") or "retired_or_unknown_provenance_excluded"))
+        resolved_val = ""
+        resolved_canon = ""
+        resolved_conf = ""
+        indep_families = []
+        lineage_info = dict(lineage_info)
+        lineage_info["independent_families"] = []
+        lineage_info["independent_count"] = 0
+        lineage_info["retired_acoustic_or_unknown_excluded"] = True
+    if acoustic_row:
+        flags.append("historical_acoustic_row_retired_ignored")
+        reasons.append("historical_acoustic_analyses_row_is_retired_and_not_evidence")
+
     # Check if durable DB decision / Sheet state registration is missing for this field
     durable_value = _text((durable or {}).get("value")).strip()
     durable_state = _text((durable or {}).get("state")).strip().upper()
-    has_durable_match = bool(durable_value and canonical_prior and values_agree(field, durable_value, canonical_prior))
+    durable_klass = classify_durable_decision(durable) if durable else {"hold": False, "status": ""}
+    durable_retired = bool(durable and durable_klass.get("hold") and durable_state not in MANUAL_STATES)
+    if durable_retired:
+        flags.append(str(durable_klass.get("code") or "durable_evidence_retired"))
+        flags.append(f"durable_provenance_classification:{durable_klass.get('status')}")
+        reasons.append("durable_decision_derived_from_retired_or_unknown_provenance_not_trusted")
+    elif durable and durable_state not in MANUAL_STATES and durable_klass.get("status") == "independently_supported":
+        # Recompute provenance without acoustic contributions: durable alone is not independent.
+        if not indep_families:
+            durable_retired = True
+            flags.append("durable_decision_without_independent_provenance_not_trusted")
+    has_durable_match = bool(
+        durable_value
+        and canonical_prior
+        and values_agree(field, durable_value, canonical_prior)
+        and not durable_retired
+    )
     has_sheet_state = bool(sheet_state_col)
     if not is_missing and not has_durable_match and not has_sheet_state:
         flags.append("legacy_populated_without_state")
@@ -782,6 +837,17 @@ def reconcile_field(
             "eligible_for_apply": bool(eligible_for_apply),
             "registration_proposal_needed": bool(registration_needed),
             "type_only_repair_needed": bool(bpm_string_repairable and disposition != DISP_HOLD_INTEGRITY and not lock_info["locked"]),
+            "trust": (
+                "manual_owner_lock" if lock_info["locked"]
+                else "retired_evidence" if retired_evidence
+                else "independently_supported_recording_evidence" if indep_families
+                else "legacy_populated_unverified_value" if not is_missing
+                else "unknown"
+            ),
+            "acoustic_retired": True,
+            "retired_evidence": bool(retired_evidence or durable_retired),
+            "retirement_flags": sorted(set(retirement_flags)),
+            "provenance_classification": prov_klass,
             "audited_utc": _utc_now(),
         }
         if extra:
@@ -975,7 +1041,7 @@ def reconcile_field(
                 field in ("genre", "subgenre", "key")
                 and raw_prior.strip() != canonical_prior.strip()
             )
-            reg_needed = bool(not has_durable_match or not has_sheet_state)
+            reg_needed = bool((not has_durable_match or not has_sheet_state) and not durable_retired and not retired_evidence)
             if bpm_string_repairable:
                 ck = CHANGE_TYPE_ONLY
                 rlist = ["existing_bpm_supported_by_eligible_evidence", "raw_type_string_integer_repairable"]
@@ -1193,50 +1259,8 @@ def reconcile_field(
             )
 
     # 7. No eligible resolved evidence available (or blocked by terms/disabled/stale acoustic)
-    # Check reliable cached acoustic_analyses directly for key/BPM disagreements with legacy values
-    if acoustic_row and str(acoustic_row.get("status") or "completed").strip().lower() == "completed":
-        ac_ver = _text(acoustic_row.get("analyzer_version")).strip()
-        if field == "key" and _text(acoustic_row.get("key")).strip():
-            ac_conf = _text(acoustic_row.get("key_confidence")).strip().upper()
-            ac_key = canonical_camelot(acoustic_row.get("key"))
-            if (
-                ac_key
-                and ac_conf in ("MEDIUM", "HIGH")
-                and (not ac_ver or analyzer_version_supports_field(ac_ver, "key"))
-            ):
-                if not values_agree("key", canonical_prior, ac_key):
-                    rel = camelot_relation(canonical_prior, ac_key)
-                    flags.append("key_acoustic_vs_legacy_conflict")
-                    flags.append(f"key_relation:{rel}")
-                    return _emit(
-                        DISP_REVIEW_CONFLICT,
-                        proposed_value="",
-                        change_kind=CHANGE_NONE,
-                        confidence=ac_conf,
-                        reason_list=[f"key_disagreement_acoustic_vs_legacy:{canonical_prior}_vs_{ac_key}({rel})"],
-                        eligible_for_apply=False,
-                        extra={"key_relation": rel},
-                    )
-        elif field == "bpm" and acoustic_row.get("bpm") is not None:
-            ac_conf = _text(acoustic_row.get("bpm_confidence")).strip().upper()
-            ac_bpm_str = _canonical_value("bpm", acoustic_row.get("bpm"))
-            if (
-                ac_bpm_str
-                and _INT_BPM_RE.fullmatch(ac_bpm_str)
-                and ac_conf in ("MEDIUM", "HIGH")
-                and (not ac_ver or analyzer_version_supports_field(ac_ver, "bpm"))
-            ):
-                if not values_agree("bpm", canonical_prior, ac_bpm_str):
-                    flags.append("bpm_acoustic_vs_legacy_conflict")
-                    return _emit(
-                        DISP_REVIEW_CONFLICT,
-                        proposed_value="",
-                        change_kind=CHANGE_NONE,
-                        confidence=ac_conf,
-                        reason_list=[f"bpm_disagreement_acoustic_vs_legacy:{canonical_prior}_vs_{ac_bpm_str}"],
-                        eligible_for_apply=False,
-                    )
-
+    # v2.2.10: cached acoustic_analyses rows are retired history only and never create a
+    # conflict, support value, or correction proposal.
     # Distinguish plausible provisional retention vs unsupported review.
     unres_reasons: List[str] = []
     if provider_block:
@@ -1290,6 +1314,9 @@ def reconcile_field(
             registration_needed=False,
         )
 
+    # v2.2.10: retired acoustic rows are never evidence or conflict triggers.
+    if retired_evidence:
+        unres_reasons.append("retired_or_unknown_provenance_cannot_support_or_correct_legacy_value")
     return _emit(
         DISP_REVIEW_UNSUPPORTED,
         proposed_value="",
@@ -1416,7 +1443,8 @@ def run_offline_reconciliation(
                 "auth_fields": (auth_rec or {}).get("fields") if auth_rec else None,
                 "track_ver": getattr(getattr(t_obj, "metadata", None), "version", "") if t_obj else "",
                 "cands_n": len(raw_cands),
-                "ac_ver": (ac_row or {}).get("analyzer_version") if ac_row else "",
+                "ac_retired": "v2.2.10_acoustic_retirement",
+                "ac_ver_history": (ac_row or {}).get("analyzer_version") if ac_row else "",
             }
         )
 
@@ -1603,6 +1631,12 @@ def run_offline_reconciliation(
             },
             "per_field": per_field_metrics,
             "priority_flags": dict(priority_flag_counts.most_common(40)),
+        },
+        "acoustic_retirement": {
+            "version": "v2.2.10_acoustic_retirement",
+            "acoustic_retired": True,
+            "retired_evidence_field_records": sum(1 for r in field_records if r.get("retired_evidence")),
+            "active_acoustic_evidence_used": 0,
         },
         "field_records": field_records,
         "track_summaries": track_summaries,

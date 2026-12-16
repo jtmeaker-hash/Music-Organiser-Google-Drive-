@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from ..models import Candidate, TrackMetadata
 from ..providers.base import canonical_provider_family
+from .acoustic_retirement import candidate_provenance_status, classify_durable_decision
 from .artist_rules import (
     ArtistRule,
     DEFAULT_PEYGAN_RULE,
@@ -43,6 +44,10 @@ from .matcher import (
     versions_compatible,
 )
 
+# Explicit owner/manual durable states (mirrors field_contract.MANUAL_STATES; kept local to avoid a
+# circular import between field_contract and rules).
+MANUAL_STATES = frozenset({"USER_LOCKED", "MANUAL_OVERRIDE", "VERIFIED", "MANUAL"})
+
 FIELDS = ["bpm", "key", "genre", "subgenre"]
 COL = {"bpm": 4, "key": 5, "genre": 2, "subgenre": 3}
 STATE_COL = {"bpm": 18, "key": 19, "genre": 20, "subgenre": 21}
@@ -59,7 +64,7 @@ EXTRA_HEADERS = [
 _IMMUTABLE_STATES = ("HIGH_LOCKED", "USER_LOCKED")
 _HOLD_STATES = ("REVIEW_HOLD",)
 _CONFLICT_STATES = ("CONFLICT", "LOW_CONFLICT", "REJECTED")
-_OPEN_FAMILIES = frozenset({"musicbrainz", "local_acoustic", "embedded", "manual", "artist_rule", "hdrr"})
+_OPEN_FAMILIES = frozenset({"musicbrainz", "embedded", "manual", "artist_rule", "hdrr"})
 _ARTIST_DERIVED_GENRE_FAMILIES = frozenset({"wikidata", "hdrr"})
 _CREDIBLE_RECORDING_GENRE_FAMILIES = frozenset({"musicbrainz", "discogs", "sonovault"})
 _SPOTIFY_CORRELATED_FAMILIES = frozenset({"sonovault", "audiometa", "hdrr"})
@@ -1104,6 +1109,26 @@ def build_track_proposal(
       classifications and NEVER lets HDRR or `Artist_Rules` preferences independently elevate to MEDIUM/HIGH.
     """
     active_rules = list(artist_rules) if artist_rules is not None else [DEFAULT_PEYGAN_RULE]
+    # Hard retirement of acoustic evidence (v2.2.10): acoustic candidates and candidates with
+    # unknown provenance are removed centrally before any resolution. They are recorded as retired
+    # hints, never deleted from storage.
+    retired_evidence_records: List[Dict[str, Any]] = []
+    _kept_candidates: List[Candidate] = []
+    for _cand in candidates or []:
+        _status = candidate_provenance_status(_cand)
+        if _status.get("hold"):
+            retired_evidence_records.append({
+                "provider": str(getattr(_cand, "provider", "") or ""),
+                "source_family": str(getattr(_cand, "source_family", "") or ""),
+                "reason": str(_status.get("code") or ""),
+                "classification": str(_status.get("status") or ""),
+                "value_bpm": getattr(_cand, "bpm", None),
+                "value_key": getattr(_cand, "key", None),
+                "retired": True,
+            })
+        else:
+            _kept_candidates.append(_cand)
+    candidates = _kept_candidates
     query_meta = {
         "artist": meta.artist or "",
         "title": meta.title or "",
@@ -1525,6 +1550,7 @@ def build_track_proposal(
         "hdrr_normalized": hdrr_normalized,
         "hdrr_subgenre_policy": hdrr_subgenre_policy,
         "non_promotion_hints": non_promotion_hints,
+        "retired_evidence": retired_evidence_records,
         "recording_identity_confidence": rec_id_conf,
         "recording_identity_sources": sorted({ev["source_family"] for ev in rec_verified_ev}),
         "candidate_evidence": candidate_evidence_records,
@@ -2015,6 +2041,11 @@ def usable_authority_decisions(
         level = str((entry or {}).get("level") or "").upper()
         state = str((entry or {}).get("state") or "").upper()
         if not value or level not in ("HIGH", "MEDIUM") or state in _AUTHORITY_UNUSABLE_STATES:
+            continue
+        # v2.2.10 hard acoustic retirement: a durable decision derived from acoustic evidence or
+        # carrying unknown provenance is never consumed as authority. Explicit manual states are
+        # preserved.
+        if state not in MANUAL_STATES and classify_durable_decision(entry).get("hold"):
             continue
         out[field] = dict(entry)
     return out

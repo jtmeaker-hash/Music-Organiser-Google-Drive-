@@ -39,6 +39,7 @@ from .legacy_reconciliation import (
     DISP_MISSING,
     DISP_PRESERVE_MANUAL,
     DISP_PROPOSE_CORRECTION,
+    DISP_RETAIN_PROVISIONAL,
     DISP_RETAIN_SUPPORTED,
 )
 from .library_scope import (
@@ -49,8 +50,17 @@ from .library_scope import (
 )
 from .matcher import norm
 from .organizer import _vault_parent_folder_key
+from .vault_placement import (
+    READY_ALREADY_IN_DESTINATION,
+    READY_HELD,
+    READY_METADATA_ONLY,
+    READY_MOVE_REQUIRED,
+    READY_REVIEW,
+    build_vault_integrity_report,
+    classify_vault_track,
+)
 
-LEGACY_FOLDER_INTEGRITY_VERSION = "v2.2.9_legacy_folder_integrity"
+LEGACY_FOLDER_INTEGRITY_VERSION = "v2.2.10_legacy_folder_integrity"
 
 # Mutually exclusive primary placement classifications
 PLACE_SOURCE_PENDING = "source_still_pending"
@@ -232,6 +242,7 @@ def audit_folder_integrity(
     placement_counts: Counter = Counter()
     placement_by_role: Dict[str, Counter] = {}
     records: List[Dict[str, Any]] = []
+    modern_records: List[Dict[str, Any]] = []
     executable_move_candidates: List[Dict[str, Any]] = []
     create_on_execute_proposals: List[Dict[str, Any]] = []
     stale_recorded_path_ids: List[str] = []
@@ -389,6 +400,73 @@ def audit_folder_integrity(
                         placement = PLACE_VAULT_WRONG_PARENT
                         needs_move = True
 
+        # v2.2.10 canonical Vault classification: folder agreement is never verification.
+        def _prov_for(rec: Mapping[str, Any]) -> List[Any]:
+            prov = list(rec.get("independent_provenance") or [])
+            if rec.get("retired_evidence"):
+                prov.append("retired_acoustic")
+            return prov
+
+        def _durable_for(rec: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+            val = _text(rec.get("durable_decision_value")).strip()
+            if not val:
+                return None
+            return {"value": val, "state": _text(rec.get("durable_decision_state")).strip()}
+
+        def _lock_for(rec: Mapping[str, Any], value: Any) -> Optional[Dict[str, Any]]:
+            if rec.get("manual_locked"):
+                return {"value": _text(value).strip() or _text(rec.get("canonical_prior_value")).strip(), "source": "manual"}
+            return None
+
+        parent_authority_value = canonical_parent or _text(g_rec.get("resolved_evidence_value")).strip()
+        sub_authority_value = (
+            chosen_subgenre
+            or _text(s_rec.get("resolved_evidence_value")).strip()
+            or _text(s_rec.get("canonical_prior_value")).strip()
+        )
+        modern = classify_vault_track(
+            file_id=fid,
+            name=tsum.get("name") or "",
+            current_role=actual_role,
+            live_ancestry_verified=bool(drive_measured and root_verified and actual_role in (MEMBERSHIP_VAULT, MEMBERSHIP_SOURCE)),
+            root_verified=root_verified,
+            ancestry_ids=ancestry_ids,
+            ancestry_names=ancestry_names,
+            current_parent=ancestry_names[0] if len(ancestry_names) >= 1 else "",
+            current_subfolder=ancestry_names[1] if len(ancestry_names) >= 2 else "",
+            legacy_status=placement,
+            legacy_parent=_text(g_rec.get("canonical_prior_value")).strip(),
+            legacy_subgenre=_text(s_rec.get("canonical_prior_value")).strip(),
+            parent_value=parent_authority_value,
+            parent_confidence=g_rec.get("resolved_evidence_confidence") or (
+                "MEDIUM" if g_disp in (DISP_RETAIN_PROVISIONAL,) else ""
+            ),
+            parent_provenance=_prov_for(g_rec),
+            parent_durable=_durable_for(g_rec),
+            parent_manual_lock=_lock_for(g_rec, parent_authority_value),
+            parent_conflicts=list(g_rec.get("conflicts") or []),
+            parent_sheet_value=_text(g_rec.get("canonical_prior_value")).strip(),
+            subgenre_value=sub_authority_value,
+            subgenre_confidence=s_rec.get("resolved_evidence_confidence") or (
+                "MEDIUM" if s_disp in (DISP_RETAIN_PROVISIONAL,) else ""
+            ),
+            subgenre_provenance=_prov_for(s_rec),
+            subgenre_durable=_durable_for(s_rec),
+            subgenre_manual_lock=_lock_for(s_rec, sub_authority_value),
+            subgenre_conflicts=list(s_rec.get("conflicts") or []),
+            subgenre_sheet_value=_text(s_rec.get("canonical_prior_value")).strip(),
+            destination_folder_id=_text(dest_info.get("folder_id")),
+            destination_state=_text(dest_info.get("state")),
+            destination_ambiguous=dest_info.get("state") == STATE_AMBIGUOUS,
+            destination_missing=dest_info.get("state") == STATE_MISSING,
+            destination_parent_folder_id=_text(parent_folder_id_map.get(canonical_parent) if parent_folder_id_map else ""),
+            unresolved_parent_reason="" if parent_route_ready else _text(tsum.get("parent_only_routing_hold")),
+        )
+        if modern["readiness"] == READY_REVIEW and "vault_integrity_review_required" not in hold_reasons:
+            hold_reasons.append("vault_integrity_review_required")
+        if modern["readiness"] == READY_HELD and "vault_integrity_held" not in hold_reasons:
+            hold_reasons.append("vault_integrity_held")
+
         placement_counts[placement] += 1
         placement_by_role.setdefault(actual_role, Counter())[placement] += 1
 
@@ -402,9 +480,15 @@ def audit_folder_integrity(
         # - ambiguous or unknown destination folder
         move_candidate_eligible = False
         move_block_reasons: List[str] = list(hold_reasons)
+        if modern["readiness"] in (READY_REVIEW, READY_HELD):
+            move_block_reasons.append(
+                f"vault_integrity_{modern['readiness']}:{modern['classification']}"
+            )
         if not needs_move:
             move_block_reasons.append("already_in_correct_vault_location_or_no_move_needed")
         else:
+            if modern["readiness"] not in (READY_MOVE_REQUIRED, READY_METADATA_ONLY):
+                move_block_reasons.append("canonical_placement_readiness_blocks_move")
             if not drive_measured or not drive_complete:
                 move_block_reasons.append("live_drive_preflight_required")
             if not parent_route_ready:
@@ -479,8 +563,23 @@ def audit_folder_integrity(
                 "flags": sorted(set(flags)),
                 "hold_reasons": sorted(set(hold_reasons)),
                 "move_block_reasons": sorted(set(move_block_reasons)),
+                "classification": modern["classification"],
+                "status": modern["classification"],
+                "readiness": modern["readiness"],
+                "actionable_group": modern["actionable_group"],
+                "review_required": modern["review_required"],
+                "verified_correct": modern["verified_correct"],
+                "already_correctly_placed": modern["already_correctly_placed"],
+                "live_ancestry_verified": modern["live_ancestry_verified"],
+                "parent_trust": modern["parent_trust"],
+                "subgenre_trust": modern["subgenre_trust"],
+                "flags": sorted(set(flags + modern["flags"])),
+                "reasons": modern["reasons"],
+                "owner_controls": modern["owner_controls"],
+                "vault_classification": modern,
             }
         )
+        modern_records.append(modern)
 
     correct_vault = int(
         placement_counts[PLACE_VAULT_CORRECT_PARENT]
@@ -490,6 +589,14 @@ def audit_folder_integrity(
         placement_counts[PLACE_VAULT_WRONG_PARENT]
         + placement_counts[PLACE_VAULT_WRONG_SUBFOLDER]
     )
+
+    canonical_report = build_vault_integrity_report(modern_records)
+    # Separate apparent alias-only subfolder differences from pending/unsupported subgenre cases.
+    subfolder_breakdown: Dict[str, int] = {}
+    for old_rec in [r for r in records if r.get("observed_placement") == PLACE_VAULT_WRONG_SUBFOLDER]:
+        modern_rec = old_rec.get("vault_classification") or {}
+        key = str(modern_rec.get("classification") or "unknown")
+        subfolder_breakdown[key] = int(subfolder_breakdown.get(key, 0)) + 1
 
     return {
         "version": LEGACY_FOLDER_INTEGRITY_VERSION,
@@ -511,6 +618,24 @@ def audit_folder_integrity(
             "stale_recorded_path_count": len(stale_recorded_path_ids),
             "executable_move_candidates_count": len(executable_move_candidates),
             "create_on_execute_missing_folder_proposals_count": len(create_on_execute_proposals),
+        },
+        "acoustic_retirement": {
+            "version": "v2.2.10_acoustic_retirement",
+            "acoustic_retired": True,
+            "active_acoustic_evidence_used": 0,
+        },
+        "canonical_classification": {
+            "version": canonical_report["version"],
+            "classification_counts": canonical_report["classification_counts"],
+            "readiness_counts": canonical_report["readiness_counts"],
+            "reason_counts": canonical_report["reason_counts"],
+            "actionable_groups": canonical_report["actionable_groups"],
+            "review_cases": canonical_report["review_cases"],
+            "subfolder_mismatch_breakdown": subfolder_breakdown,
+            "subfolder_mismatch_note": (
+                "Alias-only/apparent mislabels are review-only and never authorize a move on string "
+                "mismatch alone; pending/unsupported subgenres require owner taxonomy review."
+            ),
         },
         "records": records,
         "executable_move_candidates": executable_move_candidates,

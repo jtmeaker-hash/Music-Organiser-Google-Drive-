@@ -33,7 +33,19 @@ import hashlib
 import json
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
+from .acoustic_retirement import (
+    HOLD_ACOUSTIC_MIXED,
+    HOLD_ACOUSTIC_RETIRED,
+    HOLD_UNKNOWN_PROVENANCE,
+    STATUS_INDEPENDENT,
+    STATUS_MANUAL,
+    STATUS_MIXED_RETIRED,
+    STATUS_RETIRED_ACOUSTIC,
+    STATUS_UNKNOWN,
+    classify_provenance,
+)
 from .field_contract import (
+    MANUAL_STATES,
     PROVENANCE_ACOUSTIC,
     PROVENANCE_CATALOGUE,
     PROVENANCE_MIXED,
@@ -43,7 +55,27 @@ from .field_contract import (
     values_agree,
 )
 
-AUTHORITY_CONTRACT_VERSION = "v2.2.5_authority_contract"
+AUTHORITY_CONTRACT_VERSION = "v2.2.10_authority_contract"
+
+# Trust vocabulary for the canonical per-field decision API. Existing Sheet cells and folder
+# agreement never establish trust on their own.
+TRUST_MANUAL_OWNER_LOCK = "manual_owner_lock"
+TRUST_INDEPENDENT = "independently_supported_recording_evidence"
+TRUST_PROVISIONAL = "provisional_suggestion"
+TRUST_LEGACY_UNVERIFIED = "legacy_populated_unverified_value"
+TRUST_CONFLICT = "conflict"
+TRUST_RETIRED = "retired_evidence"
+TRUST_UNKNOWN = "unknown"
+
+TRUST_STATUSES: tuple = (
+    TRUST_MANUAL_OWNER_LOCK,
+    TRUST_INDEPENDENT,
+    TRUST_PROVISIONAL,
+    TRUST_LEGACY_UNVERIFIED,
+    TRUST_CONFLICT,
+    TRUST_RETIRED,
+    TRUST_UNKNOWN,
+)
 
 FIELDS: tuple = ("bpm", "key", "genre", "subgenre")
 CORE_FIELDS: tuple = ("bpm", "key", "genre")
@@ -63,6 +95,9 @@ HOLD_STALE_ACOUSTIC = "stale_acoustic_evidence"
 HOLD_TEMPO_CONFLICT = "tempo_conflict"
 HOLD_KEY_RECOVERY_CONFLICT = "key_recovery_conflict"
 HOLD_ALREADY_PERSISTED = "already_persisted"
+HOLD_ACOUSTIC_RETIRED = HOLD_ACOUSTIC_RETIRED
+HOLD_ACOUSTIC_MIXED = HOLD_ACOUSTIC_MIXED
+HOLD_UNKNOWN_PROVENANCE = HOLD_UNKNOWN_PROVENANCE
 
 HOLD_REASONS: tuple = (
     HOLD_MANUAL_LOCK,
@@ -78,6 +113,9 @@ HOLD_REASONS: tuple = (
     HOLD_TEMPO_CONFLICT,
     HOLD_KEY_RECOVERY_CONFLICT,
     HOLD_ALREADY_PERSISTED,
+    HOLD_ACOUSTIC_RETIRED,
+    HOLD_ACOUSTIC_MIXED,
+    HOLD_UNKNOWN_PROVENANCE,
 )
 
 # Placement facts, reported separately from metadata facts.
@@ -158,6 +196,14 @@ def field_authority(
         # disagreement is reviewable, not silently resolved.
         value = durable_value
 
+    durable_state = _text(durable_row.get("state")).upper()
+    manual_authority = bool(lock_value) or bool(durable_value and durable_state in MANUAL_STATES)
+    provenance_status = classify_provenance(
+        provenance_list,
+        manual_authority=manual_authority,
+        analyzer_version=_text(durable_row.get("analyzer_version")),
+    )
+
     hold = HOLD_NONE
     if quarantined:
         hold = HOLD_QUARANTINE
@@ -165,6 +211,8 @@ def field_authority(
         hold = HOLD_AUTHORITY_UNREADABLE
     elif lock_value and value and _exact_key(lock_value) != _exact_key(value):
         hold = HOLD_MANUAL_LOCK
+    elif not manual_authority and provenance_status["hold"]:
+        hold = str(provenance_status["code"])
     elif conflicts:
         hold = HOLD_CONFLICT
     elif not identity_verified:
@@ -181,6 +229,28 @@ def field_authority(
         sheet_eligible = False
     else:
         sheet_eligible = True
+
+    # One canonical trust label per field. Folder agreement or an existing Sheet cell never
+    # grants trust by itself.
+    if manual_authority:
+        trust = TRUST_MANUAL_OWNER_LOCK
+    elif provenance_status["status"] in (STATUS_RETIRED_ACOUSTIC, STATUS_MIXED_RETIRED):
+        trust = TRUST_RETIRED
+    elif provenance_status["status"] == STATUS_UNKNOWN:
+        trust = TRUST_LEGACY_UNVERIFIED if sheet else TRUST_UNKNOWN
+    elif conflicts or hold == HOLD_CONFLICT:
+        trust = TRUST_CONFLICT
+    elif not value:
+        trust = TRUST_UNKNOWN
+    elif (
+        level in ("MEDIUM", "LOW")
+        or durable_state in ("MEDIUM_PROVISIONAL", "PROVISIONAL")
+    ):
+        trust = TRUST_PROVISIONAL
+    elif provenance_status["status"] == STATUS_INDEPENDENT:
+        trust = TRUST_INDEPENDENT
+    else:
+        trust = TRUST_UNKNOWN
 
     return {
         "field": name,
@@ -199,12 +269,64 @@ def field_authority(
         "provenance_class": klass,
         "provenance_classes": classes,
         "acoustic_only": klass == PROVENANCE_ACOUSTIC,
+        "acoustic_retired": True,
+        "retired_evidence": trust == TRUST_RETIRED,
+        "provenance_status": provenance_status["status"],
+        "provenance_classification": provenance_status,
+        "trust": trust,
+        "decision": "hold" if (hold != HOLD_NONE and hold != HOLD_ALREADY_PERSISTED) else (
+            "already_persisted" if hold == HOLD_ALREADY_PERSISTED else "write_eligible"
+        ),
         "conflicts": [dict(item) for item in conflicts or []],
         "pending_research": bool(pending_research),
         "pending_research_blocks": False,
         "hold_reason": hold,
         "review_required": hold in (HOLD_CONFLICT, HOLD_MANUAL_LOCK, HOLD_AUTHORITY_UNREADABLE),
     }
+
+
+def canonical_field_decision(
+    field: str,
+    *,
+    candidate_value: Any = "",
+    candidate_confidence: Any = "",
+    provenance: Iterable[Any] = (),
+    resolved_value: Any = "",
+    durable: Optional[Mapping[str, Any]] = None,
+    manual_lock: Optional[Mapping[str, Any]] = None,
+    sheet_value: Any = "",
+    conflicts: Sequence[Mapping[str, Any]] = (),
+    identity_verified: bool = True,
+    quarantined: bool = False,
+    authority_read_ok: bool = True,
+    provider_allowed: bool = True,
+    provider_block_reason: str = "",
+    pending_research: bool = False,
+) -> Dict[str, Any]:
+    """One canonical per-field decision API shared by reconciliation, planners, executors, reports,
+    CLI and Local.
+
+    Returns the full :func:`field_authority` record with an explicit ``trust`` label and a
+    ``decision`` (``write_eligible`` | ``already_persisted`` | ``hold``). Acoustic evidence is
+    retired centrally; unknown provenance holds; explicit owner/manual locks are preserved.
+    """
+    return field_authority(
+        field,
+        candidate_value=candidate_value,
+        candidate_confidence=candidate_confidence,
+        provenance=provenance,
+        resolved_value=resolved_value,
+        durable=durable,
+        manual_lock=manual_lock,
+        sheet_value=sheet_value,
+        conflicts=conflicts,
+        identity_verified=identity_verified,
+        quarantined=quarantined,
+        authority_read_ok=authority_read_ok,
+        provider_allowed=provider_allowed,
+        provider_block_reason=provider_block_reason,
+        pending_research=pending_research,
+    )
 
 
 def parent_authority(
@@ -341,6 +463,8 @@ def track_authority(
         "core_resolved": [name for name in CORE_FIELDS if fields[name]["resolved_value"]],
         "core_complete": all(fields[name]["resolved_value"] for name in CORE_FIELDS),
         "sheet_eligible_fields": [name for name in FIELDS if fields[name]["sheet_update_eligible"]],
+        "field_trust": {name: fields[name]["trust"] for name in FIELDS},
+        "retired_fields": [name for name in FIELDS if fields[name]["retired_evidence"]],
         "parent_routing_eligible": parent["parent_routing_eligible"],
         "live_placement_verified": bool(destination_verified),
         "placement": placement_state,

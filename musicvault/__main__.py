@@ -52,8 +52,10 @@ from .cli.commands import (
     run_research_status,
     run_route_compare,
     run_routing_explain,
+    run_owner_reconcile_command,
     run_scan,
     run_sheet_setup,
+    run_vault_integrity_command,
     run_sheets_sync,
     run_sonovault_cleanup,
     run_vault_folder_execute,
@@ -1552,6 +1554,22 @@ def build_parser() -> argparse.ArgumentParser:
     lrev_p.add_argument("--flag", type=str, default="", help="Filter by substring match on flags")
     lrev_p.add_argument("--limit", type=int, default=25, help="Maximum items to display (default: 25)")
 
+    owner_p = subparsers.add_parser(
+        "owner-reconcile",
+        help="ONE read-only owner reconciliation flow with automatic verified Download exports (v2.2.10)",
+    )
+    owner_p.add_argument("--export-dir", type=str, default="", help="Explicit owner export directory (default: /sdcard/Download)")
+    owner_p.add_argument("--file-id", action="append", dest="file_id", default=[], help="Limit to exact file ID(s)")
+    owner_p.add_argument("--no-export", action="store_true", help="Do not write export files")
+
+    vi_p = subparsers.add_parser(
+        "vault-integrity",
+        help="Read-only canonical Vault classification and placement integrity report (v2.2.10)",
+    )
+    vi_p.add_argument("--records-json", type=str, default="", help="Offline classify-input records JSON for read-only evaluation")
+    vi_p.add_argument("--export-dir", type=str, default="", help="Explicit owner export directory (default: /sdcard/Download)")
+    vi_p.add_argument("--no-export", action="store_true", help="Do not write export files")
+
     lpre_p = subparsers.add_parser(
         "legacy-reconcile-preview",
         help="Generate separate, digest-bound read-only reconciliation proposal queues (never executes)",
@@ -1852,11 +1870,11 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
             print(f"Cleared the confirmed reset for {family} ({requeued} blocked track(s) re-opened).")
             return 0
         elif args.command == "process":
+            args.acoustic = False  # v2.2.10: acoustic stage retired
             return run_process_cli(args, config, db)
         elif args.command == "run":
-            # Friendly defaults over the SAME orchestration. Resume and the bounded acoustic stage
-            # are on; nothing is applied and an approved apply remains a separate command.
-            args.acoustic = not args.no_acoustic
+            # Friendly defaults over the SAME orchestration. The acoustic stage is retired (v2.2.10).
+            args.acoustic = False
             args.resume = not args.fresh
             args.cooldown = 0.0
             args.concurrency = 1
@@ -2243,6 +2261,9 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 sample_limit=args.sample_limit,
             )
         elif args.command == "acoustic-audit":
+            from .core.acoustic_retirement import LEGACY_RETIRED_MESSAGE
+
+            print(LEGACY_RETIRED_MESSAGE)
             run_acoustic_audit(
                 config,
                 db,
@@ -2768,6 +2789,9 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
             )
             return 0
         elif args.command == "analyze-acoustic":
+            from .core.acoustic_retirement import LEGACY_RETIRED_MESSAGE
+
+            print(LEGACY_RETIRED_MESSAGE)
             ac_res = run_analyze_acoustic(
                 config,
                 db,
@@ -2901,6 +2925,32 @@ def dispatch(args: argparse.Namespace, config: Config, db: Database) -> int:
                 export=not bool(args.no_export),
                 export_dir=Path(args.export_dir) if args.export_dir else None,
             )
+            return 0
+        elif args.command == "owner-reconcile":
+            try:
+                run_owner_reconcile_command(
+                    config,
+                    db,
+                    export_dir=Path(args.export_dir) if args.export_dir else None,
+                    file_ids=args.file_id or None,
+                    no_export=bool(args.no_export),
+                )
+            except RuntimeError as exc:
+                print(f"[✗] Owner reconciliation failed: {config.redact(str(exc))}")
+                return 1
+            return 0
+        elif args.command == "vault-integrity":
+            try:
+                run_vault_integrity_command(
+                    config,
+                    db,
+                    records_json=args.records_json,
+                    export_dir=Path(args.export_dir) if args.export_dir else None,
+                    no_export=bool(args.no_export),
+                )
+            except (RuntimeError, ValueError, OSError) as exc:
+                print(f"[✗] Vault integrity report failed: {config.redact(str(exc))}")
+                return 1
             return 0
         elif args.command == "legacy-reconcile-preview":
             run_legacy_reconcile_preview(

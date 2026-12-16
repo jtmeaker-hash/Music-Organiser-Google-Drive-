@@ -1003,6 +1003,7 @@ def main_menu(config: Config, db: Database) -> None:
             print("  60. Sheets: Preview & prepare bounded batches (BPM-only default)")
             print("  61. Sheets: Review, approve & execute ONE metadata-only batch")
             print("  62. Sheets: Verify, reconcile & recover queue (read-only)")
+            print("  63. Owner: ONE read-only reconciliation + automatic verified Download exports")
             print("  56. Routing: Preview Vault parent moves (exact executor parity)")
             print("  25. Routing: Execute approved parent batch (<=25 files, read-back)")
             print("  20. Backup: Verified SQLite database backup (non-destructive)")
@@ -1011,14 +1012,19 @@ def main_menu(config: Config, db: Database) -> None:
             print("   0. Exit")
             print("=" * width)
 
-            choice = input("Select an option [60/61/62/56/25/20/19/a/0 or 1-70]: ").strip().lower()
+            choice = input("Select an option [63/60/61/62/56/25/20/19/a/0 or 1-70]: ").strip().lower()
             if choice == "a":
                 _print_advanced_menu(width)
                 choice = input("Select legacy/advanced option [0-70]: ").strip().lower()
             if choice in ("0", "q", "exit"):
                 print("\nExiting MusicVault. Checkpoints are preserved.\n")
                 break
-            if choice == "1":
+            if choice == "63":
+                from .commands import run_owner_reconcile_command
+
+                _safe("Owner reconciliation (read-only)", lambda: run_owner_reconcile_command(config, db), config)
+                _pause()
+            elif choice == "1":
                 _safe("Full library pass", lambda: _pipeline(config, db), config)
                 _pause()
             elif choice == "2":
@@ -1026,14 +1032,9 @@ def main_menu(config: Config, db: Database) -> None:
                 _safe("Research", lambda: run_research(config, db, limit=limit), config)
                 _pause()
             elif choice == "3":
-                limit = int(_ask("Tracks to analyse", "10") or "10")
                 from .commands import run_analyze_acoustic
 
-                _safe(
-                    "Acoustic analysis",
-                    lambda: run_analyze_acoustic(config, db, limit=limit, dry_run=False),
-                    config,
-                )
+                run_analyze_acoustic(config, db)
                 _pause()
             elif choice == "4":
                 _safe("Progress monitor", lambda: _progress(config), config)
@@ -1232,17 +1233,7 @@ def main_menu(config: Config, db: Database) -> None:
                 )
                 _pause()
             elif choice == "50":
-                _safe(
-                    "Acoustic modes",
-                    lambda: run_acoustic_modes(
-                        config,
-                        db,
-                        mode=_ask("Mode: targeted / disabled / missing_evidence / outdated_evidence / full", "targeted").lower(),
-                        scope=_ask("Scope: all / source / vault", "all").lower(),
-                        export=_yes("Export the plan"),
-                    ),
-                    config,
-                )
+                run_acoustic_modes(config, db)
                 _pause()
             elif choice == "51":
                 _safe(

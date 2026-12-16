@@ -37,6 +37,7 @@ from .manual_state import (
     snapshot_gate,
 )
 from .organizer import _vault_parent_folder_key, safe_segment
+from .acoustic_retirement import candidate_provenance_status
 from .owner_taxonomy import (
     POLICY_DEFAULT,
     normalize_owner_taxonomy_policy,
@@ -58,6 +59,8 @@ _EXCLUSION_DISABLED = "provider_disabled_by_policy"
 _EXCLUSION_TERMS = "provider_terms_not_cleared"
 _EXCLUSION_WIKIDATA = "wikidata_inferred_evidence"
 _EXCLUSION_VERSION = "content_version_mismatch"
+_EXCLUSION_ACOUSTIC_RETIRED = "acoustic_evidence_retired"
+_EXCLUSION_UNKNOWN_PROVENANCE = "unknown_provenance_hold"
 
 _DESTINATION_RESOLVED = "resolved_existing_vault_folder"
 
@@ -117,6 +120,10 @@ def candidate_exclusions(
             stored_version = str(getattr(candidate, "content_version", "") or "")
             if stored_version and version and stored_version != version:
                 reason = _EXCLUSION_VERSION
+        if not reason:
+            prov = candidate_provenance_status(candidate)
+            if prov.get("hold"):
+                reason = str(prov.get("code") or _EXCLUSION_UNKNOWN_PROVENANCE)
         if reason:
             excluded.append(
                 {
@@ -186,6 +193,8 @@ def destination_layer(
     vault_listing_complete: bool = True,
     nested_listing_complete: Optional[Mapping[str, bool]] = None,
     vault_folder_id: str = "",
+    origin_verified_in_configured_roots: bool = False,
+    ancestor_folder_ids: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Resolve an existing ``Vault/<Parent>`` or ``Vault/<Parent>/<Subgenre>`` folder.
 
@@ -341,9 +350,15 @@ def destination_layer(
         destination = ""
     else:
         target = nested_id or parent_folder_id
-        if target in current:
+        ancestor_set = {str(a) for a in (ancestor_folder_ids or []) if str(a)}
+        if target in current or target in ancestor_set:
             status, reason, destination = "already_in_destination", "file is already in the resolved destination", target
-        elif source_folder_id and source_folder_id not in current:
+        elif (
+            source_folder_id
+            and source_folder_id not in current
+            and not origin_verified_in_configured_roots
+            and not (ancestor_set and source_folder_id in ancestor_set)
+        ):
             status, reason, destination = "held_unexpected_parent", "current parents do not include the configured source", target
         elif target == source_folder_id:
             status, reason, destination = "held_destination_equals_source", "resolved destination is the source folder", target
@@ -454,6 +469,8 @@ def assess_route(
     vault_listing_complete: bool = True,
     nested_listing_complete: Optional[Mapping[str, bool]] = None,
     vault_folder_id: str = "",
+    origin_verified_in_configured_roots: bool = False,
+    ancestor_folder_ids: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Return the layered, read-only routing decision for one track.
 
@@ -662,6 +679,8 @@ def assess_route(
         vault_listing_complete=bool(vault_listing_complete),
         nested_listing_complete=nested_listing_complete,
         vault_folder_id=str(vault_folder_id or ""),
+        origin_verified_in_configured_roots=bool(origin_verified_in_configured_roots),
+        ancestor_folder_ids=ancestor_folder_ids,
     )
     routing["destination"] = destination
 

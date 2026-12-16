@@ -39,6 +39,15 @@ from ..services.sheets import (
     _col_letter,
 )
 from .acoustic import ACOUSTIC_ANALYZER_VERSION
+from .acoustic_retirement import (
+    HOLD_ACOUSTIC_RETIRED,
+    HOLD_UNKNOWN_PROVENANCE,
+    candidate_provenance_status,
+    classify_durable_decision,
+    classify_provenance,
+    describe_retirement,
+    is_acoustic_evidence_token,
+)
 from .artist_rules import ArtistRule, artist_rule_to_sheet_row, load_artist_rules
 from .field_contract import (
     CATEGORY_CONFIDENCE_UPGRADE,
@@ -278,7 +287,7 @@ def _field_provenance_sources(
             for c in candidates
         ):
             fams = sorted(set(fams) | {"hdrr_corroborated"})
-        return fams
+        return [fam for fam in fams if not is_acoustic_evidence_token(fam)]
     if field == "bpm" and track.metadata.embedded_bpm:
         return ["embedded"]
     if field == "key" and track.metadata.embedded_key:
@@ -287,16 +296,17 @@ def _field_provenance_sources(
 
 
 _PROVENANCE_FAMILIES = (
-    "local_acoustic",
     "audiometa",
     "musicbrainz",
     "discogs",
     "sonovault",
     "getsongbpm",
-    "acousticbrainz",
+    "getsongkey",
     "hdrr",
+    "beatport",
     "embedded",
     "artist_rule",
+    "manual",
 )
 
 
@@ -335,13 +345,20 @@ def _apply_durable_proposal(
 
 
 def _authority_provenance(entry: Optional[Mapping[str, Any]]) -> List[str]:
-    """Provenance for a durable transfer: the decision plus the families named in its reason."""
+    """Provenance for a durable transfer: the decision plus the families named in its reason.
+
+    Acoustic families are never returned. If the reason names only acoustic or unknown provenance,
+    only the persistence label is returned, so the retirement gate holds the field.
+    """
     reason = str((entry or {}).get("reason") or "")
     reason_low = reason.casefold()
     families = [family for family in _PROVENANCE_FAMILIES if family in reason_low]
-    if "local acoustic" in reason_low and "local_acoustic" not in families:
-        families.append("local_acoustic")
-    return ["durable_decision", *families]
+    if "manual" in reason_low or "user" in reason_low:
+        families.append("manual")
+    info = classify_durable_decision(entry)
+    if info.get("hold") and not info.get("manual_authority"):
+        return ["durable_decision"]
+    return ["durable_decision", *[f for f in families if not is_acoustic_evidence_token(f)]]
 
 
 def normalize_bpm_write_value(value: Any) -> Tuple[int, str]:
@@ -606,18 +623,23 @@ def build_tracks_write_preview(
             for c in stored_cands_all
             if canonical_provider_family(c.source_family or c.provider) not in disabled
         ]
+        # v2.2.10 hard retirement: ALL acoustic evidence and unknown-provenance candidates are
+        # removed before proposal, always (not only in catalogue-only mode).
+        retired_acoustic_cands = []
+        kept_cands = []
+        for _c in all_cands:
+            _prov = candidate_provenance_status(_c)
+            if _prov.get("hold"):
+                retired_acoustic_cands.append(_c)
+                if _prov.get("code") == HOLD_ACOUSTIC_RETIRED:
+                    counts["retired_acoustic_candidates_excluded"] = counts.get("retired_acoustic_candidates_excluded", 0) + 1
+                else:
+                    counts["unknown_provenance_candidates_held"] = counts.get("unknown_provenance_candidates_held", 0) + 1
+            else:
+                kept_cands.append(_c)
+        all_cands = kept_cands
         if catalogue_only:
-            acoustic_only = [
-                c
-                for c in all_cands
-                if canonical_provider_family(c.source_family or c.provider) == "local_acoustic"
-            ]
-            counts["catalogue_acoustic_candidates_excluded"] += len(acoustic_only)
-            all_cands = [
-                c
-                for c in all_cands
-                if canonical_provider_family(c.source_family or c.provider) != "local_acoustic"
-            ]
+            counts["catalogue_acoustic_candidates_excluded"] += len(retired_acoustic_cands)
         cands, stale_acoustic_dropped, stale_key_fields_dropped = _acoustic_candidates_for_write(all_cands)
         counts["stale_acoustic_candidates_skipped"] += stale_acoustic_dropped
         counts["stale_acoustic_key_fields_skipped"] += stale_key_fields_dropped
@@ -639,6 +661,17 @@ def build_tracks_write_preview(
         # Durable decisions are consumed as authority, so a resolved key/genre/subgenre is proposed
         # even when the current candidate set no longer supplies it.
         durable_decisions = usable_authority_decisions(row_authority["decisions"])
+        # Exclude retired/unverified durable decisions from proposal filling (manual states kept).
+        durable_retired_names: List[str] = []
+        _kept_durable = {}
+        for _dn, _de in durable_decisions.items():
+            _dstate = str((_de or {}).get("state") or "").upper()
+            _dinfo = classify_durable_decision(_de)
+            if _dinfo.get("hold") and _dstate not in ("USER_LOCKED", "MANUAL_OVERRIDE", "VERIFIED", "MANUAL"):
+                durable_retired_names.append(_dn)
+                continue
+            _kept_durable[_dn] = _de
+        durable_decisions = _kept_durable
         proposal = build_track_proposal(
             tr.metadata,
             cands,
@@ -1310,15 +1343,11 @@ def build_tracks_write_preview(
             ),
         },
         "acoustic_validation": {
-            "status": "GO",
+            "status": "RETIRED",
             "detail": (
-                "Acoustic candidates were excluded by --catalogue-only; this preview does not use them."
-                if catalogue_only
-                else (
-                    "BPM and key are validated independently: HIGH/MEDIUM BPM may be written even when the "
-                    "key detector is held, a 2.0.7 BPM remains reusable while its key requires 2.2.0, and "
-                    "LOW/conflicting fields stay in review."
-                )
+                "All acoustic evidence is retired by owner policy (v2.2.10). Acoustic candidates and "
+                "acoustic-derived durable decisions were excluded; only independently supported "
+                "catalogue/embedded/manual values can remain eligible."
             ),
         },
         "provider_terms": {
@@ -1347,6 +1376,10 @@ def build_tracks_write_preview(
         "selected_file_ids": selected_ids,
         "pilot_fields": field_list,
         "catalogue_only": bool(catalogue_only),
+        "acoustic_retirement": describe_retirement(),
+        "retired_acoustic_candidates_excluded": int(counts.get("retired_acoustic_candidates_excluded", 0) or 0),
+        "unknown_provenance_candidates_held": int(counts.get("unknown_provenance_candidates_held", 0) or 0),
+        "durable_retired_excluded": sorted(set(durable_retired_names)),
         "selection": selection_report,
         "pilot_gates": pilot_gates,
         "max_row_updates": limit,
@@ -2101,18 +2134,30 @@ def execute_approved_tracks_writes(
                 "Refusing live Tracks write: fill_only scope forbids non-fill / populated-cell updates: "
                 f"{', '.join(non_fills[:10])}"
             )
-    if preview_payload.get("catalogue_only"):
-        acoustic_provenance = [
-            str(fc.get("range") or "")
-            for item in row_updates
-            for fc in (item.get("field_changes") or [])
-            if "local_acoustic" in {str(p) for p in (fc.get("provenance") or [])}
-        ]
-        if acoustic_provenance:
-            raise PreWriteRefusalError(
-                "Refusing live Tracks write: a catalogue-only preview contains acoustic-derived field "
-                f"change(s): {', '.join(acoustic_provenance)}"
-            )
+    # v2.2.10 hard acoustic retirement: no live write may carry acoustic, mixed or unknown
+    # provenance, even outside catalogue-only mode.
+    unsafe_provenance_changes = []
+    for item in row_updates:
+        for fc in (item.get("field_changes") or []):
+            # Typed RAW numeric BPM type-only repair preserves the existing Sheet value and only
+            # normalizes its cell type; it is an explicit Sheet type repair, not new metadata
+            # authority, so it is not blocked by evidence-provenance retirement.
+            if fc.get("type_only_repair") is True:
+                continue
+            prov = [str(p) for p in (fc.get("provenance") or []) if str(p).strip()]
+            if fc.get("field") in ("bpm", "key") and is_acoustic_evidence_token(fc.get("provenance_class") or ""):
+                unsafe_provenance_changes.append(str(fc.get("range") or ""))
+                continue
+            if any(is_acoustic_evidence_token(p) for p in prov):
+                unsafe_provenance_changes.append(str(fc.get("range") or ""))
+                continue
+            if classify_provenance(prov).get("hold"):
+                unsafe_provenance_changes.append(str(fc.get("range") or ""))
+    if unsafe_provenance_changes:
+        raise PreWriteRefusalError(
+            "Refusing live Tracks write: preview contains acoustic-derived/retired acoustic or "
+            f"unknown-provenance field change(s): {', '.join(unsafe_provenance_changes[:10])}"
+        )
 
     if not row_updates:
         return {"manifest_id": "", "rows_updated": 0, "cells_updated": 0, "status": "noop_empty_preview"}

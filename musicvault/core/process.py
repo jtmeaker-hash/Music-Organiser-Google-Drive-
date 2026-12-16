@@ -493,7 +493,11 @@ def run_process(
                 time.sleep(args.cooldown)
 
         acoustic_attempted = 0
-        if getattr(args, "acoustic", False) and not args.provider:
+        result["acoustic_retirement"] = {
+            "status": "retired", "version": "v2.2.10_acoustic_retirement",
+            "message": "All acoustic analysis is retired; no acoustic stage runs.",
+        }
+        if False and getattr(args, "acoustic", False) and not args.provider:  # v2.2.10 acoustic retired
             from .scan_orchestrator import execute_acoustic_batch
 
             _save(conn, run_id, "acoustic", state)

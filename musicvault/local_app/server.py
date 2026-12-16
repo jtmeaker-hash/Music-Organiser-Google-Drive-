@@ -54,6 +54,7 @@ _ALLOWED_HOSTS = {"127.0.0.1", "localhost", "testserver"}
 _ALLOWED_ORIGIN_PREFIXES = ("http://127.0.0.1", "http://localhost", "http://testserver")
 _READ_ONLY_METHODS = {"GET", "HEAD"}
 _MOVE_REVIEW_POST_PREFIX = "/api/v1/move-review/"
+_OWNER_EXPORT_POST_PATH = "/api/v1/owner-reconciliation/export"
 
 
 # ---------------------------------------------------------------------------
@@ -208,7 +209,9 @@ def create_app(
         # 1. Method guard: strictly GET/HEAD in read-only mode; POST only on allowlisted
         #    /api/v1/move-review/* routes when write-capable mode is explicitly opted in.
         is_allowed_post = bool(
-            writes_enabled and method == "POST" and path.startswith(_MOVE_REVIEW_POST_PREFIX)
+            writes_enabled
+            and method == "POST"
+            and (path.startswith(_MOVE_REVIEW_POST_PREFIX) or path == _OWNER_EXPORT_POST_PATH)
         )
         if method not in _READ_ONLY_METHODS and not is_allowed_post:
             detail = (
@@ -648,6 +651,16 @@ def create_app(
     @app.post("/api/v1/move-review/exports")
     def api_move_review_exports_create(body: ExportCreateRequest) -> Dict[str, Any]:
         return _safe_api_call(lambda: move_review.create_export(kind=body.kind, fmt=body.fmt))
+
+    @app.get("/api/v1/owner-reconciliation")
+    def api_owner_reconciliation_preview() -> Dict[str, Any]:
+        """Read-only parity preview of the single owner reconciliation flow (no exports/writes)."""
+        return _safe_api_call(move_review.owner_reconciliation_preview)
+
+    @app.post("/api/v1/owner-reconciliation/export")
+    def api_owner_reconciliation_export() -> Dict[str, Any]:
+        """Explicit separate gate: create verified owner export bundle via central Download utility."""
+        return _safe_api_call(move_review.create_owner_reconciliation_export, map_runtime_errors=True)
 
     return app
 

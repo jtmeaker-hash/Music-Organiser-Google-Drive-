@@ -45,39 +45,15 @@ def _load(config: Config, db: Database, scope: str, limit: int = 0) -> Dict[str,
 def run_acoustic_modes(
     config: Config,
     db: Database,
-    *,
-    mode: Optional[str] = None,
-    scope: str = "all",
-    requested: Optional[Sequence[str]] = None,
-    export: bool = False,
-    limit: int = 0,
+    *args: Any,
+    **kwargs: Any,
 ) -> Dict[str, Any]:
-    from ..core.acoustic_modes import describe_modes, mode_from_config, plan
-    from ..core.library_authority import acoustic_plan_records
+    """Legacy acoustic modes entry point — RETIRED (v2.2.10). No analysis is scheduled."""
+    from ..core.acoustic_retirement import LEGACY_RETIRED_MESSAGE, retired_noop
 
-    canonical = mode_from_config(config) if mode is None else mode
-    loaded = _load(config, db, scope, limit=limit)
-    result = plan(
-        canonical,
-        acoustic_plan_records(loaded),
-        requested_ids=requested or [],
-    )
-    catalogue = describe_modes()
-    print("\n=== ACOUSTIC OPERATING MODES ===")
-    print(f"  Mode:                       {result['mode']} (default {catalogue['default']})")
-    print(f"  Tracks:                     {result['counts']['tracks']}")
-    print(f"  Fields considered:          {result['counts']['fields_considered']}")
-    print(f"  Analysis recommended:       {result['counts']['analyse']}")
-    print(f"  Skipped:                    {result['counts']['skip']}")
-    for reason, count in sorted(result["counts"]["by_reason"].items()):
-        print(f"    {reason:<38} {count}")
-    print("  Acoustics assist advancement; they are not a gate.")
-    if export:
-        written = _export("acoustic_modes", result, rows=result["decisions"], config=config)
-        print(f"[✓] JSON: {written['json_path']}")
-        if written["csv_path"]:
-            print(f"[✓] CSV:  {written['csv_path']}")
-    return result
+    payload = retired_noop("acoustic-modes")
+    print(LEGACY_RETIRED_MESSAGE)
+    return payload
 
 
 # ------------------------------------------------------------------------------------------------

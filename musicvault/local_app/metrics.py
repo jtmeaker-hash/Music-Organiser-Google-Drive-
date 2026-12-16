@@ -189,9 +189,11 @@ def organisation_state(view: Mapping[str, Any]) -> str:
     if role == "source":
         return "source_waiting" if has_folder else "source_path_unknown"
     if placement == "vault_correct_nested":
-        return "vault_correct_nested"
+        # Canonical parity: folder agreement alone is never verified correctness. A correct-looking
+        # Vault folder without canonical parent-routing authority is held, not marked correct.
+        return "vault_correct_nested" if view.get("parent_routing_eligible_local") else "vault_placement_unknown"
     if placement == "vault_correct_parent":
-        return "vault_correct_parent"
+        return "vault_correct_parent" if view.get("parent_routing_eligible_local") else "vault_placement_unknown"
     if placement == "vault_wrong_parent":
         return "vault_correction_ready" if view.get("parent_routing_eligible_local") else "vault_correction_held"
     if placement == "vault_unclassified_parent":

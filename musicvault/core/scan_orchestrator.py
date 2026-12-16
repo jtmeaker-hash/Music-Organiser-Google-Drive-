@@ -265,6 +265,20 @@ def execute_acoustic_batch(
     - Reports every planned ID with an explicit outcome and reason (attempted / skipped / deferred),
       plus configured and effective byte allowances and actual transferred bytes.
     """
+    # v2.2.10 hard acoustic retirement: never read audio or create acoustic jobs.
+    from .acoustic_retirement import retired_noop
+    _retired = retired_noop("execute_acoustic_batch")
+    _retired.update({
+        "attempted": 0, "selected_count": 0, "candidates_promoted": 0,
+        "planned_count": 0, "eligible_count": 0, "completed": 0, "failed": 0,
+        "skipped": 0, "deferred": 0, "bytes_transferred": 0, "range_requests": 0,
+        "hydration_bytes": 0, "elapsed_seconds": 0.0, "avg_ms_per_track": 0.0,
+        "bpm_confidence_counts": {"HIGH": 0, "MEDIUM": 0, "LOW": 0},
+        "key_confidence_counts": {"HIGH": 0, "MEDIUM": 0, "LOW": 0},
+        "octave_corrected_count": 0, "bpm_disagreements": 0, "key_disagreements": 0,
+        "hydrated_tracks": 0, "cached_hydration_reused": 0, "results": [], "skip_reason_counts": {},
+    })
+    return _retired
     if reanalyze_outdated and not force and not folder_id and not file_ids:
         raise ValueError(
             "Version-aware reanalysis (--reanalyze-outdated) requires explicit --folder-id or --file-id scoping."
@@ -535,7 +549,8 @@ def execute_acoustic_batch(
                         """
                         UPDATE candidates SET is_stale = 1, updated_utc = ?
                         WHERE file_id = ? AND lower(COALESCE(source_family, provider)) LIKE '%acoustic%'
-                        """,
+                        """
+,
                         (_utc_iso(), tr.file_id),
                     )
 

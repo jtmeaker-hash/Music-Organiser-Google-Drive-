@@ -282,6 +282,9 @@ class MoveReviewService:
             if export_dir
             else (self.config_dir / "exports")
         )
+        # Owner reconciliation exports use the central direct-Download utility unless an explicit
+        # Local --export-dir override is supplied.
+        self.owner_export_dir = pathlib.Path(export_dir).expanduser() if export_dir else None
         self.backup_dir = self.export_dir / "backups"
         self.plan_path = pathlib.Path(plan_path).expanduser() if plan_path else None
         self.allow_review_writes = bool(allow_review_writes or allow_live_moves)
@@ -384,6 +387,11 @@ class MoveReviewService:
             "enforce_licensing_default": self.enforce_licensing_default,
             "library_scope": self.library_scope(),
             "taxonomy": get_canonical_taxonomy(),
+            "acoustic_policy": "RETIRED_all_acoustic_evidence",
+            "acoustic_controls_available": False,
+            "owner_reconciliation_available": True,
+            "owner_reconciliation_read_only_default": True,
+            "owner_reconciliation_export_requires_separate_opt_in": True,
         }
 
     # ------------------------------------------------------------------
@@ -2059,6 +2067,39 @@ class MoveReviewService:
     # ------------------------------------------------------------------
     # Versioned Artifact Exports & Safe Allowlisted Downloads
     # ------------------------------------------------------------------
+
+    def owner_reconciliation_preview(self, *, file_ids: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+        """Read-only Local parity preview using the one canonical owner reconciliation engine.
+
+        Uses the engine DB in read-only mode; no Sheet/Drive/DB writes, no network calls.
+        """
+        from ..core.owner_reconcile import run_owner_reconcile
+
+        cfg = self._load_config()
+        ro_db = Database(self.db_path, initialize=False, read_only=True)
+        return run_owner_reconcile(
+            cfg,
+            ro_db,
+            export_dir=self.owner_export_dir,
+            file_ids=file_ids,
+            write_exports=False,
+        )
+
+    def create_owner_reconciliation_export(self, *, file_ids: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+        """Explicitly approved automatic export via the central owner Download utility."""
+        if not self.allow_review_writes:
+            raise PermissionError("Owner reconciliation export writing requires --enable-review-writes.")
+        from ..core.owner_reconcile import run_owner_reconcile
+
+        cfg = self._load_config()
+        ro_db = Database(self.db_path, initialize=False, read_only=True)
+        return run_owner_reconcile(
+            cfg,
+            ro_db,
+            export_dir=self.owner_export_dir,
+            file_ids=file_ids,
+            write_exports=True,
+        )
 
     def create_export(self, *, kind: str = "review_report", fmt: str = "json") -> Dict[str, Any]:
         if not self.allow_review_writes:

@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from ..config import Config
 from ..db import Database
+from .acoustic_retirement import ACOUSTIC_RETIREMENT_VERSION
 from .drive_moves import compute_rollback_sha256
 from .master_plan import (
     DEFAULT_BATCH_SIZE,
@@ -168,6 +169,11 @@ def _validate_master_plan(plan: Mapping[str, Any], confirm_sha256: str) -> List[
         raise RuntimeError(
             "Refusing master parent execution: a plan must carry move_authorized=False and executable=False."
         )
+    if plan.get("acoustic_retired") is not True or str(plan.get("acoustic_retirement_version") or "") != ACOUSTIC_RETIREMENT_VERSION:
+        raise RuntimeError(
+            "Refusing master parent execution: historical/superseded plan refused; acoustic evidence "
+            f"is retired ({ACOUSTIC_RETIREMENT_VERSION}). Generate a fresh preview and approve its new digest."
+        )
     items = [dict(item) for item in (plan.get("items") or [])]
     if not items and not (plan.get("folder_proposals") or []):
         raise RuntimeError("Refusing master parent execution: plan has no executable items.")
@@ -225,6 +231,8 @@ def _batch_plan(plan: Mapping[str, Any], items: Sequence[Mapping[str, Any]]) -> 
         "execution_mode": BATCH_EXECUTION_MODE,
         "field_level_eligibility": bool(plan.get("field_level_eligibility")),
         "enforce_licensing": bool(plan.get("enforce_licensing")),
+        "acoustic_retired": True,
+        "acoustic_retirement_version": ACOUSTIC_RETIREMENT_VERSION,
         "owner_taxonomy_policy": str(plan.get("owner_taxonomy_policy") or "default"),
         "owner_taxonomy_policy_version": str(plan.get("owner_taxonomy_policy_version") or ""),
     }

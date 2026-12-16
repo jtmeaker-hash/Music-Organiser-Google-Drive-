@@ -26,7 +26,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
-EXPORTS_VERSION = "v2.2.5_exports"
+EXPORTS_VERSION = "v2.2.10_exports"
 
 DEFAULT_EXPORT_DIR = "/sdcard/Download/MusicVault/Exports/"
 FALLBACK_DIR_NAME = "MusicVault/Exports"
@@ -299,4 +299,309 @@ def describe() -> Dict[str, Any]:
         "never_overwrites": True,
         "manifest": MANIFEST_NAME,
         "custom_override": "EXPORT_DIR or an explicit path",
+    }
+
+
+# -------------------------------------------------------------------------------------------------
+# v2.2.10 owner export contract (direct /sdcard/Download, atomic, verified, no silent fallback)
+# -------------------------------------------------------------------------------------------------
+import time as _time
+import uuid as _uuid
+
+OWNER_EXPORT_VERSION = "v2.2.10_owner_exports"
+OWNER_MANIFEST_NAME = "MusicVault_owner_export_manifest.json"
+_OWNER_DIR_ENV = "MUSICVAULT_OWNER_EXPORT_DIR"
+_SENSITIVE_KEY_PARTS = (
+    "token",
+    "secret",
+    "password",
+    "api_key",
+    "apikey",
+    "authorization",
+    "credential",
+    "cookie",
+    "private_key",
+)
+
+
+def _owner_candidate_dir(config: Any = None, override: Any = None) -> Dict[str, str]:
+    """Pick ONE owner export directory. There is no silent private-storage fallback."""
+    if override is not None and str(override).strip():
+        return {"path": str(override).strip(), "source": "explicit_override"}
+    env_owner = str(os.environ.get(_OWNER_DIR_ENV, "") or "").strip()
+    if env_owner:
+        return {"path": env_owner, "source": "env_owner_export_dir"}
+    getter = getattr(config, "get", None)
+    if callable(getter):
+        configured = str(getter("OWNER_EXPORT_DIR", "") or "").strip()
+        if configured:
+            return {"path": configured, "source": "configured_owner_export_dir"}
+    test_override = str(os.environ.get(_TEST_DEFAULT_EXPORT_ENV, "") or "").strip()
+    if test_override:
+        return {"path": test_override, "source": "test_isolation_override"}
+    # Native Termux exposes /sdcard as a symlink to /storage/emulated/0; Debian PRoot bind-mounts
+    # both. Prefer the readable, owner-visible Download folder directly (not a nested app folder).
+    for candidate in ("/sdcard/Download", "/storage/emulated/0/Download"):
+        path = Path(candidate)
+        if path.is_dir():
+            return {"path": str(path), "source": "owner_download"}
+    return {"path": "/sdcard/Download", "source": "owner_download"}
+
+
+def resolve_owner_export_dir(config: Any = None, override: Any = None) -> Dict[str, Any]:
+    """Return the writable owner Download directory or fail loudly. Never falls back silently.
+
+    Supported: Android Termux ``/sdcard/Download``, Debian PRoot ``/storage/emulated/0/Download``
+    and an explicit override (argument, ``MUSICVAULT_OWNER_EXPORT_DIR`` or config
+    ``OWNER_EXPORT_DIR``). If the path is not accessible/writable this raises ``RuntimeError``;
+    exports are never redirected to private app storage.
+    """
+    chosen = _owner_candidate_dir(config, override)
+    path = Path(chosen["path"]).expanduser()
+    try:
+        if not path.exists():
+            # Explicit owner override may point at a not-yet-created folder; create only that
+            # folder itself and only if its parent exists/writable.
+            if chosen["source"] == "owner_download":
+                raise OSError(f"owner Download directory does not exist: {path}")
+            path.mkdir(parents=True, exist_ok=False)
+        if not path.is_dir():
+            raise OSError(f"owner export path is not a directory: {path}")
+        probe = path / f".mv_write_probe_{os.getpid()}_{_uuid.uuid4().hex[:6]}"
+        with open(probe, "w", encoding="utf-8") as fh:
+            fh.write("ok")
+            fh.flush()
+            os.fsync(fh.fileno())
+        probe.unlink()
+    except OSError as exc:
+        raise RuntimeError(
+            f"Owner export directory is not accessible or writable: {path} "
+            f"(source={chosen['source']}): {exc}. Provide a writable override with "
+            "--export-dir or MUSICVAULT_OWNER_EXPORT_DIR; private app storage is not used silently."
+        ) from exc
+    return {
+        "version": OWNER_EXPORT_VERSION,
+        "path": str(path),
+        "source": chosen["source"],
+        "writable": True,
+        "direct_download": str(path) in ("/sdcard/Download", "/storage/emulated/0/Download"),
+    }
+
+
+def _redact_value(value: Any, config: Any = None) -> Any:
+    if isinstance(value, Mapping):
+        out: Dict[str, Any] = {}
+        for key, item in value.items():
+            k = str(key)
+            kl = k.casefold()
+            if any(part in kl for part in _SENSITIVE_KEY_PARTS):
+                out[k] = "[REDACTED]"
+            else:
+                out[k] = _redact_value(item, config)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_redact_value(item, config) for item in value]
+    if isinstance(value, str):
+        redactor = getattr(config, "redact", None)
+        if callable(redactor):
+            try:
+                return redactor(value)
+            except Exception:
+                return value
+        if value.startswith(("ya29.", "Bearer ", "AIza", "sk-", "ghp_", "github_pat_")):
+            return "[REDACTED]"
+    return value
+
+
+def _atomic_create_text(path: Path, text: str) -> None:
+    """Atomically create a NEW file (never overwrite) using temp + hard link."""
+    folder = path.parent
+    temp = folder / f".{path.name}.{os.getpid()}.{_uuid.uuid4().hex[:8]}.tmp"
+    data = text.encode("utf-8")
+    fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        os.link(temp, path)
+    except FileExistsError:
+        raise
+    except OSError:
+        # Filesystems without hard links: exclusive create is still non-overwriting but not atomic.
+        try:
+            fallback_fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                os.write(fallback_fd, data)
+                os.fsync(fallback_fd)
+            finally:
+                os.close(fallback_fd)
+        finally:
+            temp.unlink(missing_ok=True)
+        return
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _owner_stamp() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _safe_operation(operation: Any) -> str:
+    raw = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in str(operation or "owner_reconcile"))
+    return raw.strip("_")[:48] or "owner_reconcile"
+
+
+def write_owner_export_bundle(
+    operation: str,
+    payload: Mapping[str, Any],
+    *,
+    rows: Optional[Sequence[Mapping[str, Any]]] = None,
+    summary: str = "",
+    version: Any = "2.2.10",
+    config: Any = None,
+    directory: Any = None,
+    timestamp: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Write owner JSON, CSV, summary and manifest directly to Download, atomically and verified.
+
+    * Unique descriptive timestamped run names (timestamp + random suffix) so repeat runs collide
+      neither in name nor content; every file is created exclusively and never overwritten.
+    * Explicit ``--export-dir``/env override supports tests and custom storage; inaccessible
+      Download fails loudly (no silent fallback).
+    * Secret material is redacted before writing.
+    * File existence and exact byte size (and SHA-256) are verified after writing.
+    """
+    resolved = resolve_owner_export_dir(config, directory)
+    folder = Path(resolved["path"])
+    stamp_dt = timestamp or datetime.now(timezone.utc)
+    stamp = stamp_dt.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    tag = version_tag(version) or "2210"
+    op = _safe_operation(operation)
+
+    safe_payload = _redact_value(dict(payload), config)
+    row_list = [_redact_value(dict(r), config) for r in (rows or [])]
+    if not summary:
+        summary_lines = [
+            f"MusicVault owner export: {op}",
+            f"Version: {version}",
+            f"Run UTC: {stamp}",
+            f"Directory: {folder}",
+        ]
+        for key in ("status", "mode", "read_only", "total", "track_count"):
+            if key in safe_payload:
+                summary_lines.append(f"{key}: {safe_payload[key]}")
+        if "counts" in safe_payload and isinstance(safe_payload["counts"], Mapping):
+            for key, value in list(safe_payload["counts"].items())[:40]:
+                summary_lines.append(f"count.{key}: {value}")
+        summary = "\n".join(summary_lines) + "\n"
+    safe_summary = _redact_value(str(summary), config)
+
+    # Reserve one unique run base; retry on (very unlikely) collision, never overwrite.
+    for attempt in range(8):
+        nonce = _uuid.uuid4().hex[:8]
+        base = f"MusicVault_{op}_{tag}_{stamp}_{nonce}"
+        json_path = folder / f"{base}.json"
+        csv_path = folder / f"{base}.csv"
+        summary_path = folder / f"{base}_summary.txt"
+        if not (json_path.exists() or csv_path.exists() or summary_path.exists()):
+            break
+    else:
+        raise RuntimeError("could not allocate a unique owner export name")
+
+    json_text = json.dumps(safe_payload, indent=2, sort_keys=True, ensure_ascii=False, default=str)
+    header, cells = _flatten_rows(row_list)
+    if not header:
+        header = ["status", "detail"]
+        cells = [{"status": str(safe_payload.get("status", "ok")), "detail": str(safe_payload.get("operation", op))}]
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=header, extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(cells)
+    csv_text = buf.getvalue()
+
+    written: List[Dict[str, Any]] = []
+    for path, text in ((json_path, json_text), (csv_path, csv_text), (summary_path, safe_summary)):
+        data = text.encode("utf-8")
+        try:
+            _atomic_create_text(path, text)
+        except OSError as exc:
+            raise RuntimeError(f"Failed to write owner export file {path}: {exc}") from exc
+        if not path.exists():
+            raise RuntimeError(f"Owner export verification failed: file missing after write: {path}")
+        size = path.stat().st_size
+        if size != len(data):
+            raise RuntimeError(
+                f"Owner export verification failed: {path} size {size} != expected {len(data)}"
+            )
+        written.append(
+            {
+                "kind": path.suffix.lstrip(".").replace("txt", "summary"),
+                "path": str(path),
+                "relative_path": path.name,
+                "size_bytes": size,
+                "sha256": sha256(data).hexdigest(),
+            }
+        )
+
+    entry = {
+        "run_id": base,
+        "operation": op,
+        "version": str(version),
+        "version_tag": tag,
+        "directory": str(folder),
+        "directory_source": resolved["source"],
+        "direct_download": resolved.get("direct_download", False),
+        "written_utc": stamp_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "files": written,
+        "json_path": str(json_path),
+        "csv_path": str(csv_path),
+        "summary_path": str(summary_path),
+        "rows": len(row_list),
+        "verified": True,
+        "overwrote": False,
+    }
+
+    manifest_path = folder / OWNER_MANIFEST_NAME
+    manifest: Dict[str, Any] = {"version": OWNER_EXPORT_VERSION, "exports": []}
+    if manifest_path.exists():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and isinstance(loaded.get("exports"), list):
+                manifest = loaded
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"Owner export manifest is unreadable: {manifest_path}: {exc}") from exc
+    manifest["exports"].append(entry)
+    manifest_tmp = folder / f".{OWNER_MANIFEST_NAME}.{os.getpid()}.{_uuid.uuid4().hex[:6]}.tmp"
+    manifest_text = json.dumps(_redact_value(manifest, config), indent=2, sort_keys=True, default=str)
+    try:
+        manifest_tmp.write_text(manifest_text, encoding="utf-8")
+        os.replace(manifest_tmp, manifest_path)
+    except OSError as exc:
+        manifest_tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"Failed to update owner export manifest {manifest_path}: {exc}") from exc
+    if not manifest_path.exists() or manifest_path.stat().st_size != len(manifest_text.encode("utf-8")):
+        raise RuntimeError(f"Owner export manifest verification failed: {manifest_path}")
+
+    entry = dict(entry)
+    entry["manifest_path"] = str(manifest_path)
+    entry["manifest_verified"] = True
+    entry["expected_files"] = [item["relative_path"] for item in written] + [OWNER_MANIFEST_NAME]
+    entry["all_files_exist"] = all((folder / name).exists() for name in entry["expected_files"])
+    return entry
+
+
+def describe_owner_exports() -> Dict[str, Any]:
+    return {
+        "version": OWNER_EXPORT_VERSION,
+        "default_directories": ["/sdcard/Download", "/storage/emulated/0/Download"],
+        "override": _OWNER_DIR_ENV + " or --export-dir",
+        "naming": "MusicVault_{operation}_{version}_{UTCtimestamp}_{nonce}.{json|csv} + _summary.txt",
+        "manifest": OWNER_MANIFEST_NAME,
+        "atomic": True,
+        "never_overwrites": True,
+        "verified_existence_and_size": True,
+        "silent_private_storage_fallback": False,
+        "secret_redaction": True,
     }

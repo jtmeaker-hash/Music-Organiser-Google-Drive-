@@ -933,12 +933,7 @@
         }
       }
 
-      if (d.acoustic_analysis) {
-        body.appendChild(el("h2", "", "Acoustic analysis"));
-        body.appendChild(
-          el("div", "row-card", `BPM ${d.acoustic_analysis.bpm ?? "—"} (${d.acoustic_analysis.bpm_confidence || "?"}) · Key ${d.acoustic_analysis.key || "—"} · analyzer ${d.acoustic_analysis.analyzer_version || "?"} · ${d.acoustic_analysis.status || ""}`)
-        );
-      }
+      body.appendChild(el("div", "row-card muted", "Acoustic policy: RETIRED — all acoustic analysis evidence is inactive and held as history only. Acoustic controls are removed."));
 
       if (d.processing_history && d.processing_history.length) {
         body.appendChild(el("h2", "", "Recent processing history"));

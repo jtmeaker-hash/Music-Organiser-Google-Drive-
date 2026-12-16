@@ -31,6 +31,13 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, 
 
 from ..providers.base import canonical_provider_family
 from .acoustic_evidence import analyzer_version_supports_field
+from .acoustic_retirement import (
+    HOLD_ACOUSTIC_RETIRED,
+    HOLD_UNKNOWN_PROVENANCE,
+    candidate_provenance_status,
+    classify_durable_decision,
+    is_acoustic_evidence_token,
+)
 from .authority_contract import (
     HOLD_KEY_RECOVERY_CONFLICT,
     HOLD_PROVIDER_DISABLED,
@@ -126,12 +133,18 @@ def filter_eligible_candidates(
             cver = str(getattr(cand, "content_version", "") or "").strip()
             if cver and track_ver and cver != track_ver:
                 reason = "content_version_mismatch"
-            elif fam in disabled_families:
-                reason = HOLD_PROVIDER_DISABLED
-            elif fam not in cleared_families:
-                reason = HOLD_PROVIDER_TERMS
-            elif fam == "wikidata":
-                reason = "wikidata_hint_only"
+            else:
+                # v2.2.10 hard acoustic retirement: all acoustic evidence and unknown provenance
+                # is excluded before resolution.
+                prov_status = candidate_provenance_status(cand)
+                if prov_status.get("hold"):
+                    reason = str(prov_status.get("code") or HOLD_UNKNOWN_PROVENANCE)
+                elif fam in disabled_families:
+                    reason = HOLD_PROVIDER_DISABLED
+                elif fam not in cleared_families:
+                    reason = HOLD_PROVIDER_TERMS
+                elif fam == "wikidata":
+                    reason = "wikidata_hint_only"
 
         if reason:
             for field in FIELDS:
@@ -139,27 +152,11 @@ def filter_eligible_candidates(
                     excluded_by_field[field].append({"family": fam, "reason": reason})
             continue
 
-        if fam == "local_acoustic" and acoustic:
-            bpm_ok, bpm_reason = _acoustic_field_reliable(acoustic, "bpm")
-            key_ok, key_reason = _acoustic_field_reliable(acoustic, "key")
-            has_bpm = getattr(cand, "bpm", None) is not None
-            has_key = bool(str(getattr(cand, "key", "") or "").strip())
-            if has_bpm and not bpm_ok:
-                excluded_by_field["bpm"].append({"family": fam, "reason": bpm_reason})
-            if has_key and not key_ok:
-                excluded_by_field["key"].append({"family": fam, "reason": key_reason})
-            keep_bpm = has_bpm and bpm_ok
-            keep_key = has_key and key_ok
-            if not keep_bpm and not keep_key:
-                continue
-            if (has_bpm and not keep_bpm) or (has_key and not keep_key):
-                masked = copy.copy(cand)
-                if not keep_bpm:
-                    masked.bpm = None
-                if not keep_key:
-                    masked.key = None
-                eligible.append(masked)
-                continue
+        if is_acoustic_evidence_token(fam):
+            for field in FIELDS:
+                if _candidate_supplies_field(cand, field):
+                    excluded_by_field[field].append({"family": fam, "reason": HOLD_ACOUSTIC_RETIRED})
+            continue
 
         eligible.append(cand)
 
@@ -256,39 +253,24 @@ def _provenance_for(
             clean = str(fam or "").strip().lower()
         if not clean:
             continue
-        if clean == "local_acoustic":
-            ok, _ = _acoustic_field_reliable(acoustic, field)
-            if not ok:
-                continue
+        if is_acoustic_evidence_token(clean):
+            continue
         out.append(clean)
-
-    # Check reliable acoustic row only when the resolver didn't already supply provenance
-    # or when acoustic agrees AND passes field currency + confidence.
-    row = dict(acoustic or {})
-    stored = row.get(field)
-    if (
-        field in ("bpm", "key")
-        and stored is not None
-        and str(stored).strip()
-        and resolved_value
-        and values_agree(field, stored, resolved_value)
-    ):
-        ok, _ = _acoustic_field_reliable(row, field)
-        if ok:
-            out.append("local_acoustic")
 
     reason = str((durable or {}).get("reason") or "").lower()
     if durable and resolved_value and values_agree(field, durable.get("value"), resolved_value):
-        if "acoustic" in reason:
-            ok, _ = _acoustic_field_reliable(row, field)
-            if ok:
-                out.append("local_acoustic")
-        elif "manual" in reason or "user" in reason:
+        info = classify_durable_decision(durable)
+        if info.get("hold"):
+            # Acoustic or unknown-provenance durable decisions never add provenance.
+            pass
+        elif info.get("manual_authority"):
             out.append("manual")
-        else:
-            out.append("catalogue")
+        elif info.get("status") == "independently_supported":
+            for fam in info.get("independent_tokens") or []:
+                if not is_acoustic_evidence_token(fam):
+                    out.append(fam)
 
-    return sorted(set(out))
+    return sorted({item for item in out if item and not is_acoustic_evidence_token(item)})
 
 
 def _pick_block_reason(excluded: Sequence[Mapping[str, str]]) -> str:
@@ -467,28 +449,21 @@ def load_authority_records(
             # Check durable decision if eligible candidates didn't resolve the field (or durable exists).
             if durable:
                 dur_val = str(durable.get("value") or "").strip()
-                dur_reason = str(durable.get("reason") or "").lower()
                 dur_state = str(durable.get("state") or "").upper()
-                is_durable_acoustic = "acoustic" in dur_reason and dur_state not in (
-                    "USER_LOCKED",
-                    "MANUAL_OVERRIDE",
-                    "MANUAL",
-                )
-                if is_durable_acoustic and not resolved:
-                    ac_ok, ac_reason = _acoustic_field_reliable(acoustic, name)
-                    if not ac_ok:
-                        # Stale pre-current acoustic field_decision (e.g. 2.0.7 key) must NOT be
-                        # written as current reliable evidence unless rescued by another source.
+                dur_info = classify_durable_decision(durable)
+                manual_dur = dur_state in MANUAL_STATES
+                if dur_info.get("hold") and not manual_dur:
+                    # Acoustic-derived or unknown-provenance durable decisions are retired and
+                    # never promoted. Manual owner decisions remain authoritative.
+                    if not resolved:
                         allowed = False
-                        block_reason = HOLD_STALE_ACOUSTIC
-                        durable = None  # prevent authority_contract from promoting stale value
-                    else:
-                        resolved = dur_val
-                        confidence = str(durable.get("level") or confidence or "MEDIUM").upper()
-                        used_prov = ["local_acoustic"]
+                        block_reason = str(dur_info.get("code") or HOLD_ACOUSTIC_RETIRED)
+                        durable = None
                 elif not resolved and dur_val:
                     resolved = dur_val
                     confidence = str(durable.get("level") or confidence or "MEDIUM").upper()
+                    if manual_dur:
+                        used_prov = ["manual"]
 
             # If unfiltered had a value (or restricted candidates existed) and nothing eligible rescued it,
             # preserve the exact policy/licensing/acoustic block reason instead of generic no_resolved_value.
@@ -515,7 +490,7 @@ def load_authority_records(
                     for c in eligible_candidates
                     if getattr(c, "bpm", None) is not None and float(c.bpm) > 0
                 ]
-                primary_fam = used_prov[0] if used_prov else ("local_acoustic" if acoustic else "catalogue")
+                primary_fam = used_prov[0] if used_prov else "catalogue"
                 embedded_bpm = getattr(getattr(track_obj, "metadata", None), "embedded_bpm", None)
                 ac_ver = str(acoustic.get("analyzer_version") or "").strip()
                 ac_current = analyzer_version_supports_field(ac_ver, "bpm") if (ac_ver and primary_fam == "local_acoustic") else True

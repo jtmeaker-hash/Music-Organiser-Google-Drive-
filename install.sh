@@ -169,7 +169,8 @@ if [[ "$SELECTED_ENV" == "debian_apt" || "$SELECTED_ENV" == "linux_apt" ]]; then
 elif [ "$SELECTED_ENV" = "native_termux" ]; then
     echo "[+] Installing native Termux packages via pkg..."
     run_cmd pkg update -y
-    run_cmd pkg install -y python python-pip python-cryptography libjpeg-turbo ffmpeg termux-api tmux
+    # v2.2.10: acoustic analysis (and its ffmpeg runtime dependency) is retired.
+    run_cmd pkg install -y python python-pip python-cryptography libjpeg-turbo termux-api tmux
 else
     echo "[!] No managed OS package step for '$SELECTED_ENV'; relying on existing Python 3.11+ environment."
 fi

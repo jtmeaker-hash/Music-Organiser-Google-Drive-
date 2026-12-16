@@ -26,6 +26,12 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from ..config import Config
 from ..db import Database
+from .acoustic_retirement import (
+    ACOUSTIC_RETIREMENT_VERSION,
+    classify_provenance,
+    describe_retirement,
+    is_acoustic_evidence_token,
+)
 from .master_plan import (
     MASTER_SHEETS_JOURNAL_KIND,
     MASTER_SHEETS_ROLLBACK_KIND,
@@ -54,7 +60,7 @@ from .sheets_sync import (
 
 MASTER_SHEET_PLAN_KIND = "sheets_master_write_plan"
 MASTER_SHEET_PLAN_LEGACY_VERSION = 1
-MASTER_SHEET_PLAN_VERSION = 2
+MASTER_SHEET_PLAN_VERSION = 3
 
 # Operator-facing field selections. ``parent_genre`` maps to the Sheet's ``genre`` column; review
 # cells (Q:AA) are supporting writes and are never counted as recovered metadata.
@@ -191,6 +197,9 @@ def compute_master_sheet_sha256(plan: Mapping[str, Any]) -> str:
         "preview_sha256": str(plan.get("preview_sha256") or ""),
         "rows": [_row_canonical(row, plan_version=version) for row in (plan.get("rows") or [])],
     }
+    if plan.get("acoustic_retired"):
+        payload["acoustic_retired"] = True
+        payload["acoustic_retirement_version"] = str(plan.get("acoustic_retirement_version") or "")
     if version >= MASTER_SHEET_PLAN_VERSION:
         payload["plan_format"] = str(plan.get("plan_format") or "typed_v2")
         payload["value_input_option"] = str(plan.get("value_input_option") or "RAW")
@@ -261,7 +270,10 @@ def build_master_sheet_plan(
     summary = dict(preview.get("summary") or {})
     plan: Dict[str, Any] = {
         "plan_version": MASTER_SHEET_PLAN_VERSION,
-        "plan_format": "typed_v2",
+        "plan_format": "typed_v3_retired_acoustic",
+        "acoustic_retired": True,
+        "acoustic_retirement_version": ACOUSTIC_RETIREMENT_VERSION,
+        "acoustic_retirement": describe_retirement(),
         "typed_bpm_contract": True,
         "value_input_option": "RAW",
         "kind": MASTER_SHEET_PLAN_KIND,
@@ -364,8 +376,14 @@ def _validate(plan: Mapping[str, Any], confirm_sha256: str, config: Config) -> L
     version = int(plan.get("plan_version") or 0)
     if version < MASTER_SHEET_PLAN_VERSION:
         raise RuntimeError(
-            f"Refusing master Sheet write: stale untyped master plan (plan_version={version}). "
-            "Generate a fresh typed preview (plan_version>=2) and approve its new digest."
+            f"Refusing master Sheet write: stale/superseded master plan (plan_version={version}). "
+            f"Acoustic evidence is retired ({ACOUSTIC_RETIREMENT_VERSION}); generate a fresh preview "
+            f"(plan_version>={MASTER_SHEET_PLAN_VERSION}) and approve its new digest."
+        )
+    if plan.get("acoustic_retired") is not True or str(plan.get("acoustic_retirement_version") or "") != ACOUSTIC_RETIREMENT_VERSION:
+        raise RuntimeError(
+            "Refusing master Sheet write: historical/superseded plan refused; acoustic evidence is "
+            f"retired ({ACOUSTIC_RETIREMENT_VERSION}). Generate a fresh preview."
         )
     expected = str(plan.get("plan_sha256") or "")
     given = str(confirm_sha256 or "").strip()
@@ -400,6 +418,12 @@ def _validate(plan: Mapping[str, Any], confirm_sha256: str, config: Config) -> L
             str(change.get("range") or ""): change for change in (row.get("field_changes") or [])
         }
         for change in row.get("field_changes") or []:
+            _chg_prov = [str(p) for p in (change.get("provenance") or []) if str(p).strip()]
+            if any(is_acoustic_evidence_token(p) for p in _chg_prov) or classify_provenance(_chg_prov).get("hold"):
+                raise RuntimeError(
+                    "Refusing master Sheet write: plan contains an acoustic-retired or unknown-provenance "
+                    f"field change at {change.get('range') or change.get('field') or '?'}; regenerate the preview."
+                )
             fname = str(change.get("field") or "")
             if fname not in fields:
                 raise RuntimeError(
