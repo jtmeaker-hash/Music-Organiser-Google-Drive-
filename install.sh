@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Music Vault Manager v2.2.8.1 — Automated Dependency & Installation Script
+# Music Vault Manager v3.0.0 — Automated Dependency & Installation Script (no acoustic dependencies)
 # Supports: Debian/Ubuntu (including Termux PRoot) and Native Termux on Android
 # ==============================================================================
 set -euo pipefail
@@ -143,7 +143,7 @@ run_cmd() {
 }
 
 echo "=========================================================="
-echo "   Music Vault Manager v2.2.8.1 — Environment Installer   "
+echo "   Music Vault Manager v3.0.0 — Environment Installer   "
 echo "=========================================================="
 echo "  Environment: $SELECTED_ENV (${DISTRO_PRETTY:-Termux/POSIX})"
 echo "  Package mgr: $PKG_MGR"
@@ -163,13 +163,13 @@ if [[ "$SELECTED_ENV" == "debian_apt" || "$SELECTED_ENV" == "linux_apt" ]]; then
     run_cmd "${APT_PREFIX[@]}" apt-get update -y
     run_cmd "${APT_PREFIX[@]}" apt-get install -y \
         python3 python3-pip python3-venv python3-setuptools python3-wheel \
-        python3-mutagen python3-requests python3-cryptography \
+        python3-mutagen python3-requests python3-cryptography python3-openpyxl \
         python3-googleapi python3-google-auth python3-google-auth-oauthlib \
         python3-google-auth-httplib2 python3-pytest tmux
 elif [ "$SELECTED_ENV" = "native_termux" ]; then
     echo "[+] Installing native Termux packages via pkg..."
     run_cmd pkg update -y
-    run_cmd pkg install -y python python-pip python-cryptography libjpeg-turbo ffmpeg termux-api tmux
+    run_cmd pkg install -y python python-pip python-cryptography libjpeg-turbo openpyxl termux-api tmux
 else
     echo "[!] No managed OS package step for '$SELECTED_ENV'; relying on existing Python 3.11+ environment."
 fi
@@ -224,7 +224,7 @@ if sys.version_info < (3, 11):
     sys.stderr.write(f'[✗] Unsupported Python {sys.version.split()[0]}; Python 3.11+ is required.\n')
     sys.exit(1)
 missing = []
-for mod in ('mutagen', 'requests', 'googleapiclient', 'google.auth', 'google_auth_oauthlib', 'google_auth_httplib2', 'musicvault'):
+for mod in ('mutagen', 'requests', 'openpyxl', 'googleapiclient', 'google.auth', 'google_auth_oauthlib', 'google_auth_httplib2', 'musicvault'):
     try:
         __import__(mod)
     except Exception as exc:
@@ -253,7 +253,7 @@ print(f'[DRY-RUN] Python {sys.version.split()[0]} satisfies the 3.11+ requiremen
 fi
 
 echo "=========================================================="
-echo " [✓] Music Vault Manager v2.2.8.1 setup verified!"
+echo " [✓] Music Vault Manager v3.0.0 setup verified!"
 if [ "$SYSTEM_EDITABLE" -eq 1 ]; then
     echo "     Run status check:   musicvault status"
     echo "     Launch menu:        musicvault"

@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f2a44">
+  <title>MusicVault V3 Local</title>
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="/static/icon.svg" alt="" width="30" height="30">
+      <div>
+        <h1>MusicVault <span class="pill">V3</span></h1>
+        <p class="sub">Clean foundation · non-acoustic control centre</p>
+      </div>
+    </div>
+    <div id="statusPills" class="pills" aria-live="polite"></div>
+  </header>
+
+  <nav class="tabs" aria-label="Primary sections">
+    <button class="tab active" data-tab="dashboard">Dashboard</button>
+    <button class="tab" data-tab="library">Library</button>
+    <button class="tab" data-tab="review">Review</button>
+    <button class="tab" data-tab="duplicates">Duplicates</button>
+    <button class="tab" data-tab="organisation">Organisation</button>
+    <button class="tab" data-tab="jobs">Jobs</button>
+    <button class="tab" data-tab="settings">Settings</button>
+  </nav>
+
+  <main id="main">
+    <section id="tab-dashboard" class="panel active">
+      <div id="dashboardCards" class="cards"></div>
+      <div class="card">
+        <h2>Field coverage by exact Drive ID</h2>
+        <div id="coverageTable"></div>
+      </div>
+      <div class="card">
+        <h2>Reference benchmark cases</h2>
+        <div id="benchmarkList" class="muted">Loading…</div>
+      </div>
+    </section>
+
+    <section id="tab-library" class="panel">
+      <form id="trackFilters" class="filters">
+        <input id="trackQuery" type="search" placeholder="Search artist, title, filename, ID, ISRC" aria-label="Search tracks">
+        <select id="trackStatus" aria-label="Overall status">
+          <option value="">All statuses</option>
+          <option value="verified">verified</option>
+          <option value="accepted">accepted</option>
+          <option value="manual">manual</option>
+          <option value="candidate">candidate</option>
+          <option value="held">held</option>
+          <option value="conflict">conflict</option>
+          <option value="missing">missing</option>
+        </select>
+        <select id="trackField" aria-label="Field filter">
+          <option value="">Field: any</option>
+          <option value="genre">genre</option>
+          <option value="subgenre">subgenre</option>
+          <option value="bpm">bpm</option>
+          <option value="key">key</option>
+        </select>
+        <select id="trackState" aria-label="Field state">
+          <option value="">State: any</option>
+          <option value="accepted">accepted</option>
+          <option value="verified">verified</option>
+          <option value="manual">manual</option>
+          <option value="candidate">candidate</option>
+          <option value="held">held</option>
+          <option value="conflict">conflict</option>
+          <option value="missing">missing</option>
+        </select>
+        <select id="trackSort" aria-label="Sort">
+          <option value="file_id">Sort: Drive ID</option>
+          <option value="artist">Sort: Artist</option>
+          <option value="title">Sort: Title</option>
+          <option value="genre">Sort: Genre</option>
+          <option value="bpm">Sort: BPM</option>
+          <option value="key">Sort: Key</option>
+        </select>
+        <button type="submit" class="primary">Search</button>
+      </form>
+      <div class="card">
+        <div class="row-between">
+          <h2>Library</h2>
+          <div id="trackPager" class="pager"></div>
+        </div>
+        <div id="trackTable" class="table-wrap"></div>
+      </div>
+    </section>
+
+    <section id="tab-review" class="panel">
+      <div class="card">
+        <div class="row-between">
+          <h2>Review queue</h2>
+          <button id="refreshReview" class="ghost">Refresh</button>
+        </div>
+        <div id="reviewCounts" class="count-chips"></div>
+        <div id="reviewTable" class="table-wrap"></div>
+        <h3>Unresolved conflicts</h3>
+        <div id="conflictTable" class="table-wrap"></div>
+      </div>
+    </section>
+
+    <section id="tab-duplicates" class="panel">
+      <div class="card">
+        <h2>Exact duplicates (IDs / hashes only)</h2>
+        <div id="duplicateGroups" class="muted">Loading…</div>
+        <div id="duplicateTable" class="table-wrap"></div>
+      </div>
+    </section>
+
+    <section id="tab-organisation" class="panel">
+      <div class="card">
+        <div class="row-between">
+          <h2>Canonical parent routes</h2>
+          <div class="actions">
+            <button id="loadPlan" class="primary">Preview plan</button>
+            <button id="persistPlan" class="ghost" data-mutation>Save plan state</button>
+          </div>
+        </div>
+        <p class="muted">Preview only. Physical moves stay on HOLD until the separate owner cutover gate. Parent route is independent of BPM/key/subgenre.</p>
+        <div id="planSummary" class="cards"></div>
+        <div id="planTable" class="table-wrap"></div>
+      </div>
+      <div class="card">
+        <h2>Recent organisation journal</h2>
+        <div id="orgStatus" class="muted">Loading…</div>
+      </div>
+    </section>
+
+    <section id="tab-jobs" class="panel">
+      <div class="card">
+        <div class="row-between">
+          <h2>Background jobs</h2>
+          <div class="actions">
+            <button id="startResolve" class="primary" data-mutation>Resolve library</button>
+            <button id="runExport" class="ghost" data-mutation>Export reports</button>
+            <button id="runBackup" class="ghost" data-mutation>Backup DB</button>
+            <button id="refreshJobs" class="ghost">Refresh</button>
+          </div>
+        </div>
+        <div id="jobsTable" class="table-wrap"></div>
+      </div>
+    </section>
+
+    <section id="tab-settings" class="panel">
+      <div class="card">
+        <h2>System & safety gates</h2>
+        <div id="settingsView" class="muted">Loading…</div>
+      </div>
+      <div class="card">
+        <h2>Sheet V2</h2>
+        <div id="sheetView" class="muted">Loading…</div>
+        <div class="actions">
+          <button id="stageSheet" class="ghost" data-mutation>Stage local XLSX</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal-card">
+      <div class="row-between">
+        <h2 id="modalTitle">Track detail</h2>
+        <button id="closeModal" class="ghost">Close</button>
+      </div>
+      <div id="modalBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

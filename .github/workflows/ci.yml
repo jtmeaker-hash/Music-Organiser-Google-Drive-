@@ -1,20 +1,14 @@
-name: Music Vault Manager CI
+name: Music Vault Manager v3 CI
 
 on:
   push:
     branches:
-      - feature/termux-modular-app
-      - feature/v2.0.3
-      - feature/v2.0.4
-      - feature/v2.0.5
-      - feature/v2.0.6
+      - "candidate/**"
       - "feature/**"
       - "fix/**"
   pull_request:
     branches:
       - main
-      - feature/termux-modular-app
-      - fix/v2.0.2
 
 permissions:
   contents: read
@@ -36,31 +30,19 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install ffmpeg for compressed-stream acoustic decode tests
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg
-          ffmpeg -version | head -1
-
-      - name: Install dependencies and editable package
+      - name: Install dependencies and editable package (no acoustic dependencies)
         run: |
           python -m pip install --upgrade pip setuptools wheel pytest
-          python -m pip install -e .
+          python -m pip install -e ".[local-app]"
 
       - name: Compile all Python modules
         run: python -m compileall -q musicvault tests
 
-      - name: Verify installer distro detection tests and full pytest suite (isolated HOME, zero cloud keys)
+      - name: Verify V3 CLI, menu and full pytest suite (isolated HOME, zero cloud keys)
         run: |
           TMP_CI_HOME="$(mktemp -d)"
-          HOME="$TMP_CI_HOME" MUSICVAULT_CONFIG_DIR="$TMP_CI_HOME/.config/musicvault" pytest -v tests/
-          HOME="$TMP_CI_HOME" MUSICVAULT_CONFIG_DIR="$TMP_CI_HOME/.config/musicvault" musicvault --help
-          HOME="$TMP_CI_HOME" MUSICVAULT_CONFIG_DIR="$TMP_CI_HOME/.config/musicvault" musicvault status
-          HOME="$TMP_CI_HOME" MUSICVAULT_CONFIG_DIR="$TMP_CI_HOME/.config/musicvault" musicvault process --help
-          HOME="$TMP_CI_HOME" MUSICVAULT_CONFIG_DIR="$TMP_CI_HOME/.config/musicvault" musicvault replay-research --help
-          HOME="$TMP_CI_HOME" MUSICVAULT_CONFIG_DIR="$TMP_CI_HOME/.config/musicvault" musicvault research --help
-          HOME="$TMP_CI_HOME" MUSICVAULT_CONFIG_DIR="$TMP_CI_HOME/.config/musicvault" musicvault research-status --help
-          HOME="$TMP_CI_HOME" MUSICVAULT_CONFIG_DIR="$TMP_CI_HOME/.config/musicvault" musicvault validate --help
-          HOME="$TMP_CI_HOME" MUSICVAULT_CONFIG_DIR="$TMP_CI_HOME/.config/musicvault" musicvault diagnose --help
-          HOME="$TMP_CI_HOME" MUSICVAULT_CONFIG_DIR="$TMP_CI_HOME/.config/musicvault" musicvault analyze-acoustic --help
-          HOME="$TMP_CI_HOME" MUSICVAULT_CONFIG_DIR="$TMP_CI_HOME/.config/musicvault" musicvault sonovault-cleanup --help
+          HOME="$TMP_CI_HOME" MUSICVAULT_CONFIG_DIR="$TMP_CI_HOME/.config/musicvault" pytest -q tests/
+          HOME="$TMP_CI_HOME" musicvault --version
+          HOME="$TMP_CI_HOME" musicvault --help
+          HOME="$TMP_CI_HOME" musicvault v3 --help
+          HOME="$TMP_CI_HOME" musicvault v3 status --config-dir "$TMP_CI_HOME/.config/musicvault-v3"

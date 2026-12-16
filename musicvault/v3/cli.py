@@ -1,0 +1,605 @@
+"""MusicVault V3 CLI (`musicvault v3 ...`) and menu integration."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sqlite3
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from . import LEGACY_SHEET_ID, V3_PACKAGE_VERSION, V3_SHEET_TITLE
+from .audit import audit_legacy, snapshot_sqlite
+from .config import V3Config, legacy_config_dir
+from .drive_live import GoogleDriveTransport, capture_drive_roots_readonly
+from .local_server import main as local_main
+from .migrate import (
+    CUTOVER_CONFIRMATION,
+    MigrationError,
+    MigrationHold,
+    compare_migrations,
+    cutover_preflight,
+    deterministic_snapshot,
+    dry_run_migration,
+    execute_cutover,
+    migrate_legacy,
+    rollback_v3_config,
+    validate_migration,
+)
+from .organise import OrganisationError, OrganisationHold, SimulatedDriveTransport, execute_organisation, plan_organisation, persist_plan, rollback_organisation
+from .resolver import resolve_file
+from .service import V3Service, V3ServiceError, V3ServiceHold
+from .sheet_v2 import FakeSheetTransport, GoogleSheetTransport, SheetV2Error, ensure_sheet_v2, sync_sheet_v2
+from .util import canonical_json, sha256_file, utc_iso, write_json
+
+
+def _print_json(obj: Any) -> None:
+    print(json.dumps(obj, indent=2, sort_keys=False, default=str))
+
+
+def _add_common(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--config-dir", default="", help="Isolated V3 config directory (default ~/.config/musicvault-v3).")
+    p.add_argument("--db", default="", help="Explicit V3 SQLite database path.")
+    p.add_argument("--json", action="store_true", help="Print JSON output.")
+
+
+def _service(args: argparse.Namespace) -> V3Service:
+    cfg = V3Config(config_dir=args.config_dir or None, db_path=args.db or None)
+    return V3Service(cfg)
+
+
+def _resolve_token_path(args: argparse.Namespace, config: V3Config) -> Path:
+    raw = str(getattr(args, "token_path", "") or "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return config.token_path
+
+
+def add_v3_parser(subparsers: Any) -> argparse.ArgumentParser:
+    v3 = subparsers.add_parser(
+        "v3",
+        help="MusicVault v3.0.0 clean foundation: fresh DB migration, non-acoustic resolver, Sheet V2, organisation, Local app, cutover",
+        description=(
+            "MusicVault v3.0.0 clean foundation. No acoustic subsystem exists in V3. Production remains on HOLD until "
+            f"the separate owner cutover confirmation: --owner-confirm {CUTOVER_CONFIRMATION!r}."
+        ),
+    )
+    sub = v3.add_subparsers(dest="v3_command")
+
+    p = sub.add_parser("status", help="Show V3 identity, schema, integrity and safety gates")
+    _add_common(p)
+
+    p = sub.add_parser("snapshot", help="Take a consistent read-only SQLite snapshot (backup API)")
+    _add_common(p)
+    p.add_argument("--source-db", default=str(legacy_config_dir() / "musicvault.db"))
+    p.add_argument("--out", required=True)
+
+    p = sub.add_parser("audit", help="Read-only legacy baseline audit with optional captured Sheet/inventory JSON")
+    _add_common(p)
+    p.add_argument("--source-db", default=str(legacy_config_dir() / "musicvault.db"))
+    p.add_argument("--sheet-json", default="", help="Read-only captured legacy Sheet JSON")
+    p.add_argument("--inventory-json", default="", help="Read-only captured Drive inventory JSON")
+    p.add_argument("--export-dir", default="", help="Optional export root override")
+
+    p = sub.add_parser("migrate-dry-run", help="Inspect legacy source and target safety without writing")
+    _add_common(p)
+    p.add_argument("--source-db", default=str(legacy_config_dir() / "musicvault.db"))
+    p.add_argument("--target-db", default="", help="Fresh side-by-side V3 target path")
+
+    p = sub.add_parser("migrate", help="Create/continue a fresh side-by-side V3 staging database from a legacy snapshot")
+    _add_common(p)
+    p.add_argument("--source-db", default=str(legacy_config_dir() / "musicvault.db"))
+    p.add_argument("--target-db", default="", help="Fresh side-by-side V3 target path (never legacy DB)")
+    p.add_argument("--mode", choices=("staging", "migrate", "resume"), default="staging")
+    p.add_argument("--archive-dir", default="")
+    p.add_argument("--run-id", default="")
+
+    p = sub.add_parser("migrate-validate", help="Validate V3 target accounting, integrity, FKs, locks and exclusions")
+    _add_common(p)
+    p.add_argument("--target-db", default="")
+    p.add_argument("--source-db", default="")
+
+    p = sub.add_parser("migrate-compare", help="Deterministic compare of two V3 migration runs")
+    _add_common(p)
+    p.add_argument("--db-a", required=True)
+    p.add_argument("--db-b", required=True)
+
+    p = sub.add_parser("resolve", help="Re-resolve non-acoustic evidence offline (all files or exact IDs)")
+    _add_common(p)
+    p.add_argument("--file-id", action="append", default=[])
+
+    p = sub.add_parser("lock", help="Set or clear an explicit manual lock (authoritative; conflict warnings visible)")
+    _add_common(p)
+    p.add_argument("--file-id", required=True)
+    p.add_argument("--field", required=True, choices=("genre", "subgenre", "bpm", "key"))
+    p.add_argument("--value", default="")
+    p.add_argument("--clear", action="store_true")
+    p.add_argument("--note", default="")
+
+    p = sub.add_parser("plan-organisation", help="Build the canonical deterministic organisation plan (never moves)")
+    _add_common(p)
+    p.add_argument("--vault-root-id", default="")
+    p.add_argument("--source-root-id", default="")
+    p.add_argument("--persist", action="store_true", help="Persist planning state only (no moves)")
+    p.add_argument("--export", action="store_true", help="Export plan JSON to the automatic export directory")
+
+    p = sub.add_parser("execute-organisation", help="Execute an exact digest-bound plan with verified live transport (owner gate only)")
+    _add_common(p)
+    p.add_argument("--plan-digest", required=True)
+    p.add_argument("--vault-root-id", default="")
+    p.add_argument("--source-root-id", default="")
+    p.add_argument("--confirm-execute", action="store_true")
+    p.add_argument("--owner-move-confirm", default="", help="Must equal 'EXECUTE ORGANISATION MOVES'")
+    p.add_argument("--token-path", default="")
+    p.add_argument("--batch-size", type=int, default=50)
+    p.add_argument("--simulate", action="store_true", help="Offline simulated transport for tests/fixtures only (never live)")
+
+    p = sub.add_parser("rollback-organisation", help="Rollback an applied organisation manifest by exact IDs (owner gate only)")
+    _add_common(p)
+    p.add_argument("--manifest-id", required=True)
+    p.add_argument("--confirm-rollback", action="store_true")
+    p.add_argument("--token-path", default="")
+    p.add_argument("--simulate", action="store_true")
+
+    p = sub.add_parser("sheet-stage", help="Build/validate the deterministic local Sheet V2 XLSX staging template")
+    _add_common(p)
+    p.add_argument("--out", default="")
+    p.add_argument("--run-stamp", default="")
+
+    p = sub.add_parser("sheet-create-staging", help="Create/resume a distinct native Sheet V2 in authorised staging location (never legacy Sheet)")
+    _add_common(p)
+    p.add_argument("--live", action="store_true", help="Use real Google Sheets/Drive (requires credentials and explicit confirm)")
+    p.add_argument("--confirm-create-sheet", action="store_true")
+    p.add_argument("--parent-folder-id", default="")
+    p.add_argument("--token-path", default="")
+
+    p = sub.add_parser("sheet-sync", help="Sync user edits and safe DB projection with Sheet V2 (live transport only)")
+    _add_common(p)
+    p.add_argument("--sheet-id", default="")
+    p.add_argument("--live", action="store_true")
+    p.add_argument("--token-path", default="")
+
+    p = sub.add_parser("reports", help="Export coverage, dashboard, benchmark, taxonomy, schema, conflicts and ledger JSON/CSV")
+    _add_common(p)
+    p.add_argument("--run-stamp", default="")
+
+    p = sub.add_parser("backup", help="Create a verified V3 SQLite backup")
+    _add_common(p)
+    p.add_argument("--label", default="manual")
+
+    p = sub.add_parser("restore", help="Restore a V3 backup (requires explicit confirm)")
+    _add_common(p)
+    p.add_argument("--backup-path", required=True)
+    p.add_argument("--confirm-restore", action="store_true")
+
+    p = sub.add_parser("research", help="Targeted exact-version research workflow (offline by default; no acoustic fallback)")
+    _add_common(p)
+    p.add_argument("--file-id", required=True)
+    p.add_argument("--allow-network", action="store_true")
+    p.add_argument("--dry-run", action="store_true", default=True)
+
+    p = sub.add_parser("drive-capture", help="Read-only paginated Drive root inventory capture (no audio downloads, no mutations)")
+    _add_common(p)
+    p.add_argument("--token-path", default="")
+    p.add_argument("--source-folder-id", default="")
+    p.add_argument("--vault-folder-id", default="")
+    p.add_argument("--out", default="")
+
+    p = sub.add_parser("sheet-capture-legacy", help="Read-only capture of legacy Sheet values/formulas/tabs (never writes legacy Sheet)")
+    _add_common(p)
+    p.add_argument("--token-path", default="")
+    p.add_argument("--sheet-id", default=LEGACY_SHEET_ID)
+    p.add_argument("--out", default="")
+
+    p = sub.add_parser("local", help="Launch the loopback mobile-friendly V3 Local app (mutations OFF by default)")
+    _add_common(p)
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--enable-mutations", action="store_true")
+
+    p = sub.add_parser("cutover-preflight", help="Read-only owner cutover preflight (never changes production/legacy data)")
+    _add_common(p)
+    p.add_argument("--source-db", default="")
+    p.add_argument("--target-sheet-id", default="")
+
+    p = sub.add_parser("cutover", help="Single guided owner cutover switch for the isolated V3 config (requires exact owner confirmation)")
+    _add_common(p)
+    p.add_argument("--source-db", default="")
+    p.add_argument("--target-sheet-id", default="")
+    p.add_argument("--owner-confirm", default="", help=f"Must equal {CUTOVER_CONFIRMATION!r}")
+
+    p = sub.add_parser("cutover-rollback", help="Rollback the V3 config switch (legacy config/DB/Sheet were never changed)")
+    _add_common(p)
+    p.add_argument("--env-backup", default="")
+
+    p = sub.add_parser("menu", help="Interactive V3 menu (non-acoustic)")
+    _add_common(p)
+    return v3
+
+
+def _capture_legacy_sheet_readonly(token_path: Path, sheet_id: str, out_path: Path, *, sheets_service: Any = None) -> Dict[str, Any]:
+    if sheet_id == "":
+        raise ValueError("Missing sheet_id")
+    if not sheets_service:
+        from google.oauth2.credentials import Credentials
+        from googleapiclient.discovery import build
+        tp = Path(token_path).expanduser()
+        if not tp.exists():
+            raise FileNotFoundError(f"OAuth token file not found: {tp}")
+        creds = Credentials.from_authorized_user_file(str(tp))
+        sheets_service = build("sheets", "v4", credentials=creds, cache_discovery=False)
+    meta = sheets_service.spreadsheets().get(spreadsheetId=sheet_id, includeGridData=False).execute()
+    props = meta.get("properties", {})
+    tabs = [str(s.get("properties", {}).get("title") or "") for s in meta.get("sheets", [])]
+    tab_meta = []
+    for s in meta.get("sheets", []):
+        p = s.get("properties", {})
+        tab_meta.append({
+            "title": str(p.get("title") or ""), "sheetId": p.get("sheetId"), "index": p.get("index"),
+            "gridProperties": p.get("gridProperties"), "hidden": p.get("hidden", False),
+            "protectedRangesCount": len(s.get("protectedRanges", [])),
+        })
+    values_by_tab: Dict[str, Any] = {}
+    formulas_by_tab: Dict[str, Any] = {}
+    if tabs:
+        quoted = [f"'{t.replace(chr(39), chr(39)*2)}'" for t in tabs]
+        vals = sheets_service.spreadsheets().values().batchGet(
+            spreadsheetId=sheet_id, ranges=quoted, valueRenderOption="UNFORMATTED_VALUE", majorDimension="ROWS"
+        ).execute()
+        for rng, vr in zip(quoted, vals.get("valueRanges", [])):
+            values_by_tab[rng.strip("'").replace("''", "'")] = vr.get("values", [])
+        forms = sheets_service.spreadsheets().values().batchGet(
+            spreadsheetId=sheet_id, ranges=quoted, valueRenderOption="FORMULA", majorDimension="ROWS"
+        ).execute()
+        for rng, vr in zip(quoted, forms.get("valueRanges", [])):
+            formulas_by_tab[rng.strip("'").replace("''", "'")] = vr.get("values", [])
+    payload = {
+        "capture_version": "v3_legacy_sheet_readonly_1",
+        "captured_utc": utc_iso(),
+        "read_only": True,
+        "spreadsheet_id": sheet_id,
+        "title": props.get("title", ""),
+        "locale": props.get("locale", ""),
+        "timeZone": props.get("timeZone", ""),
+        "tabs": tab_meta,
+        "values": values_by_tab,
+        "formulas": formulas_by_tab,
+    }
+    out = Path(out_path).expanduser()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    write_json(out, payload)
+    return {"path": str(out), "sha256": sha256_file(out), "size": out.stat().st_size, "title": payload["title"], "tabs": len(tabs), "captured_utc": payload["captured_utc"]}
+
+
+def _sheet_rows_from_capture(capture: Any) -> Optional[List[Dict[str, Any]]]:
+    """Convert a captured Google Sheets values grid into header-keyed row mappings."""
+    if not isinstance(capture, dict):
+        return None
+    values = capture.get("values")
+    if not isinstance(values, dict) or not values:
+        return None
+    grid = values.get("Tracks") or next(iter(values.values()), None)
+    if not isinstance(grid, list) or not grid:
+        return []
+    headers = [str(h).strip() for h in (grid[0] or [])]
+    rows: List[Dict[str, Any]] = []
+    for raw in grid[1:]:
+        if not isinstance(raw, list):
+            continue
+        rows.append({headers[i]: (raw[i] if i < len(raw) else "") for i in range(len(headers)) if headers[i]})
+    return rows
+
+
+def _load_json_optional(path: str) -> Any:
+    raw = str(path or "").strip()
+    if not raw:
+        return None
+    p = Path(raw).expanduser()
+    if not p.exists():
+        raise FileNotFoundError(f"File not found: {p}")
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def _run(args: argparse.Namespace) -> int:
+    cmd = str(getattr(args, "v3_command", "") or "").strip()
+    if not cmd:
+        return v3_menu(args)
+    if cmd == "status":
+        svc = _service(args)
+        h = svc.health()
+        _print_json(h) if args.json else print(f"MusicVault V3 {V3_PACKAGE_VERSION}\nDB: {svc.db_path}\n{json.dumps(h, indent=2)}")
+        return 0 if h.get("db", {}).get("integrity_ok") else 1
+    if cmd == "snapshot":
+        manifest = Path(args.out).expanduser().with_suffix(".manifest.json")
+        res = snapshot_sqlite(args.source_db, args.out, manifest_path=manifest)
+        _print_json(res)
+        return 0
+    if cmd == "audit":
+        cfg = V3Config(config_dir=args.config_dir or None, db_path=args.db or None)
+        out_dir = Path(args.export_dir).expanduser() if args.export_dir else cfg.resolve_export_dir()
+        sheet_capture = _load_json_optional(args.sheet_json)
+        sheet_rows = _sheet_rows_from_capture(sheet_capture)
+        inv = _load_json_optional(args.inventory_json)
+        inventory_ids = None
+        if isinstance(inv, dict) and isinstance(inv.get("roots"), dict):
+            inventory_ids = []
+            for root in inv["roots"].values():
+                for f in root.get("files") or []:
+                    if f.get("file_id"):
+                        inventory_ids.append(str(f["file_id"]))
+        res = audit_legacy(args.source_db, sheet_rows=sheet_rows, inventory_ids=inventory_ids, output_dir=out_dir)
+        if args.json:
+            _print_json(res)
+        else:
+            _print_json(res)
+            print(f"Audit outputs saved automatically to: {out_dir}")
+        return 0
+    if cmd == "migrate-dry-run":
+        cfg = V3Config(config_dir=args.config_dir or None, db_path=args.db or None)
+        target = Path(args.target_db).expanduser() if args.target_db else cfg.db_path
+        res = dry_run_migration(args.source_db, target)
+        _print_json(res)
+        return 0
+    if cmd == "migrate":
+        cfg = V3Config(config_dir=args.config_dir or None, db_path=args.db or None)
+        target = Path(args.target_db).expanduser() if args.target_db else cfg.db_path
+        res = migrate_legacy(
+            args.source_db, target, mode=args.mode, archive_dir=args.archive_dir or None,
+            run_id=args.run_id or None, config=cfg,
+        )
+        out_dir = cfg.resolve_export_dir()
+        write_json(out_dir / "migration_result.json", res)
+        _print_json(res)
+        if not args.json:
+            print(f"Migration result saved to: {out_dir / 'migration_result.json'}")
+        return 0 if res.get("status") == "completed" else 2
+    if cmd == "migrate-validate":
+        cfg = V3Config(config_dir=args.config_dir or None, db_path=args.db or None)
+        target = Path(args.target_db).expanduser() if args.target_db else cfg.db_path
+        res = validate_migration(target, source_db=args.source_db or None, config=cfg)
+        _print_json(res)
+        return 0 if res.get("ok") else 2
+    if cmd == "migrate-compare":
+        res = compare_migrations(args.db_a, args.db_b)
+        _print_json(res)
+        return 0 if res.get("equal") else 2
+    if cmd == "resolve":
+        svc = _service(args)
+        res = svc.resolve(file_ids=args.file_id or None)
+        _print_json(res) if args.json else print(json.dumps({k: v for k, v in res.items() if k != "results"}, indent=2))
+        return 0
+    if cmd == "lock":
+        svc = _service(args)
+        res = svc.clear_lock(args.file_id, args.field) if args.clear else svc.set_lock(args.file_id, args.field, args.value, note=args.note)
+        _print_json(res)
+        return 0
+    if cmd == "plan-organisation":
+        svc = _service(args)
+        res = svc.organisation_plan(vault_root_id=args.vault_root_id, source_root_id=args.source_root_id, persist=bool(args.persist))
+        exported = None
+        if args.export:
+            out = Path(svc.config.resolve_export_dir()) / "organisation_plan.json"
+            write_json(out, res)
+            exported = str(out)
+        if args.json:
+            _print_json(res if args.export else {**res, "items": (res.get("items") or [])[:50]})
+        else:
+            print(json.dumps({"plan_digest": res["plan_digest"], "counts": res["counts"], "folders": len(res["folders"]), "blocked_reasons": res["blocked_reasons"], "export": exported}, indent=2))
+            if exported:
+                print(f"Plan saved automatically to: {exported}")
+        return 0
+    if cmd == "execute-organisation":
+        svc = _service(args)
+        if not args.confirm_execute or args.owner_move_confirm != "EXECUTE ORGANISATION MOVES":
+            print("HOLD: execution requires --confirm-execute --owner-move-confirm 'EXECUTE ORGANISATION MOVES' after the final owner cutover gate.")
+            return 2
+        with svc.db(read_only=False) as db:
+            if args.simulate:
+                # Simulated execution is intentionally non-live and only usable with an in-memory transport.
+                # Requires the DB inventory to be mirrored; used by tests via service functions, not production.
+                print("HOLD: --simulate requires an explicit in-process SimulatedDriveTransport fixture; cannot invent live parent IDs from CLI.")
+                return 2
+            if not svc.config.live_drive_authorised:
+                print("HOLD: V3_LIVE_DRIVE_AUTHORISED is False. Physical moves stay disabled until owner cutover.")
+                return 2
+            token_path = _resolve_token_path(args, svc.config)
+            transport = GoogleDriveTransport(token_path)
+            res = execute_organisation(
+                db, args.plan_digest, transport=transport, vault_root_id=args.vault_root_id or svc.config.vault_folder_id,
+                source_root_id=args.source_root_id or svc.config.source_folder_id, confirm=True, batch_size=args.batch_size,
+            )
+        _print_json(res)
+        return 0 if res.get("status") == "completed" else 2
+    if cmd == "rollback-organisation":
+        svc = _service(args)
+        if not args.confirm_rollback:
+            print("HOLD: rollback requires --confirm-rollback")
+            return 2
+        with svc.db(read_only=False) as db:
+            if not svc.config.live_drive_authorised:
+                print("HOLD: V3_LIVE_DRIVE_AUTHORISED is False.")
+                return 2
+            transport = GoogleDriveTransport(_resolve_token_path(args, svc.config))
+            res = rollback_organisation(db, args.manifest_id, transport=transport, confirm=True)
+        _print_json(res)
+        return 0 if res.get("status") in ("rolled_back", "already_rolled_back") else 2
+    if cmd == "sheet-stage":
+        svc = _service(args)
+        res = svc.stage_local_sheet(args.out or None, args.run_stamp or None)
+        _print_json(res if args.json else {k: v for k, v in res.items() if k != "checks"})
+        if not args.json:
+            print(f"Staging workbook: {res['path']}\nSHA256: {res['sha256']}\nValidated: {res['ok']}")
+        return 0 if res.get("ok") else 2
+    if cmd == "sheet-create-staging":
+        svc = _service(args)
+        if not args.confirm_create_sheet:
+            print("HOLD: pass --confirm-create-sheet to create/resume the distinct Sheet V2 staging workbook.")
+            return 2
+        if not args.live:
+            res = svc.stage_sheet_fake()
+            res["live_creation_performed"] = False
+            res["note"] = "Offline fake staging only. Use --live for the authorised native Google Sheet V2 staging creation."
+            _print_json(res)
+            return 0
+        token = _resolve_token_path(args, svc.config)
+        transport = GoogleSheetTransport(token_path=token, legacy_sheet_id=svc.config.legacy_sheet_id)
+        res = svc.ensure_staging_sheet(transport, confirm=True, parent_folder_id=args.parent_folder_id or "")
+        _print_json(res)
+        if res.get("spreadsheet_id") and not args.json:
+            print(f"Sheet V2 URL: {res.get('url')}\nSpreadsheet ID: {res['spreadsheet_id']}\nDistinct from legacy: {res.get('distinct_from_legacy')}")
+        return 0 if res.get("status") == "completed" else 2
+    if cmd == "sheet-sync":
+        svc = _service(args)
+        if not args.live:
+            print("HOLD: sheet-sync requires --live (real Google Sheets transport). Offline staging uses sheet-stage / fake transport.")
+            return 2
+        sid = (args.sheet_id or svc.config.sheet_id_v2 or "").strip()
+        if not sid:
+            print("HOLD: no V3 Sheet ID configured.")
+            return 2
+        if sid == svc.config.legacy_sheet_id or sid == LEGACY_SHEET_ID:
+            print("HOLD: refusing legacy Sheet ID.")
+            return 2
+        svc.config.set("V3_SHEET_ID", sid, save=True)
+        transport = GoogleSheetTransport(token_path=_resolve_token_path(args, svc.config), legacy_sheet_id=svc.config.legacy_sheet_id)
+        res = svc.sync_sheet(transport)
+        _print_json(res)
+        return 0
+    if cmd == "reports":
+        svc = _service(args)
+        res = svc.export_reports(args.run_stamp or None)
+        _print_json(res)
+        if not args.json:
+            print(res["printed_path_instruction"])
+        return 0
+    if cmd == "backup":
+        svc = _service(args)
+        res = svc.backup(args.label)
+        _print_json(res)
+        return 0
+    if cmd == "restore":
+        svc = _service(args)
+        res = svc.restore_backup(args.backup_path, confirm=args.confirm_restore)
+        _print_json(res)
+        return 0
+    if cmd == "research":
+        svc = _service(args)
+        res = svc.targeted_research(args.file_id, providers=[], allow_network=bool(args.allow_network), dry_run=True)
+        _print_json(res)
+        return 0
+    if cmd == "drive-capture":
+        cfg = V3Config(config_dir=args.config_dir or None, db_path=args.db or None)
+        token = _resolve_token_path(args, cfg)
+        out = Path(args.out).expanduser() if args.out else (cfg.resolve_export_dir() / "drive_inventory_readonly.json")
+        roots = {
+            "source": args.source_folder_id or cfg.source_folder_id,
+            "vault": args.vault_folder_id or cfg.vault_folder_id,
+        }
+        res = capture_drive_roots_readonly(token, roots, out)
+        _print_json(res)
+        return 0 if res.get("complete") else 2
+    if cmd == "sheet-capture-legacy":
+        cfg = V3Config(config_dir=args.config_dir or None, db_path=args.db or None)
+        token = _resolve_token_path(args, cfg)
+        out = Path(args.out).expanduser() if args.out else (cfg.resolve_export_dir() / "legacy_sheet_readonly.json")
+        res = _capture_legacy_sheet_readonly(token, args.sheet_id, out)
+        _print_json(res)
+        return 0
+    if cmd == "local":
+        argv = ["--config-dir", args.config_dir or "", "--db", args.db or "", "--host", args.host, "--port", str(args.port)]
+        if args.enable_mutations:
+            argv.append("--enable-mutations")
+        return local_main([a for a in argv if a != ""])
+    if cmd == "cutover-preflight":
+        cfg = V3Config(config_dir=args.config_dir or None, db_path=args.db or None)
+        res = cutover_preflight(cfg, source_db=args.source_db or None, target_sheet_id=args.target_sheet_id or None)
+        _print_json(res)
+        return 0 if res.get("status") == "PASS" else 2
+    if cmd == "cutover":
+        cfg = V3Config(config_dir=args.config_dir or None, db_path=args.db or None)
+        res = execute_cutover(cfg, owner_confirmation=args.owner_confirm, source_db=args.source_db or None, target_sheet_id=args.target_sheet_id or None)
+        _print_json(res)
+        print(f"Cutover journal: {cfg.config_dir / 'cutover_journal.json'}")
+        print(f"Rollback: {res.get('rollback_command')}")
+        return 0
+    if cmd == "cutover-rollback":
+        cfg = V3Config(config_dir=args.config_dir or None, db_path=args.db or None)
+        res = rollback_v3_config(cfg, env_backup=args.env_backup or None)
+        _print_json(res)
+        return 0
+    if cmd == "menu":
+        return v3_menu(args)
+    print(f"Unknown v3 command: {cmd}", file=sys.stderr)
+    return 2
+
+
+def v3_menu(args: Optional[argparse.Namespace] = None) -> int:
+    config_dir = getattr(args, "config_dir", "") if args else ""
+    db_arg = getattr(args, "db", "") if args else ""
+    base = ["--config-dir", config_dir] if config_dir else []
+    if db_arg:
+        base += ["--db", db_arg]
+    print("\nMusicVault V3.0.0 — Clean Foundation Menu (non-acoustic)")
+    while True:
+        print("\n1. Dashboard / status")
+        print("2. Field coverage summary")
+        print("3. Plan organisation (preview only, no moves)")
+        print("4. Export reports (automatic download directory)")
+        print("5. Stage local Sheet V2 XLSX")
+        print("6. Launch V3 Local app (loopback, mutations OFF by default)")
+        print("7. Validate V3 migration/DB")
+        print("8. Owner cutover preflight (read-only)")
+        print("9. Backup V3 DB")
+        print("0. Exit")
+        try:
+            choice = input("Select: ").strip()
+        except EOFError:
+            return 0
+        except KeyboardInterrupt:
+            print()
+            return 0
+        try:
+            if choice == "0":
+                return 0
+            if choice == "1":
+                _run(argparse.Namespace(v3_command="status", config_dir=config_dir, db=db_arg, json=False))
+            elif choice == "2":
+                svc = V3Service(V3Config(config_dir=config_dir or None, db_path=db_arg or None))
+                _print_json(svc.coverage())
+            elif choice == "3":
+                svc = V3Service(V3Config(config_dir=config_dir or None, db_path=db_arg or None))
+                plan = svc.organisation_plan()
+                print(json.dumps({"plan_digest": plan["plan_digest"], "counts": plan["counts"], "folders": len(plan["folders"])}, indent=2))
+            elif choice == "4":
+                svc = V3Service(V3Config(config_dir=config_dir or None, db_path=db_arg or None))
+                res = svc.export_reports()
+                print(res["printed_path_instruction"])
+            elif choice == "5":
+                svc = V3Service(V3Config(config_dir=config_dir or None, db_path=db_arg or None))
+                res = svc.stage_local_sheet()
+                print(f"Staging workbook: {res['path']}\nValidated: {res['ok']}")
+            elif choice == "6":
+                local_main(["--config-dir", config_dir, "--db", db_arg] if config_dir or db_arg else [])
+            elif choice == "7":
+                _run(argparse.Namespace(v3_command="migrate-validate", config_dir=config_dir, db=db_arg, target_db="", source_db="", json=False))
+            elif choice == "8":
+                _run(argparse.Namespace(v3_command="cutover-preflight", config_dir=config_dir, db=db_arg, source_db="", target_sheet_id="", json=False))
+            elif choice == "9":
+                svc = V3Service(V3Config(config_dir=config_dir or None, db_path=db_arg or None))
+                print(json.dumps(svc.backup("menu"), indent=2))
+            else:
+                print("Invalid selection.")
+        except Exception as exc:
+            print(f"HOLD/ERROR: {exc}")
+
+
+def run_v3_command(args: argparse.Namespace) -> int:
+    try:
+        return _run(args)
+    except (V3ServiceHold, V3ServiceError, OrganisationHold, OrganisationError, SheetV2Error, MigrationHold, MigrationError) as exc:
+        print(f"HOLD: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("\nInterrupted; no uncontrolled write performed.", file=sys.stderr)
+        return 130

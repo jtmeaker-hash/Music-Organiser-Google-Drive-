@@ -1,4 +1,4 @@
 """
 Music Vault Manager: Standalone Audio Metadata & Library Organizer for Termux / Android.
 """
-__version__ = "2.2.8.1"
+__version__ = "3.0.0"
