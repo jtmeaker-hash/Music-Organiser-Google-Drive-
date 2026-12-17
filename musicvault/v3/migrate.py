@@ -489,14 +489,16 @@ def migrate_legacy(
                     membership = "observed"
                 else:
                     membership = "unknown"
+                _base_title, _edition_tokens, _remixer = extract_version_tokens(str(t.get("title") or ""))
+                edition_label = ",".join(sorted(_edition_tokens))
                 conn.execute(
                     """INSERT INTO files(
                         file_id, file_name, mime_type, md5, size, modified_time, content_version, audio_format,
                         duration, embedded_artist, embedded_title, embedded_version, embedded_isrc, embedded_genre,
                         embedded_bpm_raw, embedded_key_raw, observed_parent_id, observed_path, observed_root_role,
-                        membership_status, configured_source_id, record_origin, quarantined, quarantine_reason,
+                        membership_status, configured_source_id, identity_origin, record_origin, quarantined, quarantine_reason,
                         scan_generation, first_seen_utc, last_observed_utc, updated_utc
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(file_id) DO UPDATE SET
                         file_name=excluded.file_name, mime_type=excluded.mime_type, md5=excluded.md5,
                         size=excluded.size, modified_time=excluded.modified_time, content_version=excluded.content_version,
@@ -507,6 +509,7 @@ def migrate_legacy(
                         embedded_key_raw=excluded.embedded_key_raw, observed_parent_id=excluded.observed_parent_id,
                         observed_path=excluded.observed_path, observed_root_role=excluded.observed_root_role,
                         membership_status=excluded.membership_status, configured_source_id=excluded.configured_source_id,
+                        identity_origin=excluded.identity_origin,
                         record_origin=excluded.record_origin, quarantined=excluded.quarantined,
                         quarantine_reason=excluded.quarantine_reason, scan_generation=excluded.scan_generation,
                         last_observed_utc=excluded.last_observed_utc, updated_utc=excluded.updated_utc""",
@@ -514,11 +517,12 @@ def migrate_legacy(
                         fid, str(t.get("name") or ""), str(t.get("mime_type") or ""), md5, int(t.get("size") or 0),
                         str(t.get("modified_time") or ""), str(t.get("version") or ""), str(t.get("audio_format") or ""),
                         float(t["duration"]) if t.get("duration") not in (None, "") else None,
-                        str(t.get("artist") or ""), str(t.get("title") or ""), str(t.get("identity_origin") or ""),
+                        str(t.get("artist") or ""), str(t.get("title") or ""), edition_label,
                         str(t.get("isrc") or ""), str(t.get("embedded_genre") or ""),
                         str(t.get("embedded_bpm") or ""), str(t.get("embedded_key") or ""),
                         str(t.get("observed_parent_id") or t.get("parent_id") or ""), observed_path, root_role,
-                        membership, str(t.get("configured_source_id") or ""), str(t.get("record_origin") or "unknown"),
+                        membership, str(t.get("configured_source_id") or ""), str(t.get("identity_origin") or ""),
+                        str(t.get("record_origin") or "unknown"),
                         1 if int(t.get("quarantined") or 0) else 0, str(t.get("quarantine_reason") or ""),
                         int(t.get("scan_generation") or 0), now, now, now,
                     ),

@@ -258,6 +258,23 @@ def extract_version_tokens(title: Any) -> Tuple[str, Set[str], str]:
     return norm(stripped), tokens, remixer_norm
 
 
+def version_label_from_title(title: Any) -> str:
+    """Return a meaningful edition label (``remix:hixxy`` etc.), never an origin marker."""
+    _base, tokens, remixer = extract_version_tokens(title)
+    out = set(tokens)
+    if remixer and not any(t.startswith("remix:") for t in out):
+        out.add(f"remix:{remixer}")
+    return ",".join(sorted(out))
+
+
+def effective_version_label(value: Any, title: Any = "") -> str:
+    """Normalize legacy identity-origin markers stored in the version field."""
+    raw = str(value or "").strip()
+    if raw.lower() in ("", "embedded", "filename", "sheet", "folder", "tag", "local_tag", "unknown"):
+        return version_label_from_title(title) if title else ""
+    return raw
+
+
 def versions_compatible(query_title: Any, candidate_title: Any) -> bool:
     _, q_vers, q_rem = extract_version_tokens(query_title)
     _, c_vers, c_rem = extract_version_tokens(candidate_title)

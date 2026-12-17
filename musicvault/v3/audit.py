@@ -5,6 +5,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from .export import write_csv_unique, write_json_unique
 from .util import canonical_json, sha256_file, utc_iso, write_csv, write_json
 
 EXCLUDED_FAMILY_TOKENS = ("acoustic",)
@@ -156,6 +157,8 @@ def audit_legacy(
     inventory_ids: Optional[Iterable[str]] = None,
     output_dir: Optional[Path | str] = None,
     sample_limit: int = 50,
+    run_stamp: Optional[str] = None,
+    cohort: str = "baseline",
 ) -> Dict[str, Any]:
     """Read-only baseline audit of a legacy v2 database, optional Sheet rows and inventory IDs."""
     schema = discover_schema(db_path)
@@ -438,20 +441,20 @@ def audit_legacy(
         if output_dir:
             out = Path(output_dir)
             out.mkdir(parents=True, exist_ok=True)
-            write_json(out / "baseline_audit.json", summary)
+            stamp = str(run_stamp or utc_iso())
+            files: Dict[str, str] = {}
+            files["baseline_audit_json"] = str(write_json_unique(out, "baseline-audit", summary, run_stamp=stamp, cohort=cohort))
             per_field_rows = [{"field": f, **{k: v for k, v in data.items() if not isinstance(v, (dict, list))}} for f, data in per_field.items()]
-            write_csv(out / "baseline_field_coverage.csv", per_field_rows)
-            write_json(out / "schema_map.json", schema)
+            files["baseline_field_coverage_csv"] = str(write_csv_unique(out, "baseline-field-coverage", per_field_rows, run_stamp=stamp, cohort=cohort))
+            files["schema_map_json"] = str(write_json_unique(out, "schema-map", schema, run_stamp=stamp, cohort=cohort))
             if duplicate_groups:
-                write_csv(
-                    out / "duplicate_md5_groups.csv",
+                files["duplicate_md5_groups_csv"] = str(write_csv_unique(
+                    out, "duplicate-md5-groups",
                     [{"md5": k, "file_ids": ",".join(v), "file_count": len(v)} for k, v in duplicate_groups.items()],
-                )
-            summary["artifacts"] = {
-                "baseline_audit_json": str(out / "baseline_audit.json"),
-                "baseline_field_coverage_csv": str(out / "baseline_field_coverage.csv"),
-                "schema_map_json": str(out / "schema_map.json"),
-            }
+                    run_stamp=stamp, cohort=cohort,
+                ))
+            summary["artifacts"] = files
+            summary["printed_path_instruction"] = f"Audit outputs saved automatically to: {out}"
         con.close()
         return summary
     finally:

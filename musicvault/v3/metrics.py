@@ -7,6 +7,8 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from . import V3_PACKAGE_VERSION, V3_SCHEMA_ID, V3_SCHEMA_VERSION
 from .audit import is_excluded_family
+from .export import compact_summary, write_csv_unique, write_json_unique
+from .organise import plan_organisation
 from .schema import V3Database
 from .taxonomy import AMBIGUOUS_SUBGENRES, OWNER_TAXONOMY, validate_taxonomy
 from .util import canonical_json, utc_iso, write_csv, write_json
@@ -81,22 +83,66 @@ def coverage_rows(db: V3Database) -> List[Dict[str, Any]]:
     return rows
 
 
-def dashboard_metrics(db: V3Database) -> Dict[str, Any]:
+def dashboard_metrics(
+    db: V3Database,
+    *,
+    vault_root_id: str = "",
+    source_root_id: str = "",
+) -> Dict[str, Any]:
+    """Dashboard metrics with route-ready counts derived from the canonical planner.
+
+    Actionable buckets are mutually exclusive and cover every file (source planned,
+    vault correction planned, verified, held).  Subgenre/parent and optional-subgenre
+    advisory flags are reported separately so overlaps are explicit.
+    """
     cov = field_coverage(db)
     with db.reader() as conn:
         total = cov["total_exact_ids"]
         membership = {str(r["membership_status"]): int(r["n"]) for r in conn.execute("SELECT membership_status, COUNT(*) n FROM files GROUP BY membership_status").fetchall()}
         roots = {str(r["observed_root_role"]): int(r["n"]) for r in conn.execute("SELECT observed_root_role, COUNT(*) n FROM files GROUP BY observed_root_role").fetchall()}
         org = {str(r["physical_status"]): int(r["n"]) for r in conn.execute("SELECT physical_status, COUNT(*) n FROM organisation_state GROUP BY physical_status").fetchall()}
-        org_planned = int(conn.execute("SELECT COUNT(*) FROM organisation_state WHERE desired_path <> ''").fetchone()[0])
-        org_verified = int(conn.execute("SELECT COUNT(*) FROM organisation_state WHERE physical_status='verified'").fetchone()[0])
-        routes_ready = int(conn.execute("SELECT COUNT(*) FROM files f JOIN organisation_state o ON o.file_id=f.file_id WHERE o.desired_parent <> '' AND f.membership_status='active'").fetchone()[0])
         dup_links = int(conn.execute("SELECT COUNT(*) FROM legacy_duplicate_links").fetchone()[0])
         unresolved_conflicts = int(conn.execute("SELECT COUNT(*) FROM metadata_conflicts WHERE resolved=0").fetchone()[0])
         locks = int(conn.execute("SELECT COUNT(*) FROM manual_locks").fetchone()[0])
         rules = int(conn.execute("SELECT COUNT(*) FROM artist_rules").fetchone()[0])
         last_updated = conn.execute("SELECT MAX(updated_utc) FROM field_decisions").fetchone()[0] or ""
         runs = [dict(r) for r in conn.execute("SELECT run_id, status, source_sha256, updated_utc FROM migration_runs ORDER BY updated_utc DESC LIMIT 1").fetchall()]
+    plan = plan_organisation(db, vault_root_id=vault_root_id, source_root_id=source_root_id, include_verified=True)
+    pc = plan["counts"]
+    planned_source = int(pc.get("source_planned", 0))
+    planned_vault = int(pc.get("vault_correction_planned", 0))
+    verified = int(pc.get("verified", 0))
+    held = int(pc.get("held", 0))
+    actionable_buckets = {
+        "planned_source": planned_source,
+        "planned_vault_correction": planned_vault,
+        "verified_at_target": verified,
+        "held": held,
+    }
+    route_ready = planned_source + planned_vault + verified
+    all_items = list(plan.get("items") or []) + list(plan.get("verified_items") or [])
+    advisory_subgenre_ignored = sum(1 for i in all_items if any(str(a).startswith("subgenre_not_accepted") for a in (i.get("advisories") or [])))
+    parent_only_ready = sum(1 for i in all_items if i.get("status") in ("planned", "verified") and not str(i.get("desired_subgenre") or ""))
+    subgenre_routed = sum(1 for i in all_items if i.get("status") in ("planned", "verified") and str(i.get("desired_subgenre") or ""))
+    adapter = {
+        "metrics_version": "v3_dashboard_routing_contract_2",
+        "source": "plan_organisation (read-only fresh plan)",
+        "route_ready_definition": "planner status in {planned, verified}; all files with provider-independent exact-ID plan preconditions satisfied",
+        "actionable_buckets": actionable_buckets,
+        "actionable_total": sum(actionable_buckets.values()),
+        "route_ready": route_ready,
+        "route_ready_with_parent": route_ready,
+        "advisory_overlaps": {
+            "subgenre_not_accepted_ignored_for_parent_routing": advisory_subgenre_ignored,
+            "parent_only_route_ready": parent_only_ready,
+            "parent_plus_accepted_subgenre_route_ready": subgenre_routed,
+        },
+        "holds": dict(plan.get("blocked_reasons") or {}),
+        "exclusions_note": "No file is excluded from routing membership; quarantined/inactive/unknown-root tracks are held with explicit blockers.",
+        "planner_counts": pc,
+        "planner_digest": plan.get("plan_digest"),
+        "folder_count": len(plan.get("folders") or []),
+    }
     return {
         "metrics_version": METRICS_VERSION,
         "generated_utc": utc_iso(),
@@ -108,16 +154,25 @@ def dashboard_metrics(db: V3Database) -> Dict[str, Any]:
         "accepted_equivalent": {f: cov["fields"][f]["accepted_equivalent"] for f in FIELDS},
         "remaining_research_or_review": {f: cov["fields"][f]["remaining_research_or_review"] for f in FIELDS},
         "organisation": {
-            "planned": int(org.get("planned", 0)),
-            "verified": int(org.get("verified", 0)),
-            "held": int(org.get("held", 0)),
-            "unplaced": int(org.get("unplaced", 0)),
+            "planned": route_ready,
+            "planned_unverified_actions": planned_source + planned_vault,
+            "planned_source": planned_source,
+            "planned_vault_correction": planned_vault,
+            "verified": verified,
+            "held": held,
+            "unplaced": int(pc.get("unplaced", 0)),
             "moved": int(org.get("moved", 0)),
+            "verified_persisted": int(org.get("verified", 0)),
             "rolled_back": int(org.get("rolled_back", 0)),
-            "route_ready_with_parent": routes_ready,
-            "projected_route_count": org_planned,
+            "route_ready_with_parent": route_ready,
+            "projected_route_count": route_ready,
             "status_counts": org,
+            "actionable_buckets": actionable_buckets,
+            "advisory_overlaps": adapter["advisory_overlaps"],
+            "route_contract": adapter,
         },
+        "route_ready": route_ready,
+        "routing_contract": adapter,
         "duplicate_links": dup_links,
         "unresolved_conflicts": unresolved_conflicts,
         "manual_locks": locks,
@@ -212,19 +267,28 @@ def schema_map(db: V3Database) -> Dict[str, Any]:
     return {"schema_version": V3_SCHEMA_VERSION, "schema_id": V3_SCHEMA_ID, "tables_and_indexes": tables}
 
 
-def export_reports(db: V3Database, export_dir: Path | str) -> Dict[str, Any]:
+def export_reports(
+    db: V3Database,
+    export_dir: Path | str,
+    *,
+    run_stamp: Optional[str] = None,
+    cohort: str = "all",
+    vault_root_id: str = "",
+    source_root_id: str = "",
+) -> Dict[str, Any]:
     out = Path(export_dir).expanduser()
     out.mkdir(parents=True, exist_ok=True)
+    stamp = str(run_stamp or utc_iso())
     cov = field_coverage(db)
-    dash = dashboard_metrics(db)
+    dash = dashboard_metrics(db, vault_root_id=vault_root_id, source_root_id=source_root_id)
     paths: Dict[str, str] = {}
-    paths["field_coverage_json"] = str(write_json(out / "field_coverage.json", cov))
-    paths["field_coverage_csv"] = str(write_csv(out / "field_coverage.csv", coverage_rows(db), ["field", "state", "count", "total_exact_ids", "accepted_equivalent", "coverage_percent"]))
-    paths["dashboard_json"] = str(write_json(out / "dashboard.json", dash))
-    paths["migration_summary_json"] = str(write_json(out / "migration_summary.json", migration_summary(db)))
-    paths["benchmarks_json"] = str(write_json(out / "reference_benchmarks.json", reference_benchmarks(db)))
-    paths["taxonomy_review_json"] = str(write_json(out / "taxonomy_review.json", taxonomy_report()))
-    paths["schema_map_json"] = str(write_json(out / "schema_map.json", schema_map(db)))
+    paths["field_coverage_json"] = str(write_json_unique(out, "field-coverage", cov, run_stamp=stamp, cohort=cohort))
+    paths["field_coverage_csv"] = str(write_csv_unique(out, "field-coverage", coverage_rows(db), ["field", "state", "count", "total_exact_ids", "accepted_equivalent", "coverage_percent"], run_stamp=stamp, cohort=cohort))
+    paths["dashboard_json"] = str(write_json_unique(out, "dashboard", dash, run_stamp=stamp, cohort=cohort))
+    paths["migration_summary_json"] = str(write_json_unique(out, "migration-summary", migration_summary(db), run_stamp=stamp, cohort=cohort))
+    paths["benchmarks_json"] = str(write_json_unique(out, "reference-benchmarks", reference_benchmarks(db), run_stamp=stamp, cohort=cohort))
+    paths["taxonomy_review_json"] = str(write_json_unique(out, "taxonomy-review", taxonomy_report(), run_stamp=stamp, cohort=cohort))
+    paths["schema_map_json"] = str(write_json_unique(out, "schema-map", schema_map(db), run_stamp=stamp, cohort=cohort))
     with db.reader() as conn:
         conflicted = [dict(r) for r in conn.execute(
             "SELECT file_id, field_name, existing_value, incoming_value, existing_source, incoming_source, resolved, resolution_note, created_utc FROM metadata_conflicts ORDER BY file_id, field_name"
@@ -232,6 +296,21 @@ def export_reports(db: V3Database, export_dir: Path | str) -> Dict[str, Any]:
         ledger = [dict(r) for r in conn.execute(
             "SELECT file_id, field_name, disposition, reason, legacy_value_json, created_utc FROM migration_ledger ORDER BY file_id, field_name, ledger_id"
         ).fetchall()]
-    paths["conflicts_csv"] = str(write_csv(out / "conflicts.csv", conflicted))
-    paths["migration_ledger_csv"] = str(write_csv(out / "migration_ledger.csv", ledger))
-    return {"export_dir": str(out), "files": paths, "generated_utc": utc_iso()}
+    paths["conflicts_csv"] = str(write_csv_unique(out, "conflicts", conflicted, run_stamp=stamp, cohort=cohort))
+    paths["migration_ledger_csv"] = str(write_csv_unique(out, "migration-ledger", ledger, run_stamp=stamp, cohort=cohort))
+    summary = {
+        "total_exact_ids": dash.get("total_exact_ids"),
+        "route_ready": dash.get("route_ready"),
+        "actionable_buckets": (dash.get("routing_contract") or {}).get("actionable_buckets"),
+        "field_coverage_percent": dash.get("field_coverage_percent"),
+        "manual_locks": dash.get("manual_locks"),
+        "unresolved_conflicts": dash.get("unresolved_conflicts"),
+        "files_written": len(paths),
+    }
+    return {
+        "export_dir": str(out),
+        "files": paths,
+        "summary": summary,
+        "generated_utc": utc_iso(),
+        "printed_path_instruction": f"Exports saved automatically to: {out}",
+    }

@@ -10,11 +10,20 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from . import V3_PACKAGE_VERSION, V3_SHEET_TITLE
 from .config import V3Config, V3ConfigError
+from .export import ExportError, export_research_summary, unique_output_path
 from .metrics import dashboard_metrics, export_reports, field_coverage, reference_benchmarks, taxonomy_report
 from .migrate import cutover_preflight, execute_cutover, rollback_v3_config, validate_migration
 from .organise import OrganisationError, OrganisationHold, execute_organisation, plan_organisation, persist_plan, rollback_organisation
+from .providers import ProviderConfigError, ProviderError, build_default_providers, provider_catalog
 from .resolver import SourcePermissions, direct_search_research, resolve_file, resolve_library
-from .schema import V3Database, V3DatabaseError, clear_manual_lock, set_manual_lock
+from .schema import (
+    BlankLockValidationError,
+    V3Database,
+    V3DatabaseError,
+    clear_manual_lock,
+    set_manual_lock,
+    validate_blank_lock_preconditions,
+)
 from .sheet_v2 import (
     FakeSheetTransport,
     SheetV2Error,
@@ -26,7 +35,18 @@ from .sheet_v2 import (
     validate_staging_workbook,
 )
 from .taxonomy import OWNER_TAXONOMY, all_parent_genres, classify, resolve_parent, resolve_subgenre
-from .util import canonical_bpm_int, canonical_camelot, canonical_json, stable_fingerprint, utc_iso
+from .util import (
+    canonical_bpm_int,
+    canonical_camelot,
+    canonical_json,
+    extract_version_tokens,
+    match_track,
+    norm,
+    stable_fingerprint,
+    utc_iso,
+    utc_now,
+    versions_compatible,
+)
 
 
 class V3ServiceError(RuntimeError):
@@ -76,13 +96,24 @@ class V3Service:
     # -- read APIs --------------------------------------------------------
     def health(self) -> Dict[str, Any]:
         identity = self.identity()
+        export_root = ""
+        export_error = ""
+        export_diag: Dict[str, Any] = {"private_fallback_allowed": False}
+        try:
+            export_root = str(self.config.resolve_export_dir())
+            export_diag = {**self.config.export_diagnostics(), "results_dir": export_root}
+        except Exception as exc:  # noqa: BLE001 - health must report export diagnostics without crashing
+            export_error = str(exc)
+            export_diag = dict(getattr(exc, "diagnostics", {}) or {"error": str(exc), "private_fallback_allowed": False})
         return {
             "app": "MusicVault V3",
             "version": V3_PACKAGE_VERSION,
             "refuses_acoustic": True,
             "db": identity,
             "config_dir": str(self.config.config_dir),
-            "export_root": str(self.config.resolve_export_dir()),
+            "export_root": export_root,
+            "export_error": export_error,
+            "export_diagnostics": export_diag,
             "mutations_enabled": self.config.mutations_enabled,
             "live_drive_authorised": self.config.live_drive_authorised,
             "dry_run": self.config.dry_run,
@@ -97,11 +128,25 @@ class V3Service:
 
     def dashboard(self) -> Dict[str, Any]:
         with self.db(read_only=True) as db:
-            dash = dashboard_metrics(db)
+            dash = dashboard_metrics(db, vault_root_id=self.config.vault_folder_id, source_root_id=self.config.source_folder_id)
             dash["coverage"] = field_coverage(db)
+            plan = plan_organisation(db, vault_root_id=self.config.vault_folder_id, source_root_id=self.config.source_folder_id)
             dash["organisation_plan_preview"] = {
-                "note": "Call /api/v3/organisation/plan or CLI v3-plan-organisation for exact plan counts.",
+                "plan_digest": plan["plan_digest"],
+                "counts": plan["counts"],
+                "blocked_reasons": plan["blocked_reasons"],
+                "folder_count": len(plan["folders"]),
+                "note": "Counts are computed from a fresh read-only canonical planner run; the plan is not persisted by dashboard.",
             }
+            # Contract parity guard: dashboard route-ready is exactly planner planned + verified.
+            pc = plan["counts"]
+            dash["routing_contract"]["route_ready"] = int(pc["planned"]) + int(pc["verified"])
+            dash["routing_contract"]["planner_matches_dashboard"] = (
+                dash["routing_contract"]["route_ready"] == int(dash.get("route_ready", -1))
+                and dash["routing_contract"]["actionable_total"] == int(dash.get("total_exact_ids", -1))
+            )
+            dash["organisation"]["route_ready_with_parent"] = dash["routing_contract"]["route_ready"]
+            dash["organisation"]["projected_route_count"] = dash["routing_contract"]["route_ready"]
         dash["identity"] = self.identity()
         return dash
 
@@ -237,14 +282,20 @@ class V3Service:
         return {"counts": counts, "items": decisions, "conflicts": conflicts, "limit": limit}
 
     def duplicates(self) -> Dict[str, Any]:
+        """Read-only duplicate classification: confirmed, near candidate, or distinct/alternate.
+
+        Never invents links, never merges alternate recordings/mixes and never auto-deletes.
+        """
         with self.db(read_only=True) as db:
             with db.reader() as conn:
-                links = [dict(r) for r in conn.execute(
-                    """SELECT d.file_id, d.duplicate_file_id, d.kind, f.embedded_artist, f.embedded_title,
-                              f.md5, f.size, f.observed_path
-                       FROM legacy_duplicate_links d LEFT JOIN files f ON f.file_id=d.file_id
-                       ORDER BY d.kind, d.file_id, d.duplicate_file_id"""
+                raw_links = [dict(r) for r in conn.execute(
+                    """SELECT d.file_id, d.duplicate_file_id, d.kind
+                       FROM legacy_duplicate_links d ORDER BY d.kind, d.file_id, d.duplicate_file_id"""
                 ).fetchall()]
+                files = {str(r["file_id"]): dict(r) for r in conn.execute("SELECT * FROM files").fetchall()}
+                rec_by_file: Dict[str, set] = {}
+                for r in conn.execute("SELECT file_id, recording_id FROM file_recordings").fetchall():
+                    rec_by_file.setdefault(str(r["file_id"]), set()).add(str(r["recording_id"]))
                 md5_groups = [dict(r) for r in conn.execute(
                     """SELECT md5, COUNT(*) n, GROUP_CONCAT(file_id) file_ids FROM files
                        WHERE md5 <> '' GROUP BY md5 HAVING COUNT(*) > 1 ORDER BY n DESC"""
@@ -254,7 +305,86 @@ class V3Service:
                        FROM file_recordings JOIN recordings USING(recording_id)
                        GROUP BY recording_id HAVING COUNT(*) > 1"""
                 ).fetchall()]
-        return {"links": links, "exact_md5_groups": md5_groups, "recordings_with_multiple_versions": recordings, "note": "Exact IDs and hashes only; no filename/duration-only identity merging."}
+
+        def pair_info(a_id: str, b_id: str) -> Dict[str, Any]:
+            fa = files.get(a_id, {})
+            fb = files.get(b_id, {})
+            md5a = str(fa.get("md5") or "")
+            md5b = str(fb.get("md5") or "")
+            base = {
+                "file_id": a_id, "duplicate_file_id": b_id,
+                "artist": str(fa.get("embedded_artist") or fa.get("file_name") or ""),
+                "title": str(fa.get("embedded_title") or ""),
+                "duplicate_artist": str(fb.get("embedded_artist") or fb.get("file_name") or ""),
+                "duplicate_title": str(fb.get("embedded_title") or ""),
+                "md5": md5a, "duplicate_md5": md5b,
+                "size": fa.get("size"), "duplicate_size": fb.get("size"),
+                "legacy_kind": "",
+            }
+            if md5a and md5b and md5a == md5b:
+                return {**base, "classification": "confirmed_duplicate", "reason": "exact_md5_match", "confidence": "HIGH", "auto_action": "none_no_auto_delete", "needs_review": False}
+            ta = str(fa.get("embedded_title") or "")
+            tb = str(fb.get("embedded_title") or "")
+            aa = str(fa.get("embedded_artist") or "")
+            ab = str(fb.get("embedded_artist") or "")
+            same_version = False
+            identity_match = False
+            if ta and tb and aa and ab:
+                abase, atok, arem = extract_version_tokens(ta)
+                bbase, btok, brem = extract_version_tokens(tb)
+                same_version = versions_compatible(ta, tb) and abase == bbase and atok == btok and arem == brem
+                identity_match = bool(match_track(aa, ta, tb, [ab]))
+            if ta and tb and not same_version:
+                return {**base, "classification": "alternate_version_not_duplicate", "reason": "version_or_remix_tokens_differ", "confidence": "MEDIUM", "auto_action": "preserve_distinct", "needs_review": False}
+            if identity_match and same_version:
+                return {**base, "classification": "near_duplicate_candidate", "reason": "same_artist_title_version_different_md5", "confidence": "MEDIUM", "auto_action": "none_requires_review", "needs_review": True}
+            same_recording = bool(rec_by_file.get(a_id) and rec_by_file.get(b_id) and (rec_by_file.get(a_id) & rec_by_file.get(b_id)))
+            if same_recording:
+                return {**base, "classification": "near_duplicate_candidate", "reason": "same_recording_identity_different_md5", "confidence": "MEDIUM", "auto_action": "none_requires_review", "needs_review": True}
+            return {**base, "classification": "distinct_or_alternate_recording", "reason": "recording_or_title_identity_differs", "confidence": "MEDIUM", "auto_action": "preserve_distinct", "needs_review": True}
+
+        links: List[Dict[str, Any]] = []
+        for l in raw_links:
+            info = pair_info(str(l["file_id"]), str(l["duplicate_file_id"]))
+            info["kind"] = str(l.get("kind") or "")
+            info["legacy_kind"] = str(l.get("kind") or "")
+            links.append(info)
+
+        # Every exact MD5 group is confirmed; canonical selection is left to owner review.
+        md5_confirmed: List[Dict[str, Any]] = []
+        for g in md5_groups:
+            ids = sorted(str(x) for x in str(g.get("file_ids") or "").split(",") if x)
+            md5_confirmed.append({
+                "md5": g["md5"], "n": g["n"], "file_ids": g["file_ids"], "members": ids,
+                "classification": "confirmed_duplicate", "reason": "exact_md5_match",
+                "auto_action": "none_no_auto_delete",
+                "quality": [{"file_id": fid, "size": files.get(fid, {}).get("size"), "file_name": files.get(fid, {}).get("file_name")} for fid in ids],
+            })
+        counts: Dict[str, int] = {}
+        for l in links:
+            counts[str(l["classification"])] = counts.get(str(l["classification"]), 0) + 1
+        for g in md5_confirmed:
+            counts["confirmed_exact_md5_groups"] = counts.get("confirmed_exact_md5_groups", 0) + 1
+        confirmed_pairs = set()
+        for l in links:
+            if l["classification"] == "confirmed_duplicate":
+                confirmed_pairs.add(tuple(sorted((str(l["file_id"]), str(l["duplicate_file_id"])))))
+        for group in md5_confirmed:
+            members = sorted(group["members"])
+            for i, left in enumerate(members):
+                for right in members[i + 1:]:
+                    confirmed_pairs.add((left, right))
+        return {
+            "links": links,
+            "exact_md5_groups": md5_confirmed,
+            "recordings_with_multiple_versions": recordings,
+            "classification_counts": counts,
+            "confirmed_duplicate_count": len(confirmed_pairs),
+            "near_candidate_count": sum(1 for l in links if l["classification"] == "near_duplicate_candidate"),
+            "alternate_or_distinct_count": sum(1 for l in links if l["classification"] in ("alternate_version_not_duplicate", "distinct_or_alternate_recording")),
+            "auto_delete_permitted": False,
+            "note": "Classifications: confirmed_duplicate (exact MD5), near_duplicate_candidate (same recording/title-version, different MD5 requiring review), alternate_version_not_duplicate / distinct_or_alternate_recording (preserve). No auto-delete or canonical overwrite; live incoming-batch test requires uploaded files.",
+        }
 
     def organisation_plan(self, *, vault_root_id: str = "", source_root_id: str = "", persist: bool = False) -> Dict[str, Any]:
         vault_root_id = vault_root_id or self.config.vault_folder_id
@@ -300,10 +430,12 @@ class V3Service:
         return out
 
     # -- mutations (guarded) ---------------------------------------------
-    def _validate_lock_value(self, field_name: str, value: Any) -> str:
+    def _validate_lock_value(self, field_name: str, value: Any, *, allow_blank: bool = False) -> str:
         f = str(field_name or "").strip().lower()
         if f not in ("genre", "subgenre", "bpm", "key"):
             raise V3ServiceError(f"Unsupported field: {field_name}")
+        if allow_blank and isinstance(value, str) and value == "":
+            return ""
         raw = str(value if value is not None else "").strip()
         if not raw:
             raise V3ServiceError("Manual lock requires a non-empty value")
@@ -331,17 +463,30 @@ class V3Service:
             raise V3ServiceError(f"Ambiguous subgenre requires explicit policy: {res.get('reason')}")
         return str(res["canonical"])
 
-    def set_lock(self, file_id: str, field_name: str, value: str, *, actor: str = "owner", note: str = "") -> Dict[str, Any]:
+    def set_lock(self, file_id: str, field_name: str, value: str, *, actor: str = "owner", note: str = "",
+                 allow_blank: bool = False) -> Dict[str, Any]:
+        """Set an explicit manual lock.  Ordinary empty values stay rejected.
+
+        ``allow_blank`` is an internal opt-in for an explicit command that protects
+        a verified empty field.  Every blank-lock precondition is enforced here.
+        """
         fid = str(file_id or "").strip()
         field_name = str(field_name or "").strip().lower()
-        canonical = self._validate_lock_value(field_name, value)
+        canonical = self._validate_lock_value(field_name, value, allow_blank=allow_blank)
         with self.db(read_only=False) as db:
             with db.writer() as conn:
                 fr = conn.execute("SELECT file_id FROM files WHERE file_id=?", (fid,)).fetchone()
                 if not fr:
                     raise KeyError(f"Unknown file_id: {fid}")
+                if canonical == "":
+                    if not allow_blank:
+                        raise V3ServiceError("Manual lock requires a non-empty value")
+                    try:
+                        validate_blank_lock_preconditions(conn, fid, field_name)
+                    except BlankLockValidationError as exc:
+                        raise V3ServiceError(str(exc)) from exc
                 # For subgenre lock, validate pair with current effective parent.
-                if field_name == "subgenre":
+                elif field_name == "subgenre":
                     p_row = conn.execute("SELECT value FROM manual_locks WHERE file_id=? AND field_name='genre'", (fid,)).fetchone()
                     if not p_row:
                         p_row = conn.execute("SELECT value FROM field_decisions WHERE file_id=? AND field_name='genre'", (fid,)).fetchone()
@@ -455,18 +600,30 @@ class V3Service:
         with self.db(read_only=False) as db:
             return db.restore(backup_path)
 
-    def export_reports(self, run_stamp: Optional[str] = None) -> Dict[str, Any]:
-        out = self.config.resolve_export_dir(run_stamp)
+    def export_reports(
+        self,
+        run_stamp: Optional[str] = None,
+        *,
+        out_dir: Optional[Path | str] = None,
+        cohort: str = "all",
+    ) -> Dict[str, Any]:
+        out = self.config.resolve_export_dir(run_stamp, command="reports", cohort=cohort, out_dir=out_dir)
         with self.db(read_only=True) as db:
-            res = export_reports(db, out)
+            res = export_reports(
+                db, out, run_stamp=run_stamp, cohort=cohort,
+                vault_root_id=self.config.vault_folder_id, source_root_id=self.config.source_folder_id,
+            )
         res["printed_path_instruction"] = f"Exports saved automatically to: {res['export_dir']}"
         return res
 
     def stage_local_sheet(self, out_path: Optional[Path | str] = None, run_stamp: Optional[str] = None) -> Dict[str, Any]:
         with self.db(read_only=True) as db:
             if out_path is None:
-                out_dir = self.config.resolve_export_dir(run_stamp)
-                out_path = out_dir / "MusicVault_Master_Library_V2_staging.xlsx"
+                out_dir = self.config.resolve_export_dir(run_stamp, command="sheet-stage", cohort="local")
+                out_path = unique_output_path(
+                    out_dir, "sheet-stage", run_stamp=run_stamp, cohort="local", ext="xlsx",
+                )
+            out_path = Path(out_path).expanduser()
             source_info = {}
             with db.reader() as conn:
                 row = conn.execute("SELECT run_id, source_sha256, source_fingerprint FROM migration_runs ORDER BY updated_utc DESC LIMIT 1").fetchone()
@@ -477,6 +634,7 @@ class V3Service:
                 source_db=str(self.db_path), config=self.config,
             )
         report["validated"] = validate_staging_workbook(out_path)
+        report["printed_path_instruction"] = f"Staging workbook saved automatically to: {out_path}"
         return report
 
     def ensure_staging_sheet(self, transport: Any, *, confirm: bool = False, parent_folder_id: str = "") -> Dict[str, Any]:
@@ -560,7 +718,10 @@ class V3Service:
                 )
                 result = {"plan_digest": plan["plan_digest"], "counts": plan["counts"], "folders": len(plan["folders"])}
             elif job_type == "export_reports":
-                result = self.export_reports(params.get("run_stamp"))
+                result = self.export_reports(
+                    params.get("run_stamp"), out_dir=params.get("out_dir") or None,
+                    cohort=str(params.get("cohort") or "all"),
+                )
             elif job_type == "backup":
                 result = self.backup(str(params.get("label") or "job"))
             elif job_type == "sheet_local_stage":
@@ -681,23 +842,235 @@ class V3Service:
 
     def targeted_research(
         self,
-        file_id: str,
+        file_id: Optional[str] = None,
         *,
+        file_ids: Optional[Sequence[str]] = None,
         providers: Optional[Sequence[Any]] = None,
+        provider_names: Optional[Sequence[str]] = None,
+        mode: Optional[str] = None,
         allow_network: bool = False,
-        dry_run: bool = True,
+        dry_run: Optional[bool] = None,
+        confirm_persist: bool = False,
+        max_files: int = 10,
+        max_requests_per_provider: int = 8,
         max_retries: int = 2,
+        out_dir: Optional[Path | str] = None,
+        run_stamp: Optional[str] = None,
+        cohort: str = "",
+        export_summary: bool = False,
+        http_get: Optional[Any] = None,
     ) -> Dict[str, Any]:
-        """Direct exact-version search workflow; offline tests use injected StaticSearchProvider."""
-        if allow_network and not self.config.serper_terms_cleared and not self.config.provider_terms_cleared:
-            # Network providers can still be used if their own credentials/terms allow; direct workflow
-            # reports unavailable/terms reasons instead of bypassing policy.
-            pass
-        with self.db(read_only=False) as db:
-            return direct_search_research(
-                db, str(file_id), list(providers or []), permissions=self._permissions(),
-                allow_network=allow_network, dry_run=dry_run, config=self.config, max_retries=max_retries,
-            )
+        """Exact-ID callable research with offline, network-preview and confirm-gated persist modes.
+
+        - offline: cache-only preview; zero network and zero durable DB/cache/journal writes.
+        - preview: dry-run; zero durable DB/cache/journal writes; calls real configured adapters
+          only when allow_network=True (otherwise behaves as cache-only).
+        - persist: requires explicit confirm_persist=True; bounded batch; writes evidence/cache/journal.
+          Without allow_network it is cache-only persistence and makes zero network calls.
+        """
+        raw_ids: List[str] = []
+        if file_ids is not None:
+            for item in file_ids:
+                raw_ids.extend(str(item or "").split(","))
+        if file_id is not None:
+            source = file_id if isinstance(file_id, (list, tuple, set)) else [file_id]
+            for item in source:
+                raw_ids.extend(str(item or "").split(","))
+        ids: List[str] = []
+        for raw in raw_ids:
+            fid = raw.strip()
+            if fid and fid not in ids:
+                ids.append(fid)
+        if not ids:
+            raise V3ServiceHold("research_requires_exact_file_id")
+        try:
+            limit = int(max_files)
+        except (TypeError, ValueError):
+            limit = 10
+        if limit < 1:
+            raise V3ServiceHold("max_files_must_be_positive")
+        if len(ids) > limit:
+            raise V3ServiceHold(f"max_files_exceeded:{len(ids)}>{limit}")
+
+        mode_norm = str(mode or "").strip().lower()
+        if not mode_norm:
+            if dry_run is False:
+                mode_norm = "persist"
+            elif allow_network:
+                mode_norm = "preview"
+            else:
+                mode_norm = "offline"
+        if mode_norm not in ("offline", "preview", "persist"):
+            raise V3ServiceHold(f"unsupported_research_mode:{mode_norm}")
+        if mode_norm == "offline":
+            if confirm_persist:
+                raise V3ServiceHold("offline_mode_is_preview_only_use_persist_mode")
+            allow_network = False
+            dry_run = True
+        elif mode_norm == "preview":
+            if dry_run is False or confirm_persist:
+                raise V3ServiceHold("preview_mode_never_persists")
+            dry_run = True
+        else:
+            if dry_run is True:
+                raise V3ServiceHold("persist_mode_conflicts_with_dry_run")
+            if not confirm_persist:
+                raise V3ServiceHold("persist_requires_confirm_persist")
+            dry_run = False
+
+        # Validate the exact-ID allowlist before any provider call or write.
+        with self.db(read_only=True) as db:
+            with db.reader() as conn:
+                placeholders = ",".join("?" for _ in ids)
+                found = {str(r[0]) for r in conn.execute(f"SELECT file_id FROM files WHERE file_id IN ({placeholders})", ids).fetchall()}
+        unknown = [fid for fid in ids if fid not in found]
+        if unknown:
+            raise V3ServiceHold("unknown_file_ids:" + ",".join(unknown))
+
+        selected = provider_names
+        if isinstance(selected, str):
+            selected = [x.strip() for x in selected.split(",") if x.strip()]
+        if providers is None:
+            try:
+                prov_list = build_default_providers(
+                    self.config, selected=selected, max_requests=max_requests_per_provider,
+                    http_get=http_get,
+                )
+            except ProviderConfigError as exc:
+                raise V3ServiceError(str(exc)) from exc
+        else:
+            prov_list = list(providers)
+            if not prov_list:
+                raise V3ServiceHold("research_requires_configured_providers")
+
+        started = utc_iso()
+        stamp_base = utc_now().strftime("%Y%m%dT%H%M%SZ")
+        run_id = f"research-{stamp_base}-{stable_fingerprint(ids, mode_norm)[:8]}"
+        reports: List[Dict[str, Any]] = []
+        read_only = dry_run is not False
+        with self.db(read_only=read_only) as db:
+            for fid in ids:
+                # Bound each provider's request budget independently per exact file ID.
+                for p in prov_list:
+                    if hasattr(p, "request_count"):
+                        p.request_count = 0
+                report = direct_search_research(
+                    db, fid, prov_list, permissions=self._permissions(),
+                    allow_network=bool(allow_network), dry_run=bool(dry_run), config=self.config,
+                    max_retries=max_retries, run_id=run_id, record_run=False, mode=mode_norm,
+                )
+                reports.append(report)
+
+        summary = {
+            "files": len(reports),
+            "mode": mode_norm,
+            "dry_run": bool(dry_run),
+            "network_allowed": bool(allow_network),
+            "statuses": {},
+            "provider_attempts": 0,
+            "network_attempts": 0,
+            "cache_hits": 0,
+            "providers_unavailable": 0,
+            "providers_skipped_offline": 0,
+            "providers_no_match": 0,
+            "provider_errors": 0,
+            "candidates_evaluated": 0,
+            "accepted_or_would_accept": 0,
+            "rejected": 0,
+            "blocked": 0,
+            "advisory_hints": 0,
+            "persisted_fields": sorted({str(f) for r in reports for f in ((r.get("summary") or {}).get("persisted_fields") or [])}),
+            "changed_fields": 0,
+            "changed_files": 0,
+        }
+        provider_rollup: Dict[str, Dict[str, Any]] = {}
+        for r in reports:
+            st = str(r.get("status") or "held")
+            summary["statuses"][st] = summary["statuses"].get(st, 0) + 1
+            rs = r.get("summary") or {}
+            for k in (
+                "provider_attempts", "network_attempts", "cache_hits", "providers_unavailable",
+                "providers_skipped_offline", "providers_no_match", "provider_errors",
+                "candidates_evaluated", "accepted_or_would_accept", "rejected", "blocked", "advisory_hints",
+                "changed_fields", "files_with_changes",
+            ):
+                summary[k] = int(summary.get(k, 0) or 0) + int(rs.get(k, 0) or 0)
+            summary["changed_files"] += int(rs.get("files_with_changes", 0) or 0)
+            for att in r.get("attempts") or []:
+                pname = str(att.get("provider") or "")
+                pr = provider_rollup.setdefault(pname, {
+                    "attempts": 0, "network_attempts": 0, "cache_hits": 0, "request_count": 0,
+                    "candidate_count": 0, "unavailable": 0, "skipped_offline": 0, "no_match": 0, "errors": 0, "advisory_hints": 0,
+                })
+                pr["attempts"] += 1
+                pr["network_attempts"] += 1 if att.get("network_attempted") else 0
+                pr["cache_hits"] += 1 if att.get("cache_hit") else 0
+                pr["request_count"] += int(att.get("request_count") or 0)
+                pr["candidate_count"] += int(att.get("candidate_count") or 0)
+                st_att = str(att.get("status") or "")
+                if st_att == "unavailable": pr["unavailable"] += 1
+                elif st_att == "skipped_offline": pr["skipped_offline"] += 1
+                elif st_att == "no_match": pr["no_match"] += 1
+                elif st_att == "error": pr["errors"] += 1
+                pr["advisory_hints"] += len(att.get("artist_hints") or []) if (att.get("lookup_result") == "artist_found_no_exact_track" or not att.get("candidate_count")) else 0
+
+        statuses = set(reports_status for reports_status in (r.get("status") for r in reports) if reports_status)
+        if dry_run:
+            top_status = "preview" if "preview" in statuses else "held"
+        else:
+            if statuses and statuses <= {"resolved"}:
+                top_status = "resolved"
+            elif "resolved" in statuses:
+                top_status = "partial"
+            else:
+                top_status = "held"
+
+        result: Dict[str, Any] = {
+            "run_id": run_id if mode_norm == "persist" else None,
+            "mode": mode_norm,
+            "dry_run": bool(dry_run),
+            "persist": mode_norm == "persist",
+            "network_allowed": bool(allow_network),
+            "confirm_persist": bool(confirm_persist),
+            "status": top_status,
+            "started_utc": started,
+            "completed_utc": utc_iso(),
+            "file_ids": ids,
+            "exact_match_scope": {"require_title_artist": True, "require_version": True, "duration_role": "supporting_only", "no_query_field_fallback": True, "exact_file_id_allowlist": True},
+            "providers": [str(getattr(p, "name", p.__class__.__name__)) for p in prov_list],
+            "provider_catalog": provider_catalog(self.config, max_requests=max_requests_per_provider),
+            "provider_rollup": provider_rollup,
+            "reports": reports,
+            "summary": summary,
+            "journal_written": bool(mode_norm == "persist"),
+        }
+
+        if mode_norm == "persist":
+            with self.db(read_only=False) as db:
+                with db.writer() as conn:
+                    conn.execute(
+                        """INSERT OR REPLACE INTO research_runs(run_id, mode, dry_run, network_allowed, started_utc,
+                           completed_utc, file_count, summary_json) VALUES (?,?,?,?,?,?,?,?)""",
+                        (
+                            run_id, mode_norm, 0, 1 if allow_network else 0, started, result["completed_utc"],
+                            len(ids), canonical_json({"status": top_status, "summary": summary, "provider_rollup": provider_rollup}),
+                        ),
+                    )
+
+        if export_summary:
+            try:
+                result["export"] = export_research_summary(
+                    result, self.config, run_stamp=run_stamp or stamp_base,
+                    cohort=cohort or f"files-{len(ids)}", out_dir=out_dir,
+                )
+            except Exception as exc:  # noqa: BLE001 - surface actionable export diagnostics
+                result["export"] = {
+                    "ok": False,
+                    "error": str(exc),
+                    "diagnostics": dict(getattr(exc, "diagnostics", {}) or {}),
+                    "explicit_alternative": "Pass --out-dir <writable_dir> or set MUSICVAULT_EXPORT_ROOT / V3_EXPORT_ROOT.",
+                }
+        return result
 
     # -- sheet helpers ----------------------------------------------------
     def stage_sheet_fake(self, out_dir: Optional[Path | str] = None) -> Dict[str, Any]:

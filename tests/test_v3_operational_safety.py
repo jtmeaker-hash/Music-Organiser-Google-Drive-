@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -15,7 +16,9 @@ from musicvault.v3.organise import (
     plan_organisation,
     rollback_organisation,
 )
-from musicvault.v3.schema import V3Database, set_manual_lock
+from musicvault.v3 import sheet_v2 as sheet_mod
+from musicvault.v3.schema import V3Database, add_evidence, set_field_decision, set_manual_lock
+from musicvault.v3.service import V3Service, V3ServiceError
 from musicvault.v3.sheet_v2 import (
     COLUMNS,
     HEADERS,
@@ -30,6 +33,7 @@ from musicvault.v3.sheet_v2 import (
     ensure_sheet_v2,
     enqueue_projection_diff,
     flush_outbox,
+    sync_sheet_v2,
     sync_user_edits,
 )
 from v3_helpers import LEGACY_SHEET_ID, make_legacy_db
@@ -317,6 +321,104 @@ def test_sheet_canary_exact_ids_scope_hold_and_reversible_user_field(tmp_path):
         sync_user_edits(db, tr, sid, exact_file_ids=["no-such-id"])
 
 
+def test_sheet_canary_out_of_scope_edit_and_outbox_rejected_before_any_mutation(tmp_path):
+    _legacy, _target, cfg, db = _setup(tmp_path)
+    tr = FakeSheetTransport()
+    sid = ensure_sheet_v2(db, cfg, tr, title=TITLE)["spreadsheet_id"]
+    cfg.set("V3_SHEET_ID", sid, save=True)
+    ss = tr.spreadsheets[sid]
+    _ridx6, row6 = _row(ss, "f6")
+    row6[KEY_TO_COL["notes"]] = "unrelated edit"
+    updates_before = len(tr.value_updates)
+    with db.reader() as c:
+        journal_before = c.execute("SELECT COUNT(*) FROM sheet_edit_journal").fetchone()[0]
+        user_before = c.execute("SELECT COUNT(*) FROM user_track_fields").fetchone()[0]
+    with pytest.raises(SheetV2Hold, match="canary_sheet_scope_violation"):
+        sync_sheet_v2(db, cfg, tr, exact_file_ids=["f2"])
+    assert len(tr.value_updates) == updates_before
+    assert str(row6[KEY_TO_COL["notes"]]) == "unrelated edit"
+    with db.reader() as c:
+        assert c.execute("SELECT COUNT(*) FROM sheet_edit_journal").fetchone()[0] == journal_before
+        assert c.execute("SELECT COUNT(*) FROM user_track_fields").fetchone()[0] == user_before
+        assert c.execute("SELECT COUNT(*) FROM sync_outbox").fetchone()[0] == 0
+    row6[KEY_TO_COL["notes"]] = ""
+    with db.writer() as c:
+        c.execute(
+            "INSERT INTO sync_outbox(target_spreadsheet_id, tab_name, file_id, field_name, value_json, value_type, "
+            "expected_before_json, expected_revision, status, attempts, idempotency_key, created_utc, updated_utc) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (sid, TAB_TRACKS, "f6", "title", json.dumps("Blocked"), "string", json.dumps("Route Me"), 0,
+             "pending", 0, "test-out-of-scope-outbox", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
+        )
+    with pytest.raises(SheetV2Hold, match="canary_outbox_scope_violation"):
+        sync_sheet_v2(db, cfg, tr, exact_file_ids=["f2"])
+    with pytest.raises(SheetV2Hold, match="canary_outbox_scope_violation"):
+        flush_outbox(db, tr, sid, exact_file_ids=["f2"])
+    assert len(tr.value_updates) == updates_before
+    with db.reader() as c:
+        out = c.execute("SELECT status, attempts FROM sync_outbox WHERE idempotency_key='test-out-of-scope-outbox'").fetchone()
+        assert out["status"] == "pending" and out["attempts"] == 0
+        assert c.execute("SELECT COUNT(*) FROM sheet_edit_journal").fetchone()[0] == journal_before
+        assert c.execute("SELECT COUNT(*) FROM user_track_fields").fetchone()[0] == user_before
+
+
+def test_sheet_canary_projection_row_append_rejected_before_any_mutation(tmp_path):
+    _legacy, _target, cfg, db = _setup(tmp_path)
+    tr = FakeSheetTransport()
+    sid = ensure_sheet_v2(db, cfg, tr, title=TITLE)["spreadsheet_id"]
+    cfg.set("V3_SHEET_ID", sid, save=True)
+    ss = tr.spreadsheets[sid]
+    grid = ss["tabs"][TAB_TRACKS]
+    ridx, removed = _row(ss, "f2")
+    grid.pop(ridx)
+    assert str(removed[0]) == "f2"
+    updates_before = len(tr.value_updates)
+    rows_before = len(grid)
+    with db.reader() as c:
+        journal_before = c.execute("SELECT COUNT(*) FROM sheet_edit_journal").fetchone()[0]
+    with pytest.raises(SheetV2Hold, match="canary_projection_append_refused"):
+        enqueue_projection_diff(db, tr, sid, exact_file_ids=["f2"])
+    assert len(tr.value_updates) == updates_before
+    assert len(grid) == rows_before
+    with db.reader() as c:
+        assert c.execute("SELECT COUNT(*) FROM sync_outbox").fetchone()[0] == 0
+        assert c.execute("SELECT COUNT(*) FROM sheet_edit_journal").fetchone()[0] == journal_before
+    with pytest.raises(SheetV2Hold, match="canary_sheet_ids_missing"):
+        sync_sheet_v2(db, cfg, tr, exact_file_ids=["f2"])
+    assert len(tr.value_updates) == updates_before
+    assert len(grid) == rows_before
+
+
+def test_sheet_canary_unknown_appended_row_rejected_before_any_mutation(tmp_path):
+    _legacy, _target, cfg, db = _setup(tmp_path)
+    tr = FakeSheetTransport()
+    sid = ensure_sheet_v2(db, cfg, tr, title=TITLE)["spreadsheet_id"]
+    cfg.set("V3_SHEET_ID", sid, save=True)
+    ss = tr.spreadsheets[sid]
+    grid = ss["tabs"][TAB_TRACKS]
+    header = [str(x) for x in grid[0]]
+    id_col = header.index("Drive File ID")
+    notes_col = header.index("User Notes")
+    new_row = [""] * len(header)
+    new_row[id_col] = "appended-unrelated-id"
+    new_row[notes_col] = "out of scope append"
+    grid.append(new_row)
+    updates_before = len(tr.value_updates)
+    rows_before = len(grid)
+    with db.reader() as c:
+        journal_before = c.execute("SELECT COUNT(*) FROM sheet_edit_journal").fetchone()[0]
+        user_before = c.execute("SELECT COUNT(*) FROM user_track_fields").fetchone()[0]
+    with pytest.raises(SheetV2Hold, match="canary_sheet_unknown_rows"):
+        sync_sheet_v2(db, cfg, tr, exact_file_ids=["f2"])
+    assert len(tr.value_updates) == updates_before
+    assert len(grid) == rows_before
+    assert str(grid[-1][notes_col]) == "out of scope append"
+    with db.reader() as c:
+        assert c.execute("SELECT COUNT(*) FROM sync_outbox").fetchone()[0] == 0
+        assert c.execute("SELECT COUNT(*) FROM user_track_fields").fetchone()[0] == user_before
+        assert c.execute("SELECT COUNT(*) FROM sheet_edit_journal").fetchone()[0] == journal_before
+
+
 def test_sheet_outbox_transient_write_failure_recovers_with_single_journal_entry(tmp_path):
     _legacy, _target, cfg, db = _setup(tmp_path)
     tr = FakeSheetTransport()
@@ -339,3 +441,518 @@ def test_sheet_outbox_transient_write_failure_recovers_with_single_journal_entry
             "SELECT COUNT(*) FROM sync_outbox WHERE target_spreadsheet_id=? AND status='pending'", (sid,)
         ).fetchone()[0]
     assert applied == 1 and pending == 0
+
+
+def _tracks_header_and_id_col(grid):
+    for idx, row in enumerate(grid):
+        cells = [str(x) for x in row]
+        if "Drive File ID" in cells and "User Notes" in cells:
+            return idx, cells, cells.index("Drive File ID")
+    raise AssertionError("Tracks header row not found")
+
+
+def test_sheet_sync_resolves_header_offset_and_reordered_columns_by_exact_id(tmp_path):
+    _legacy, _target, cfg, db = _setup(tmp_path)
+    tr = FakeSheetTransport()
+    sid = ensure_sheet_v2(db, cfg, tr, title=TITLE)["spreadsheet_id"]
+    cfg.set("V3_SHEET_ID", sid, save=True)
+    grid = tr.spreadsheets[sid]["tabs"][TAB_TRACKS]
+    header = [str(x) for x in grid[0]]
+    data = [list(r) for r in grid[1:]]
+    # Two rows above the header plus reversed column order.
+    new_header = list(reversed(header))
+    new_data = [list(reversed(r)) for r in data]
+    grid[:] = [[""] * len(new_header), ["Music Vault staging"] + [""] * (len(new_header) - 1), new_header] + new_data
+    header_idx, header_cells, id_col = _tracks_header_and_id_col(grid)
+    assert header_idx == 2
+    notes_col = header_cells.index("User Notes")
+    title_col = header_cells.index("Title")
+    target_row = next(r for r in grid[header_idx + 1:] if str(r[id_col]) == "f2")
+    target_row[notes_col] = "offset note"
+
+    res = sync_user_edits(db, tr, sid, exact_file_ids=["f2"])
+    assert res["applied"] == 1
+    with db.reader() as c:
+        assert c.execute("SELECT notes FROM user_track_fields WHERE file_id='f2'").fetchone()[0] == "offset note"
+        assert c.execute("SELECT COUNT(*) FROM user_track_fields WHERE file_id!='f2'").fetchone()[0] == 0
+
+    with db.writer() as c:
+        c.execute("UPDATE files SET embedded_title='Offset Title' WHERE file_id='f2'")
+    enq = enqueue_projection_diff(db, tr, sid, exact_file_ids=["f2"])
+    assert enq["enqueued"] >= 1
+    fl = flush_outbox(db, tr, sid, exact_file_ids=["f2"])
+    assert fl["applied"] >= 1 and fl["failed"] == 0
+    target_row2 = next(r for r in grid[header_idx + 1:] if str(r[id_col]) == "f2")
+    assert str(target_row2[title_col]) == "Offset Title"
+    assert sum(1 for r in grid[header_idx + 1:] if str(r[title_col]) == "Offset Title") == 1
+
+    # Existing-sheet resync also resolves the offset/reordered layout.
+    with db.writer() as c:
+        c.execute("UPDATE files SET embedded_title='Living Fast' WHERE file_id='f2'")
+    resync = ensure_sheet_v2(db, cfg, tr, title=TITLE)
+    assert resync["status"] == "completed"
+    assert resync["resync"]["parity_ok"] is True
+    target_row3 = next(r for r in grid[header_idx + 1:] if str(r[id_col]) == "f2")
+    assert str(target_row3[title_col]) == "Living Fast"
+
+
+def test_sheet_sync_resolves_reordered_rows_by_exact_id(tmp_path):
+    _legacy, _target, cfg, db = _setup(tmp_path)
+    tr = FakeSheetTransport()
+    sid = ensure_sheet_v2(db, cfg, tr, title=TITLE)["spreadsheet_id"]
+    cfg.set("V3_SHEET_ID", sid, save=True)
+    grid = tr.spreadsheets[sid]["tabs"][TAB_TRACKS]
+    header = [str(x) for x in grid[0]]
+    data = [list(r) for r in grid[1:]]
+    grid[:] = [header] + list(reversed(data))
+    id_col = header.index("Drive File ID")
+    notes_col = header.index("User Notes")
+    title_col = header.index("Title")
+    target_row = next(r for r in grid[1:] if str(r[id_col]) == "f2")
+    target_row[notes_col] = "reordered note"
+
+    res = sync_user_edits(db, tr, sid, exact_file_ids=["f2"])
+    assert res["applied"] == 1
+    with db.reader() as c:
+        assert c.execute("SELECT notes FROM user_track_fields WHERE file_id='f2'").fetchone()[0] == "reordered note"
+        assert c.execute("SELECT COUNT(*) FROM user_track_fields WHERE file_id!='f2'").fetchone()[0] == 0
+
+    with db.writer() as c:
+        c.execute("UPDATE files SET embedded_title='Reordered Title' WHERE file_id='f2'")
+    enqueue_projection_diff(db, tr, sid, exact_file_ids=["f2"])
+    fl = flush_outbox(db, tr, sid, exact_file_ids=["f2"])
+    assert fl["applied"] >= 1 and fl["failed"] == 0
+    target_row2 = next(r for r in grid[1:] if str(r[id_col]) == "f2")
+    assert str(target_row2[title_col]) == "Reordered Title"
+    assert sum(1 for r in grid[1:] if str(r[title_col]) == "Reordered Title") == 1
+
+
+def test_sheet_projection_canary_reads_full_tab_beyond_row_200(tmp_path):
+    _legacy, _target, cfg, db = _setup(tmp_path)
+    tr = FakeSheetTransport()
+    sid = ensure_sheet_v2(db, cfg, tr, title=TITLE)["spreadsheet_id"]
+    cfg.set("V3_SHEET_ID", sid, save=True)
+    grid = tr.spreadsheets[sid]["tabs"][TAB_TRACKS]
+    header = list(grid[0])
+    id_col = header.index("Drive File ID")
+    title_col = header.index("Title")
+    rows = [list(r) for r in grid[1:]]
+    f2_row = next(r for r in rows if str(r[id_col]) == "f2")
+    guard_rows = [next(r for r in rows if str(r[id_col]) == fid) for fid in ("f1", "f3", "f4")]
+    new_grid = [[""] * len(header) for _ in range(205)]
+    new_grid[0] = header
+    # Place unrelated real rows at 201..203 and the canary row f2 at row 205.
+    for idx, row in zip((200, 201, 202), guard_rows):
+        new_grid[idx] = row
+    new_grid[204] = f2_row
+    grid[:] = new_grid
+
+    with db.writer() as c:
+        c.execute("UPDATE files SET embedded_title='Beyond 200 Title' WHERE file_id='f2'")
+    writers_before = len(tr.value_updates)
+    enq = enqueue_projection_diff(db, tr, sid, exact_file_ids=["f2"])
+    assert enq["appended_rows"] == 0
+    assert enq["enqueued"] >= 1
+    assert len(tr.value_updates) == writers_before
+    assert str(grid[200][id_col]) == "f1" and str(grid[201][id_col]) == "f3"
+    assert str(grid[202][id_col]) == "f4"
+    assert str(grid[204][id_col]) == "f2"
+
+    fl = flush_outbox(db, tr, sid, exact_file_ids=["f2"])
+    assert fl["applied"] >= 1 and fl["failed"] == 0
+    assert str(grid[204][title_col]) == "Beyond 200 Title"
+    assert str(grid[200][id_col]) == "f1" and str(grid[201][id_col]) == "f3"
+    assert str(grid[202][id_col]) == "f4"
+    assert sum(1 for r in grid if str(r[id_col]) == "f2") == 1
+
+
+def test_sheet_write_refuses_incorrect_file_id_immediately_before_write(tmp_path):
+    _legacy, _target, cfg, db = _setup(tmp_path)
+    tr = FakeSheetTransport()
+    sid = ensure_sheet_v2(db, cfg, tr, title=TITLE)["spreadsheet_id"]
+    cfg.set("V3_SHEET_ID", sid, save=True)
+    with db.writer() as c:
+        c.execute("UPDATE files SET embedded_title='Blocked Title' WHERE file_id='f2'")
+    enqueue_projection_diff(db, tr, sid, exact_file_ids=["f2"])
+    grid = tr.spreadsheets[sid]["tabs"][TAB_TRACKS]
+    header = [str(x) for x in grid[0]]
+    id_col = header.index("Drive File ID")
+    ridx = next(i + 1 for i, r in enumerate(grid) if str(r[id_col]) == "f2")
+    orig_get_values = tr.get_values
+
+    def tampered_get_values(spreadsheet_id, ranges):
+        res = orig_get_values(spreadsheet_id, ranges)
+        for rng in ranges:
+            if rng == f"'{TAB_TRACKS}'!A{ridx}:Z{ridx}":
+                rows = res.get(rng) or []
+                if rows:
+                    rows[0] = list(rows[0])
+                    rows[0][id_col] = "wrong-file-id"
+                    res[rng] = rows
+        return res
+
+    tr.get_values = tampered_get_values
+    before_updates = len(tr.value_updates)
+    fl = flush_outbox(db, tr, sid, exact_file_ids=["f2"], max_attempts=1)
+    assert fl["applied"] == 0
+    assert len(tr.value_updates) == before_updates
+    with db.reader() as c:
+        statuses = [r[0] for r in c.execute("SELECT status FROM sync_outbox WHERE file_id='f2'").fetchall()]
+    assert "applied" not in statuses
+
+
+def test_sheet_lock_edit_refuses_incorrect_file_id_before_db_write(tmp_path):
+    _legacy, _target, cfg, db = _setup(tmp_path)
+    tr = FakeSheetTransport()
+    sid = ensure_sheet_v2(db, cfg, tr, title=TITLE)["spreadsheet_id"]
+    grid = tr.spreadsheets[sid]["tabs"][TAB_TRACKS]
+    header = [str(x) for x in grid[0]]
+    id_col = header.index("Drive File ID")
+    lock_col = header.index("Genre Lock")
+    genre_col = header.index("Genre")
+    ridx = next(i + 1 for i, r in enumerate(grid) if str(r[id_col]) == "f2")
+    row = grid[ridx - 1]
+    row[genre_col] = "Hardstyle"
+    row[lock_col] = "LOCKED"
+    orig_get_values = tr.get_values
+
+    def tampered_get_values(spreadsheet_id, ranges):
+        res = orig_get_values(spreadsheet_id, ranges)
+        for rng in ranges:
+            if rng == f"'{TAB_TRACKS}'!A{ridx}:Z{ridx}":
+                rows = res.get(rng) or []
+                if rows:
+                    rows[0] = list(rows[0])
+                    rows[0][id_col] = "wrong-file-id"
+                    res[rng] = rows
+        return res
+
+    tr.get_values = tampered_get_values
+    res = sync_user_edits(db, tr, sid, exact_file_ids=["f2"])
+    assert res["applied"] == 0
+    assert any("row_id_cas_mismatch" in str(c.get("reason")) for c in res["conflicts"])
+    with db.reader() as c:
+        assert c.execute("SELECT COUNT(*) FROM manual_locks WHERE file_id='f2'").fetchone()[0] == 0
+
+
+SIX_LOCK_PAIRS = [
+    ("f2", "genre"), ("f2", "subgenre"), ("f6", "genre"),
+    ("f6", "subgenre"), ("f6", "bpm"), ("f6", "key"),
+]
+
+
+def _scope_snapshot(db):
+    tables = ("manual_locks", "field_decisions", "decision_history", "sheet_edit_journal",
+              "sync_state", "sync_outbox", "metadata_conflicts")
+    with db.reader() as conn:
+        return {t: [tuple(r) for r in conn.execute(f"SELECT * FROM {t} ORDER BY rowid").fetchall()] for t in tables}
+
+
+def _six_lock_fixture(tmp_path, transport=None):
+    _legacy, target, cfg, db = _setup(tmp_path)
+    tr = transport or FakeSheetTransport()
+    sid = ensure_sheet_v2(db, cfg, tr, title=TITLE)["spreadsheet_id"]
+    cfg.set("V3_SHEET_ID", sid, save=True)
+    cfg.set("V3_EXPORT_ROOT", str(tmp_path / "exports"), save=True)
+    for fid, field in SIX_LOCK_PAIRS:
+        _ridx, row = _row(tr.spreadsheets[sid], fid)
+        row[KEY_TO_COL[f"{field}_lock"]] = "LOCKED"
+    return target, cfg, db, tr, sid
+
+
+def test_blank_lock_six_batch_survives_reopen_suggestions_export_and_replay(tmp_path):
+    target, cfg, db, tr, sid = _six_lock_fixture(tmp_path)
+    with db.reader() as c:
+        journal_before = c.execute("SELECT COUNT(*) FROM sheet_edit_journal").fetchone()[0]
+        history_before = c.execute("SELECT COUNT(*) FROM decision_history").fetchone()[0]
+    res = sync_user_edits(db, tr, sid, exact_file_ids=["f2", "f6"])
+    assert res["conflict_count"] == 0 and res["applied"] == 6
+    locked = {(c["file_id"], c["field"]): c["value"] for c in res["commands"] if c["action"] == "set_lock"}
+    assert set(locked) == set(SIX_LOCK_PAIRS)
+    with db.reader() as c:
+        all_locks = {(r["file_id"], r["field_name"]): r["value"] for r in c.execute("SELECT * FROM manual_locks").fetchall()}
+        locks = {k: v for k, v in all_locks.items() if k[0] in ("f2", "f6")}
+        assert locks == {
+            ("f2", "genre"): "Hardstyle", ("f2", "subgenre"): "Rawstyle",
+            ("f6", "genre"): "Hardstyle", ("f6", "subgenre"): "", ("f6", "bpm"): "", ("f6", "key"): "",
+        }
+        assert all_locks[("f5", "bpm")] == "160" and all_locks[("f5", "genre")] == "Hardstyle"
+        decisions = {(r["file_id"], r["field_name"]): (r["value"], r["state"], r["revision"])
+                     for r in c.execute("SELECT * FROM field_decisions WHERE state='manual' AND file_id IN ('f2','f6')").fetchall()}
+        assert len(decisions) == 6
+        assert all(v[0] == "" and v[1] == "manual" and v[2] == 2 for k, v in decisions.items() if k[1] in ("subgenre", "bpm", "key") and k[0] == "f6")
+        assert c.execute("SELECT COUNT(*) FROM decision_history").fetchone()[0] == history_before + 6
+        assert c.execute("SELECT COUNT(*) FROM sheet_edit_journal").fetchone()[0] == journal_before + 6
+        assert c.execute("SELECT COUNT(*) FROM sync_outbox").fetchone()[0] == 0
+        assert c.execute("SELECT value FROM field_decisions WHERE file_id='f4' AND field_name='genre'").fetchone()[0] == "Techno"
+
+    # Reopen, then try competing automatic suggestions against durable locks.
+    db2 = V3Database(target, initialize=False)
+    with db2.writer() as c:
+        add_evidence(c, file_id="f6", field_name="subgenre", value="Rawstyle", source_kind="test", source_family="test_auto")
+        add_evidence(c, file_id="f6", field_name="bpm", value=150, source_kind="test", source_family="test_auto")
+        add_evidence(c, file_id="f6", field_name="key", value="11A", source_kind="test", source_family="test_auto")
+    svc = V3Service(cfg, db_path=target)
+    svc.resolve(file_ids=["f2", "f6"])
+    with db2.reader() as c:
+        locks_after = {(r["file_id"], r["field_name"]): r["value"] for r in c.execute("SELECT * FROM manual_locks").fetchall()}
+        blanks = {(r["file_id"], r["field_name"]): (r["value"], r["state"]) for r in c.execute(
+            "SELECT * FROM field_decisions WHERE file_id='f6' AND field_name IN ('subgenre','bpm','key')").fetchall()}
+    assert {k: v for k, v in locks_after.items() if k[0] in ("f2", "f6")} == locks
+    assert locks_after[("f5", "bpm")] == "160"
+    assert blanks == {("f6", "subgenre"): ("", "manual"), ("f6", "bpm"): ("", "manual"), ("f6", "key"): ("", "manual")}
+    exp = svc.export_reports(run_stamp="pytest_six_lock_export")
+    exp_dir = Path(exp["export_dir"])
+    assert exp_dir.is_relative_to(tmp_path)
+    assert exp["files"]["dashboard_json"].startswith(str(exp_dir))
+    dash = json.loads(Path(exp["files"]["dashboard_json"]).read_text(encoding="utf-8"))
+    assert dash["manual_locks"] == 8
+    assert Path(exp["files"]["field_coverage_json"]).exists()
+    # Unique, command/run/date/time/cohort-encoded filenames and no overwrite on repeat.
+    exp2 = svc.export_reports(run_stamp="pytest_six_lock_export")
+    assert exp2["files"]["dashboard_json"] != exp["files"]["dashboard_json"]
+    assert sorted(p.name for p in exp_dir.glob("dashboard_*_pytest_six_lock_export_*.json")) == sorted([Path(exp["files"]["dashboard_json"]).name, Path(exp2["files"]["dashboard_json"]).name])
+    assert Path(exp["files"]["dashboard_json"]).exists() and Path(exp2["files"]["dashboard_json"]).exists()
+
+    # Replay is a true no-op.
+    snap_before_replay = _scope_snapshot(db)
+    updates_before = len(tr.value_updates)
+    replay = sync_user_edits(db, tr, sid, exact_file_ids=["f2", "f6"])
+    assert replay["applied"] == 0 and replay["conflict_count"] == 0
+    assert _scope_snapshot(db) == snap_before_replay
+    assert len(tr.value_updates) == updates_before
+
+    # Deliberate CLEAR unlocks only the requested blank field.
+    _ridx, row = _row(tr.spreadsheets[sid], "f6")
+    row[KEY_TO_COL["bpm_lock"]] = "CLEAR"
+    unlock = sync_user_edits(db, tr, sid, exact_file_ids=["f6"])
+    assert unlock["applied"] == 1 and unlock["conflict_count"] == 0
+    with db.reader() as c:
+        assert c.execute("SELECT COUNT(*) FROM manual_locks").fetchone()[0] == 7
+        assert c.execute("SELECT COUNT(*) FROM manual_locks WHERE file_id='f6' AND field_name='bpm'").fetchone()[0] == 0
+        dec = c.execute("SELECT value, state FROM field_decisions WHERE file_id='f6' AND field_name='bpm'").fetchone()
+        assert dec["value"] == "" and dec["state"] == "missing"
+        last = c.execute("SELECT command_type, result FROM sheet_edit_journal ORDER BY journal_id DESC LIMIT 1").fetchone()
+        assert last["command_type"] == "clear_manual_lock" and last["result"] == "applied"
+
+
+def test_blank_lock_service_default_rejects_and_internal_guard_requires_preconditions(tmp_path):
+    target, cfg, db, _tr, _sid = _six_lock_fixture(tmp_path)
+    svc = V3Service(cfg, db_path=target)
+    with pytest.raises(V3ServiceError, match="non-empty"):
+        svc.set_lock("f6", "bpm", "")
+    with pytest.raises(V3ServiceError, match="non-empty"):
+        svc.set_lock("f6", "bpm", "   ", allow_blank=True)
+    with pytest.raises(V3ServiceError, match="non-empty"):
+        svc._validate_lock_value("bpm", None, allow_blank=True)
+    res = svc.set_lock("f6", "bpm", "", allow_blank=True, actor="test", note="guarded absence")
+    assert res["value"] == "" and res["state"] == "manual"
+    with db.reader() as c:
+        assert c.execute("SELECT value FROM manual_locks WHERE file_id='f6' AND field_name='bpm'").fetchone()[0] == ""
+    # Non-empty DB authority blocks a blank service lock.
+    with db.writer() as c:
+        set_field_decision(c, "f6", "subgenre", "Rawstyle", "accepted", "MEDIUM", "test", ["test"])
+    with pytest.raises(V3ServiceError, match="blank_lock_requires_truly_empty_decision"):
+        svc.set_lock("f6", "subgenre", "", allow_blank=True)
+    # Explicit unlock works in isolation.
+    cleared = svc.clear_lock("f6", "bpm")
+    assert cleared["cleared"] is True
+    with db.reader() as c:
+        assert c.execute("SELECT COUNT(*) FROM manual_locks WHERE file_id='f6' AND field_name='bpm'").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("bad_value", [" ", "   ", 0, "0", None, '=""'])
+def test_blank_lock_rejects_non_absent_sheet_values(tmp_path, bad_value):
+    _legacy, target, cfg, db = _setup(tmp_path)
+    tr = FakeSheetTransport()
+    sid = ensure_sheet_v2(db, cfg, tr, title=TITLE)["spreadsheet_id"]
+    _ridx, row = _row(tr.spreadsheets[sid], "f6")
+    row[KEY_TO_COL["bpm"]] = bad_value
+    row[KEY_TO_COL["bpm_lock"]] = "LOCKED"
+    snap = _scope_snapshot(db)
+    res = sync_user_edits(db, tr, sid, exact_file_ids=["f6"])
+    assert res["applied"] == 0 and res["conflict_count"] >= 1
+    with db.reader() as c:
+        assert c.execute("SELECT COUNT(*) FROM manual_locks WHERE file_id='f6'").fetchone()[0] == 0
+    assert _scope_snapshot(db) == snap
+
+
+class _FormulaEmptyTransport(FakeSheetTransport):
+    def __init__(self):
+        super().__init__()
+        self.formula_targets = {}
+
+    def get_values(self, spreadsheet_id, ranges, *, value_render_option="UNFORMATTED_VALUE"):
+        if value_render_option == "FORMULA" and self.formula_targets:
+            out = {}
+            for rng in ranges:
+                matched = False
+                for suffix, value in self.formula_targets.items():
+                    if rng.endswith(suffix):
+                        out[rng] = [[value]]
+                        matched = True
+                        break
+                if not matched:
+                    out[rng] = super().get_values(spreadsheet_id, [rng]).get(rng, [])
+            return out
+        return super().get_values(spreadsheet_id, ranges)
+
+
+def test_blank_lock_rejects_formula_returning_empty_and_unrelated_conflicts_do_not_block(tmp_path):
+    _legacy, target, cfg, db = _setup(tmp_path)
+    tr = _FormulaEmptyTransport()
+    sid = ensure_sheet_v2(db, cfg, tr, title=TITLE)["spreadsheet_id"]
+    ridx, row = _row(tr.spreadsheets[sid], "f6")
+    row[KEY_TO_COL["bpm_lock"]] = "LOCKED"
+    real_row = ridx + 1
+    tr.formula_targets[f"H{real_row}"] = '=""'
+    snap = _scope_snapshot(db)
+    res = sync_user_edits(db, tr, sid, exact_file_ids=["f6"])
+    assert res["applied"] == 0
+    assert any("truly_absent_formula_value" in str(c.get("reason")) for c in res["conflicts"])
+    assert _scope_snapshot(db) == snap
+
+    # Unrelated unresolved conflict on another file/field must not block this exact blank field.
+    (tmp_path / "unrelated").mkdir()
+    _legacy2, _target2, cfg2, db2 = _setup(tmp_path / "unrelated")
+    tr2 = FakeSheetTransport()
+    sid2 = ensure_sheet_v2(db2, cfg2, tr2, title=TITLE)["spreadsheet_id"]
+    with db2.writer() as c:
+        c.execute(
+            "INSERT INTO metadata_conflicts(file_id, field_name, existing_value, incoming_value, existing_source, incoming_source, version, created_utc, resolved, resolution_note) VALUES (?,?,?,?,?,?,?,?,0,?)",
+            ("f4", "subgenre", "", "Rawstyle", "v3_db", "test", 1, "2026-01-01T00:00:00Z", "unrelated"),
+        )
+    _ridx, row2 = _row(tr2.spreadsheets[sid2], "f6")
+    row2[KEY_TO_COL["bpm_lock"]] = "LOCKED"
+    ok = sync_user_edits(db2, tr2, sid2, exact_file_ids=["f6"])
+    assert ok["applied"] == 1 and ok["conflict_count"] == 0
+    with db2.reader() as c:
+        assert c.execute("SELECT value FROM manual_locks WHERE file_id='f6' AND field_name='bpm'").fetchone()[0] == ""
+
+
+def test_blank_lock_rejects_conflicting_authority_and_relevant_conflict_atomically(tmp_path):
+    _legacy, target, cfg, db = _setup(tmp_path)
+    tr = FakeSheetTransport()
+    sid = ensure_sheet_v2(db, cfg, tr, title=TITLE)["spreadsheet_id"]
+    for fid, field in SIX_LOCK_PAIRS:
+        _ridx, row = _row(tr.spreadsheets[sid], fid)
+        row[KEY_TO_COL[f"{field}_lock"]] = "LOCKED"
+    with db.writer() as c:
+        set_field_decision(c, "f6", "bpm", "160", "accepted", "MEDIUM", "test_authority", ["test"])
+    snap = _scope_snapshot(db)
+    res = sync_user_edits(db, tr, sid, exact_file_ids=["f2", "f6"])
+    assert res["applied"] == 0
+    assert any("blank_lock_requires_truly_empty_decision" in str(c.get("reason")) for c in res["conflicts"])
+    assert _scope_snapshot(db) == snap
+    with db.reader() as c:
+        assert c.execute("SELECT value FROM field_decisions WHERE file_id='f6' AND field_name='bpm'").fetchone()[0] == "160"
+
+    # Relevant unresolved conflict blocks a blank lock; state conflict blocks too.
+    with db.writer() as c:
+        c.execute(
+            "INSERT INTO metadata_conflicts(file_id, field_name, existing_value, incoming_value, existing_source, incoming_source, version, created_utc, resolved, resolution_note) VALUES (?,?,?,?,?,?,?,?,0,?)",
+            ("f6", "subgenre", "", "Rawstyle", "v3_db", "test", 1, "2026-01-01T00:00:00Z", "relevant"),
+        )
+    _ridx, row = _row(tr.spreadsheets[sid], "f6")
+    row[KEY_TO_COL["bpm_lock"]] = ""
+    row[KEY_TO_COL["genre_lock"]] = ""
+    row[KEY_TO_COL["key_lock"]] = ""
+    _ridx2, row2 = _row(tr.spreadsheets[sid], "f2")
+    row2[KEY_TO_COL["genre_lock"]] = ""
+    row2[KEY_TO_COL["subgenre_lock"]] = ""
+    snap2 = _scope_snapshot(db)
+    res2 = sync_user_edits(db, tr, sid, exact_file_ids=["f2", "f6"])
+    assert res2["applied"] == 0
+    assert any("blank_lock_has_unresolved_conflict" in str(c.get("reason")) for c in res2["conflicts"])
+    assert _scope_snapshot(db) == snap2
+
+
+def test_blank_lock_unreadable_incomplete_and_ambiguous_sheet_reads_hold(tmp_path):
+    _legacy, target, cfg, db = _setup(tmp_path)
+    tr = FakeSheetTransport()
+    sid = ensure_sheet_v2(db, cfg, tr, title=TITLE)["spreadsheet_id"]
+    orig_get = tr.get_values
+    # Unreadable read.
+    tr.get_values = lambda *_a, **_k: (_ for _ in ()).throw(TimeoutError("read failed"))
+    with pytest.raises(SheetV2Hold, match="sheet_read_failed"):
+        sync_user_edits(db, tr, sid, exact_file_ids=["f6"])
+    # Incomplete read response.
+    tr.get_values = lambda *_a, **_k: {}
+    with pytest.raises(SheetV2Hold, match="sheet_read_incomplete"):
+        sync_user_edits(db, tr, sid, exact_file_ids=["f6"])
+    tr.get_values = orig_get
+    # Ambiguous duplicate exact ID.
+    grid = tr.spreadsheets[sid]["tabs"][TAB_TRACKS]
+    _ridx, row = _row(tr.spreadsheets[sid], "f6")
+    grid.append(list(row))
+    with pytest.raises(SheetV2Hold, match="duplicate_drive_id_in_sheet"):
+        sync_user_edits(db, tr, sid, exact_file_ids=["f6"])
+
+
+@pytest.mark.parametrize("failure_point", ["after_fourth_lock", "before_commit"])
+def test_blank_lock_batch_injected_failure_rolls_back_everything(tmp_path, monkeypatch, failure_point):
+    _target, cfg, db, tr, sid = _six_lock_fixture(tmp_path)
+    snap = _scope_snapshot(db)
+    updates_before = len(tr.value_updates)
+    original = sheet_mod.set_manual_lock
+    calls = {"count": 0}
+
+    def failing_set_manual_lock(conn, file_id, field_name, value, **kwargs):
+        calls["count"] += 1
+        if failure_point == "after_fourth_lock" and calls["count"] == 5:
+            raise RuntimeError("injected_after_four_locks")
+        result = original(conn, file_id, field_name, value, **kwargs)
+        if failure_point == "before_commit" and calls["count"] == 6:
+            raise RuntimeError("injected_before_commit")
+        return result
+
+    monkeypatch.setattr(sheet_mod, "set_manual_lock", failing_set_manual_lock)
+    with pytest.raises(RuntimeError, match="injected_"):
+        sync_user_edits(db, tr, sid, exact_file_ids=["f2", "f6"])
+    assert _scope_snapshot(db) == snap
+    assert len(tr.value_updates) == updates_before
+    with db.reader() as c:
+        assert c.execute("SELECT COUNT(*) FROM manual_locks WHERE file_id IN ('f2','f6')").fetchone()[0] == 0
+
+
+class _UncertainAckTransport(FakeSheetTransport):
+    def __init__(self):
+        super().__init__()
+        self.uncertain_once = False
+        self.remote_writes = 0
+
+    def batch_update_values(self, spreadsheet_id, updates):
+        self.remote_writes += 1
+        result = super().batch_update_values(spreadsheet_id, updates)
+        if self.uncertain_once:
+            self.uncertain_once = False
+            raise TimeoutError("remote acknowledgement lost after write")
+        return result
+
+
+def test_outbox_uncertain_ack_reconciles_by_readback_without_duplicate_write_or_journal(tmp_path):
+    _legacy, target, cfg, db = _setup(tmp_path)
+    tr = _UncertainAckTransport()
+    sid = ensure_sheet_v2(db, cfg, tr, title=TITLE)["spreadsheet_id"]
+    with db.writer() as c:
+        c.execute("UPDATE files SET embedded_title=? WHERE file_id='f6'", ("Uncertain Ack Title",))
+    enq = enqueue_projection_diff(db, tr, sid, exact_file_ids=["f6"])
+    assert enq["enqueued"] >= 1
+    remote_writes_before = tr.remote_writes
+    tr.uncertain_once = True
+    with db.reader() as c:
+        journal_before = c.execute("SELECT COUNT(*) FROM sheet_edit_journal").fetchone()[0]
+    fl = flush_outbox(db, tr, sid, exact_file_ids=["f6"], max_attempts=3)
+    assert fl["applied"] == 1 and fl["failed"] == 1 and tr.remote_writes == remote_writes_before + 1
+    _ridx, row = _row(tr.spreadsheets[sid], "f6")
+    assert row[KEY_TO_COL["title"]] == "Uncertain Ack Title"
+    with db.reader() as c:
+        out = c.execute("SELECT status, attempts FROM sync_outbox WHERE file_id='f6' AND field_name='title'").fetchone()
+        assert out["status"] == "applied" and out["attempts"] == 1
+        assert c.execute("SELECT COUNT(*) FROM sync_outbox WHERE status IN ('pending','in_flight')").fetchone()[0] == 0
+        applied = c.execute(
+            "SELECT COUNT(*) FROM sheet_edit_journal WHERE row_file_id='f6' AND column_name='title' AND command_type='outbox_projection' AND result='applied'"
+        ).fetchone()[0]
+        assert applied == 1
+        assert c.execute("SELECT COUNT(*) FROM sheet_edit_journal").fetchone()[0] == journal_before + 1
+        assert c.execute("SELECT last_observed_value FROM sync_state WHERE spreadsheet_id=? AND tab_name=? AND file_id='f6' AND column_name='title'", (sid, TAB_TRACKS)).fetchone()[0] == "Uncertain Ack Title"

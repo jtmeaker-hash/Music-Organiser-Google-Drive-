@@ -30,6 +30,67 @@ class V3LockError(V3DatabaseError):
     pass
 
 
+class BlankLockValidationError(ValueError):
+    """Shared guarded blank-lock precondition failure."""
+
+
+BLANK_LOCK_FIELDS = ("genre", "subgenre", "bpm", "key")
+BLANK_LOCK_ALLOWED_STATES = ("missing", "held", "candidate", "manual")
+
+
+def validate_blank_lock_preconditions(
+    conn: sqlite3.Connection,
+    file_id: str,
+    field_name: str,
+    *,
+    expected_decision_revision: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Shared rule for protecting a verified absent metadata value.
+
+    This validates durable DB authority only.  Callers must also verify the
+    Sheet entered/effective cell absence and explicit LOCKED intent where
+    applicable.  An unresolved library conflict for another field is unrelated.
+    """
+    fid = str(file_id or "").strip()
+    field = str(field_name or "").strip().lower()
+    if not fid:
+        raise BlankLockValidationError("blank_lock_requires_exact_file_id")
+    if field not in BLANK_LOCK_FIELDS:
+        raise BlankLockValidationError(f"blank_lock_unsupported_field:{field_name}")
+    if not conn.execute("SELECT 1 FROM files WHERE file_id=?", (fid,)).fetchone():
+        raise BlankLockValidationError("blank_lock_unknown_file_id")
+    dec = conn.execute(
+        "SELECT value, state, revision FROM field_decisions WHERE file_id=? AND field_name=?",
+        (fid, field),
+    ).fetchone()
+    if dec is None:
+        raise BlankLockValidationError("blank_lock_requires_existing_empty_decision")
+    dec_value = dec["value"]
+    if not isinstance(dec_value, str) or dec_value != "":
+        raise BlankLockValidationError("blank_lock_requires_truly_empty_decision")
+    state = str(dec["state"] or "")
+    if state not in BLANK_LOCK_ALLOWED_STATES:
+        raise BlankLockValidationError(f"blank_lock_conflicting_authority:{state or 'unknown'}")
+    revision = int(dec["revision"] or 1)
+    if expected_decision_revision is not None and revision != int(expected_decision_revision):
+        raise BlankLockValidationError("blank_lock_stale_revision")
+    existing_lock = conn.execute(
+        "SELECT value FROM manual_locks WHERE file_id=? AND field_name=?",
+        (fid, field),
+    ).fetchone()
+    if existing_lock is not None:
+        lock_value = existing_lock["value"]
+        if not isinstance(lock_value, str) or lock_value != "":
+            raise BlankLockValidationError("blank_lock_conflicts_with_existing_lock")
+    unresolved = conn.execute(
+        "SELECT 1 FROM metadata_conflicts WHERE file_id=? AND field_name=? AND resolved=0 LIMIT 1",
+        (fid, field),
+    ).fetchone()
+    if unresolved is not None:
+        raise BlankLockValidationError("blank_lock_has_unresolved_conflict")
+    return {"file_id": fid, "field_name": field, "decision_revision": revision, "decision_state": state}
+
+
 _LOCAL = threading.local()
 
 
@@ -114,6 +175,7 @@ DDL_STATEMENTS: List[str] = [
         observed_root_role TEXT NOT NULL DEFAULT 'unknown',
         membership_status TEXT NOT NULL DEFAULT 'observed',
         configured_source_id TEXT NOT NULL DEFAULT '',
+        identity_origin TEXT NOT NULL DEFAULT '',
         record_origin TEXT NOT NULL DEFAULT 'unknown',
         quarantined INTEGER NOT NULL DEFAULT 0,
         quarantine_reason TEXT NOT NULL DEFAULT '',
@@ -333,6 +395,31 @@ DDL_STATEMENTS: List[str] = [
         ttl_seconds INTEGER NOT NULL DEFAULT 86400,
         PRIMARY KEY (provider, cache_key)
     )""",
+    """CREATE TABLE IF NOT EXISTS research_runs (
+        run_id TEXT PRIMARY KEY,
+        mode TEXT NOT NULL,
+        dry_run INTEGER NOT NULL DEFAULT 1,
+        network_allowed INTEGER NOT NULL DEFAULT 0,
+        started_utc TEXT NOT NULL,
+        completed_utc TEXT NOT NULL DEFAULT '',
+        file_count INTEGER NOT NULL DEFAULT 0,
+        summary_json TEXT NOT NULL DEFAULT '{}'
+    )""",
+    """CREATE TABLE IF NOT EXISTS research_journal (
+        journal_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL,
+        file_id TEXT NOT NULL DEFAULT '',
+        provider TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT '',
+        reason TEXT NOT NULL DEFAULT '',
+        cache_hit INTEGER NOT NULL DEFAULT 0,
+        network_attempted INTEGER NOT NULL DEFAULT 0,
+        request_count INTEGER NOT NULL DEFAULT 0,
+        identity_score INTEGER,
+        detail_json TEXT NOT NULL DEFAULT '{}',
+        created_utc TEXT NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_research_journal_run ON research_journal(run_id, file_id)",
     """CREATE TABLE IF NOT EXISTS ai_key_work (
         run_id INTEGER NOT NULL,
         file_id TEXT NOT NULL,
@@ -629,6 +716,10 @@ class V3Database:
                 for stmt in DDL_STATEMENTS:
                     conn.execute(stmt)
                 if existing_v3:
+                    # Additive, forward-only schema additions for existing V3 databases.
+                    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(files)").fetchall()}
+                    if "identity_origin" not in cols:
+                        conn.execute("ALTER TABLE files ADD COLUMN identity_origin TEXT NOT NULL DEFAULT ''")
                     conn.execute("COMMIT")
                     return
                 now = utc_iso()

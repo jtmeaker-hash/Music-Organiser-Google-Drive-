@@ -1,4 +1,4 @@
-"""MusicVault v3.0.0 CLI entrypoint (non-acoustic clean foundation)."""
+"""MusicVault v3.0.1 CLI entrypoint (non-acoustic clean foundation)."""
 from __future__ import annotations
 
 import argparse
@@ -13,7 +13,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="musicvault",
         description=(
-            "MusicVault v3.0.0 clean foundation: fresh V3 database, non-acoustic metadata resolver, "
+            "MusicVault v3.0.1 clean foundation: fresh V3 database, non-acoustic metadata resolver, "
             "native Sheet V2, safe organisation, Local app and owner cutover. No acoustic subsystem exists."
         ),
     )

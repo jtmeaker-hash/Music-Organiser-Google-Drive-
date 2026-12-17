@@ -13,7 +13,7 @@ from . import LEGACY_SHEET_ID, V3_PACKAGE_VERSION, V3_SHEET_TITLE
 from .audit import audit_legacy, snapshot_sqlite
 from .config import V3Config, legacy_config_dir
 from .drive_live import GoogleDriveTransport, capture_drive_roots_readonly
-from .local_server import main as local_main
+from .export import ExportError, compact_summary, unique_output_path, write_json_unique
 from .migrate import (
     CUTOVER_CONFIRMATION,
     MigrationError,
@@ -49,6 +49,15 @@ def _service(args: argparse.Namespace) -> V3Service:
     return V3Service(cfg)
 
 
+def _local_main(argv: List[str]) -> int:
+    try:
+        from .local_server import main as local_main
+    except Exception as exc:  # optional [local-app] dependency error must be explicit
+        print(f"Local app requires the optional [local-app] dependencies: pip install 'musicvault[local-app]' ({exc})", file=sys.stderr)
+        return 1
+    return local_main(argv)
+
+
 def _resolve_token_path(args: argparse.Namespace, config: V3Config) -> Path:
     raw = str(getattr(args, "token_path", "") or "").strip()
     if raw:
@@ -59,9 +68,9 @@ def _resolve_token_path(args: argparse.Namespace, config: V3Config) -> Path:
 def add_v3_parser(subparsers: Any) -> argparse.ArgumentParser:
     v3 = subparsers.add_parser(
         "v3",
-        help="MusicVault v3.0.0 clean foundation: fresh DB migration, non-acoustic resolver, Sheet V2, organisation, Local app, cutover",
+        help="MusicVault v3.0.1 clean foundation: fresh DB migration, non-acoustic resolver, real research pipeline, Sheet V2, organisation, Local app, cutover",
         description=(
-            "MusicVault v3.0.0 clean foundation. No acoustic subsystem exists in V3. Production remains on HOLD until "
+            "MusicVault v3.0.1 clean foundation. No acoustic subsystem exists in V3. Production remains on HOLD until "
             f"the separate owner cutover confirmation: --owner-confirm {CUTOVER_CONFIRMATION!r}."
         ),
     )
@@ -80,7 +89,8 @@ def add_v3_parser(subparsers: Any) -> argparse.ArgumentParser:
     p.add_argument("--source-db", default=str(legacy_config_dir() / "musicvault.db"))
     p.add_argument("--sheet-json", default="", help="Read-only captured legacy Sheet JSON")
     p.add_argument("--inventory-json", default="", help="Read-only captured Drive inventory JSON")
-    p.add_argument("--export-dir", default="", help="Optional export root override")
+    p.add_argument("--export-dir", default="", help="Optional explicit output dir override")
+    p.add_argument("--run-stamp", default="", help="Run label encoded into unique audit export filenames")
 
     p = sub.add_parser("migrate-dry-run", help="Inspect legacy source and target safety without writing")
     _add_common(p)
@@ -165,6 +175,7 @@ def add_v3_parser(subparsers: Any) -> argparse.ArgumentParser:
     p = sub.add_parser("reports", help="Export coverage, dashboard, benchmark, taxonomy, schema, conflicts and ledger JSON/CSV")
     _add_common(p)
     p.add_argument("--run-stamp", default="")
+    p.add_argument("--out-dir", default="", help="Explicit accessible export root override (default shared Downloads/MusicVault/<version>/results)")
 
     p = sub.add_parser("backup", help="Create a verified V3 SQLite backup")
     _add_common(p)
@@ -177,9 +188,16 @@ def add_v3_parser(subparsers: Any) -> argparse.ArgumentParser:
 
     p = sub.add_parser("research", help="Targeted exact-version research workflow (offline by default; no acoustic fallback)")
     _add_common(p)
-    p.add_argument("--file-id", required=True)
-    p.add_argument("--allow-network", action="store_true")
-    p.add_argument("--dry-run", action="store_true", default=True)
+    p.add_argument("--file-id", action="append", required=True, help="Exact Drive file ID; repeat for a bounded multi-ID batch (no title search)")
+    p.add_argument("--mode", choices=("offline", "preview", "persist"), default=None, help="offline=cache-only preview, zero network/writes; preview=dry-run (network only with --allow-network), zero writes; persist=confirm-gated bounded writes (cache-only unless --allow-network)")
+    p.add_argument("--allow-network", action="store_true", help="Allow real configured network adapters (preview/persist only; offline never uses network)")
+    p.add_argument("--dry-run", action="store_true", help="Explicit dry-run alias; preview/offline never mutate DB")
+    p.add_argument("--confirm-persist", action="store_true", help="Required with --mode persist for opt-in bounded evidence/cache/journal writes; rejected for offline/preview")
+    p.add_argument("--provider", action="append", default=[], help="Provider family or comma list (hdrr,musicbrainz,discogs,audiometa,sonovault,getsongbpm); default all configured adapters")
+    p.add_argument("--max-files", type=int, default=10, help="Exact-ID batch cap (default 10)")
+    p.add_argument("--max-requests-per-provider", type=int, default=8, help="Per-ID per-provider request budget (default 8)")
+    p.add_argument("--out-dir", default="", help="Explicit accessible export root override for the automatic research JSON/CSV summary")
+    p.add_argument("--run-stamp", default="", help="Run label encoded into unique export filenames")
 
     p = sub.add_parser("drive-capture", help="Read-only paginated Drive root inventory capture (no audio downloads, no mutations)")
     _add_common(p)
@@ -319,7 +337,7 @@ def _run(args: argparse.Namespace) -> int:
         return 0
     if cmd == "audit":
         cfg = V3Config(config_dir=args.config_dir or None, db_path=args.db or None)
-        out_dir = Path(args.export_dir).expanduser() if args.export_dir else cfg.resolve_export_dir()
+        out_dir = Path(args.export_dir).expanduser() if args.export_dir else cfg.resolve_export_dir(command="audit", cohort="legacy")
         sheet_capture = _load_json_optional(args.sheet_json)
         sheet_rows = _sheet_rows_from_capture(sheet_capture)
         inv = _load_json_optional(args.inventory_json)
@@ -330,12 +348,15 @@ def _run(args: argparse.Namespace) -> int:
                 for f in root.get("files") or []:
                     if f.get("file_id"):
                         inventory_ids.append(str(f["file_id"]))
-        res = audit_legacy(args.source_db, sheet_rows=sheet_rows, inventory_ids=inventory_ids, output_dir=out_dir)
+        res = audit_legacy(
+            args.source_db, sheet_rows=sheet_rows, inventory_ids=inventory_ids,
+            output_dir=out_dir, run_stamp=args.run_stamp or None, cohort="legacy",
+        )
         if args.json:
             _print_json(res)
         else:
-            _print_json(res)
-            print(f"Audit outputs saved automatically to: {out_dir}")
+            _print_json({k: v for k, v in res.items() if k in ("artifacts", "printed_path_instruction", "summary")} or res)
+            print(res.get("printed_path_instruction") or f"Audit outputs saved automatically to: {out_dir}")
         return 0
     if cmd == "migrate-dry-run":
         cfg = V3Config(config_dir=args.config_dir or None, db_path=args.db or None)
@@ -350,11 +371,11 @@ def _run(args: argparse.Namespace) -> int:
             args.source_db, target, mode=args.mode, archive_dir=args.archive_dir or None,
             run_id=args.run_id or None, config=cfg,
         )
-        out_dir = cfg.resolve_export_dir()
-        write_json(out_dir / "migration_result.json", res)
+        out_dir = cfg.resolve_export_dir(command="migrate", run_stamp=args.run_id or None)
+        out_path = write_json_unique(out_dir, "migration-result", res, run_stamp=args.run_id or None, cohort="migrate")
         _print_json(res)
         if not args.json:
-            print(f"Migration result saved to: {out_dir / 'migration_result.json'}")
+            print(f"Migration result saved to: {out_path}")
         return 0 if res.get("status") == "completed" else 2
     if cmd == "migrate-validate":
         cfg = V3Config(config_dir=args.config_dir or None, db_path=args.db or None)
@@ -381,8 +402,8 @@ def _run(args: argparse.Namespace) -> int:
         res = svc.organisation_plan(vault_root_id=args.vault_root_id, source_root_id=args.source_root_id, persist=bool(args.persist))
         exported = None
         if args.export:
-            out = Path(svc.config.resolve_export_dir()) / "organisation_plan.json"
-            write_json(out, res)
+            out_dir = svc.config.resolve_export_dir(command="plan-organisation", cohort="all")
+            out = write_json_unique(out_dir, "organisation-plan", res, cohort="all")
             exported = str(out)
         if args.json:
             _print_json(res if args.export else {**res, "items": (res.get("items") or [])[:50]})
@@ -473,9 +494,15 @@ def _run(args: argparse.Namespace) -> int:
         return 0
     if cmd == "reports":
         svc = _service(args)
-        res = svc.export_reports(args.run_stamp or None)
-        _print_json(res)
-        if not args.json:
+        res = svc.export_reports(args.run_stamp or None, out_dir=args.out_dir or None)
+        if args.json:
+            _print_json(res)
+        else:
+            _print_json({
+                "export_dir": res["export_dir"],
+                "summary": res.get("summary"),
+                "files": res.get("files"),
+            })
             print(res["printed_path_instruction"])
         return 0
     if cmd == "backup":
@@ -490,13 +517,50 @@ def _run(args: argparse.Namespace) -> int:
         return 0
     if cmd == "research":
         svc = _service(args)
-        res = svc.targeted_research(args.file_id, providers=[], allow_network=bool(args.allow_network), dry_run=True)
-        _print_json(res)
+        provider_names: List[str] = []
+        for raw in args.provider or []:
+            provider_names.extend([p.strip() for p in str(raw).split(",") if p.strip()])
+        res = svc.targeted_research(
+            file_ids=args.file_id,
+            providers=None,
+            provider_names=provider_names or None,
+            mode=args.mode,
+            allow_network=bool(args.allow_network),
+            dry_run=True if args.dry_run else None,
+            confirm_persist=bool(args.confirm_persist),
+            max_files=args.max_files,
+            max_requests_per_provider=args.max_requests_per_provider,
+            out_dir=args.out_dir or None,
+            run_stamp=args.run_stamp or None,
+            cohort=f"files-{len(args.file_id)}",
+            export_summary=True,
+        )
+        if args.json:
+            _print_json(res)
+        else:
+            _print_json(compact_summary(res))
+            print("Per-file results:")
+            for rep in res.get("reports") or []:
+                s = rep.get("summary") or {}
+                print(
+                    f"  {rep.get('file_id')}: status={rep.get('status')} reason={rep.get('terminal_reason')} "
+                    f"providers={s.get('providers_total', 0)} attempts={s.get('provider_attempts', 0)} "
+                    f"network={s.get('network_attempts', 0)} cache_hits={s.get('cache_hits', 0)} "
+                    f"candidates={s.get('candidates_evaluated', 0)} accepted={s.get('accepted_or_would_accept', 0)}"
+                )
+            exp = res.get("export") or {}
+            if exp.get("ok") is False or exp.get("error"):
+                print(f"EXPORT ERROR: {exp.get('error')}", file=sys.stderr)
+                print(exp.get("explicit_alternative") or "Pass --out-dir <writable_dir>.", file=sys.stderr)
+            elif exp:
+                print(exp.get("printed_path_instruction") or "")
+                for label, path in (exp.get("files") or {}).items():
+                    print(f"  {label}: {path}")
         return 0
     if cmd == "drive-capture":
         cfg = V3Config(config_dir=args.config_dir or None, db_path=args.db or None)
         token = _resolve_token_path(args, cfg)
-        out = Path(args.out).expanduser() if args.out else (cfg.resolve_export_dir() / "drive_inventory_readonly.json")
+        out = Path(args.out).expanduser() if args.out else unique_output_path(cfg.resolve_export_dir(command="drive-capture", cohort="roots"), "drive-inventory-readonly", cohort="roots")
         roots = {
             "source": args.source_folder_id or cfg.source_folder_id,
             "vault": args.vault_folder_id or cfg.vault_folder_id,
@@ -507,7 +571,7 @@ def _run(args: argparse.Namespace) -> int:
     if cmd == "sheet-capture-legacy":
         cfg = V3Config(config_dir=args.config_dir or None, db_path=args.db or None)
         token = _resolve_token_path(args, cfg)
-        out = Path(args.out).expanduser() if args.out else (cfg.resolve_export_dir() / "legacy_sheet_readonly.json")
+        out = Path(args.out).expanduser() if args.out else unique_output_path(cfg.resolve_export_dir(command="sheet-capture-legacy", cohort="legacy"), "legacy-sheet-readonly", cohort="legacy")
         res = _capture_legacy_sheet_readonly(token, args.sheet_id, out)
         _print_json(res)
         return 0
@@ -515,7 +579,7 @@ def _run(args: argparse.Namespace) -> int:
         argv = ["--config-dir", args.config_dir or "", "--db", args.db or "", "--host", args.host, "--port", str(args.port)]
         if args.enable_mutations:
             argv.append("--enable-mutations")
-        return local_main([a for a in argv if a != ""])
+        return _local_main([a for a in argv if a != ""])
     if cmd == "cutover-preflight":
         cfg = V3Config(config_dir=args.config_dir or None, db_path=args.db or None)
         res = cutover_preflight(cfg, source_db=args.source_db or None, target_sheet_id=args.target_sheet_id or None)
@@ -545,12 +609,12 @@ def v3_menu(args: Optional[argparse.Namespace] = None) -> int:
     base = ["--config-dir", config_dir] if config_dir else []
     if db_arg:
         base += ["--db", db_arg]
-    print("\nMusicVault V3.0.0 — Clean Foundation Menu (non-acoustic)")
+    print("\nMusicVault V3.0.1 — Clean Foundation Menu (non-acoustic)")
     while True:
         print("\n1. Dashboard / status")
         print("2. Field coverage summary")
         print("3. Plan organisation (preview only, no moves)")
-        print("4. Export reports (automatic download directory)")
+        print("4. Export reports (automatic accessible Downloads/MusicVault/<version>/results)")
         print("5. Stage local Sheet V2 XLSX")
         print("6. Launch V3 Local app (loopback, mutations OFF by default)")
         print("7. Validate V3 migration/DB")
@@ -585,7 +649,7 @@ def v3_menu(args: Optional[argparse.Namespace] = None) -> int:
                 res = svc.stage_local_sheet()
                 print(f"Staging workbook: {res['path']}\nValidated: {res['ok']}")
             elif choice == "6":
-                local_main(["--config-dir", config_dir, "--db", db_arg] if config_dir or db_arg else [])
+                _local_main(["--config-dir", config_dir, "--db", db_arg] if config_dir or db_arg else [])
             elif choice == "7":
                 _run(argparse.Namespace(v3_command="migrate-validate", config_dir=config_dir, db=db_arg, target_db="", source_db="", json=False))
             elif choice == "8":
@@ -602,6 +666,12 @@ def v3_menu(args: Optional[argparse.Namespace] = None) -> int:
 def run_v3_command(args: argparse.Namespace) -> int:
     try:
         return _run(args)
+    except ExportError as exc:
+        print(f"EXPORT ERROR: {exc}", file=sys.stderr)
+        diag = getattr(exc, "diagnostics", {}) or {}
+        if diag:
+            _print_json(diag)
+        return 2
     except (V3ServiceHold, V3ServiceError, OrganisationHold, OrganisationError, SheetV2Error, MigrationHold, MigrationError) as exc:
         print(f"HOLD: {exc}", file=sys.stderr)
         return 2

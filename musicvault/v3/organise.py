@@ -172,21 +172,34 @@ def plan_organisation(
 
         parent_val, parent_state, parent_reason = effective("genre")
         sub_val, sub_state, sub_reason = effective("subgenre")
+        advisories: List[str] = []
 
-        # Parent route requires accepted parent; subgenre is optional.
-        if parent_state not in ("accepted", "verified", "manual"):
+        # Parent-first routing: parent genre is required; subgenre is optional.
+        # An unaccepted/conflicting subgenre is advisory only and never blocks a safe parent route.
+        parent_ok = parent_state in ("accepted", "verified", "manual")
+        if not parent_ok:
             blockers.append(f"parent_not_accepted:{parent_state}:{parent_reason}"[:180])
         if sub_val and sub_state not in ("accepted", "verified", "manual"):
-            blockers.append(f"subgenre_not_accepted:{sub_state}:{sub_reason}"[:180])
+            advisories.append(f"subgenre_not_accepted:{sub_state}:{sub_reason}"[:180])
             sub_val = ""
+        elif not sub_val and sub_state in ("candidate", "conflict", "held"):
+            advisories.append(f"subgenre_optional_unresolved:{sub_state}:{sub_reason}"[:180])
 
-        cls = classify(parent_val, sub_val)
-        if cls.get("requires_review"):
-            blockers.extend(f"classification_review:{r}" for r in cls.get("reasons") or ["requires_review"])
+        cls = classify(parent_val if parent_ok else "", sub_val)
+        if cls.get("requires_review") and parent_ok and sub_val:
+            # Keep the parent route ready and drop only the optional subgenre.
+            advisories.append("subgenre_classification_review_ignored_for_parent_route")
+            sub_val = ""
+            cls = classify(parent_val, "")
+        if cls.get("requires_review") and not (parent_ok and not sub_val):
+            if not parent_ok:
+                cls = classify("", "")
+            else:
+                blockers.extend(f"classification_review:{r}" for r in cls.get("reasons") or ["requires_review"])
         desired_parent = cls.get("parent") or ""
         desired_sub = cls.get("subgenre") or ""
         desired_path = cls.get("folder_path") or ""
-        if parent_state in ("accepted", "verified", "manual") and not desired_path:
+        if parent_ok and not desired_path:
             if not any(b.startswith("classification_review") for b in blockers):
                 blockers.append("classification_unresolved")
 
@@ -244,7 +257,7 @@ def plan_organisation(
 
         digest = stable_fingerprint(
             ORGANISER_VERSION, fid, desired_parent, desired_sub, desired_path,
-            root_role, observed_parent, observed_path, status, sorted(set(blockers)),
+            root_role, observed_parent, observed_path, status, sorted(set(blockers)), sorted(set(advisories)),
         )
         item = {
             "file_id": fid,
@@ -261,6 +274,8 @@ def plan_organisation(
             "already_at_target": already_there,
             "status": status,
             "blockers": sorted(set(blockers)),
+            "advisories": sorted(set(advisories)),
+            "route_ready": status in ("planned", "verified"),
             "plan_digest": digest,
         }
         items.append(item)
@@ -290,6 +305,8 @@ def plan_organisation(
         "unplaced": sum(1 for i in items if i["status"] == "held" and not i["desired_path"]),
         "source_planned": sum(1 for i in items if i["status"] == "planned" and i["root_role"] == "source"),
         "vault_correction_planned": sum(1 for i in items if i["status"] == "planned" and i["root_role"] == "vault"),
+        "route_ready": sum(1 for i in items if i["status"] in ("planned", "verified")),
+        "advisory_subgenre_ignored": sum(1 for i in items if any(str(a).startswith("subgenre_not_accepted") for a in i.get("advisories") or [])),
     }
     folders = sorted(folder_plan.values(), key=lambda x: (len(x["segments"]), x["path"]))
     digest_items = sorted(items, key=lambda i: i["file_id"])

@@ -36,6 +36,7 @@ from .util import (
     canonical_bpm_int,
     canonical_camelot,
     canonical_json,
+    effective_version_label,
     extract_version_tokens,
     match_track,
     norm,
@@ -99,6 +100,7 @@ GENERIC_PARENT_TAGS = frozenset({
     norm(x) for x in (
         "electronic", "edm", "dance", "music", "unknown", "other", "various", "harddance",
         "club", "all", "unclassified", "needsreview", "pending", "hard dance", "dance club",
+        "dance club", "dj library", "djlibrary", "dj", "club music", "electronic dance",
     )
 })
 
@@ -185,11 +187,18 @@ class SourcePermissions:
             unverified_terms_override=bool(getattr(config, "unverified_terms_override", False)),
         )
 
-    def family_state(self, family: str, field: str, source_kind: str = "") -> Tuple[bool, str]:
+    def family_state(self, family: str, field: str, source_kind: str = "", *, historical: bool = False) -> Tuple[bool, str]:
+        """Check source policy.
+
+        ``historical=True`` is used by the resolver for evidence already persisted in the
+        isolated database (migrated or previously allowed).  Live-call and terms gates
+        apply to fresh provider access/evidence; historical cached evidence remains visible
+        for resolution while excluded families and unknown families stay blocked.
+        """
         fam = norm_family(family or source_kind or "unknown")
         if is_excluded_family(family, source_kind) or "acoustic" in fam:
             return False, "excluded_signal_analysis_family"
-        if fam in self.disabled_families:
+        if not historical and fam in self.disabled_families:
             return False, "provider_disabled_by_policy"
         rule = SOURCE_RULES.get(fam)
         if rule is None:
@@ -197,12 +206,13 @@ class SourcePermissions:
             return False, "unknown_provider_family"
         if field not in rule.get("permitted_fields", ()):
             return False, f"provider_not_permitted_for_field:{field}"
-        if rule.get("requires_unverified_override") and not (self.terms_cleared or self.unverified_terms_override):
-            return False, "provider_terms_not_cleared"
-        if rule.get("requires_terms") and not (self.terms_cleared or fam in self.cleared_families):
-            return False, "provider_terms_not_cleared"
-        if rule.get("requires_serper_terms") and not self.serper_terms_cleared:
-            return False, "provider_terms_not_cleared"
+        if not historical:
+            if rule.get("requires_unverified_override") and not (self.terms_cleared or self.unverified_terms_override):
+                return False, "provider_terms_not_cleared"
+            if rule.get("requires_terms") and not (self.terms_cleared or fam in self.cleared_families):
+                return False, "provider_terms_not_cleared"
+            if rule.get("requires_serper_terms") and not self.serper_terms_cleared:
+                return False, "provider_terms_not_cleared"
         if rule.get("advisory_only"):
             return False, "artist_rule_advisory_only"
         return True, ""
@@ -315,11 +325,70 @@ def _is_recording_specific(row: Mapping[str, Any]) -> bool:
     scope = str(row.get("identity_scope") or "").strip().lower()
     prov = _json_or_empty(row.get("provenance_json"))
     kind = str(prov.get("genre_evidence_kind") or prov.get("evidence_kind") or scope).lower()
-    if "artist" in kind or "folder" in kind or "hint" in kind:
+    verification = str(row.get("verification") or "").strip().lower()
+    if "artist" in kind or "artist" in scope or "folder" in kind or "hint" in kind:
         return False
-    if scope in ("artist_derived", "folder_hint", "unknown"):
+    if "identity_rejected" in scope or "identity rejected" in verification or "duration conflict" in verification:
+        return False
+    if scope in ("artist_derived", "folder_hint", "unknown", "recording_candidate", "identity_rejected", "song_entity"):
         return False
     return True
+
+
+def _rejected_identity_row(row: Mapping[str, Any]) -> bool:
+    scope = str(row.get("identity_scope") or "").strip().lower()
+    verification = str(row.get("verification") or "").strip().lower()
+    if "identity_rejected" in scope or "rejected" in scope:
+        return True
+    return any(token in verification for token in ("duration conflict", "isrc conflict", "version conflict"))
+
+
+def _credible_measurement_rows(rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Keep measurement evidence attached to a credible recording identity.
+
+    Rejected identities are never allowed to create BPM/key conflicts.  When
+    exact-recording evidence exists, advisory/unknown rows are not allowed to
+    vote.  Low-confidence rows remain only if nothing stronger is present.
+    """
+    kept = [r for r in rows if not _rejected_identity_row(r)]
+    if not kept:
+        return []
+    specific = [r for r in kept if _is_recording_specific(r)]
+    if specific:
+        kept = specific
+    if any(_confidence_rank(_evidence_confidence(r)) >= 2 for r in kept):
+        kept = [r for r in kept if _confidence_rank(_evidence_confidence(r)) >= 2]
+    return kept
+
+
+def _identity_strength(row: Mapping[str, Any]) -> int:
+    score = _confidence_rank(_evidence_confidence(row)) * 10
+    verification = str(row.get("verification") or "").strip().lower()
+    if "isrc supported" in verification:
+        score += 8
+    if "exact hdrr track-level" in verification:
+        score += 5
+    elif "exact title" in verification or "exact recording" in verification:
+        score += 4
+    if "conflict" in verification:
+        score -= 8
+    elif "duration supported" in verification:
+        score += 1
+    return score
+
+
+def _preferred_specific_group(groups: Mapping[str, Sequence[Mapping[str, Any]]]) -> Tuple[str, str]:
+    """Prefer a uniquely stronger recording identity, never a lexical tie-break."""
+    strengths = {
+        value: max(_identity_strength(item["row"]) for item in items)
+        for value, items in groups.items()
+    }
+    ordered = sorted(strengths.items(), key=lambda item: (-item[1], item[0]))
+    if len(ordered) >= 2 and ordered[0][1] >= ordered[1][1] + 4:
+        preferred, top_score = ordered[0]
+        others = ",".join(f"{value}({score})" for value, score in ordered[1:])
+        return preferred, f"stronger_identity_evidence_preferred:{preferred}({top_score})_over:{others}"
+    return "", ""
 
 
 def _json_or_empty(value: Any) -> Dict[str, Any]:
@@ -370,12 +439,14 @@ def _apply_source_permissions(
     rows: Sequence[Mapping[str, Any]],
     permissions: SourcePermissions,
     field: str,
+    *,
+    historical: bool = True,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     allowed: List[Dict[str, Any]] = []
     excluded: List[Dict[str, Any]] = []
     for row in rows:
         family = _evidence_family(row)
-        ok, reason = permissions.family_state(family, field, str(row.get("source_kind") or ""))
+        ok, reason = permissions.family_state(family, field, str(row.get("source_kind") or ""), historical=historical)
         if not ok:
             excluded.append({"family": family, "reason": reason, "value": _evidence_value_raw(row)})
             continue
@@ -390,12 +461,18 @@ def _apply_source_permissions(
 
 def _independent_verified(allowed: Sequence[Dict[str, Any]], value: str, field: str) -> Tuple[bool, str, List[str]]:
     families = sorted({norm_family(_evidence_family(r)) for r in allowed})
-    lineages = sorted({lineage_of(_evidence_family(r)) for r in allowed})
-    if len(lineages) >= 2:
+    # Embedded tags are local evidence, not independent corroboration of a catalogue value.
+    external_lineages = sorted({
+        lineage_of(_evidence_family(r)) for r in allowed
+        if lineage_of(_evidence_family(r)) != "embedded_tag"
+    })
+    if len(external_lineages) >= 2:
         return True, "independent_lineage_corroboration", families
     for row in allowed:
+        if lineage_of(_evidence_family(row)) == "embedded_tag":
+            continue
         verification = str(row.get("verification") or "").lower()
-        if any(k in verification for k in ("isrc supported", "exact recording", "verified recording", "hdrr track level", "track_level_catalogue", "recording_specific")):
+        if any(k in verification for k in ("isrc supported", "exact recording", "verified recording", "hdrr track level", "track_level_catalogue")):
             return True, f"verified_identity:{row.get('verification')}", families
     return False, "", families
 
@@ -479,6 +556,7 @@ def _resolve_bpm(
     permissions: Optional[SourcePermissions] = None,
 ) -> Tuple[str, str, str, str, List[Dict[str, Any]], List[str]]:
     """Return (value, state, confidence, reason, conflicts, provenance)."""
+    allowed = _credible_measurement_rows(list(allowed))
     valid_rows = []
     excluded_values = []
     for row in allowed:
@@ -539,6 +617,7 @@ def _resolve_bpm(
 
 
 def _resolve_key(allowed: Sequence[Dict[str, Any]]) -> Tuple[str, str, str, str, List[Dict[str, Any]], List[str]]:
+    allowed = _credible_measurement_rows(list(allowed))
     groups: Dict[str, List[Dict[str, Any]]] = {}
     with_notation: Dict[str, List[str]] = {}
     for row in allowed:
@@ -614,28 +693,42 @@ def _resolve_genre(
         if generic_seen:
             return "", "held", "", "generic_broad_parent_tag_only", [], []
         return "", "missing", "", "no_non_acoustic_parent_genre_evidence", [], []
-    # Recording-specific vs advisory evidence.
+    # Recording-specific vs advisory evidence.  Advisory-only disagreement never
+    # blocks a credible recording-specific value; two credible recording-specific
+    # values are a genuine conflict and stay unresolved.
     specific = [c for c in candidates if _is_recording_specific(c["row"]) and _confidence_rank(_evidence_confidence(c["row"])) >= 2]
     advisory = [c for c in candidates if c not in specific]
-    pool = specific if specific else advisory
-    groups: Dict[str, List[Dict[str, Any]]] = {}
-    for c in pool:
-        groups.setdefault(c["value"], []).append(c)
-    if len(groups) > 1:
-        # If only one value has recording-specific evidence, accept it only when the other is advisory.
-        if specific and len({c["value"] for c in specific}) == 1:
-            chosen = next(iter({c["value"] for c in specific}))
-            conflicts = [{"value": v, "families": sorted({_evidence_family(c["row"]) for c in cs})} for v, cs in groups.items() if v != chosen]
-            return chosen, "held", "MEDIUM", "conflicting_advisory_parent_evidence", conflicts, sorted({_evidence_family(c["row"]) for c in groups[chosen]})
-        conflicts = [
-            {"value": v, "families": sorted({_evidence_family(c["row"]) for c in cs}), "confidence": _max_confidence(*(_evidence_confidence(c["row"]) for c in cs))}
-            for v, cs in sorted(groups.items())
-        ]
-        return "", "conflict", "", "parent_genre_conflict", conflicts, []
-    value, items = next(iter(groups.items()))
-    if not specific:
+    specific_groups: Dict[str, List[Dict[str, Any]]] = {}
+    advisory_groups: Dict[str, List[Dict[str, Any]]] = {}
+    for c in specific:
+        specific_groups.setdefault(c["value"], []).append(c)
+    for c in advisory:
+        advisory_groups.setdefault(c["value"], []).append(c)
+    competing_note = ""
+    if len(specific_groups) > 1:
+        preferred, preferred_note = _preferred_specific_group(specific_groups)
+        if preferred:
+            competing_note = preferred_note
+            specific_groups = {preferred: specific_groups[preferred]}
+        else:
+            conflicts = [
+                {"value": v, "families": sorted({_evidence_family(c["row"]) for c in cs}), "confidence": _max_confidence(*(_evidence_confidence(c["row"]) for c in cs))}
+                for v, cs in sorted(specific_groups.items())
+            ]
+            # Keep the advisory competition visible in conflicts too, but the genuine
+            # conflict is between recording-specific values.
+            for v, cs in sorted(advisory_groups.items()):
+                if v not in specific_groups:
+                    conflicts.append({"value": v, "families": sorted({_evidence_family(c["row"]) for c in cs}), "confidence": "ADVISORY"})
+            return "", "conflict", "", "parent_genre_conflict", conflicts, []
+    if not specific_groups:
+        if len(advisory_groups) > 1:
+            values = ",".join(sorted(advisory_groups))
+            return "", "candidate", "LOW", f"conflicting_advisory_parent_evidence:{values}", [], sorted({_evidence_family(c["row"]) for cs in advisory_groups.values() for c in cs})
+        value, items = next(iter(advisory_groups.items()))
         # Advisory/artist/folder hint is not enough to accept a parent genre.
         return value, "candidate", "LOW", "advisory_parent_evidence_only", [], sorted({_evidence_family(c["row"]) for c in items})
+    value, items = next(iter(specific_groups.items()))
     rows = [c["row"] for c in items]
     families = sorted({norm_family(_evidence_family(r)) for r in rows})
     conf = _max_confidence(*(_evidence_confidence(r) for r in rows)) or "MEDIUM"
@@ -647,6 +740,11 @@ def _resolve_genre(
     parts = [vreason] if verified else []
     if generic_seen and value == "Hardstyle":
         parts.append("broad_dance_club_label_re_evaluated_against_strong_hardstyle_evidence")
+    advisory_other = sorted(v for v in advisory_groups if v != value)
+    if advisory_other:
+        parts.append("advisory_parent_disagreement_ignored:" + ",".join(advisory_other))
+    if competing_note:
+        parts.append(competing_note)
     if subgenre_hint:
         parts.append(f"subgenre_context:{subgenre_hint}")
     if conf == "LOW":
@@ -673,44 +771,59 @@ def _resolve_subgenre(allowed: Sequence[Dict[str, Any]], *, parent_genre: str = 
         return "", "missing", "", "no_non_acoustic_subgenre_evidence", [], []
     specific = [c for c in candidates if _is_recording_specific(c["row"]) and _confidence_rank(_evidence_confidence(c["row"])) >= 2]
     advisory = [c for c in candidates if c not in specific]
-    pool = specific if specific else advisory
-    groups: Dict[str, List[Dict[str, Any]]] = {}
-    for c in pool:
-        groups.setdefault(c["value"], []).append(c)
-    # Parent mismatch is a conflict, not a silent conversion.
-    if parent_genre:
-        for value in list(groups):
+    specific_groups: Dict[str, List[Dict[str, Any]]] = {}
+    advisory_groups: Dict[str, List[Dict[str, Any]]] = {}
+    for c in specific:
+        specific_groups.setdefault(c["value"], []).append(c)
+    for c in advisory:
+        advisory_groups.setdefault(c["value"], []).append(c)
+    competing_note = ""
+    if len(specific_groups) > 1:
+        preferred, preferred_note = _preferred_specific_group(specific_groups)
+        if preferred:
+            competing_note = preferred_note
+            specific_groups = {preferred: specific_groups[preferred]}
+        else:
+            conflicts = [
+                {"value": v, "families": sorted({_evidence_family(c["row"]) for c in cs})}
+                for v, cs in sorted(specific_groups.items())
+            ]
+            for v, cs in sorted(advisory_groups.items()):
+                if v not in specific_groups:
+                    conflicts.append({"value": v, "families": sorted({_evidence_family(c["row"]) for c in cs}), "confidence": "ADVISORY"})
+            return "", "conflict", "", "subgenre_conflict", conflicts, []
+    if specific_groups:
+        value, items = next(iter(specific_groups.items()))
+        # Parent mismatch is a conflict, not a silent conversion.
+        if parent_genre:
             configured_parent = SUBGENRE_PARENT.get(value)
             if configured_parent and configured_parent != parent_genre:
                 return "", "conflict", "", f"subgenre_parent_mismatch:{value}->{configured_parent}", [
                     {"value": value, "parent_context": parent_genre, "canonical_parent": configured_parent}
                 ], []
-    if len(groups) > 1:
-        if specific and len({c["value"] for c in specific}) == 1:
-            chosen = next(iter({c["value"] for c in specific}))
-            conflicts = [{"value": v, "families": sorted({_evidence_family(c["row"]) for c in cs})} for v, cs in groups.items() if v != chosen]
-            return chosen, "held", "MEDIUM", "conflicting_advisory_subgenre_evidence", conflicts, sorted({_evidence_family(c["row"]) for c in groups[chosen]})
-        conflicts = [
-            {"value": v, "families": sorted({_evidence_family(c["row"]) for c in cs})}
-            for v, cs in sorted(groups.items())
-        ]
-        return "", "conflict", "", "subgenre_conflict", conflicts, []
-    value, items = next(iter(groups.items()))
-    if not specific:
-        return value, "candidate", "LOW", "advisory_subgenre_evidence_only", [], sorted({_evidence_family(c["row"]) for c in items})
-    rows = [c["row"] for c in items]
-    families = sorted({norm_family(_evidence_family(r)) for r in rows})
-    conf = _max_confidence(*(_evidence_confidence(r) for r in rows)) or "MEDIUM"
-    verified, vreason, _ = _independent_verified(rows, value, "subgenre")
-    fam_norms = set(families)
-    if fam_norms <= {"ai_key_recovery", "openrouter_ai", "serper"} and not verified:
-        return value, "held", conf, "ai_evidence_requires_independent_corroboration", [], families
-    state = "verified" if verified else ("accepted" if _confidence_rank(conf) >= 2 else "candidate")
-    parts = [vreason] if verified else []
-    if conf == "LOW":
-        state = "candidate"
-        parts.append("low_confidence_deferred")
-    return value, state, conf, ";".join(parts) or "evidence_resolved", [], families
+        rows = [c["row"] for c in items]
+        families = sorted({norm_family(_evidence_family(r)) for r in rows})
+        conf = _max_confidence(*(_evidence_confidence(r) for r in rows)) or "MEDIUM"
+        verified, vreason, _ = _independent_verified(rows, value, "subgenre")
+        fam_norms = set(families)
+        if fam_norms <= {"ai_key_recovery", "openrouter_ai", "serper"} and not verified:
+            return value, "held", conf, "ai_evidence_requires_independent_corroboration", [], families
+        state = "verified" if verified else ("accepted" if _confidence_rank(conf) >= 2 else "candidate")
+        parts = [vreason] if verified else []
+        advisory_other = sorted(v for v in advisory_groups if v != value)
+        if advisory_other:
+            parts.append("advisory_subgenre_disagreement_ignored:" + ",".join(advisory_other))
+        if competing_note:
+            parts.append(competing_note)
+        if conf == "LOW":
+            state = "candidate"
+            parts.append("low_confidence_deferred")
+        return value, state, conf, ";".join(parts) or "evidence_resolved", [], families
+    if len(advisory_groups) > 1:
+        values = ",".join(sorted(advisory_groups))
+        return "", "candidate", "LOW", f"conflicting_advisory_subgenre_evidence:{values}", [], sorted({_evidence_family(c["row"]) for cs in advisory_groups.values() for c in cs})
+    value, items = next(iter(advisory_groups.items()))
+    return value, "candidate", "LOW", "advisory_subgenre_evidence_only", [], sorted({_evidence_family(c["row"]) for c in items})
 
 
 def _manual_result(
@@ -828,7 +941,7 @@ def resolve_file(
         field_evidence = [r for r in filtered_evidence if str(r.get("field_name")) == field_name]
         if field_name in locks:
             return _manual_result(field_name, locks[field_name], field_evidence, parent_genre=parent_context)
-        allowed_rows, excluded_rows = _apply_source_permissions(field_evidence, permissions, field_name)
+        allowed_rows, excluded_rows = _apply_source_permissions(field_evidence, permissions, field_name, historical=True)
         if field_name == "bpm":
             value, state, conf, reason, conflicts, prov = _resolve_bpm(allowed_rows, file_row, parent_context, permissions)
         elif field_name == "key":
@@ -1043,7 +1156,7 @@ class StaticSearchProvider(SearchProvider):
         return self._cache_ok
 
 
-def _extract_search_evidence(
+def _extract_search_evidence_legacy_unused(
     conn: sqlite3.Connection,
     file_row: Mapping[str, Any],
     result: SearchResult,
@@ -1130,7 +1243,28 @@ def _extract_search_evidence(
     }
 
 
+def _extract_search_evidence(
+    conn: sqlite3.Connection,
+    file_row: Mapping[str, Any],
+    result: SearchResult,
+    permissions: SourcePermissions,
+    config: Any = None,
+) -> Dict[str, Any]:
+    from .research_engine import extract_search_evidence
+    return extract_search_evidence(conn, file_row, result, permissions, config=config)
+
+
 def direct_search_research(
+    db: V3Database,
+    file_id: str,
+    providers: Sequence[SearchProvider],
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    from .research_engine import direct_search_research as _impl
+    return _impl(db, file_id, providers, **kwargs)
+
+
+def _direct_search_research_legacy_unused(
     db: V3Database,
     file_id: str,
     providers: Sequence[SearchProvider],

@@ -1,11 +1,11 @@
 """
-Setup configuration for Music Vault Manager v3.0.0.
+Setup configuration for Music Vault Manager v3.0.1.
 """
 from setuptools import setup, find_packages
 
 setup(
     name="musicvault",
-    version="3.0.0",
+    version="3.0.1",
     description="MusicVault v3 clean-foundation library, metadata, Sheet V2 and organisation tool for Termux on Android (no acoustic analysis subsystem)",
     author="Jacob Tyler Meaker",
     author_email="jtmeaker@gmail.com",
@@ -14,12 +14,15 @@ setup(
     include_package_data=True,
     package_data={
         "musicvault.v3.static_local": ["*"],
+        "musicvault.v3": ["static_local/*"],
     },
     python_requires=">=3.11",
     install_requires=[
         "mutagen>=1.47.0",
         "requests>=2.28.0",
         "openpyxl>=3.1.0",
+        "cryptography>=41.0.0",
+        "cffi>=1.16.0",
         "google-api-python-client>=2.100.0",
         "google-auth>=2.20.0",
         "google-auth-oauthlib>=1.0.0",

@@ -187,38 +187,26 @@ class V3Config:
         out["TOKEN"] = "SET" if self.token_path.exists() else "EMPTY"
         return out
 
-    def resolve_export_dir(self, run_stamp: Optional[str] = None) -> Path:
-        """Resolve an automatic export directory and return its actual path.
+    def export_diagnostics(self, out_dir: Optional[Path | str] = None) -> Dict[str, Any]:
+        """Return per-candidate writability diagnostics (no private fallback)."""
+        from .export import export_diagnostics
+        return export_diagnostics(self, out_dir=out_dir)
 
-        Order: explicit `V3_EXPORT_ROOT` / `MUSICVAULT_EXPORT_ROOT`, Android downloads,
-        user Downloads, then a safe workspace fallback under the V3 config directory.
+    def resolve_export_dir(
+        self,
+        run_stamp: Optional[str] = None,
+        *,
+        command: str = "export",
+        cohort: str = "",
+        out_dir: Optional[Path | str] = None,
+        candidate_roots: Any = None,
+    ) -> Path:
+        """Resolve the accessible shared-storage results directory.
+
+        Returns ``<root>/MusicVault/<version>/results``.  Files written there use
+        unique command/run/date/time/cohort filenames.  No silent fallback to the
+        private V3 config directory is permitted.
         """
-        from .util import utc_now, safe_filename_component
-
-        explicit = (self.get("V3_EXPORT_ROOT", "") or os.environ.get("MUSICVAULT_EXPORT_ROOT", "") or "").strip()
-        candidates = []
-        if explicit:
-            candidates.append(Path(explicit).expanduser())
-        candidates.extend([
-            Path.home() / "storage" / "downloads",
-            Path("/sdcard/Download"),
-            Path.home() / "Downloads",
-        ])
-        base: Optional[Path] = None
-        for root in candidates:
-            try:
-                root.mkdir(parents=True, exist_ok=True)
-                probe = root / ".musicvault_write_probe"
-                probe.write_text("", encoding="utf-8")
-                probe.unlink()
-                base = root
-                break
-            except OSError:
-                continue
-        if base is None:
-            base = self.config_dir / "exports"
-            base.mkdir(parents=True, exist_ok=True)
-        stamp = safe_filename_component(run_stamp or utc_now().strftime("%Y%m%dT%H%M%SZ"), "run")
-        out = base / "MusicVault" / V3_PACKAGE_VERSION / stamp
-        out.mkdir(parents=True, exist_ok=True)
-        return out
+        from .export import resolve_results_dir
+        results, _diag = resolve_results_dir(self, out_dir=out_dir, candidate_roots=candidate_roots)
+        return results

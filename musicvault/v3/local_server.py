@@ -17,9 +17,38 @@ import secrets
 import sys
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+try:
+    from fastapi import FastAPI, HTTPException, Query, Request, Response
+    from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+    from pydantic import BaseModel, ConfigDict, Field
+    _LOCAL_APP_AVAILABLE = True
+    _LOCAL_APP_IMPORT_ERROR = ""
+except Exception as _exc:  # optional [local-app] extra must not break core CLI/installer checks
+    _LOCAL_APP_AVAILABLE = False
+    _LOCAL_APP_IMPORT_ERROR = f"{type(_exc).__name__}: {_exc}"
+
+    class BaseModel:  # type: ignore[no-redef]
+        pass
+
+    class ConfigDict(dict):  # type: ignore[no-redef]
+        pass
+
+    def Field(default=None, **kwargs):  # type: ignore[no-redef]
+        return default
+
+    def Query(default=None, **kwargs):  # type: ignore[no-redef]
+        return default
+
+    class HTTPException(Exception):  # type: ignore[no-redef]
+        def __init__(self, status_code: int = 500, detail: str = ""):
+            super().__init__(detail)
+            self.status_code = status_code
+            self.detail = detail
+
+    class FastAPI:  # type: ignore[no-redef]
+        pass
+
+    Request = Response = FileResponse = HTMLResponse = JSONResponse = object  # type: ignore[assignment,misc]
 
 from .. import __version__ as PACKAGE_VERSION
 from . import V3_PACKAGE_VERSION
@@ -93,6 +122,7 @@ class OrganisationExecuteRequest(BaseModel):
 class ExportRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     run_stamp: str = Field(default="", max_length=80)
+    out_dir: str = Field(default="", max_length=500)
 
 
 class BackupRequest(BaseModel):
@@ -116,6 +146,10 @@ class ResearchRequest(BaseModel):
     file_id: str = Field(..., min_length=1, max_length=160)
     allow_network: bool = False
     dry_run: bool = True
+    mode: str = Field(default="", max_length=20)
+    confirm_persist: bool = False
+    max_files: int = Field(default=1, ge=1, le=10)
+    providers: List[str] = Field(default_factory=list, max_length=10)
 
 
 def _host_ok(raw: str) -> bool:
@@ -146,6 +180,11 @@ def create_app(
     session_token: Optional[str] = None,
     csrf_token: Optional[str] = None,
 ) -> FastAPI:
+    if not _LOCAL_APP_AVAILABLE:
+        raise RuntimeError(
+            "Local app optional dependencies are missing. Install with: pip install 'musicvault[local-app]' "
+            f"({_LOCAL_APP_IMPORT_ERROR})"
+        )
     if service is None:
         cfg = config or V3Config(config_dir=config_dir, db_path=db_path)
         service = V3Service(cfg, db_path=db_path)
@@ -375,7 +414,7 @@ def create_app(
 
     @app.post("/api/v3/export")
     def export(body: ExportRequest) -> Dict[str, Any]:
-        return _run(service.export_reports, body.run_stamp or None)
+        return _run(service.export_reports, body.run_stamp or None, out_dir=body.out_dir or None)
 
     @app.post("/api/v3/backup")
     def backup(body: BackupRequest) -> Dict[str, Any]:
@@ -391,7 +430,14 @@ def create_app(
 
     @app.post("/api/v3/research")
     def research(body: ResearchRequest) -> Dict[str, Any]:
-        return _run(service.targeted_research, body.file_id, providers=[], allow_network=body.allow_network, dry_run=body.dry_run)
+        mode = body.mode or ("preview" if body.allow_network else "offline")
+        return _run(
+            service.targeted_research, body.file_id, providers=None,
+            provider_names=body.providers or None, mode=mode,
+            allow_network=bool(body.allow_network), dry_run=body.dry_run,
+            confirm_persist=bool(body.confirm_persist), max_files=body.max_files,
+            export_summary=False,
+        )
 
     return app
 
@@ -412,6 +458,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     if host not in ("127.0.0.1", "localhost", "::1"):
         print(f"Refusing non-loopback bind host: {host!r}. Use 127.0.0.1.", file=sys.stderr)
         return 2
+    if not _LOCAL_APP_AVAILABLE:
+        print(
+            "Local app optional dependencies are missing. Install with: pip install 'musicvault[local-app]' "
+            f"({_LOCAL_APP_IMPORT_ERROR})",
+            file=sys.stderr,
+        )
+        return 1
     cfg = V3Config(config_dir=args.config_dir or None, db_path=args.db or None)
     service = V3Service(cfg)
     app = create_app(service=service, enable_mutations=args.enable_mutations)
