@@ -14,6 +14,14 @@ LEGACY_SHEET_ID = "1Dl1UR35uyEC0g7lHKYL1gEbxu7LV2I1t6mHw2QSWUPE"
 
 def make_legacy_db(path: Path) -> Path:
     con = sqlite3.connect(path)
+    try:
+        _populate_legacy_db(con)
+    finally:
+        con.close()
+    return path
+
+
+def _populate_legacy_db(con) -> None:
     con.executescript(
         """
         CREATE TABLE schema_migrations(version INTEGER, applied_utc TEXT, name TEXT);
@@ -112,8 +120,6 @@ def make_legacy_db(path: Path) -> Path:
         [("f1", "completed", 150, "10B", "Local Acoustic DSP", "local_acoustic"), ("f4", "completed", 170, "9A", "Local Acoustic DSP", "local_acoustic")],
     )
     con.commit()
-    con.close()
-    return path
 
 
 def make_v3_config(tmp_path: Path) -> V3Config:

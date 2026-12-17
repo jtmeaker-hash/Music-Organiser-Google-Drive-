@@ -13,7 +13,14 @@ from . import LEGACY_SHEET_ID, V3_PACKAGE_VERSION, V3_SHEET_TITLE
 from .audit import audit_legacy, snapshot_sqlite
 from .config import V3Config, legacy_config_dir
 from .drive_live import GoogleDriveTransport, capture_drive_roots_readonly
-from .export import ExportError, compact_summary, unique_output_path, write_json_unique
+from .export import (
+    ExportError,
+    compact_summary,
+    recover_pending_exports,
+    unique_output_path,
+    verify_export_location,
+    write_json_unique,
+)
 from .migrate import (
     CUTOVER_CONFIRMATION,
     MigrationError,
@@ -68,9 +75,9 @@ def _resolve_token_path(args: argparse.Namespace, config: V3Config) -> Path:
 def add_v3_parser(subparsers: Any) -> argparse.ArgumentParser:
     v3 = subparsers.add_parser(
         "v3",
-        help="MusicVault v3.0.1 clean foundation: fresh DB migration, non-acoustic resolver, real research pipeline, Sheet V2, organisation, Local app, cutover",
+        help="MusicVault v3.0.2 hotfix: fresh DB migration, non-acoustic resolver, real research pipeline, Sheet V2, organisation, exports, cutover",
         description=(
-            "MusicVault v3.0.1 clean foundation. No acoustic subsystem exists in V3. Production remains on HOLD until "
+            "MusicVault v3.0.2 hotfix. No acoustic subsystem exists in V3. Production remains on HOLD until "
             f"the separate owner cutover confirmation: --owner-confirm {CUTOVER_CONFIRMATION!r}."
         ),
     )
@@ -118,6 +125,7 @@ def add_v3_parser(subparsers: Any) -> argparse.ArgumentParser:
     p = sub.add_parser("resolve", help="Re-resolve non-acoustic evidence offline (all files or exact IDs)")
     _add_common(p)
     p.add_argument("--file-id", action="append", default=[])
+    p.add_argument("--preview", action="store_true", help="Compute would-be resolutions read-only; no DB/cache writes")
 
     p = sub.add_parser("lock", help="Set or clear an explicit manual lock (authoritative; conflict warnings visible)")
     _add_common(p)
@@ -176,6 +184,15 @@ def add_v3_parser(subparsers: Any) -> argparse.ArgumentParser:
     _add_common(p)
     p.add_argument("--run-stamp", default="")
     p.add_argument("--out-dir", default="", help="Explicit accessible export root override (default shared Downloads/MusicVault/<version>/results)")
+
+    p = sub.add_parser("verify-export-location", help="Verify write/readback and report whether the export location is true shared Android storage")
+    _add_common(p)
+    p.add_argument("--out-dir", default="", help="Explicit export root override to verify")
+
+    p = sub.add_parser("recover-pending-exports", help="Recover exports preserved in the private spool into verified shared/explicit storage")
+    _add_common(p)
+    p.add_argument("--out-dir", default="", help="Explicit export root override for recovery")
+    p.add_argument("--run-stamp", default="", help="Optional run label for reporting")
 
     p = sub.add_parser("backup", help="Create a verified V3 SQLite backup")
     _add_common(p)
@@ -337,7 +354,9 @@ def _run(args: argparse.Namespace) -> int:
         return 0
     if cmd == "audit":
         cfg = V3Config(config_dir=args.config_dir or None, db_path=args.db or None)
-        out_dir = Path(args.export_dir).expanduser() if args.export_dir else cfg.resolve_export_dir(command="audit", cohort="legacy")
+        out_dir = cfg.resolve_export_dir(
+            command="audit", cohort="legacy", out_dir=args.export_dir or None
+        )
         sheet_capture = _load_json_optional(args.sheet_json)
         sheet_rows = _sheet_rows_from_capture(sheet_capture)
         inv = _load_json_optional(args.inventory_json)
@@ -389,7 +408,7 @@ def _run(args: argparse.Namespace) -> int:
         return 0 if res.get("equal") else 2
     if cmd == "resolve":
         svc = _service(args)
-        res = svc.resolve(file_ids=args.file_id or None)
+        res = svc.resolve(file_ids=args.file_id or None, preview=bool(getattr(args, "preview", False)))
         _print_json(res) if args.json else print(json.dumps({k: v for k, v in res.items() if k != "results"}, indent=2))
         return 0
     if cmd == "lock":
@@ -502,9 +521,56 @@ def _run(args: argparse.Namespace) -> int:
                 "export_dir": res["export_dir"],
                 "summary": res.get("summary"),
                 "files": res.get("files"),
+                "selected_kind": res.get("selected_kind"),
+                "shared_storage": res.get("shared_storage"),
+                "device_file_manager_results_path": res.get("device_file_manager_results_path"),
+                "warning": res.get("warning", ""),
+                "recovery_action": res.get("recovery_action", ""),
             })
             print(res["printed_path_instruction"])
+            if res.get("warning"):
+                print(f"WARNING: {res['warning']}", file=sys.stderr)
+            if res.get("recovery_action"):
+                print(f"RECOVERY: {res['recovery_action']}", file=sys.stderr)
         return 0
+    if cmd == "verify-export-location":
+        svc = _service(args)
+        res = verify_export_location(svc.config, out_dir=args.out_dir or None)
+        if args.json:
+            _print_json(res)
+        else:
+            print(f"Export verification: {res['status']}")
+            print(f"Results dir: {res['results_dir']}")
+            print(f"Storage kind: {res['selected_kind']} (shared={res['shared_storage']})")
+            if res.get("device_file_manager_results_path"):
+                print(f"Device file-manager path: {res['device_file_manager_results_path']}")
+            if res.get("warning"):
+                print(f"WARNING: {res['warning']}", file=sys.stderr)
+            if res.get("recovery_action"):
+                print(f"RECOVERY: {res['recovery_action']}", file=sys.stderr)
+            if res.get("host_proof_command"):
+                print(f"Native Termux proof (NOT run from this environment): {res['host_proof_command']}")
+        return 0 if res.get("write_readback_verified") else 2
+    if cmd == "recover-pending-exports":
+        svc = _service(args)
+        res = recover_pending_exports(svc.config, out_dir=args.out_dir or None)
+        if args.json:
+            _print_json(res)
+        else:
+            _print_json({
+                "status": res.get("status"),
+                "pending_count": res.get("pending_count"),
+                "moved_count": len(res.get("moved_files") or []),
+                "failed_count": len(res.get("failed_files") or []),
+                "target_results_dir": res.get("target_results_dir"),
+                "warning": res.get("warning", ""),
+                "recovery_action": res.get("recovery_action", ""),
+            })
+            if res.get("warning"):
+                print(f"WARNING: {res['warning']}", file=sys.stderr)
+            if res.get("recovery_action") and res.get("status") == "HELD_IN_PRIVATE_SPOOL":
+                print(f"RECOVERY: {res['recovery_action']}", file=sys.stderr)
+        return 0 if res.get("status") in ("RECOVERED", "NO_PENDING_EXPORTS") else (2 if res.get("status") in ("FAILED", "PARTIAL") else 0)
     if cmd == "backup":
         svc = _service(args)
         res = svc.backup(args.label)
@@ -556,6 +622,9 @@ def _run(args: argparse.Namespace) -> int:
                 print(exp.get("printed_path_instruction") or "")
                 for label, path in (exp.get("files") or {}).items():
                     print(f"  {label}: {path}")
+                if exp.get("warning"):
+                    print(f"WARNING: {exp['warning']}", file=sys.stderr)
+                    print(f"RECOVERY: {exp.get('recovery_action', '')}", file=sys.stderr)
         return 0
     if cmd == "drive-capture":
         cfg = V3Config(config_dir=args.config_dir or None, db_path=args.db or None)
@@ -609,7 +678,7 @@ def v3_menu(args: Optional[argparse.Namespace] = None) -> int:
     base = ["--config-dir", config_dir] if config_dir else []
     if db_arg:
         base += ["--db", db_arg]
-    print("\nMusicVault V3.0.1 — Clean Foundation Menu (non-acoustic)")
+    print("\nMusicVault V3.0.2 — Clean Foundation Menu (non-acoustic)")
     while True:
         print("\n1. Dashboard / status")
         print("2. Field coverage summary")
@@ -620,6 +689,8 @@ def v3_menu(args: Optional[argparse.Namespace] = None) -> int:
         print("7. Validate V3 migration/DB")
         print("8. Owner cutover preflight (read-only)")
         print("9. Backup V3 DB")
+        print("10. Verify export location (write/readback + shared-storage check)")
+        print("11. Recover pending exports from private spool")
         print("0. Exit")
         try:
             choice = input("Select: ").strip()
@@ -644,6 +715,10 @@ def v3_menu(args: Optional[argparse.Namespace] = None) -> int:
                 svc = V3Service(V3Config(config_dir=config_dir or None, db_path=db_arg or None))
                 res = svc.export_reports()
                 print(res["printed_path_instruction"])
+                if res.get("warning"):
+                    print(f"WARNING: {res['warning']}")
+                if res.get("recovery_action"):
+                    print(f"RECOVERY: {res['recovery_action']}")
             elif choice == "5":
                 svc = V3Service(V3Config(config_dir=config_dir or None, db_path=db_arg or None))
                 res = svc.stage_local_sheet()
@@ -657,6 +732,27 @@ def v3_menu(args: Optional[argparse.Namespace] = None) -> int:
             elif choice == "9":
                 svc = V3Service(V3Config(config_dir=config_dir or None, db_path=db_arg or None))
                 print(json.dumps(svc.backup("menu"), indent=2))
+            elif choice == "10":
+                svc = V3Service(V3Config(config_dir=config_dir or None, db_path=db_arg or None))
+                res = verify_export_location(svc.config)
+                print(json.dumps({
+                    "status": res["status"], "results_dir": res["results_dir"],
+                    "selected_kind": res["selected_kind"], "shared_storage": res["shared_storage"],
+                    "device_file_manager_results_path": res.get("device_file_manager_results_path"),
+                    "warning": res.get("warning"), "recovery_action": res.get("recovery_action"),
+                    "host_proof": res.get("host_proof"), "host_proof_command": res.get("host_proof_command"),
+                }, indent=2))
+            elif choice == "11":
+                svc = V3Service(V3Config(config_dir=config_dir or None, db_path=db_arg or None))
+                res = recover_pending_exports(svc.config)
+                print(json.dumps({
+                    "status": res.get("status"), "pending_count": res.get("pending_count"),
+                    "moved_count": len(res.get("moved_files") or []),
+                    "failed_count": len(res.get("failed_files") or []),
+                    "moved_files": [m.get("destination") for m in (res.get("moved_files") or [])],
+                    "target_results_dir": res.get("target_results_dir"),
+                    "warning": res.get("warning"), "recovery_action": res.get("recovery_action"),
+                }, indent=2))
             else:
                 print("Invalid selection.")
         except Exception as exc:

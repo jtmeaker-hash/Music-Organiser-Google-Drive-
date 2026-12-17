@@ -686,17 +686,19 @@ class V3Database:
         try:
             conn = sqlite3.connect(self.db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0)
             conn.row_factory = sqlite3.Row
-            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            row = None
-            if "db_identity" in tables:
-                row = conn.execute("SELECT value FROM db_identity WHERE key='schema_id'").fetchone()
-            if not row or str(row[0]) != V3_SCHEMA_ID:
-                if "tracks" in tables or ("field_decisions" in tables and "schema_migrations" in tables):
-                    raise V3DatabaseError(
-                        "Refusing existing legacy V2 schema as V3 target. Create a fresh side-by-side V3 database."
-                    )
-                raise V3DatabaseError("Target database is not a MusicVault V3 database.")
-            conn.close()
+            try:
+                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                row = None
+                if "db_identity" in tables:
+                    row = conn.execute("SELECT value FROM db_identity WHERE key='schema_id'").fetchone()
+                if not row or str(row[0]) != V3_SCHEMA_ID:
+                    if "tracks" in tables or ("field_decisions" in tables and "schema_migrations" in tables):
+                        raise V3DatabaseError(
+                            "Refusing existing legacy V2 schema as V3 target. Create a fresh side-by-side V3 database."
+                        )
+                    raise V3DatabaseError("Target database is not a MusicVault V3 database.")
+            finally:
+                conn.close()
         except V3DatabaseError:
             raise
         except sqlite3.Error as exc:

@@ -387,8 +387,16 @@ def _summarize_attempts(attempts: Sequence[Mapping[str, Any]], dispositions: Seq
         return sum(1 for a in attempts if str(a.get("status") or "").startswith(prefix))
     return {
         "providers_total": len(attempts),
+        # One provider/file evaluation (not one HTTP call).  HTTP calls are the
+        # raw_request_count / direct_http_requests / retry_http_requests fields.
         "provider_attempts": sum(1 for a in attempts if a.get("status") not in ("unavailable", "skipped_offline")),
         "network_attempts": sum(1 for a in attempts if a.get("network_attempted")),
+        "network_files": sum(1 for a in attempts if a.get("network_attempted")),
+        "raw_request_count": sum(int(a.get("raw_request_count", a.get("request_count", 0)) or 0) for a in attempts),
+        "direct_http_requests": sum(int(a.get("direct_http_requests", 0) or 0) for a in attempts),
+        "retry_http_requests": sum(int(a.get("retry_http_requests", 0) or 0) for a in attempts),
+        "provider_invocations": sum(int(a.get("provider_invocations", 0) or 0) for a in attempts),
+        "budget_exhausted": sum(1 for a in attempts if a.get("budget_exhausted")),
         "cache_hits": sum(1 for a in attempts if a.get("cache_hit")),
         "providers_unavailable": has_status("unavailable"),
         "providers_skipped_offline": has_status("skipped_offline"),
@@ -557,39 +565,61 @@ def direct_search_research(
             error = ""
             retry_after = ""
             retries = 0
+            provider_invocations = 0
+            attempt_trace: List[Dict[str, Any]] = []
+            last_underlying_error = ""
             req_before = int(getattr(provider, "request_count", 0) or 0)
             for attempt_idx in range(max_retries + 1):
+                provider_invocations += 1
                 reset = getattr(provider, "reset_run_diagnostics", None)
                 if callable(reset):
                     try:
                         reset()
                     except Exception:
                         pass
+                req_attempt_before = int(getattr(provider, "request_count", 0) or 0)
+                attempt_error = ""
+                retryable = False
                 try:
                     results = list(provider.search_exact(
                         query["artist"], query["title"], query["version"], query["isrc"],
                         allow_network=allow_network,
                     ) or [])
                     error = ""
+                    attempt_trace.append({
+                        "attempt": attempt_idx + 1,
+                        "kind": "direct" if attempt_idx == 0 else "retry",
+                        "error": "", "retryable": False,
+                        "http_requests": max(0, int(getattr(provider, "request_count", 0) or 0) - req_attempt_before),
+                    })
                     break
                 except ProviderError as exc:
-                    error = str(exc.code or "provider_error")
-                    if error.startswith("rate_limited"):
-                        retry_after = error.split("retry_after=", 1)[1] if "retry_after=" in error else ""
-                        error = "rate_limited"
+                    attempt_error = str(exc.code or "provider_error")
+                    if attempt_error.startswith("rate_limited"):
+                        retry_after = attempt_error.split("retry_after=", 1)[1] if "retry_after=" in attempt_error else ""
+                        attempt_error = "rate_limited"
                     retryable = bool(getattr(exc, "retryable", False))
                 except Exception as exc:  # noqa: BLE001
                     low = f"{type(exc).__name__}:{exc}".lower()
                     if "timeout" in low or "timed out" in low:
-                        error, retryable = "timeout", True
+                        attempt_error, retryable = "timeout", True
                     elif "rate" in low or "429" in low:
-                        error, retryable = "rate_limited", False
+                        attempt_error, retryable = "rate_limited", False
                     elif "auth" in low or "401" in low or "403" in low:
-                        error, retryable = "auth_error", False
+                        attempt_error, retryable = "auth_error", False
                     elif "budget" in low:
-                        error, retryable = "request_budget_exhausted", False
+                        attempt_error, retryable = "request_budget_exhausted", False
                     else:
-                        error, retryable = f"provider_error:{type(exc).__name__}", False
+                        attempt_error, retryable = f"provider_error:{type(exc).__name__}", False
+                attempt_trace.append({
+                    "attempt": attempt_idx + 1,
+                    "kind": "direct" if attempt_idx == 0 else "retry",
+                    "error": attempt_error, "retryable": retryable,
+                    "http_requests": max(0, int(getattr(provider, "request_count", 0) or 0) - req_attempt_before),
+                })
+                if attempt_error and attempt_error != "request_budget_exhausted":
+                    last_underlying_error = attempt_error
+                error = attempt_error
                 if retryable and attempt_idx < max_retries:
                     retries += 1
                     delay = max(0.0, float(retry_delay)) * (2 ** attempt_idx)
@@ -598,6 +628,23 @@ def direct_search_research(
                     continue
                 break
             req_count = max(0, int(getattr(provider, "request_count", 0) or 0) - req_before)
+            direct_http_requests = int(attempt_trace[0]["http_requests"]) if attempt_trace else 0
+            retry_http_requests = sum(int(a["http_requests"]) for a in attempt_trace[1:])
+            budget_exhausted = bool(error == "request_budget_exhausted")
+            telemetry_extra = {
+                "raw_request_count": req_count,
+                "direct_http_requests": direct_http_requests,
+                "retry_http_requests": retry_http_requests,
+                "provider_invocations": provider_invocations,
+                "budget_exhausted": budget_exhausted,
+                "budget_max_requests": int(getattr(provider, "max_requests", 0) or 0),
+                "underlying_error": last_underlying_error if budget_exhausted else error,
+                "attempt_errors": [
+                    {"attempt": a["attempt"], "kind": a["kind"], "error": a["error"],
+                     "retryable": a["retryable"], "http_requests": a["http_requests"]}
+                    for a in attempt_trace
+                ],
+            }
             diagnostics = dict(getattr(provider, "last_diagnostics", {}) or {})
             if diagnostics.get("cache_hit"):
                 cache_hit = True
@@ -611,12 +658,16 @@ def direct_search_research(
                     "status": "error", "available": True, "terminal_reason": error, "error": error,
                     "retry_after": retry_after,
                     "cache_hit": cache_hit, "cache_source": cache_source,
-                    "network_attempted": bool(diagnostics.get("network_attempted", allow_network and requires_network)),
+                    "network_attempted": bool(diagnostics.get("network_attempted", allow_network and requires_network)) or req_count > 0,
                     "request_count": req_count, "retries": retries,
                     "lookup_result": diagnostics.get("lookup_result") or "error",
                     "blockers": list(avail_diag.get("blockers") or []),
+                    **telemetry_extra,
                 })
-                terminal_reasons.append(f"{pname}:{error}")
+                reason_suffix = ""
+                if last_underlying_error and budget_exhausted:
+                    reason_suffix = f" (last_http_error={last_underlying_error}; raw_http_requests={req_count}; budget={telemetry_extra['budget_max_requests']})"
+                terminal_reasons.append(f"{pname}:{error}{reason_suffix}")
                 continue
 
             lookup_result = str(diagnostics.get("lookup_result") or ("exact_track_hit" if results else "no_exact_match"))
@@ -636,7 +687,7 @@ def direct_search_research(
                 "status": status, "available": True,
                 "terminal_reason": lookup_result,
                 "cache_hit": bool(cache_hit), "cache_source": cache_source,
-                "network_attempted": network_attempted,
+                "network_attempted": bool(network_attempted) or req_count > 0,
                 "request_count": req_count, "retries": retries,
                 "lookup_result": lookup_result,
                 "candidate_count": len(results),
@@ -644,6 +695,7 @@ def direct_search_research(
                 "artist_hints": artist_genres,
                 "rejected": rejected,
                 "negative_cache_hit": bool(diagnostics.get("negative_cache_hit")),
+                **telemetry_extra,
             }
             if artist_genres and (lookup_result == "artist_found_no_exact_track" or not results):
                 advisory_hints.append({

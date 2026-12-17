@@ -162,8 +162,10 @@ def _validate_target_paths(source_db: Path | str, target_db: Path | str, *, targ
     if target.exists() and target.stat().st_size > 0:
         try:
             con = sqlite3.connect(target.as_uri() + "?mode=ro", uri=True)
-            tables = {str(r[0]) for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            con.close()
+            try:
+                tables = {str(r[0]) for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            finally:
+                con.close()
         except sqlite3.Error as exc:
             raise MigrationError(f"Existing target is unreadable: {exc}") from exc
         if "tracks" in tables or ("schema_migrations" in tables and "db_identity" not in tables):
@@ -409,26 +411,36 @@ def migrate_legacy(
                 conn.execute("UPDATE migration_runs SET status='running', updated_utc=? WHERE run_id=?", (utc_iso(), run_id))
         # Keep completed-step ledger rows; individual steps rebuild their own rows idempotently on resume.
 
-    # Preload legacy data once (read-only).
-    legacy_tracks = _load_legacy_rows(src, "tracks")
-    legacy_root_membership = _load_legacy_rows(src, "root_membership")
-    legacy_candidates = _load_legacy_rows(src, "candidates")
-    prov_rows = {int(r["candidate_id"]): r for r in _load_legacy_rows(src, "candidate_provenance")}
-    legacy_decisions = _load_legacy_rows(src, "field_decisions")
-    legacy_locks = _load_legacy_rows(src, "manual_field_locks")
-    legacy_conflicts = _load_legacy_rows(src, "metadata_conflicts")
-    legacy_artist_rules = _load_legacy_rows(src, "artist_rules")
-    legacy_hdrr_artists = _load_legacy_rows(src, "hdrr_artists")
-    legacy_hdrr_tracks = _load_legacy_rows(src, "hdrr_tracks")
-    legacy_hdrr_artist_tracks = _load_legacy_rows(src, "hdrr_artist_tracks")
-    legacy_hdrr_neg = _load_legacy_rows(src, "hdrr_negative_lookups")
-    legacy_provider_cache = _load_legacy_rows(src, "provider_cache")
-    legacy_ai_runs = _load_legacy_rows(src, "key_research_runs")
-    legacy_ai_work = _load_legacy_rows(src, "key_research_work")
-    legacy_manifests = _load_legacy_rows(src, "rollback_manifests")
-    legacy_enrichment = _load_legacy_rows(src, "enrichment_work")
-    legacy_process_runs = _load_legacy_rows(src, "process_runs")
-    legacy_acoustic_analyses = _load_legacy_rows(src, "acoustic_analyses")
+    summary: Dict[str, Any] = {}
+
+    # Preload legacy data once (read-only), then close the source connection promptly.
+    try:
+        legacy_tracks = _load_legacy_rows(src, "tracks")
+        legacy_root_membership = _load_legacy_rows(src, "root_membership")
+        legacy_candidates = _load_legacy_rows(src, "candidates")
+        prov_rows = {int(r["candidate_id"]): r for r in _load_legacy_rows(src, "candidate_provenance")}
+        legacy_decisions = _load_legacy_rows(src, "field_decisions")
+        legacy_locks = _load_legacy_rows(src, "manual_field_locks")
+        legacy_conflicts = _load_legacy_rows(src, "metadata_conflicts")
+        legacy_artist_rules = _load_legacy_rows(src, "artist_rules")
+        legacy_hdrr_artists = _load_legacy_rows(src, "hdrr_artists")
+        legacy_hdrr_tracks = _load_legacy_rows(src, "hdrr_tracks")
+        legacy_hdrr_artist_tracks = _load_legacy_rows(src, "hdrr_artist_tracks")
+        legacy_hdrr_neg = _load_legacy_rows(src, "hdrr_negative_lookups")
+        legacy_provider_cache = _load_legacy_rows(src, "provider_cache")
+        legacy_ai_runs = _load_legacy_rows(src, "key_research_runs")
+        legacy_ai_work = _load_legacy_rows(src, "key_research_work")
+        legacy_manifests = _load_legacy_rows(src, "rollback_manifests")
+        legacy_enrichment = _load_legacy_rows(src, "enrichment_work")
+        legacy_process_runs = _load_legacy_rows(src, "process_runs")
+        legacy_acoustic_analyses = _load_legacy_rows(src, "acoustic_analyses")
+
+        # Archive step (external private archive).
+        if archive_dir:
+            manifest = _write_legacy_archive(archive_dir, src, summary)
+            summary["legacy_archive"] = manifest
+    finally:
+        src.close()
 
     # Duplicate IDs / blank IDs fail closed.
     id_counts: Dict[str, int] = {}
@@ -444,13 +456,6 @@ def migrate_legacy(
     orphan_candidates = [c for c in legacy_candidates if str(c.get("file_id") or "") not in file_id_set]
     if orphan_candidates:
         raise MigrationError(f"Legacy source has {len(orphan_candidates)} candidate rows with unknown file IDs; migration holds.")
-
-    summary: Dict[str, Any] = {}
-
-    # Archive step (external private archive).
-    if archive_dir:
-        manifest = _write_legacy_archive(archive_dir, src, summary)
-        summary["legacy_archive"] = manifest
 
     with db.writer() as conn:
         def step_files() -> Dict[str, Any]:

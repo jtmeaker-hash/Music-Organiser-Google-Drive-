@@ -98,13 +98,13 @@ class V3Service:
         identity = self.identity()
         export_root = ""
         export_error = ""
-        export_diag: Dict[str, Any] = {"private_fallback_allowed": False}
+        export_diag: Dict[str, Any] = {"private_fallback_allowed": True}
         try:
             export_root = str(self.config.resolve_export_dir())
             export_diag = {**self.config.export_diagnostics(), "results_dir": export_root}
         except Exception as exc:  # noqa: BLE001 - health must report export diagnostics without crashing
             export_error = str(exc)
-            export_diag = dict(getattr(exc, "diagnostics", {}) or {"error": str(exc), "private_fallback_allowed": False})
+            export_diag = dict(getattr(exc, "diagnostics", {}) or {"error": str(exc), "private_fallback_allowed": True})
         return {
             "app": "MusicVault V3",
             "version": V3_PACKAGE_VERSION,
@@ -113,6 +113,8 @@ class V3Service:
             "config_dir": str(self.config.config_dir),
             "export_root": export_root,
             "export_error": export_error,
+            "export_warning": export_diag.get("warning", ""),
+            "export_recovery_action": export_diag.get("recovery_action", ""),
             "export_diagnostics": export_diag,
             "mutations_enabled": self.config.mutations_enabled,
             "live_drive_authorised": self.config.live_drive_authorised,
@@ -578,7 +580,42 @@ class V3Service:
                 res = resolve_file(conn, fid, permissions=self._permissions(), persist=True, actor=actor)
         return {"ok": True, "file_id": fid, "field": field_name, "action": action, "state": "held", "reason": reason, "resolver": res}
 
-    def resolve(self, *, file_ids: Optional[Sequence[str]] = None, resolve_all: bool = False) -> Dict[str, Any]:
+    def resolve(
+        self,
+        *,
+        file_ids: Optional[Sequence[str]] = None,
+        resolve_all: bool = False,
+        preview: bool = False,
+    ) -> Dict[str, Any]:
+        if preview:
+            # Read-only preview: no DB writes, no cache writes, no network.
+            with self.db(read_only=True) as db:
+                with db.reader() as conn:
+                    if file_ids:
+                        ids = [str(f) for f in file_ids if str(f).strip()]
+                    else:
+                        ids = [str(r[0]) for r in conn.execute("SELECT file_id FROM files ORDER BY file_id").fetchall()]
+                    out: List[Dict[str, Any]] = []
+                    state_counts: Dict[str, Dict[str, int]] = {}
+                    for fid in ids:
+                        one = resolve_file(conn, fid, permissions=self._permissions(), persist=False)
+                        out.append(one)
+                        for field_name, info in (one.get("fields") or {}).items():
+                            st = str(info.get("state") or "missing")
+                            state_counts.setdefault(field_name, {})[st] = state_counts.setdefault(field_name, {}).get(st, 0) + 1
+                    result: Dict[str, Any] = {
+                        "status": "preview",
+                        "mode": "preview",
+                        "preview": True,
+                        "persist": False,
+                        "processed": len(out),
+                        "state_counts": state_counts,
+                        "changed_fields": 0,
+                        "files_with_changes": 0,
+                    }
+                    if file_ids:
+                        result["results"] = out
+                    return result
         with self.db(read_only=False) as db:
             if file_ids:
                 out = []
@@ -607,13 +644,21 @@ class V3Service:
         out_dir: Optional[Path | str] = None,
         cohort: str = "all",
     ) -> Dict[str, Any]:
-        out = self.config.resolve_export_dir(run_stamp, command="reports", cohort=cohort, out_dir=out_dir)
+        from .export import resolve_results_dir
+        out, diag = resolve_results_dir(self.config, out_dir=out_dir)
         with self.db(read_only=True) as db:
             res = export_reports(
                 db, out, run_stamp=run_stamp, cohort=cohort,
                 vault_root_id=self.config.vault_folder_id, source_root_id=self.config.source_folder_id,
             )
         res["printed_path_instruction"] = f"Exports saved automatically to: {res['export_dir']}"
+        res["diagnostics"] = diag
+        res["selected_kind"] = diag.get("selected_kind")
+        res["shared_storage"] = bool(diag.get("selected_shared_storage"))
+        res["device_file_manager_results_path"] = diag.get("device_file_manager_results_path", "")
+        if diag.get("warning"):
+            res["warning"] = diag["warning"]
+            res["recovery_action"] = diag.get("recovery_action", "")
         return res
 
     def stage_local_sheet(self, out_path: Optional[Path | str] = None, run_stamp: Optional[str] = None) -> Dict[str, Any]:
@@ -969,6 +1014,12 @@ class V3Service:
             "statuses": {},
             "provider_attempts": 0,
             "network_attempts": 0,
+            "network_files": 0,
+            "raw_request_count": 0,
+            "direct_http_requests": 0,
+            "retry_http_requests": 0,
+            "provider_invocations": 0,
+            "budget_exhausted": 0,
             "cache_hits": 0,
             "providers_unavailable": 0,
             "providers_skipped_offline": 0,
@@ -989,7 +1040,9 @@ class V3Service:
             summary["statuses"][st] = summary["statuses"].get(st, 0) + 1
             rs = r.get("summary") or {}
             for k in (
-                "provider_attempts", "network_attempts", "cache_hits", "providers_unavailable",
+                "provider_attempts", "network_attempts", "network_files", "raw_request_count",
+                "direct_http_requests", "retry_http_requests", "provider_invocations", "budget_exhausted",
+                "cache_hits", "providers_unavailable",
                 "providers_skipped_offline", "providers_no_match", "provider_errors",
                 "candidates_evaluated", "accepted_or_would_accept", "rejected", "blocked", "advisory_hints",
                 "changed_fields", "files_with_changes",
@@ -999,13 +1052,21 @@ class V3Service:
             for att in r.get("attempts") or []:
                 pname = str(att.get("provider") or "")
                 pr = provider_rollup.setdefault(pname, {
-                    "attempts": 0, "network_attempts": 0, "cache_hits": 0, "request_count": 0,
+                    "attempts": 0, "network_attempts": 0, "network_files": 0, "cache_hits": 0, "request_count": 0,
+                    "raw_request_count": 0, "direct_http_requests": 0, "retry_http_requests": 0,
+                    "provider_invocations": 0, "budget_exhausted": 0,
                     "candidate_count": 0, "unavailable": 0, "skipped_offline": 0, "no_match": 0, "errors": 0, "advisory_hints": 0,
                 })
                 pr["attempts"] += 1
                 pr["network_attempts"] += 1 if att.get("network_attempted") else 0
+                pr["network_files"] += 1 if att.get("network_attempted") else 0
                 pr["cache_hits"] += 1 if att.get("cache_hit") else 0
                 pr["request_count"] += int(att.get("request_count") or 0)
+                pr["raw_request_count"] += int(att.get("raw_request_count", att.get("request_count", 0)) or 0)
+                pr["direct_http_requests"] += int(att.get("direct_http_requests") or 0)
+                pr["retry_http_requests"] += int(att.get("retry_http_requests") or 0)
+                pr["provider_invocations"] += int(att.get("provider_invocations") or 0)
+                pr["budget_exhausted"] += 1 if att.get("budget_exhausted") else 0
                 pr["candidate_count"] += int(att.get("candidate_count") or 0)
                 st_att = str(att.get("status") or "")
                 if st_att == "unavailable": pr["unavailable"] += 1

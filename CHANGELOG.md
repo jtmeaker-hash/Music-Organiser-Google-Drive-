@@ -1,5 +1,35 @@
 # Changelog
 
+## v3.0.2 Operational Hotfix (`release/v3.0.2`)
+
+Hotfix on verified `release/v3.0.1` (`bdd378a998c37649f6f97bcf2fa713e26e43be4a`). No production DB,
+production Sheet, Drive audio, legacy install, config or token changes. See `docs/V3_0_2_HOTFIX.md`.
+
+### Fixed
+
+- **P0 Android exports**: central resolver rejects rootfs lookalike paths, verifies the real shared
+  Android Downloads mount, preserves private spool fallback with warnings/recovery, and adds
+  `verify-export-location` and `recover-pending-exports`. Versioned default results path is
+  `Download/MusicVault/3.0.2/results`. Persistent host launcher `~/musicvault-v302.sh` binds Android
+  Downloads to `/mnt/android-downloads` without modifying old launchers.
+- **P1 Sheet safety**: placeholder versions (`embedded`) and formula-escaped format differences are
+  preserved during projection diff/resync instead of being overwritten; same-row outbox flush no
+  longer raises a false revision race after writing the revision cell; resume/readback uses the
+  requested scratch title.
+- **P1 resolver parity**: corrected provider attempt/retry/budget telemetry; preview and persist agree
+  on identical existing evidence; deterministic recovery plan and six control traces recorded.
+- **P2 duplicate identity**: read-only candidate classifier holds unverified same-title/artist pairs,
+  preserves version/remix distinctions, treats different artists as nonduplicates, and keeps exact
+  MD5 as byte identity. No automatic delete/move/rename/quarantine/ingest; PCM comparison helper is
+  bounded and documented as NOT RUN for the overnight report.
+- **SQLite hygiene**: close read-only migration/audit/schema connections deterministically, removing
+  test ResourceWarnings.
+
+### Verification
+
+- Targeted v3.0.2 tests pass; full v3 suite: **75 passed, 1 warning** (pre-existing Starlette/httpx deprecation; SQLite ResourceWarnings removed).
+- Real scratch Sheet canary and real default menu export verified; production invariants unchanged.
+
 ## v2.2.10 RC3 Integration Candidate (`candidate/v2210-rc3-serper-integration`)
 
 Offline integration candidate on the verified Sheet authority repair tree

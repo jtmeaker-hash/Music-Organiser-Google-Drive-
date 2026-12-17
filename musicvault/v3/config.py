@@ -188,7 +188,7 @@ class V3Config:
         return out
 
     def export_diagnostics(self, out_dir: Optional[Path | str] = None) -> Dict[str, Any]:
-        """Return per-candidate writability diagnostics (no private fallback)."""
+        """Return per-candidate writability/shared-mount diagnostics including spool fallback state."""
         from .export import export_diagnostics
         return export_diagnostics(self, out_dir=out_dir)
 
@@ -201,11 +201,12 @@ class V3Config:
         out_dir: Optional[Path | str] = None,
         candidate_roots: Any = None,
     ) -> Path:
-        """Resolve the accessible shared-storage results directory.
+        """Resolve the accessible results directory.
 
-        Returns ``<root>/MusicVault/<version>/results``.  Files written there use
-        unique command/run/date/time/cohort filenames.  No silent fallback to the
-        private V3 config directory is permitted.
+        Returns ``<root>/MusicVault/<version>/results``.  A verified Android
+        shared mount is preferred; otherwise files are preserved in a clearly
+        labelled private spool with a warning and recovery command.  Explicit
+        overrides are normalized and validated, never silently replaced.
         """
         from .export import resolve_results_dir
         results, _diag = resolve_results_dir(self, out_dir=out_dir, candidate_roots=candidate_roots)

@@ -240,6 +240,8 @@ def validate_target_sheet_id(spreadsheet_id: str, *, legacy_sheet_id: str = LEGA
 
 
 MAX_CANARY_SHEET_IDS = 5
+SCRATCH_CANARY_TITLE_PREFIX = "MusicVault v3.0.2 SCRATCH CANARY"
+PLACEHOLDER_VERSION_VALUES = {"", "embedded", "filename", "sheet", "folder", "tag", "local_tag", "unknown"}
 
 
 def _normalise_canary_sheet_ids(exact_file_ids: Optional[Sequence[str]]) -> Optional[List[str]]:
@@ -271,6 +273,8 @@ class SheetProjectionRow:
     field_reasons: Dict[str, str]
     locks: Dict[str, str]
     revision: int
+    version_stored: str = ""
+    version_placeholder: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -373,11 +377,13 @@ def build_projection_rows(db: V3Database) -> List[SheetProjectionRow]:
         if org_row:
             rev_candidates.append(int(org_row.get("revision") or 1))
         revision = max(rev_candidates)
+        stored_version = str(fr.get("embedded_version") or "")
+        version_placeholder = stored_version.strip().lower() in PLACEHOLDER_VERSION_VALUES
         row_values = {
             "file_id": fid,
             "artist": str(fr.get("embedded_artist") or ""),
             "title": str(fr.get("embedded_title") or ""),
-            "version": effective_version_label(fr.get("embedded_version"), fr.get("embedded_title")),
+            "version": effective_version_label(stored_version, fr.get("embedded_title")),
             "original_filename": str(fr.get("file_name") or ""),
             "genre": vals["genre"],
             "subgenre": vals["subgenre"],
@@ -398,8 +404,141 @@ def build_projection_rows(db: V3Database) -> List[SheetProjectionRow]:
             "projected_route": projected_route,
             "hold_reasons": " ; ".join(hold_parts)[:1200],
         }
-        rows.append(SheetProjectionRow(file_id=fid, values=row_values, field_states=states, field_reasons=reasons, locks=lock_vals, revision=revision))
+        rows.append(SheetProjectionRow(
+            file_id=fid, values=row_values, field_states=states, field_reasons=reasons,
+            locks=lock_vals, revision=revision, version_stored=stored_version,
+            version_placeholder=version_placeholder,
+        ))
     return rows
+
+
+def _unformula_value(value: Any) -> Any:
+    return _unformula(value) if isinstance(value, str) else value
+
+
+def classify_engine_cell_change(
+    row: SheetProjectionRow, key: str, current_raw: Any, desired: Any
+) -> str:
+    """Classify a non-editable Sheet cell diff without forcing placeholder overwrites.
+
+    Returns one of: no_difference, placeholder_version_preserved,
+    meaningful_sheet_version_preserved, semantic.
+    """
+    cur_eff = _unformula_value(current_raw)
+    des_eff = _unformula_value(desired)
+    if _val_str(cur_eff) == _val_str(des_eff):
+        return "no_difference"
+    if key == "version":
+        cur_s = str(cur_eff if cur_eff is not None else "").strip()
+        placeholder_row = bool(
+            row.version_placeholder
+            or str(row.version_stored or "").strip().lower() in PLACEHOLDER_VERSION_VALUES
+        )
+        if cur_s == "" or cur_s.lower() in PLACEHOLDER_VERSION_VALUES:
+            return "placeholder_version_preserved"
+        if placeholder_row:
+            return "meaningful_sheet_version_preserved"
+    return "semantic"
+
+
+def projection_diff_report(db: V3Database, sheet_values: Sequence[Sequence[Any]]) -> Dict[str, Any]:
+    """Build a concise, exact-ID diff report with classification counts before/after."""
+    rows = build_projection_rows(db)
+    layout = _header_layout(
+        sheet_values, headers=HEADERS, header_to_key=HEADER_TO_KEY, tab=TAB_TRACKS,
+        duplicate_prefix="duplicate_drive_id_in_sheet",
+    )
+    sheet_by_id = layout["by_id"]
+    col_map = layout["col_map"]
+    counts: Dict[str, int] = {}
+    by_key: Dict[str, Dict[str, int]] = {}
+    diffs: List[Dict[str, Any]] = []
+    sheet_versions: Dict[str, int] = {}
+    revisions: Dict[str, int] = {}
+    missing_ids = sorted(set(r.file_id for r in rows) - set(sheet_by_id))
+    extra_ids = sorted(set(sheet_by_id) - set(r.file_id for r in rows))
+    editable_keys = {c["key"] for c in COLUMNS if c["editable"]}
+    with db.reader() as conn:
+        observed_rev = {
+            str(r["file_id"]): str(r["last_observed_value"])
+            for r in conn.execute("SELECT file_id, last_observed_value FROM sync_state WHERE column_name='revision'").fetchall()
+        }
+    for row in rows:
+        if row.file_id not in sheet_by_id:
+            continue
+        ridx, srow = sheet_by_id[row.file_id]
+        sv = str(srow[col_map["version"]] if len(srow) > col_map["version"] else "")
+        sheet_versions[sv] = sheet_versions.get(sv, 0) + 1
+        raw_rev = str(srow[col_map["revision"]] if len(srow) > col_map["revision"] else "")
+        revisions[raw_rev] = revisions.get(raw_rev, 0) + 1
+        try:
+            sheet_obs_rev = int(float(raw_rev)) if raw_rev.strip() else 0
+        except Exception:
+            sheet_obs_rev = 0
+        for key in HEADERS_KEYS_FOR_SYNC:
+            if key in ("file_id",):
+                continue
+            desired: Any = row.values.get(key, "")
+            if key == "revision":
+                desired = max(int(row.revision), int(observed_rev.get(row.file_id, sheet_obs_rev) or sheet_obs_rev), sheet_obs_rev)
+            current_raw = srow[col_map[key]] if len(srow) > col_map[key] else ""
+            if key in editable_keys:
+                try:
+                    current_cmp, _ = _parse_value(key, current_raw)
+                except Exception:
+                    current_cmp = _unformula_value(current_raw)
+                desired_cmp = int(desired) if key == "bpm" and desired not in ("", None) else desired
+                if _val_str(current_cmp) == _val_str(desired_cmp):
+                    continue
+                cls = "semantic_editable_diff"
+            else:
+                cur_eff = _unformula_value(current_raw)
+                des_eff = _unformula_value(desired)
+                if _val_str(cur_eff) == _val_str(des_eff):
+                    # A raw representation difference (for example a formula-
+                    # escaped leading apostrophe) is not a semantic change and
+                    # must never be overwritten; keep it in the report by ID.
+                    if _val_str(current_raw) != _val_str(desired):
+                        cls = "format_normalization_ignored"
+                        counts[cls] = counts.get(cls, 0) + 1
+                        bk = by_key.setdefault(key, {})
+                        bk[cls] = bk.get(cls, 0) + 1
+                        diffs.append({
+                            "file_id": row.file_id, "row": ridx, "key": key,
+                            "classification": cls, "current_raw": current_raw,
+                            "current_effective": cur_eff,
+                            "projected": desired, "stored_version": row.version_stored,
+                            "sheet_revision": sheet_obs_rev, "db_projection_revision": row.revision,
+                        })
+                    continue
+                cls = classify_engine_cell_change(row, key, current_raw, desired)
+                if cls == "no_difference":
+                    continue
+            counts[cls] = counts.get(cls, 0) + 1
+            bk = by_key.setdefault(key, {})
+            bk[cls] = bk.get(cls, 0) + 1
+            diffs.append({
+                "file_id": row.file_id, "row": ridx, "key": key,
+                "classification": cls, "current_raw": current_raw,
+                "current_effective": _unformula_value(current_raw),
+                "projected": desired, "stored_version": row.version_stored,
+                "sheet_revision": sheet_obs_rev, "db_projection_revision": row.revision,
+            })
+    return {
+        "counts": counts,
+        "by_key": by_key,
+        "total_diffs": len(diffs),
+        "semantic_diffs": counts.get("semantic", 0) + counts.get("semantic_editable_diff", 0),
+        "placeholder_version_preserved": counts.get("placeholder_version_preserved", 0),
+        "format_normalization_ignored": counts.get("format_normalization_ignored", 0),
+        "before": {
+            "sheet_version_distribution": sheet_versions,
+            "sheet_revision_distribution": revisions,
+            "missing_ids": missing_ids[:50],
+            "extra_ids": extra_ids[:50],
+        },
+        "diffs": diffs,
+    }
 
 
 def projection_grid(rows: Sequence[SheetProjectionRow]) -> List[List[Any]]:
@@ -967,7 +1106,7 @@ class GoogleSheetTransport:
         return self._sheets, self._drive
 
     def create_spreadsheet(self, title: str, parent_folder_id: str = "") -> Dict[str, Any]:
-        if title != TITLE:
+        if title != TITLE and not str(title).startswith(SCRATCH_CANARY_TITLE_PREFIX):
             raise SheetV2Hold("sheet_title_must_match_owner_title")
         sheets, drive = self._services()
         body = {
@@ -1125,6 +1264,7 @@ def _resync_existing_sheet_v2(
     *,
     legacy_sheet_id: str = LEGACY_SHEET_ID,
     batch_size: int = 100,
+    expected_title: str = TITLE,
 ) -> Dict[str, Any]:
     """Incrementally reconcile an existing Sheet V2 with the DB using exact IDs and CAS.
 
@@ -1137,7 +1277,7 @@ def _resync_existing_sheet_v2(
     validate_target_sheet_id(spreadsheet_id, legacy_sheet_id=legacy_sheet_id)
     batch_size = max(1, min(int(batch_size or 100), 500))
     info = transport.get_spreadsheet(spreadsheet_id)
-    if str(info.get("title") or "") != TITLE:
+    if str(info.get("title") or "") != str(expected_title or TITLE):
         raise SheetV2Hold("existing_sheet_title_mismatch")
     tabs = set(info.get("tabs") or [])
     if not all(t in tabs for t in REQUIRED_TABS + [TAB_SYSTEM_LISTS]):
@@ -1174,6 +1314,7 @@ def _resync_existing_sheet_v2(
                 editable_db_diffs += 1
     # 1) Engine-owned Tracks cells: exact-ID CAS batches, journal and readback.
     tracks_changes: List[Dict[str, Any]] = []
+    preserved_noop: Dict[str, int] = {}
     for r, g in zip(rows, grid):
         if r.file_id not in sheet_by_id:
             continue
@@ -1186,6 +1327,10 @@ def _resync_existing_sheet_v2(
             sheet_ci = col_map[key]
             current_raw = srow[sheet_ci] if len(srow) > sheet_ci else ""
             if _val_str(current_raw) == _val_str(desired):
+                continue
+            cls = classify_engine_cell_change(r, key, current_raw, desired)
+            if cls != "semantic":
+                preserved_noop[cls] = preserved_noop.get(cls, 0) + 1
                 continue
             tracks_changes.append({
                 "file_id": r.file_id, "row": ridx, "col": sheet_ci, "key": key,
@@ -1316,8 +1461,11 @@ def _resync_existing_sheet_v2(
                 continue
             sheet_ci = col_map2[key]
             cur = srow[sheet_ci] if len(srow) > sheet_ci else ""
-            if _val_str(cur) != _val_str(g[ci]):
+            cls = classify_engine_cell_change(r, key, cur, g[ci])
+            if cls == "semantic":
                 engine_remaining += 1
+            elif cls != "no_difference":
+                preserved_noop[cls] = preserved_noop.get(cls, 0) + 1
     org_back_res = transport.get_values(spreadsheet_id, [f"'{TAB_ORGANISATION}'!A1:Z{max(2, len(org_grid) + 100)}"])
     org_back = list(org_back_res.values())[0] if org_back_res else []
     org_layout2 = _header_layout(
@@ -1387,7 +1535,7 @@ def _resync_existing_sheet_v2(
                 )
                 state_rows += 1
         state_changed = conn.total_changes - before_changes
-    report = verify_sheet_readback(transport, spreadsheet_id, expected_rows=len(rows))
+    report = verify_sheet_readback(transport, spreadsheet_id, expected_rows=len(rows), expected_title=expected_title)
     parity_ok = (
         editable_changed_after == 0 and engine_remaining == 0 and org_remaining == 0
         and all(int(v["diffs"]) == 0 for v in support.values())
@@ -1404,6 +1552,7 @@ def _resync_existing_sheet_v2(
         "editable_cells_changed_by_resync": editable_changed_after,
         "extra_tracks_rows_preserved": len(extra_ids),
         "extra_tracks_row_ids": extra_ids[:20],
+        "tracks_non_semantic_cells_preserved": preserved_noop,
         "organisation_rows_total": len(org_desired),
         "organisation_rows_updated": len({c["file_id"] for c in org_changes}),
         "organisation_cells_applied": org_applied,
@@ -1427,10 +1576,12 @@ def ensure_sheet_v2(
     title: str = TITLE,
     parent_folder_id: str = "",
     write_rows: bool = True,
+    allow_scratch_canary_title: bool = False,
 ) -> Dict[str, Any]:
     """Resume an existing V3 staging sheet or create a distinct new one (never legacy)."""
     if title != TITLE:
-        raise SheetV2Hold("sheet_title_must_match_owner_title")
+        if not (allow_scratch_canary_title and str(title).startswith(SCRATCH_CANARY_TITLE_PREFIX)):
+            raise SheetV2Hold("sheet_title_must_match_owner_title")
     legacy_id = str(getattr(config, "legacy_sheet_id", LEGACY_SHEET_ID) or LEGACY_SHEET_ID)
     existing_id = ""
     try:
@@ -1463,6 +1614,7 @@ def ensure_sheet_v2(
     if not created and all(t in (info.get("tabs") or []) for t in REQUIRED_TABS + [TAB_SYSTEM_LISTS]):
         resync = _resync_existing_sheet_v2(
             db, transport, sid, rows, legacy_sheet_id=legacy_id, batch_size=400,
+            expected_title=title,
         )
         report = resync.get("readback") or {}
         return {
@@ -1545,7 +1697,7 @@ def ensure_sheet_v2(
                        VALUES (?,?,?,?,?,?,?,?)""",
                     (sid, TAB_TRACKS, row.file_id, key, str(val), typ, int(row.revision), now),
                 )
-    report = verify_sheet_readback(transport, sid, expected_rows=len(rows))
+    report = verify_sheet_readback(transport, sid, expected_rows=len(rows), expected_title=title)
     return {
         "status": "completed" if report["ok"] else "hold",
         "spreadsheet_id": sid,
@@ -1668,7 +1820,7 @@ def _build_system_data_grid(db: V3Database, config: Any, spreadsheet_id: str, to
     return grid
 
 
-def verify_sheet_readback(transport: SheetTransport, spreadsheet_id: str, *, expected_rows: int) -> Dict[str, Any]:
+def verify_sheet_readback(transport: SheetTransport, spreadsheet_id: str, *, expected_rows: int, expected_title: str = TITLE) -> Dict[str, Any]:
     """Verify row count, exact unique IDs, typed BPM, validations and formulas by readback."""
     validate_target_sheet_id(spreadsheet_id)
     info = transport.get_spreadsheet(spreadsheet_id)
@@ -1711,7 +1863,7 @@ def verify_sheet_readback(transport: SheetTransport, spreadsheet_id: str, *, exp
     dash_rows = list(dash_vals.values())[0] if dash_vals else []
     dash_formulas = [str(r[1]) for r in dash_rows[2:] if len(r) > 1 and str(r[1]).startswith("=")]
     checks = [
-        {"name": "title_exact", "ok": str(info.get("title") or "") == TITLE, "detail": info.get("title")},
+        {"name": "title_exact", "ok": str(info.get("title") or "") == expected_title, "detail": info.get("title")},
         {"name": "required_tabs", "ok": all(t in (info.get("tabs") or []) for t in REQUIRED_TABS), "detail": info.get("tabs")},
         {"name": "row_count_matches", "ok": len(ids) == int(expected_rows), "detail": {"readback_rows": len(ids), "expected": expected_rows}},
         {"name": "unique_exact_drive_ids", "ok": len(ids) == len(set(ids)), "detail": {"rows": len(ids), "unique": len(set(ids))}},
@@ -1755,9 +1907,10 @@ def _parse_value(key: str, raw: Any) -> Tuple[Any, str]:
         return str(raw).upper(), "string"
     if isinstance(raw, (int, float)):
         return raw, "number"
-    text = str(raw or "")
-    if key in ("artist", "title", "version", "original_filename", "notes"):
-        text = _unformula(text)
+    # Sheets FORMULA/RAW reads return the leading apostrophe used for formula
+    # safety.  All text cells (including protected actual_location/projected_route/
+    # hold_reasons) must compare by effective value, never by that escape prefix.
+    text = _unformula(str(raw if raw is not None else ""))
     return text, "string"
 
 
@@ -1811,6 +1964,9 @@ def enqueue_projection_diff(db: V3Database, transport: SheetTransport, spreadshe
         )
     enqueued = 0
     preserved = 0
+    format_noops = 0
+    placeholder_version_noops = 0
+    meaningful_version_noops = 0
     now = utc_iso()
     with db.writer() as conn:
         for row in rows:
@@ -1833,6 +1989,22 @@ def enqueue_projection_diff(db: V3Database, transport: SheetTransport, spreadshe
                     desired = max(int(row.revision), sheet_obs_rev)
                 current_raw = srow[col_map[key]] if len(srow) > col_map[key] else ""
                 current_val, _typ = _parse_value(key, current_raw)
+                editable_col = bool(COLUMNS[KEY_TO_COL[key]]["editable"])
+                if not editable_col and key != "revision":
+                    if _val_str(_unformula_value(current_raw)) == _val_str(_unformula_value(desired)):
+                        if _val_str(current_raw) != _val_str(desired):
+                            format_noops += 1
+                        continue
+                    cls = classify_engine_cell_change(row, key, current_raw, desired)
+                    if cls == "no_difference":
+                        format_noops += 1
+                        continue
+                    if cls == "placeholder_version_preserved":
+                        placeholder_version_noops += 1
+                        continue
+                    if cls == "meaningful_sheet_version_preserved":
+                        meaningful_version_noops += 1
+                        continue
                 # Never auto-clear non-empty user values when resolver is missing/held/candidate.
                 if key in ("genre", "subgenre", "bpm", "key") and not desired and current_val not in ("", None):
                     if row.field_states.get(key) not in ("accepted", "verified", "manual"):
@@ -1902,7 +2074,14 @@ def enqueue_projection_diff(db: V3Database, transport: SheetTransport, spreadshe
                         (spreadsheet_id, TAB_TRACKS, row.file_id, key, str(val), typ, int(row.revision), utc_iso()),
                     )
         appended = len(missing_new)
-    return {"enqueued": enqueued, "preserved_user_values": preserved, "appended_rows": appended}
+    return {
+        "enqueued": enqueued,
+        "preserved_user_values": preserved,
+        "appended_rows": appended,
+        "format_normalization_ignored": format_noops,
+        "placeholder_version_preserved": placeholder_version_noops,
+        "meaningful_sheet_version_preserved": meaningful_version_noops,
+    }
 
 
 def flush_outbox(
@@ -2013,6 +2192,36 @@ def flush_outbox(
             cidx = col_map[key]
             current_raw = srow[cidx] if len(srow) > cidx else ""
             current_val, _ = _parse_value(key, current_raw)
+            # Detect a row revision race between preview/enqueue and flush.
+            # The Sheets API has no multi-cell atomic CAS; re-read + conflict hold
+            # is the strongest safe behavior and is never claimed as atomic CAS.
+            if key != "revision":
+                with db.reader() as rconn:
+                    rev_obs_row = rconn.execute(
+                        "SELECT last_observed_value FROM sync_state WHERE spreadsheet_id=? AND tab_name=? AND file_id=? AND column_name='revision'",
+                        (spreadsheet_id, TAB_TRACKS, fid),
+                    ).fetchone()
+                if rev_obs_row is not None:
+                    try:
+                        obs_rev = int(float(str(rev_obs_row["last_observed_value"] or "").strip() or "0"))
+                    except Exception:
+                        obs_rev = 0
+                    if obs_rev:
+                        try:
+                            cur_rev = _strict_sheet_revision(srow, col_map["revision"])
+                        except Exception:
+                            cur_rev = None
+                        if cur_rev is None or cur_rev != obs_rev:
+                            with db.writer() as conn:
+                                conn.execute("UPDATE sync_outbox SET status='conflict', updated_utc=? WHERE outbox_id=?", (utc_iso(), oid))
+                                conn.execute(
+                                    """INSERT INTO sheet_edit_journal(spreadsheet_id, tab_name, row_file_id, column_name, old_value_json,
+                                       new_value_json, command_type, revision, actor, result, detail_json, created_utc)
+                                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                    (spreadsheet_id, TAB_TRACKS, fid, key, canonical_json(current_raw), canonical_json(desired), "outbox_projection", int(item["expected_revision"]), "sync", "conflict", canonical_json({"reason": "revision_changed_before_flush", "observed_revision": obs_rev, "current_revision": cur_rev}), utc_iso()),
+                                )
+                            conflicts += 1
+                            continue
             if key in ("genre", "subgenre", "bpm", "key") and not desired and current_val not in ("", None):
                 with db.writer() as conn:
                     conn.execute("UPDATE sync_outbox SET status='cancelled', updated_utc=? WHERE outbox_id=?", (utc_iso(), oid))
@@ -2068,6 +2277,13 @@ def flush_outbox(
                 got_val = list(readback.values())[0][0][0] if readback and list(readback.values())[0] and list(readback.values())[0][0] else ""
                 if str(got_val) != str(desired_cell):
                     raise SheetV2Hold("outbox_readback_mismatch")
+                # Keep the in-memory row snapshot current for later cells of the
+                # same row in this batch.  Real Sheets get_values returns copies,
+                # so without this a revision write makes subsequent engine cells
+                # look like an external revision race.
+                if len(srow) <= cidx:
+                    srow.extend([""] * (cidx + 1 - len(srow)))
+                srow[cidx] = got_val
                 with db.writer() as conn:
                     conn.execute("UPDATE sync_outbox SET status='applied', updated_utc=? WHERE outbox_id=?", (utc_iso(), oid))
                     typ = "number" if isinstance(desired, int) and not isinstance(desired, bool) else ("empty" if desired in ("", None) else "string")

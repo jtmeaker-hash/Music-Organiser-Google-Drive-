@@ -377,7 +377,7 @@ def test_service_research_modes_no_write_preview_confirm_gated_persist_and_journ
     assert exp and Path(exp["files"]["research_summary_json"]).exists()
     assert Path(exp["files"]["research_summary_csv"]).exists()
     assert "pytest_preview" in Path(exp["files"]["research_summary_json"]).name
-    assert "/MusicVault/3.0.1/results" in exp["export_dir"]
+    assert f"/MusicVault/{V3_PACKAGE_VERSION}/results" in exp["export_dir"]
 
     # Persist requires explicit confirmation; rejected call makes no changes.
     with pytest.raises(V3ServiceHold, match="confirm_persist"):
@@ -541,10 +541,11 @@ def test_export_resolution_diagnostics_unique_atomic_no_overwrite_and_health(tmp
         ("missing_root", tmp_path / "does_not_exist", False),
         ("shared_downloads", tmp_path / "shared_downloads", False),
     ])
-    assert diag["selected_root"] == str((tmp_path / "shared_downloads").resolve())
-    assert diag["private_fallback_allowed"] is False and any(c["selected"] for c in diag["candidates"])
+    assert diag["selected_root"] == str(tmp_path / "shared_downloads")
+    assert diag["private_fallback_allowed"] is True and any(c["selected"] for c in diag["candidates"])
+    assert diag["shared_storage_selected"] is False  # temp test dir is not an Android shared mount
     results_dir, _ = resolve_results_dir(cfg, out_dir=tmp_path / "explicit_exports")
-    assert results_dir == (tmp_path / "explicit_exports" / "MusicVault" / V3_PACKAGE_VERSION / "results").resolve()
+    assert results_dir == (tmp_path / "explicit_exports" / "MusicVault" / V3_PACKAGE_VERSION / "results")
     p1 = write_json_unique(results_dir, "dashboard", {"n": 1}, run_stamp="run-2026", cohort="cohort-x")
     p2 = write_json_unique(results_dir, "dashboard", {"n": 2}, run_stamp="run-2026", cohort="cohort-x")
     assert p1 != p2 and p1.exists() and p2.exists()
@@ -602,4 +603,4 @@ def test_installer_help_dry_run_and_preservation_checks(tmp_path):
     assert not (home / ".config" / "musicvault-v3").exists()
     assert not any(home.rglob(".env"))
     detect = subprocess.run(["bash", str(installer), "--detect-only"], capture_output=True, text=True, timeout=30, env=env, cwd=repo_root)
-    assert detect.returncode == 0 and "CHECKOUT_DIR=" in detect.stdout and "EXPECTED_VERSION=3.0.1" in detect.stdout
+    assert detect.returncode == 0 and "CHECKOUT_DIR=" in detect.stdout and f"EXPECTED_VERSION={V3_PACKAGE_VERSION}" in detect.stdout

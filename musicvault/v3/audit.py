@@ -51,9 +51,9 @@ def snapshot_sqlite(source_db: Path | str, dest_path: Path | str, *, manifest_pa
                 )
             ]
             counts = {t: int(dst_conn.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0]) for t in tables}
-            src_conn.close()
         finally:
             dst_conn.close()
+            src_conn.close()
     except sqlite3.OperationalError as exc:
         if tmp_dest.exists():
             tmp_dest.unlink()

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# MusicVault v3.0.1 — Automated Dependency & Installation Script (no acoustic dependencies)
+# MusicVault v3.0.2 — Automated Dependency & Installation Script (no acoustic dependencies)
 # Supports: Debian/Ubuntu (including Termux PRoot) and Native Termux on Android
 # Preserves existing config/DB/locks and never edits owner data.
 # ==============================================================================

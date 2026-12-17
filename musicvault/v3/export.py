@@ -1,17 +1,20 @@
 """Accessible export location resolution and atomic no-overwrite writes.
 
-Automatic exports must land in an accessible shared-storage Downloads location
-(``<root>/MusicVault/<version>/results``).  There is deliberately no silent
-fallback to the private V3 config directory: callers get an actionable error
-with per-candidate diagnostics and can pass ``--out-dir`` or set
-``MUSICVAULT_EXPORT_ROOT`` / ``V3_EXPORT_ROOT`` explicitly.
+Automatic exports land in a verified shared Android Downloads mount at
+``<root>/MusicVault/<version>/results``.  Guest-visible rootfs lookalikes
+(including ``~/storage/downloads``) are never classified as shared storage.
+When no shared Android mount exists and no explicit override is given, results
+are preserved in a clearly labelled private spool with a warning and a
+one-command recovery path; a private spool is never labelled as shared.
 """
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import os
+import re
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -74,32 +77,108 @@ def _probe_dir(path: Path, *, create: bool) -> Dict[str, Any]:
     return info
 
 
-def _is_shared_root(path: Path) -> bool:
-    low = str(path).replace("\\", "/").lower()
-    return any(token in low for token in ("/storage/downloads", "/sdcard/download", "/storage/emulated", "/downloads"))
+ANDROID_SHARED_MOUNTS: Tuple[Tuple[str, Path], ...] = (
+    ("android_mnt_downloads", Path("/mnt/android-downloads")),
+    ("android_emulated_download", Path("/storage/emulated/0/Download")),
+    ("android_sdcard_download", Path("/sdcard/Download")),
+    ("android_primary_download", Path("/storage/self/primary/Download")),
+)
+ANDROID_CANONICAL_MOUNT = "/mnt/android-downloads"
+DEVICE_FILE_MANAGER_PATH = "/storage/emulated/0/Download"
+RECOVERY_INSTRUCTION = (
+    "After the Android shared Downloads bind is available, run "
+    "`musicvault v3 recover-pending-exports` (or the menu option 'Recover pending exports'), "
+    "or launch with `~/musicvault-v302.sh` which binds /storage/emulated/0/Download to "
+    f"{ANDROID_CANONICAL_MOUNT}."
+)
+EXPLICIT_LABELS = {"explicit_out_dir", "config_or_env_export_root", "env_export_root", "explicit_override"}
+_VERSION_COMPONENT_RE = re.compile(r"^\d+(?:\.\d+)+(?:[-+._A-Za-z0-9]*)?$")
+
+
+def _normalize_export_root(raw: Path | str) -> Path:
+    """Normalize a user-supplied root so MusicVault/<version>/results is not duplicated."""
+    p = Path(raw).expanduser()
+    parts = list(p.parts)
+    if len(parts) >= 2 and parts[-1].lower() == "results":
+        prev = parts[-2]
+        if prev.lower() == "musicvault" or _VERSION_COMPONENT_RE.match(prev):
+            parts.pop()
+    if (
+        len(parts) >= 2
+        and _VERSION_COMPONENT_RE.match(parts[-1])
+        and parts[-2].lower() == "musicvault"
+    ):
+        parts.pop()
+    if len(parts) >= 2 and parts[-1].lower() == "musicvault":
+        parts.pop()
+    return Path(*parts) if parts else p
+
+
+def _is_shared_mount(path: Path) -> bool:
+    """Return True only when path is a real Android shared-storage mount.
+
+    Guest-created lookalikes under the PRoot rootfs share the root filesystem
+    device and are rejected.  Symlinks are resolved by stat, but the path must
+    still identify the host shared storage (different st_dev from root, or the
+    same file as the Android host path via /proc/<pid>/root).
+    """
+    p = Path(path).expanduser()
+    try:
+        if not p.is_dir():
+            return False
+        st = os.stat(p)
+        try:
+            root_st = os.stat("/")
+            if st.st_dev != root_st.st_dev:
+                return True
+        except OSError:
+            pass
+        for pid in ("1", "self"):
+            try:
+                host_view = Path(f"/proc/{pid}/root") / str(p).lstrip("/")
+                if host_view.exists() and os.path.samefile(p, host_view):
+                    return True
+            except OSError:
+                continue
+        return False
+    except OSError:
+        return False
+
+
+def _matches_android_shared_root(path: Path) -> bool:
+    p = Path(path).expanduser()
+    for _label, known in ANDROID_SHARED_MOUNTS:
+        try:
+            if p.exists() and known.exists() and os.path.samefile(p, known) and _is_shared_mount(known):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _private_spool_root(config: Any) -> Path:
+    cfg_dir = getattr(config, "config_dir", None) if config is not None else None
+    if cfg_dir is None:
+        cfg_dir = Path.home() / ".config" / "musicvault-v3"
+    return Path(cfg_dir).expanduser() / "export_spool"
 
 
 def _default_candidates(config: Any, out_dir: Optional[Path | str]) -> List[Tuple[str, Path, bool]]:
     candidates: List[Tuple[str, Path, bool]] = []
     if out_dir:
-        candidates.append(("explicit_out_dir", Path(out_dir), True))
+        candidates.append(("explicit_out_dir", _normalize_export_root(out_dir), True))
     cfg_root = ""
     if config is not None:
         cfg_root = str(config.get("V3_EXPORT_ROOT", "") or "").strip()
     env_root = str(os.environ.get("MUSICVAULT_EXPORT_ROOT", "") or "").strip()
     if cfg_root:
-        candidates.append(("config_or_env_export_root", Path(cfg_root), True))
+        candidates.append(("config_or_env_export_root", _normalize_export_root(cfg_root), True))
     if env_root and env_root != cfg_root:
-        candidates.append(("env_export_root", Path(env_root), True))
-    home = Path.home()
-    for label, path in (
-        ("termux_shared_downloads", home / "storage" / "downloads"),
-        ("android_sdcard_download", Path("/sdcard/Download")),
-        ("android_emulated_download", Path("/storage/emulated/0/Download")),
-        ("user_downloads", home / "Downloads"),
-    ):
+        candidates.append(("env_export_root", _normalize_export_root(env_root), True))
+    for label, path in ANDROID_SHARED_MOUNTS:
         candidates.append((label, path, False))
-    # De-duplicate while preserving precedence.
+    # De-duplicate while preserving precedence.  Never include $HOME/storage/downloads
+    # or other rootfs lookalikes as automatic shared candidates.
     out: List[Tuple[str, Path, bool]] = []
     seen = set()
     for label, path, create in candidates:
@@ -117,26 +196,112 @@ def export_diagnostics(
     *,
     candidate_roots: Optional[Sequence[Tuple[str, Path, bool]]] = None,
 ) -> Dict[str, Any]:
-    """Inspect all export root candidates without falling back to private paths."""
-    raw = list(candidate_roots) if candidate_roots is not None else _default_candidates(config, out_dir)
+    """Inspect export root candidates and mark only real Android mounts as shared."""
+    custom = candidate_roots is not None
+    raw = list(candidate_roots) if custom else _default_candidates(config, out_dir)
     candidates: List[Dict[str, Any]] = []
     selected = ""
+    selected_info: Dict[str, Any] = {}
+    explicit_present = False
     for label, path, create in raw:
-        info = _probe_dir(Path(path), create=bool(create))
+        p = Path(path).expanduser()
+        is_explicit = bool(create) or label in EXPLICIT_LABELS
+        if is_explicit and label in EXPLICIT_LABELS:
+            p = _normalize_export_root(p)
+        if is_explicit:
+            explicit_present = True
+        info = _probe_dir(p, create=bool(create))
         info["source"] = label
-        info["explicit"] = bool(create)
-        info["shared_storage"] = _is_shared_root(Path(path))
+        info["explicit"] = is_explicit
+        # A path is shared only if it is a real Android mount.  Explicit temp
+        # paths and rootfs lookalikes are never mislabelled as shared.
+        info["mount_verified"] = _is_shared_mount(p) if info["is_dir"] else False
+        info["shared_storage"] = bool(
+            info["mount_verified"]
+            and (
+                any(p == known for _l, known in ANDROID_SHARED_MOUNTS)
+                or _matches_android_shared_root(p)
+            )
+        )
+        info["selected"] = False
         candidates.append(info)
+        if not selected and info.get("writable") and not is_explicit and any(p == known for _l, known in ANDROID_SHARED_MOUNTS):
+            if not info["mount_verified"]:
+                info["reason"] = "rootfs_lookalike_not_shared_mount"
+                info["writable"] = False
+                continue
         if not selected and info.get("writable"):
             selected = info["path"]
             info["selected"] = True
+            selected_info = info
+
+    fallback_used = False
+    warning = ""
+    if not selected and not custom and not explicit_present:
+        spool = _private_spool_root(config)
+        info = _probe_dir(spool, create=True)
+        info.update({
+            "source": "private_spool_fallback",
+            "explicit": False,
+            "mount_verified": False,
+            "shared_storage": False,
+            "selected": False,
+            "storage_kind": "private_spool",
+        })
+        candidates.append(info)
+        if info.get("writable"):
+            selected = info["path"]
+            info["selected"] = True
+            selected_info = info
+            fallback_used = True
+            warning = (
+                "Android shared Downloads mount is unavailable; exports were preserved in the "
+                f"private spool {selected} (NOT shared storage). {RECOVERY_INSTRUCTION}"
+            )
+            info["warning"] = warning
+
+    selected_kind = ""
+    if selected_info:
+        if selected_info.get("storage_kind") == "private_spool":
+            selected_kind = "private_spool"
+        elif selected_info.get("shared_storage"):
+            selected_kind = "shared_android"
+        elif selected_info.get("explicit"):
+            selected_kind = "explicit"
         else:
-            info["selected"] = False
+            selected_kind = "candidate"
+    selected_shared = bool(selected_info.get("shared_storage"))
+    host_path = ""
+    if selected:
+        if selected_kind == "shared_android":
+            if selected == str(Path(ANDROID_CANONICAL_MOUNT)):
+                host_path = DEVICE_FILE_MANAGER_PATH
+            elif selected.startswith(str(Path(DEVICE_FILE_MANAGER_PATH))):
+                host_path = selected
+            else:
+                host_path = DEVICE_FILE_MANAGER_PATH
+        elif selected_kind == "explicit":
+            host_path = selected if selected.startswith(str(Path(DEVICE_FILE_MANAGER_PATH))) else ""
     return {
         "selected_root": selected,
+        "selected_source": selected_info.get("source", ""),
+        "selected_kind": selected_kind,
+        "selected_shared_storage": selected_shared,
+        "selected_host_path": host_path,
+        "shared_storage_selected": selected_shared,
+        "fallback_used": fallback_used,
+        "private_fallback_allowed": True,
+        "private_spool_fallback_allowed": True,
+        "private_spool_root": str(_private_spool_root(config)),
+        "warning": warning,
+        "recovery_action": RECOVERY_INSTRUCTION if fallback_used or not selected_shared else "",
         "candidates": candidates,
-        "explicit_alternative": "Pass --out-dir <writable_dir> or set MUSICVAULT_EXPORT_ROOT / V3_EXPORT_ROOT.",
-        "private_fallback_allowed": False,
+        "canonical_android_mount": ANDROID_CANONICAL_MOUNT,
+        "device_file_manager_base": DEVICE_FILE_MANAGER_PATH,
+        "explicit_alternative": (
+            "Pass --out-dir <writable_dir> or set MUSICVAULT_EXPORT_ROOT / V3_EXPORT_ROOT. "
+            f"The explicit root is normalized to avoid duplicated MusicVault/<version>/results segments."
+        ),
         "probed_utc": utc_now().isoformat().replace("+00:00", "Z"),
     }
 
@@ -165,7 +330,8 @@ def resolve_results_dir(
     candidate_roots: Optional[Sequence[Tuple[str, Path, bool]]] = None,
 ) -> Tuple[Path, Dict[str, Any]]:
     root, diag = resolve_export_root(config, out_dir=out_dir, candidate_roots=candidate_roots)
-    results = root / "MusicVault" / safe_filename_component(V3_PACKAGE_VERSION, "version") / "results"
+    version_dir = safe_filename_component(V3_PACKAGE_VERSION, "version")
+    results = root / "MusicVault" / version_dir / "results"
     try:
         results.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -175,8 +341,192 @@ def resolve_results_dir(
             diagnostics=diag,
         ) from exc
     diag["results_dir"] = str(results)
-    diag["version_dir"] = safe_filename_component(V3_PACKAGE_VERSION, "version")
+    diag["version_dir"] = version_dir
+    diag["results_shared_storage"] = bool(diag.get("selected_shared_storage"))
+    diag["results_storage_kind"] = diag.get("selected_kind")
+    if diag.get("selected_host_path"):
+        diag["device_file_manager_results_path"] = (
+            str(Path(diag["selected_host_path"]) / "MusicVault" / version_dir / "results")
+        )
+    else:
+        diag["device_file_manager_results_path"] = ""
+    if diag.get("selected_kind") == "shared_android" and diag.get("selected_host_path"):
+        diag["host_proof_note"] = (
+            "Write/readback was verified in this execution environment only; confirm from native Termux with: "
+            f"ls -l {diag['device_file_manager_results_path']}"
+        )
     return results, diag
+
+
+def verify_export_location(
+    config: Any,
+    *,
+    out_dir: Optional[Path | str] = None,
+) -> Dict[str, Any]:
+    """Verify write/readback in the resolved export location and report storage kind."""
+    results, diag = resolve_results_dir(config, out_dir=out_dir)
+    nonce = uuid.uuid4().hex
+    payload = {
+        "challenge": nonce,
+        "version": V3_PACKAGE_VERSION,
+        "results_dir": str(results),
+        "storage_kind": diag.get("selected_kind"),
+        "timestamp_utc": utc_now().isoformat().replace("+00:00", "Z"),
+    }
+    sentinel = results / f".musicvault_export_verify_{os.getpid()}_{nonce[:10]}.json"
+    verified = False
+    error = ""
+    try:
+        write_exclusive_json(sentinel, payload)
+        readback = json.loads(sentinel.read_text(encoding="utf-8"))
+        verified = readback.get("challenge") == nonce and readback.get("version") == V3_PACKAGE_VERSION
+    except Exception as exc:  # noqa: BLE001 - verify must report failures without crashing
+        error = f"{type(exc).__name__}:{exc}"
+    finally:
+        try:
+            if sentinel.exists():
+                sentinel.unlink()
+        except OSError:
+            pass
+    kind = diag.get("selected_kind") or "unknown"
+    if verified and kind == "shared_android":
+        status = "PASS_GUEST_READBACK"
+    elif verified and kind == "private_spool":
+        status = "WARN_PRIVATE_SPOOL"
+    elif verified:
+        status = "PASS_EXPLICIT_NON_SHARED"
+    else:
+        status = "FAIL"
+    return {
+        "status": status,
+        "write_readback_verified": verified,
+        "error": error,
+        "results_dir": str(results),
+        "selected_kind": kind,
+        "shared_storage": bool(diag.get("selected_shared_storage")),
+        "device_file_manager_results_path": diag.get("device_file_manager_results_path", ""),
+        "host_proof": "NOT_RUN_FROM_GUEST" if kind == "shared_android" else "NOT_APPLICABLE",
+        "host_proof_command": (
+            f"ls -l {diag.get('device_file_manager_results_path')}"
+            if kind == "shared_android" else ""
+        ),
+        "warning": diag.get("warning", ""),
+        "recovery_action": diag.get("recovery_action", ""),
+        "diagnostics": diag,
+    }
+
+
+def recover_pending_exports(
+    config: Any,
+    *,
+    out_dir: Optional[Path | str] = None,
+) -> Dict[str, Any]:
+    """Copy verified private-spool exports into a verified shared/explicit destination."""
+    spool_root = _private_spool_root(config)
+    pending: List[Path] = []
+    if spool_root.is_dir():
+        for p in sorted(spool_root.rglob("*")):
+            if p.is_file() and not p.is_symlink():
+                pending.append(p)
+    base = {
+        "source_root": str(spool_root),
+        "pending_count": len(pending),
+        "auto_delete_permitted": False,
+        "moved_files": [],
+        "failed_files": [],
+    }
+    if not pending:
+        return {**base, "status": "NO_PENDING_EXPORTS", "all_verified": True}
+    try:
+        target_root, diag = resolve_export_root(config, out_dir=out_dir)
+    except ExportError as exc:
+        return {
+            **base,
+            "status": "HELD_IN_PRIVATE_SPOOL",
+            "all_verified": False,
+            "error": str(exc),
+            "warning": getattr(exc, "diagnostics", {}).get("warning", "") or diag_warning(config),
+            "recovery_action": RECOVERY_INSTRUCTION,
+        }
+    if diag.get("selected_kind") == "private_spool":
+        return {
+            **base,
+            "status": "HELD_IN_PRIVATE_SPOOL",
+            "all_verified": False,
+            "results_dir": str(target_root / "MusicVault" / V3_PACKAGE_VERSION / "results"),
+            "warning": diag.get("warning", ""),
+            "recovery_action": diag.get("recovery_action", RECOVERY_INSTRUCTION),
+            "diagnostics": diag,
+        }
+    moved: List[Dict[str, Any]] = []
+    failed: List[Dict[str, Any]] = []
+    for src in pending:
+        try:
+            rel = src.relative_to(spool_root)
+            dest = target_root / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            data = src.read_bytes()
+            src_sha = hashlib.sha256(data).hexdigest()
+            written = None
+            candidate = dest
+            for attempt in range(8):
+                try:
+                    written = write_exclusive_bytes(candidate, data)
+                    break
+                except FileExistsError:
+                    candidate = dest.with_name(
+                        f"{dest.stem}__recovered_{hashlib.sha256((str(rel) + str(attempt)).encode()).hexdigest()[:8]}{dest.suffix}"
+                    )
+            if written is None:
+                raise ExportError(f"Could not allocate unique recovery filename for {rel}")
+            dst_sha = hashlib.sha256(written.read_bytes()).hexdigest()
+            ok = dst_sha == src_sha and written.stat().st_size == len(data)
+            if not ok:
+                failed.append({"source": str(src), "destination": str(written), "reason": "sha_mismatch"})
+                continue
+            src.unlink()
+            moved.append({
+                "source": str(src),
+                "destination": str(written),
+                "size": len(data),
+                "sha256": dst_sha,
+                "verified": True,
+                "source_removed_after_verification": True,
+            })
+        except Exception as exc:  # noqa: BLE001
+            failed.append({"source": str(src), "reason": f"{type(exc).__name__}:{exc}"})
+    # Clean empty spool directories, never non-empty ones.
+    if spool_root.exists():
+        for d in sorted((p for p in spool_root.rglob("*") if p.is_dir()), key=lambda x: len(x.parts), reverse=True):
+            try:
+                d.rmdir()
+            except OSError:
+                pass
+        try:
+            spool_root.rmdir()
+        except OSError:
+            pass
+    status = "RECOVERED" if not failed else ("PARTIAL" if moved else "FAILED")
+    return {
+        **base,
+        "status": status,
+        "all_verified": bool(moved) and not failed,
+        "target_root": str(target_root),
+        "target_results_dir": str(target_root / "MusicVault" / safe_filename_component(V3_PACKAGE_VERSION, "version") / "results"),
+        "target_kind": diag.get("selected_kind"),
+        "moved_files": moved,
+        "failed_files": failed,
+        "warning": diag.get("warning", ""),
+        "recovery_action": diag.get("recovery_action", ""),
+        "diagnostics": diag,
+    }
+
+
+def diag_warning(config: Any) -> str:
+    try:
+        return str(export_diagnostics(config).get("warning", ""))
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def unique_output_path(
@@ -439,9 +789,16 @@ def export_research_summary(
     csv_path = write_csv_unique(
         results_dir, "research-summary", rows, cols, run_stamp=run_stamp, cohort=cohort_value
     )
-    return {
+    out = {
         "export_dir": str(results_dir),
         "files": {"research_summary_json": str(json_path), "research_summary_csv": str(csv_path)},
         "diagnostics": diag,
+        "selected_kind": diag.get("selected_kind"),
+        "shared_storage": bool(diag.get("selected_shared_storage")),
+        "device_file_manager_results_path": diag.get("device_file_manager_results_path", ""),
         "printed_path_instruction": f"Research summary saved automatically to: {results_dir}",
     }
+    if diag.get("warning"):
+        out["warning"] = diag["warning"]
+        out["recovery_action"] = diag.get("recovery_action", RECOVERY_INSTRUCTION)
+    return out
