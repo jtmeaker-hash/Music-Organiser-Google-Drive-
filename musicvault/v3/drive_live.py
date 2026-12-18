@@ -101,6 +101,26 @@ class GoogleDriveTransport:
         ).execute()
         return {"id": file_id, "parent_id": (f.get("parents") or [new_parent_id])[0], "previous_parent_id": old_parent}
 
+    def rename_file(self, file_id: str, new_name: str) -> Dict[str, Any]:
+        """Rename one exact Drive file ID only; never creates/copies files or changes parents."""
+        new_name = str(new_name or "").strip()
+        if not file_id or not new_name:
+            raise DriveLiveError("rename_file requires exact file_id and non-empty new_name")
+        if "/" in new_name or "\\" in new_name:
+            raise DriveLiveError("rename_file name cannot contain path separators")
+        f = self._svc().files().update(
+            fileId=file_id, body={"name": new_name},
+            fields="id, name, mimeType, parents, size, md5Checksum, modifiedTime",
+            supportsAllDrives=True,
+        ).execute()
+        parents = f.get("parents") or []
+        return {
+            "id": str(f.get("id") or file_id), "name": str(f.get("name") or new_name),
+            "mime_type": str(f.get("mimeType") or ""), "parent_id": parents[0] if parents else "",
+            "parents": parents, "size": f.get("size"), "md5": f.get("md5Checksum") or "",
+            "modified_time": f.get("modifiedTime") or "",
+        }
+
     def ancestry(self, folder_id: str) -> List[str]:
         out: List[str] = []
         seen = set()

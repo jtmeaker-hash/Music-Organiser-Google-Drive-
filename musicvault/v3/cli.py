@@ -19,7 +19,15 @@ from .export import (
     recover_pending_exports,
     unique_output_path,
     verify_export_location,
+    write_csv_unique,
     write_json_unique,
+)
+from .filename_clean import (
+    EXECUTION_CONFIRM_PHRASE,
+    FilenameHold,
+    execute_filename_plan,
+    plan_filename_cleansing_from_db,
+    rollback_filename_renames,
 )
 from .migrate import (
     CUTOVER_CONFIRMATION,
@@ -43,6 +51,72 @@ from .util import canonical_json, sha256_file, utc_iso, write_json
 
 def _print_json(obj: Any) -> None:
     print(json.dumps(obj, indent=2, sort_keys=False, default=str))
+
+
+def _load_incoming_preview(path_text: str) -> List[Dict[str, Any]]:
+    """Load existing read-only incoming capture rows for preview-only comparison."""
+    if not str(path_text or "").strip():
+        return []
+    data = json.loads(Path(path_text).expanduser().read_text(encoding="utf-8"))
+    incoming = data.get("incoming") if isinstance(data, dict) else None
+    raw_items = []
+    if isinstance(incoming, dict):
+        raw_items = incoming.get("parsed_names") or []
+    elif isinstance(incoming, list):
+        raw_items = incoming
+    elif isinstance(data, dict):
+        raw_items = data.get("parsed_names") or data.get("items") or []
+    out: List[Dict[str, Any]] = []
+    for row in raw_items or []:
+        if not isinstance(row, dict):
+            continue
+        fid = str(row.get("file_id") or row.get("incoming_file_id") or "")
+        name = str(row.get("name") or row.get("incoming_name") or "")
+        if not fid or not name:
+            continue
+        out.append({
+            "file_id": fid, "file_name": name, "cohort": "incoming_preview", "preview_only": True,
+            "parent_key": "incoming_preview_only:electric_fox",
+            "observed_parent_id": "", "observed_path": f"Electric Fox/{name}",
+            "embedded_artist": str(row.get("parsed_artist") or ""),
+            "embedded_title": str(row.get("parsed_title") or ""),
+            "embedded_version": "", "embedded_isrc": "",
+            "md5": str(row.get("incoming_md5") or row.get("md5") or ""),
+            "size": int(row.get("incoming_size_bytes") or row.get("size") or 0),
+            "root_role": "incoming_preview", "membership_status": "pending_ingest_review",
+            "manual_locks": [],
+        })
+    return out
+
+
+def _filename_preview_rows(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    for it in items:
+        rows.append({
+            "cohort": it.get("cohort"), "preview_only": it.get("preview_only"),
+            "file_id": it.get("file_id"), "parent_id": it.get("parent_id"),
+            "parent_key": (it.get("collision_checks") or {}).get("parent_key") or it.get("parent_key"),
+            "root_role": it.get("root_role"), "current_filename": it.get("current_filename"),
+            "observed_path": it.get("observed_path"), "proposed_filename": it.get("proposed_filename"),
+            "resulting_path": it.get("resulting_path"), "changed": it.get("changed"),
+            "status": it.get("status"), "actionable": it.get("actionable"),
+            "transformations": canonical_json(it.get("transformations") or []),
+            "artist_confidence": it.get("artist_confidence"), "artist_action": it.get("artist_action"),
+            "artist_evidence": canonical_json(it.get("artist_evidence") or {}),
+            "version_confidence": it.get("version_confidence"),
+            "version_evidence": canonical_json(it.get("version_evidence") or {}),
+            "hold_reasons": canonical_json(it.get("hold_reasons") or []),
+            "blocking_holds": canonical_json(it.get("blocking_holds") or []),
+            "collision": (it.get("collision_checks") or {}).get("collision"),
+            "collisions": canonical_json((it.get("collision_checks") or {}).get("collisions") or []),
+            "valid_filename": (it.get("collision_checks") or {}).get("valid_filename"),
+            "extension_before": it.get("extension_before"), "extension_after": it.get("extension_after"),
+            "current_md5": it.get("current_md5"), "current_size": it.get("current_size"),
+            "current_content_version": it.get("content_version"),
+            "orientation": it.get("orientation"), "manual_locks": canonical_json(it.get("manual_locks") or []),
+            "auto_action": "none_no_live_rename_executed_in_this_preview" if it.get("changed") else "none",
+        })
+    return rows
 
 
 def _add_common(p: argparse.ArgumentParser) -> None:
@@ -160,6 +234,27 @@ def add_v3_parser(subparsers: Any) -> argparse.ArgumentParser:
     p.add_argument("--confirm-rollback", action="store_true")
     p.add_argument("--token-path", default="")
     p.add_argument("--simulate", action="store_true")
+
+    p = sub.add_parser("plan-filenames", help="Candidate read-only filename-cleansing preview plan (never renames; exact IDs/digest for review)")
+    _add_common(p)
+    p.add_argument("--incoming-json", default="", help="Optional existing read-only incoming capture JSON (preview-only; never mutable)")
+    p.add_argument("--export", action="store_true", help="Automatically export preview JSON/CSV to the verified export directory")
+    p.add_argument("--run-stamp", default="", help="Run label encoded into unique export filenames")
+
+    p = sub.add_parser("execute-filenames", help="Candidate exact-ID/digest filename rename executor (owner gate; small pilot only)")
+    _add_common(p)
+    p.add_argument("--plan-digest", required=True)
+    p.add_argument("--exact-file-ids", required=True, help="Comma-separated exact Drive file IDs from a reviewed preview")
+    p.add_argument("--confirm-execute", action="store_true")
+    p.add_argument("--owner-filename-confirm", default="", help=f"Must equal {EXECUTION_CONFIRM_PHRASE!r}")
+    p.add_argument("--token-path", default="")
+    p.add_argument("--max-files", type=int, default=3, help="Small pilot cap (default 3)")
+
+    p = sub.add_parser("rollback-filenames", help="Rollback verified filename renames from an applied manifest by exact IDs")
+    _add_common(p)
+    p.add_argument("--manifest-id", required=True)
+    p.add_argument("--confirm-rollback", action="store_true")
+    p.add_argument("--token-path", default="")
 
     p = sub.add_parser("sheet-stage", help="Build/validate the deterministic local Sheet V2 XLSX staging template")
     _add_common(p)
@@ -468,6 +563,58 @@ def _run(args: argparse.Namespace) -> int:
             res = rollback_organisation(db, args.manifest_id, transport=transport, confirm=True)
         _print_json(res)
         return 0 if res.get("status") in ("rolled_back", "already_rolled_back") else 2
+    if cmd == "plan-filenames":
+        svc = _service(args)
+        incoming = _load_incoming_preview(args.incoming_json)
+        with svc.db(read_only=True) as db:
+            plan = plan_filename_cleansing_from_db(db, incoming_preview=incoming)
+        exported = None
+        if args.export:
+            out_dir = svc.config.resolve_export_dir(command="filename-cleansing", cohort="preview-all")
+            run_stamp = args.run_stamp or None
+            rows = _filename_preview_rows(plan.get("items") or [])
+            jp = write_json_unique(out_dir, "filename-cleansing-preview-all", plan, run_stamp=run_stamp, cohort="active-plus-incoming-preview")
+            cp = write_csv_unique(out_dir, "filename-cleansing-preview-all", rows, run_stamp=run_stamp, cohort="active-plus-incoming-preview")
+            exported = {"json": str(jp), "csv": str(cp), "rows": len(rows)}
+        if args.json:
+            _print_json(plan if args.export else {**plan, "items": (plan.get("items") or [])[:50]})
+        else:
+            print(json.dumps({
+                "plan_digest": plan["active_plan_digest"], "preview_digest": plan["preview_digest"],
+                "counts": plan["counts"], "export": exported,
+                "note": "Preview only; no rename executed. Incoming preview items are excluded from mutable exact-ID execution.",
+            }, indent=2))
+        return 0
+    if cmd == "execute-filenames":
+        svc = _service(args)
+        if not args.confirm_execute or args.owner_filename_confirm != EXECUTION_CONFIRM_PHRASE:
+            print(f"HOLD: execution requires --confirm-execute --owner-filename-confirm {EXECUTION_CONFIRM_PHRASE!r} after review of an exact-ID preview.")
+            return 2
+        exact_ids = [x.strip() for x in str(args.exact_file_ids or "").split(",") if x.strip()]
+        with svc.db(read_only=False) as db:
+            if not svc.config.live_drive_authorised:
+                print("HOLD: V3_LIVE_DRIVE_AUTHORISED is False. Filename renames stay disabled until owner authorisation.")
+                return 2
+            transport = GoogleDriveTransport(_resolve_token_path(args, svc.config))
+            res = execute_filename_plan(
+                db, args.plan_digest, transport=transport, confirm=True, exact_file_ids=exact_ids,
+                max_files=min(max(1, int(args.max_files or 3)), 3),
+            )
+        _print_json(res)
+        return 0 if res.get("status") == "completed" else 2
+    if cmd == "rollback-filenames":
+        svc = _service(args)
+        if not args.confirm_rollback:
+            print("HOLD: rollback requires --confirm-rollback")
+            return 2
+        with svc.db(read_only=False) as db:
+            if not svc.config.live_drive_authorised:
+                print("HOLD: V3_LIVE_DRIVE_AUTHORISED is False.")
+                return 2
+            transport = GoogleDriveTransport(_resolve_token_path(args, svc.config))
+            res = rollback_filename_renames(db, args.manifest_id, transport=transport, confirm=True)
+        _print_json(res)
+        return 0 if res.get("status") in ("rolled_back", "already_rolled_back") else 2
     if cmd == "sheet-stage":
         svc = _service(args)
         res = svc.stage_local_sheet(args.out or None, args.run_stamp or None)
@@ -691,6 +838,7 @@ def v3_menu(args: Optional[argparse.Namespace] = None) -> int:
         print("9. Backup V3 DB")
         print("10. Verify export location (write/readback + shared-storage check)")
         print("11. Recover pending exports from private spool")
+        print("12. Preview filename cleansing plan (read-only candidate; no rename)")
         print("0. Exit")
         try:
             choice = input("Select: ").strip()
@@ -753,6 +901,16 @@ def v3_menu(args: Optional[argparse.Namespace] = None) -> int:
                     "target_results_dir": res.get("target_results_dir"),
                     "warning": res.get("warning"), "recovery_action": res.get("recovery_action"),
                 }, indent=2))
+            elif choice == "12":
+                svc = V3Service(V3Config(config_dir=config_dir or None, db_path=db_arg or None))
+                with svc.db(read_only=True) as db:
+                    plan = plan_filename_cleansing_from_db(db)
+                print(json.dumps({
+                    "mode": "read_only_preview_no_rename",
+                    "active_plan_digest": plan["active_plan_digest"],
+                    "preview_digest": plan["preview_digest"],
+                    "counts": plan["counts"],
+                }, indent=2))
             else:
                 print("Invalid selection.")
         except Exception as exc:
@@ -768,7 +926,7 @@ def run_v3_command(args: argparse.Namespace) -> int:
         if diag:
             _print_json(diag)
         return 2
-    except (V3ServiceHold, V3ServiceError, OrganisationHold, OrganisationError, SheetV2Error, MigrationHold, MigrationError) as exc:
+    except (V3ServiceHold, V3ServiceError, OrganisationHold, OrganisationError, FilenameHold, SheetV2Error, MigrationHold, MigrationError) as exc:
         print(f"HOLD: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
