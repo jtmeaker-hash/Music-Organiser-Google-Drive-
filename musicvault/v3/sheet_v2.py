@@ -240,7 +240,7 @@ def validate_target_sheet_id(spreadsheet_id: str, *, legacy_sheet_id: str = LEGA
 
 
 MAX_CANARY_SHEET_IDS = 5
-SCRATCH_CANARY_TITLE_PREFIX = "MusicVault v3.0.2 SCRATCH CANARY"
+SCRATCH_CANARY_TITLE_PREFIX = "MusicVault v3.0.3 SCRATCH CANARY"
 PLACEHOLDER_VERSION_VALUES = {"", "embedded", "filename", "sheet", "folder", "tag", "local_tag", "unknown"}
 
 
@@ -1131,6 +1131,62 @@ class GoogleSheetTransport:
             "tabs": [str(s.get("properties", {}).get("title") or "") for s in data.get("sheets", [])],
             "sheet_properties": [s.get("properties", {}) for s in data.get("sheets", [])],
         }
+
+    def get_validation_metadata(self, spreadsheet_id: str) -> List[Dict[str, Any]]:
+        """Read-only compact protected-range and data-validation metadata for dropdown preview."""
+        validate_target_sheet_id(spreadsheet_id, legacy_sheet_id=self.legacy_sheet_id)
+        sheets, _drive = self._services()
+        data = sheets.spreadsheets().get(
+            spreadsheetId=spreadsheet_id,
+            includeGridData=True,
+            fields="sheets(properties(title,sheetId),protectedRanges(protectedRangeId,range,description),data(rowData(values(dataValidation))))",
+        ).execute()
+        out: List[Dict[str, Any]] = []
+        for s in data.get("sheets", []):
+            props = s.get("properties", {})
+            title = str(props.get("title") or "")
+            if title not in (TAB_TRACKS, TAB_SYSTEM_LISTS):
+                continue
+            for pr in s.get("protectedRanges", []) or []:
+                out.append({
+                    "kind": "protected_range", "tab": title,
+                    "protectedRangeId": pr.get("protectedRangeId"),
+                    "description": str(pr.get("description") or ""),
+                    "range": pr.get("range") or {},
+                })
+            aggregated: Dict[str, Dict[str, Any]] = {}
+            data_blocks = s.get("data") or []
+            row_cursor = 0
+            for block in data_blocks:
+                start_row = int((block.get("startRow") or 0))
+                start_col = int((block.get("startColumn") or 0))
+                for ri, row in enumerate(block.get("rowData") or []):
+                    for ci, cell in enumerate(row.get("values") or []):
+                        dv = cell.get("dataValidation")
+                        if not dv:
+                            continue
+                        key = canonical_json(dv)
+                        agg = aggregated.get(key)
+                        row_num = start_row + ri + 1
+                        col_letter = _col_letter(start_col + ci + 1)
+                        if agg is None:
+                            agg = {
+                                "kind": "data_validation", "tab": title, "rule": dv,
+                                "cell_count": 0, "min_row": row_num, "max_row": row_num,
+                                "columns": [],
+                            }
+                            aggregated[key] = agg
+                            out.append(agg)
+                        agg["cell_count"] += 1
+                        agg["min_row"] = min(agg["min_row"], row_num)
+                        agg["max_row"] = max(agg["max_row"], row_num)
+                        if col_letter not in agg["columns"]:
+                            agg["columns"].append(col_letter)
+            # keep output bounded: at most 50 validation groups per tab
+            dv_groups = [x for x in out if x.get("tab") == title and x.get("kind") == "data_validation"]
+            for extra in dv_groups[50:]:
+                out.remove(extra)
+        return out
 
     def execute_batch_update(self, spreadsheet_id: str, requests: List[Dict[str, Any]]) -> Dict[str, Any]:
         validate_target_sheet_id(spreadsheet_id, legacy_sheet_id=self.legacy_sheet_id)

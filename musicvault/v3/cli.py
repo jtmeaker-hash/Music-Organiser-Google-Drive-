@@ -43,8 +43,27 @@ from .migrate import (
     validate_migration,
 )
 from .organise import OrganisationError, OrganisationHold, SimulatedDriveTransport, execute_organisation, plan_organisation, persist_plan, rollback_organisation
+from .duplicate_control import DuplicateReviewError, build_duplicate_review, duplicate_review_csv_rows
+from .recovery_control import (
+    EXECUTION_CONFIRM_PHRASE as RECOVERY_CONFIRM_PHRASE,
+    MAX_EXECUTION_IDS as RECOVERY_MAX_EXECUTION_IDS,
+    RecoveryError,
+    RecoveryHold,
+    build_recovery_plan,
+    execute_recovery_plan,
+)
 from .resolver import resolve_file
 from .service import V3Service, V3ServiceError, V3ServiceHold
+from .sheet_control import (
+    MAX_SHEET_ROWS_PER_RUN,
+    SHEET_SYNC_CONFIRM_PHRASE,
+    SheetControlError,
+    SheetControlHold,
+    preview_sheet_exact,
+    preview_subgenre_dropdowns,
+    _public_preview as _sheet_public_preview,
+    sync_sheet_exact,
+)
 from .sheet_v2 import FakeSheetTransport, GoogleSheetTransport, SheetV2Error, ensure_sheet_v2, sync_sheet_v2
 from .util import canonical_json, sha256_file, utc_iso, write_json
 
@@ -119,6 +138,57 @@ def _filename_preview_rows(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return rows
 
 
+def _load_excluded_ids(path_text: str) -> List[str]:
+    raw = str(path_text or "").strip()
+    if not raw:
+        return []
+    p = Path(raw).expanduser()
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if isinstance(data, dict):
+        ids = data.get("completed_ids") or data.get("ids") or []
+    elif isinstance(data, list):
+        ids = data
+    else:
+        ids = []
+    return [str(x).strip() for x in ids if str(x).strip()]
+
+
+def _recovery_csv_rows(plan: Dict[str, Any]) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    for entry in plan.get("eligible_rows") or []:
+        for c in entry.get("changes") or []:
+            rows.append({
+                "file_id": entry.get("file_id", ""),
+                "file_name": entry.get("file_name", ""),
+                "role": entry.get("role", ""),
+                "field": c.get("field", ""),
+                "before_value": (c.get("before") or {}).get("value", ""),
+                "before_state": (c.get("before") or {}).get("state", ""),
+                "before_confidence": (c.get("before") or {}).get("confidence", ""),
+                "before_reason": (c.get("before") or {}).get("reason", ""),
+                "preview_value": (c.get("preview") or {}).get("value", ""),
+                "preview_state": (c.get("preview") or {}).get("state", ""),
+                "preview_confidence": (c.get("preview") or {}).get("confidence", ""),
+                "preview_reason": (c.get("preview") or {}).get("reason", ""),
+                "eligible_digest": plan.get("eligible_digest", ""),
+                "auto_action": "none_no_metadata_recovery_write_in_this_preview",
+            })
+    return rows
+
+
+def _resolve_v3_sheet_id(args: argparse.Namespace, svc: V3Service) -> str:
+    configured = (svc.config.sheet_id_v2 or "").strip()
+    requested = str(getattr(args, "sheet_id", "") or "").strip()
+    if configured and requested and requested != configured:
+        raise SheetControlHold("sheet_id_override_not_permitted_for_bound_v3_sheet")
+    sid = requested or configured
+    if not sid:
+        raise SheetControlHold("no_v3_sheet_id_configured")
+    if sid == svc.config.legacy_sheet_id or sid == LEGACY_SHEET_ID:
+        raise SheetControlHold("refusing_legacy_sheet_id")
+    return sid
+
+
 def _add_common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--config-dir", default="", help="Isolated V3 config directory (default ~/.config/musicvault-v3).")
     p.add_argument("--db", default="", help="Explicit V3 SQLite database path.")
@@ -143,16 +213,23 @@ def _resolve_token_path(args: argparse.Namespace, config: V3Config) -> Path:
     raw = str(getattr(args, "token_path", "") or "").strip()
     if raw:
         return Path(raw).expanduser()
+    if config.token_path.exists():
+        return config.token_path
+    # Read-only fallback to the existing owner token; never copies or exposes secrets.
+    legacy_token = legacy_config_dir() / "token.json"
+    if legacy_token.exists():
+        return legacy_token
     return config.token_path
 
 
 def add_v3_parser(subparsers: Any) -> argparse.ArgumentParser:
     v3 = subparsers.add_parser(
         "v3",
-        help="MusicVault v3.0.2 hotfix: fresh DB migration, non-acoustic resolver, real research pipeline, Sheet V2, organisation, exports, cutover",
+        help="MusicVault v3.0.3 controlled release: non-acoustic resolver, filename/metadata/Sheet/parent pilots, Sheet V2, exports",
         description=(
-            "MusicVault v3.0.2 hotfix. No acoustic subsystem exists in V3. Production remains on HOLD until "
-            f"the separate owner cutover confirmation: --owner-confirm {CUTOVER_CONFIRMATION!r}."
+            "MusicVault v3.0.3 controlled production release. No acoustic subsystem exists in V3. Mutations remain "
+            "scoped and disabled by default; owner cutover confirmation remains "
+            f"--owner-confirm {CUTOVER_CONFIRMATION!r}."
         ),
     )
     sub = v3.add_subparsers(dest="v3_command")
@@ -225,7 +302,9 @@ def add_v3_parser(subparsers: Any) -> argparse.ArgumentParser:
     p.add_argument("--owner-move-confirm", default="", help="Must equal 'EXECUTE ORGANISATION MOVES'")
     p.add_argument("--token-path", default="")
     p.add_argument("--batch-size", type=int, default=50)
-    p.add_argument("--canary-file-ids", default="", help="Optional comma-separated exact Drive IDs (max 3) for a fail-closed, fail-fast canary subset; no folder creation")
+    p.add_argument("--canary-file-ids", default="", help="Optional comma-separated exact Drive IDs (max 3, or max 5 with --max-canary-moves 5) for a fail-closed, fail-fast canary subset")
+    p.add_argument("--max-canary-moves", type=int, default=3, help="Exact-ID canary cap (default 3, hard max 5)")
+    p.add_argument("--allow-canary-folder-creation", action="store_true", help="Opt in to creating missing canonical destination folders during the exact-ID canary (never arbitrary folders)")
     p.add_argument("--simulate", action="store_true", help="Offline simulated transport for tests/fixtures only (never live)")
 
     p = sub.add_parser("rollback-organisation", help="Rollback an applied organisation manifest by exact IDs (owner gate only)")
@@ -255,6 +334,66 @@ def add_v3_parser(subparsers: Any) -> argparse.ArgumentParser:
     p.add_argument("--manifest-id", required=True)
     p.add_argument("--confirm-rollback", action="store_true")
     p.add_argument("--token-path", default="")
+
+    p = sub.add_parser("plan-recovery", help="Read-only deterministic metadata-recovery preview plan with eligible digest (no writes)")
+    _add_common(p)
+    p.add_argument("--completed-ids-file", default="", help="Optional JSON checkpoint of previously completed IDs to exclude from replay")
+    p.add_argument("--out-dir", default="", help="Explicit export root override")
+    p.add_argument("--run-stamp", default="")
+    p.add_argument("--export", action="store_true", help="Export preview JSON/CSV to the automatic results directory")
+
+    p = sub.add_parser("execute-recovery", help="Execute exact-ID digest-bound metadata recovery through the existing resolver (bounded)")
+    _add_common(p)
+    p.add_argument("--plan-digest", required=True)
+    p.add_argument("--exact-file-ids", required=True, help="Comma-separated exact Drive file IDs from a reviewed recovery preview")
+    p.add_argument("--confirm-execute", action="store_true")
+    p.add_argument("--owner-recovery-confirm", default="", help=f"Must equal {RECOVERY_CONFIRM_PHRASE!r}")
+    p.add_argument("--max-files", type=int, default=10, help="Exact-ID cap for this run (default 10, hard session maximum 25)")
+    p.add_argument("--completed-ids-file", default="", help="Optional JSON checkpoint of previously completed IDs to exclude")
+    p.add_argument("--out-dir", default="", help="Explicit export root override")
+    p.add_argument("--run-stamp", default="")
+    p.add_argument("--export", action="store_true", help="Export execution result JSON to the automatic results directory")
+
+    p = sub.add_parser("sheet-preview", help="Read-only exact-ID Sheet projection preview with reviewed plan digest")
+    _add_common(p)
+    p.add_argument("--sheet-id", default="", help="Must be the configured V3 Sheet ID (never legacy)")
+    p.add_argument("--exact-file-ids", required=True, help="Comma-separated exact Drive file IDs (max 5)")
+    p.add_argument("--live", action="store_true", help="Read the real V3 Google Sheet (read-only)")
+    p.add_argument("--token-path", default="")
+    p.add_argument("--out-dir", default="", help="Explicit export root override")
+    p.add_argument("--run-stamp", default="")
+    p.add_argument("--export", action="store_true", help="Export preview JSON to the automatic results directory")
+
+    p = sub.add_parser("sheet-exact-sync", help="Apply a digest-bound exact-row Sheet projection sync (max 5 rows; no automatic retry)")
+    _add_common(p)
+    p.add_argument("--sheet-id", default="", help="Must be the configured V3 Sheet ID (never legacy)")
+    p.add_argument("--plan-digest", required=True)
+    p.add_argument("--exact-file-ids", required=True, help="Comma-separated exact Drive file IDs (max 5)")
+    p.add_argument("--confirm-sync", action="store_true")
+    p.add_argument("--owner-sheet-confirm", default="", help=f"Must equal {SHEET_SYNC_CONFIRM_PHRASE!r}")
+    p.add_argument("--max-rows", type=int, default=MAX_SHEET_ROWS_PER_RUN, help="Exact row cap (default 5, hard max 5)")
+    p.add_argument("--live", action="store_true", help="Use the real V3 Google Sheet")
+    p.add_argument("--token-path", default="")
+    p.add_argument("--out-dir", default="", help="Explicit export root override")
+    p.add_argument("--run-stamp", default="")
+    p.add_argument("--export", action="store_true", help="Export sync result JSON to the automatic results directory")
+
+    p = sub.add_parser("sheet-subgenre-preview", help="Read-only preview of owner-taxonomy subgenre dropdown options vs current Sheet")
+    _add_common(p)
+    p.add_argument("--sheet-id", default="", help="Must be the configured V3 Sheet ID (never legacy)")
+    p.add_argument("--live", action="store_true", help="Read the real V3 Google Sheet (read-only)")
+    p.add_argument("--token-path", default="")
+    p.add_argument("--out-dir", default="", help="Explicit export root override")
+    p.add_argument("--run-stamp", default="")
+    p.add_argument("--export", action="store_true", help="Export preview JSON to the automatic results directory")
+
+    p = sub.add_parser("duplicate-review", help="Build compact read-only duplicate review from cached detailed ISRC evidence")
+    _add_common(p)
+    p.add_argument("--incoming-json", required=True, help="Existing detailed read-only ISRC/duplicate evidence JSON")
+    p.add_argument("--incoming-label", default="Electric Fox")
+    p.add_argument("--out-dir", default="", help="Explicit export root override")
+    p.add_argument("--run-stamp", default="")
+    p.add_argument("--export", action="store_true", help="Export compact review JSON/CSV to the automatic results directory")
 
     p = sub.add_parser("sheet-stage", help="Build/validate the deterministic local Sheet V2 XLSX staging template")
     _add_common(p)
@@ -547,6 +686,8 @@ def _run(args: argparse.Namespace) -> int:
                 db, args.plan_digest, transport=transport, vault_root_id=args.vault_root_id or svc.config.vault_folder_id,
                 source_root_id=args.source_root_id or svc.config.source_folder_id, confirm=True, batch_size=args.batch_size,
                 canary_file_ids=canary_ids,
+                allow_canary_folder_creation=bool(getattr(args, "allow_canary_folder_creation", False)),
+                max_canary_moves=int(getattr(args, "max_canary_moves", 3) or 3),
             )
         _print_json(res)
         return 0 if res.get("status") == "completed" else 2
@@ -615,6 +756,149 @@ def _run(args: argparse.Namespace) -> int:
             res = rollback_filename_renames(db, args.manifest_id, transport=transport, confirm=True)
         _print_json(res)
         return 0 if res.get("status") in ("rolled_back", "already_rolled_back") else 2
+    if cmd == "plan-recovery":
+        svc = _service(args)
+        excluded = _load_excluded_ids(args.completed_ids_file)
+        with svc.db(read_only=True) as db:
+            plan = build_recovery_plan(db, exclude_ids=excluded)
+        exported = None
+        if args.export:
+            out_dir = svc.config.resolve_export_dir(command="recovery-preview", cohort="all", out_dir=args.out_dir or None)
+            run_stamp = args.run_stamp or None
+            jp = write_json_unique(out_dir, "metadata-recovery-preview-all", plan, run_stamp=run_stamp, cohort="all")
+            cp = write_csv_unique(out_dir, "metadata-recovery-preview-all", _recovery_csv_rows(plan), run_stamp=run_stamp, cohort="eligible")
+            exported = {"json": str(jp), "csv": str(cp), "rows": len(_recovery_csv_rows(plan))}
+        if args.json:
+            _print_json(plan if args.export else {**plan, "eligible_rows": (plan.get("eligible_rows") or [])[:20]})
+        else:
+            print(json.dumps({
+                "generated_utc": plan["generated_utc"], "mode": plan["mode"],
+                "full_plan": plan["full_plan"], "eligible": plan["eligible"],
+                "eligible_digest": plan["eligible_digest"], "held_rows_count": plan["held_rows_count"],
+                "held_excluded_counts": plan["held_excluded_counts"], "pilot_ids": plan["pilot_ids"],
+                "export": exported, "auto_action": plan["auto_action"],
+            }, indent=2))
+        return 0
+    if cmd == "execute-recovery":
+        svc = _service(args)
+        if not args.confirm_execute or args.owner_recovery_confirm != RECOVERY_CONFIRM_PHRASE:
+            print(f"HOLD: execution requires --confirm-execute --owner-recovery-confirm {RECOVERY_CONFIRM_PHRASE!r} after review of an exact-ID preview.")
+            return 2
+        if int(args.max_files or 0) < 1 or int(args.max_files or 0) > RECOVERY_MAX_EXECUTION_IDS:
+            print(f"HOLD: --max-files must be between 1 and {RECOVERY_MAX_EXECUTION_IDS}.")
+            return 2
+        exact_ids = [x.strip() for x in str(args.exact_file_ids or "").split(",") if x.strip()]
+        excluded = _load_excluded_ids(args.completed_ids_file)
+        with svc.db(read_only=False) as db:
+            res = execute_recovery_plan(
+                db, args.plan_digest, exact_ids, confirm=True, max_files=int(args.max_files),
+                exclude_ids=excluded,
+            )
+        res["auto_action"] = "none_no_drive_or_sheet_write"
+        exported = None
+        if args.export:
+            out_dir = svc.config.resolve_export_dir(command="recovery-execute", cohort="exact-ids", out_dir=args.out_dir or None)
+            jp = write_json_unique(out_dir, "metadata-recovery-execute", res, run_stamp=args.run_stamp or None, cohort=f"exact-ids-{len(exact_ids)}")
+            exported = {"json": str(jp)}
+        if args.json:
+            _print_json({**res, "export": exported})
+        else:
+            print(json.dumps({
+                "job_id": res["job_id"], "status": res["status"], "requested": res["requested"],
+                "changed_files": res["changed_files"], "changed_fields": res["changed_fields"],
+                "readback_verified": res["readback_verified"], "rollback_manifest_id": res["rollback_manifest_id"],
+                "export": exported,
+            }, indent=2))
+        return 0 if res.get("status") == "completed" else 2
+    if cmd == "sheet-preview":
+        svc = _service(args)
+        if not args.live:
+            print("HOLD: sheet-preview requires --live for read-only access to the real V3 Sheet. Offline fake transport is not production evidence.")
+            return 2
+        sid = _resolve_v3_sheet_id(args, svc)
+        exact_ids = [x.strip() for x in str(args.exact_file_ids or "").split(",") if x.strip()]
+        transport = GoogleSheetTransport(token_path=_resolve_token_path(args, svc.config), legacy_sheet_id=svc.config.legacy_sheet_id)
+        with svc.db(read_only=True) as db:
+            preview = preview_sheet_exact(db, transport, sid, exact_ids, legacy_sheet_id=svc.config.legacy_sheet_id)
+        public = _sheet_public_preview(preview)
+        exported = None
+        if args.export:
+            out_dir = svc.config.resolve_export_dir(command="sheet-preview", cohort="exact-ids", out_dir=args.out_dir or None)
+            jp = write_json_unique(out_dir, "sheet-exact-preview", public, run_stamp=args.run_stamp or None, cohort=f"exact-ids-{len(exact_ids)}")
+            exported = {"json": str(jp)}
+        if args.json:
+            _print_json({**public, "export": exported})
+        else:
+            print(json.dumps({
+                "plan_digest": public["plan_digest"], "spreadsheet_id": public["spreadsheet_id"],
+                "exact_file_ids": public["exact_file_ids"], "rows_with_changes": public["rows_with_changes"],
+                "cell_count": public["cell_count"], "blocked": public["blocked"],
+                "blocked_reasons": public["blocked_reasons"], "export": exported,
+                "mode": public["mode"], "auto_action": public["auto_action"],
+            }, indent=2))
+        return 0 if not public.get("blocked") else 2
+    if cmd == "sheet-exact-sync":
+        svc = _service(args)
+        if not args.live:
+            print("HOLD: sheet-exact-sync requires --live for the real V3 Sheet.")
+            return 2
+        if not args.confirm_sync or args.owner_sheet_confirm != SHEET_SYNC_CONFIRM_PHRASE:
+            print(f"HOLD: sync requires --confirm-sync --owner-sheet-confirm {SHEET_SYNC_CONFIRM_PHRASE!r} after review of the exact-row preview.")
+            return 2
+        max_rows = int(args.max_rows or MAX_SHEET_ROWS_PER_RUN)
+        if max_rows < 1 or max_rows > MAX_SHEET_ROWS_PER_RUN:
+            print(f"HOLD: --max-rows must be between 1 and {MAX_SHEET_ROWS_PER_RUN}.")
+            return 2
+        sid = _resolve_v3_sheet_id(args, svc)
+        exact_ids = [x.strip() for x in str(args.exact_file_ids or "").split(",") if x.strip()]
+        transport = GoogleSheetTransport(token_path=_resolve_token_path(args, svc.config), legacy_sheet_id=svc.config.legacy_sheet_id)
+        with svc.db(read_only=False) as db:
+            res = sync_sheet_exact(
+                db, transport, sid, args.plan_digest, exact_ids, confirm=True,
+                legacy_sheet_id=svc.config.legacy_sheet_id, max_rows=max_rows,
+            )
+        exported = None
+        if args.export:
+            out_dir = svc.config.resolve_export_dir(command="sheet-exact-sync", cohort="exact-ids", out_dir=args.out_dir or None)
+            jp = write_json_unique(out_dir, "sheet-exact-sync", res, run_stamp=args.run_stamp or None, cohort=f"exact-ids-{len(exact_ids)}")
+            exported = {"json": str(jp)}
+        _print_json({**res, "export": exported})
+        return 0 if res.get("ok") else 2
+    if cmd == "sheet-subgenre-preview":
+        svc = _service(args)
+        if not args.live:
+            print("HOLD: sheet-subgenre-preview requires --live for read-only access to the real V3 Sheet.")
+            return 2
+        sid = _resolve_v3_sheet_id(args, svc)
+        transport = GoogleSheetTransport(token_path=_resolve_token_path(args, svc.config), legacy_sheet_id=svc.config.legacy_sheet_id)
+        res = preview_subgenre_dropdowns(transport, sid, legacy_sheet_id=svc.config.legacy_sheet_id)
+        exported = None
+        if args.export:
+            out_dir = svc.config.resolve_export_dir(command="subgenre-dropdown-preview", cohort="all", out_dir=args.out_dir or None)
+            jp = write_json_unique(out_dir, "subgenre-dropdown-preview", res, run_stamp=args.run_stamp or None, cohort="owner-taxonomy")
+            exported = {"json": str(jp)}
+        _print_json({**res, "export": exported})
+        return 0
+    if cmd == "duplicate-review":
+        svc = _service(args)
+        review = build_duplicate_review(args.incoming_json, incoming_label=args.incoming_label or "Electric Fox")
+        exported = None
+        if args.export:
+            out_dir = svc.config.resolve_export_dir(command="duplicate-review", cohort="electric-fox", out_dir=args.out_dir or None)
+            run_stamp = args.run_stamp or None
+            jp = write_json_unique(out_dir, "duplicate-review-electric-fox-compact", review, run_stamp=run_stamp, cohort="incoming-95-active-2365")
+            cp = write_csv_unique(out_dir, "duplicate-review-electric-fox-compact", duplicate_review_csv_rows(review), run_stamp=run_stamp, cohort="incoming-95")
+            exported = {"json": str(jp), "csv": str(cp), "rows": len(duplicate_review_csv_rows(review))}
+        if args.json:
+            _print_json(review if args.export else {**review, "active_trusted_recording_candidate_pairs": (review.get("active_trusted_recording_candidate_pairs") or [])[:20]})
+        else:
+            print(json.dumps({
+                "schema": review["schema"], "incoming_review_summary": review["incoming_review_summary"],
+                "pair_overview": review["pair_overview"], "upload_completeness_from_prior_evidence": review["upload_completeness_from_prior_evidence"],
+                "export": exported, "auto_action": review["auto_action"],
+                "next_owner_action": review["policy"]["next_owner_action"],
+            }, indent=2))
+        return 0
     if cmd == "sheet-stage":
         svc = _service(args)
         res = svc.stage_local_sheet(args.out or None, args.run_stamp or None)
@@ -822,23 +1106,42 @@ def _run(args: argparse.Namespace) -> int:
 def v3_menu(args: Optional[argparse.Namespace] = None) -> int:
     config_dir = getattr(args, "config_dir", "") if args else ""
     db_arg = getattr(args, "db", "") if args else ""
-    base = ["--config-dir", config_dir] if config_dir else []
-    if db_arg:
-        base += ["--db", db_arg]
-    print("\nMusicVault V3.0.2 — Clean Foundation Menu (non-acoustic)")
+
+    def ask(label: str) -> Optional[str]:
+        try:
+            return input(label).strip()
+        except EOFError:
+            return None
+
+    def cfg() -> V3Config:
+        return V3Config(config_dir=config_dir or None, db_path=db_arg or None)
+
+    def export_json(svc: V3Service, payload: Any, command: str, name: str, cohort: str) -> str:
+        out_dir = svc.config.resolve_export_dir(command=command, cohort=cohort)
+        return str(write_json_unique(out_dir, name, payload, cohort=cohort))
+
+    print("\nMusicVault V3.0.3 — Controlled Production Menu (non-acoustic)")
     while True:
         print("\n1. Dashboard / status")
         print("2. Field coverage summary")
-        print("3. Plan organisation (preview only, no moves)")
+        print("3. Preview parent routing plan (read-only, no moves)")
         print("4. Export reports (automatic accessible Downloads/MusicVault/<version>/results)")
         print("5. Stage local Sheet V2 XLSX")
         print("6. Launch V3 Local app (loopback, mutations OFF by default)")
         print("7. Validate V3 migration/DB")
         print("8. Owner cutover preflight (read-only)")
-        print("9. Backup V3 DB")
+        print("9. Backup V3 DB (private)")
         print("10. Verify export location (write/readback + shared-storage check)")
         print("11. Recover pending exports from private spool")
         print("12. Preview filename cleansing plan (read-only candidate; no rename)")
+        print("13. Preview metadata recovery plan (read-only; no field writes)")
+        print("14. Execute metadata recovery (exact IDs + digest + typed confirm; bounded)")
+        print("15. Preview exact-ID Sheet sync (read-only; live V3 Sheet)")
+        print("16. Execute exact-ID Sheet sync (exact rows + digest + typed confirm; max 5)")
+        print("17. Preview subgenre dropdown options (read-only)")
+        print("18. Execute parent routing pilot (exact IDs <=5 + digest + typed confirm)")
+        print("19. Duplicate review compact export (read-only cached ISRC evidence)")
+        print("20. Execute filename cleansing pilot (exact IDs <=3 + digest + typed confirm)")
         print("0. Exit")
         try:
             choice = input("Select: ").strip()
@@ -853,14 +1156,14 @@ def v3_menu(args: Optional[argparse.Namespace] = None) -> int:
             if choice == "1":
                 _run(argparse.Namespace(v3_command="status", config_dir=config_dir, db=db_arg, json=False))
             elif choice == "2":
-                svc = V3Service(V3Config(config_dir=config_dir or None, db_path=db_arg or None))
+                svc = V3Service(cfg())
                 _print_json(svc.coverage())
             elif choice == "3":
-                svc = V3Service(V3Config(config_dir=config_dir or None, db_path=db_arg or None))
+                svc = V3Service(cfg())
                 plan = svc.organisation_plan()
                 print(json.dumps({"plan_digest": plan["plan_digest"], "counts": plan["counts"], "folders": len(plan["folders"])}, indent=2))
             elif choice == "4":
-                svc = V3Service(V3Config(config_dir=config_dir or None, db_path=db_arg or None))
+                svc = V3Service(cfg())
                 res = svc.export_reports()
                 print(res["printed_path_instruction"])
                 if res.get("warning"):
@@ -868,7 +1171,7 @@ def v3_menu(args: Optional[argparse.Namespace] = None) -> int:
                 if res.get("recovery_action"):
                     print(f"RECOVERY: {res['recovery_action']}")
             elif choice == "5":
-                svc = V3Service(V3Config(config_dir=config_dir or None, db_path=db_arg or None))
+                svc = V3Service(cfg())
                 res = svc.stage_local_sheet()
                 print(f"Staging workbook: {res['path']}\nValidated: {res['ok']}")
             elif choice == "6":
@@ -878,10 +1181,10 @@ def v3_menu(args: Optional[argparse.Namespace] = None) -> int:
             elif choice == "8":
                 _run(argparse.Namespace(v3_command="cutover-preflight", config_dir=config_dir, db=db_arg, source_db="", target_sheet_id="", json=False))
             elif choice == "9":
-                svc = V3Service(V3Config(config_dir=config_dir or None, db_path=db_arg or None))
+                svc = V3Service(cfg())
                 print(json.dumps(svc.backup("menu"), indent=2))
             elif choice == "10":
-                svc = V3Service(V3Config(config_dir=config_dir or None, db_path=db_arg or None))
+                svc = V3Service(cfg())
                 res = verify_export_location(svc.config)
                 print(json.dumps({
                     "status": res["status"], "results_dir": res["results_dir"],
@@ -891,7 +1194,7 @@ def v3_menu(args: Optional[argparse.Namespace] = None) -> int:
                     "host_proof": res.get("host_proof"), "host_proof_command": res.get("host_proof_command"),
                 }, indent=2))
             elif choice == "11":
-                svc = V3Service(V3Config(config_dir=config_dir or None, db_path=db_arg or None))
+                svc = V3Service(cfg())
                 res = recover_pending_exports(svc.config)
                 print(json.dumps({
                     "status": res.get("status"), "pending_count": res.get("pending_count"),
@@ -902,7 +1205,7 @@ def v3_menu(args: Optional[argparse.Namespace] = None) -> int:
                     "warning": res.get("warning"), "recovery_action": res.get("recovery_action"),
                 }, indent=2))
             elif choice == "12":
-                svc = V3Service(V3Config(config_dir=config_dir or None, db_path=db_arg or None))
+                svc = V3Service(cfg())
                 with svc.db(read_only=True) as db:
                     plan = plan_filename_cleansing_from_db(db)
                 print(json.dumps({
@@ -910,6 +1213,172 @@ def v3_menu(args: Optional[argparse.Namespace] = None) -> int:
                     "active_plan_digest": plan["active_plan_digest"],
                     "preview_digest": plan["preview_digest"],
                     "counts": plan["counts"],
+                }, indent=2))
+            elif choice == "13":
+                svc = V3Service(cfg())
+                with svc.db(read_only=True) as db:
+                    plan = build_recovery_plan(db)
+                out_dir = svc.config.resolve_export_dir(command="recovery-preview", cohort="all")
+                jp = write_json_unique(out_dir, "metadata-recovery-preview-all", plan, cohort="all")
+                cp = write_csv_unique(out_dir, "metadata-recovery-preview-all", _recovery_csv_rows(plan), cohort="eligible")
+                print(json.dumps({
+                    "mode": plan["mode"], "eligible_digest": plan["eligible_digest"],
+                    "full_plan": plan["full_plan"], "eligible": plan["eligible"],
+                    "held_rows_count": plan["held_rows_count"], "pilot_ids": plan["pilot_ids"],
+                    "export_json": str(jp), "export_csv": str(cp),
+                }, indent=2))
+            elif choice == "14":
+                svc = V3Service(cfg())
+                ids_text = ask("Exact Drive file IDs (comma-separated): ")
+                digest = ask("Reviewed eligible plan digest: ")
+                max_text = ask("Max IDs for this exact run [10]: ")
+                phrase = ask(f"Type {RECOVERY_CONFIRM_PHRASE!r} to confirm: ")
+                if None in (ids_text, digest, max_text, phrase):
+                    return 0
+                if phrase != RECOVERY_CONFIRM_PHRASE:
+                    print("HOLD: typed confirmation did not match.")
+                    continue
+                exact_ids = [x.strip() for x in str(ids_text).split(",") if x.strip()]
+                max_files = int(max_text or 10)
+                if max_files < 1 or max_files > RECOVERY_MAX_EXECUTION_IDS:
+                    print(f"HOLD: max IDs must be between 1 and {RECOVERY_MAX_EXECUTION_IDS}.")
+                    continue
+                with svc.db(read_only=False) as db:
+                    res = execute_recovery_plan(db, str(digest), exact_ids, confirm=True, max_files=max_files)
+                path = export_json(svc, res, "recovery-execute", "metadata-recovery-execute", f"exact-ids-{len(exact_ids)}")
+                print(json.dumps({
+                    "job_id": res["job_id"], "status": res["status"], "requested": res["requested"],
+                    "changed_files": res["changed_files"], "changed_fields": res["changed_fields"],
+                    "readback_verified": res["readback_verified"], "rollback_manifest_id": res["rollback_manifest_id"],
+                    "export_json": path,
+                }, indent=2))
+            elif choice == "15":
+                svc = V3Service(cfg())
+                ids_text = ask("Exact Drive file IDs (comma-separated, max 5): ")
+                if ids_text is None:
+                    return 0
+                exact_ids = [x.strip() for x in str(ids_text).split(",") if x.strip()]
+                sid = _resolve_v3_sheet_id(argparse.Namespace(sheet_id=""), svc)
+                transport = GoogleSheetTransport(token_path=_resolve_token_path(argparse.Namespace(token_path=""), svc.config), legacy_sheet_id=svc.config.legacy_sheet_id)
+                with svc.db(read_only=True) as db:
+                    preview = preview_sheet_exact(db, transport, sid, exact_ids, legacy_sheet_id=svc.config.legacy_sheet_id)
+                public = _sheet_public_preview(preview)
+                path = export_json(svc, public, "sheet-preview", "sheet-exact-preview", f"exact-ids-{len(exact_ids)}")
+                print(json.dumps({
+                    "plan_digest": public["plan_digest"], "spreadsheet_id": public["spreadsheet_id"],
+                    "exact_file_ids": public["exact_file_ids"], "rows_with_changes": public["rows_with_changes"],
+                    "cell_count": public["cell_count"], "blocked": public["blocked"],
+                    "blocked_reasons": public["blocked_reasons"], "export_json": path,
+                }, indent=2))
+            elif choice == "16":
+                svc = V3Service(cfg())
+                ids_text = ask("Exact Drive file IDs (comma-separated, max 5): ")
+                digest = ask("Reviewed Sheet preview digest: ")
+                max_text = ask("Max rows [5]: ")
+                phrase = ask(f"Type {SHEET_SYNC_CONFIRM_PHRASE!r} to confirm: ")
+                if None in (ids_text, digest, max_text, phrase):
+                    return 0
+                if phrase != SHEET_SYNC_CONFIRM_PHRASE:
+                    print("HOLD: typed confirmation did not match.")
+                    continue
+                max_rows = int(max_text or MAX_SHEET_ROWS_PER_RUN)
+                if max_rows < 1 or max_rows > MAX_SHEET_ROWS_PER_RUN:
+                    print(f"HOLD: max rows must be between 1 and {MAX_SHEET_ROWS_PER_RUN}.")
+                    continue
+                exact_ids = [x.strip() for x in str(ids_text).split(",") if x.strip()]
+                sid = _resolve_v3_sheet_id(argparse.Namespace(sheet_id=""), svc)
+                transport = GoogleSheetTransport(token_path=_resolve_token_path(argparse.Namespace(token_path=""), svc.config), legacy_sheet_id=svc.config.legacy_sheet_id)
+                with svc.db(read_only=False) as db:
+                    res = sync_sheet_exact(db, transport, sid, str(digest), exact_ids, confirm=True, legacy_sheet_id=svc.config.legacy_sheet_id, max_rows=max_rows)
+                path = export_json(svc, res, "sheet-exact-sync", "sheet-exact-sync", f"exact-ids-{len(exact_ids)}")
+                print(json.dumps({
+                    "status": res["status"], "ok": res["ok"], "rows_changed": res["rows_changed"],
+                    "applied_cells_count": res["applied_cells_count"], "readback_errors": res["readback_errors"],
+                    "export_json": path,
+                }, indent=2))
+            elif choice == "17":
+                svc = V3Service(cfg())
+                sid = _resolve_v3_sheet_id(argparse.Namespace(sheet_id=""), svc)
+                transport = GoogleSheetTransport(token_path=_resolve_token_path(argparse.Namespace(token_path=""), svc.config), legacy_sheet_id=svc.config.legacy_sheet_id)
+                res = preview_subgenre_dropdowns(transport, sid, legacy_sheet_id=svc.config.legacy_sheet_id)
+                path = export_json(svc, res, "subgenre-dropdown-preview", "subgenre-dropdown-preview", "owner-taxonomy")
+                print(json.dumps({
+                    "mode": res["mode"], "desired_parent_count": res["desired_parent_count"],
+                    "desired_subgenre_option_count": res["desired_subgenre_option_count"],
+                    "current_subgenre_validations_count": len(res["current_subgenre_validations"]),
+                    "sync_supported": res["sync_supported"], "note": res["note"], "export_json": path,
+                }, indent=2))
+            elif choice == "18":
+                svc = V3Service(cfg())
+                if not svc.config.live_drive_authorised:
+                    print("HOLD: V3_LIVE_DRIVE_AUTHORISED is False. Parent moves stay disabled until owner authorisation.")
+                    continue
+                ids_text = ask("Exact Drive file IDs (comma-separated, max 5): ")
+                digest = ask("Reviewed parent routing plan digest: ")
+                allow_text = ask("Allow creation of needed canonical folders under Vault root? [y/N]: ")
+                phrase = ask("Type 'EXECUTE ORGANISATION MOVES' to confirm: ")
+                if None in (ids_text, digest, allow_text, phrase):
+                    return 0
+                if phrase != "EXECUTE ORGANISATION MOVES":
+                    print("HOLD: typed confirmation did not match.")
+                    continue
+                exact_ids = [x.strip() for x in str(ids_text).split(",") if x.strip()]
+                if not exact_ids or len(exact_ids) > 5:
+                    print("HOLD: 1 to 5 exact IDs are required.")
+                    continue
+                transport = GoogleDriveTransport(_resolve_token_path(argparse.Namespace(token_path=""), svc.config))
+                with svc.db(read_only=False) as db:
+                    res = execute_organisation(
+                        db, str(digest), transport=transport, vault_root_id=svc.config.vault_folder_id,
+                        source_root_id=svc.config.source_folder_id, confirm=True, canary_file_ids=exact_ids,
+                        max_canary_moves=5, allow_canary_folder_creation=str(allow_text).strip().lower() in ("y", "yes"),
+                    )
+                path = export_json(svc, res, "parent-routing-execute", "parent-routing-pilot", f"exact-ids-{len(exact_ids)}")
+                print(json.dumps({
+                    "job_id": res["job_id"], "status": res["status"], "moved": res["moved"],
+                    "moved_items": res["moved_items"], "folder_creations": res["folder_creations"],
+                    "rollback_manifest_id": res["rollback_manifest_id"], "export_json": path,
+                }, indent=2))
+            elif choice == "19":
+                svc = V3Service(cfg())
+                path_text = ask("Path to detailed ISRC/duplicate evidence JSON: ")
+                if path_text is None:
+                    return 0
+                review = build_duplicate_review(str(path_text), incoming_label="Electric Fox")
+                out_dir = svc.config.resolve_export_dir(command="duplicate-review", cohort="electric-fox")
+                jp = write_json_unique(out_dir, "duplicate-review-electric-fox-compact", review, cohort="incoming-95-active-2365")
+                cp = write_csv_unique(out_dir, "duplicate-review-electric-fox-compact", duplicate_review_csv_rows(review), cohort="incoming-95")
+                print(json.dumps({
+                    "incoming_review_summary": review["incoming_review_summary"],
+                    "pair_overview": review["pair_overview"],
+                    "next_owner_action": review["policy"]["next_owner_action"],
+                    "export_json": str(jp), "export_csv": str(cp),
+                }, indent=2))
+            elif choice == "20":
+                svc = V3Service(cfg())
+                if not svc.config.live_drive_authorised:
+                    print("HOLD: V3_LIVE_DRIVE_AUTHORISED is False. Filename renames stay disabled until owner authorisation.")
+                    continue
+                ids_text = ask("Exact Drive file IDs (comma-separated, max 3): ")
+                digest = ask("Reviewed filename preview active_plan_digest: ")
+                phrase = ask("Type 'EXECUTE FILENAME RENAMES' to confirm: ")
+                if None in (ids_text, digest, phrase):
+                    return 0
+                if phrase != EXECUTION_CONFIRM_PHRASE:
+                    print("HOLD: typed confirmation did not match.")
+                    continue
+                exact_ids = [x.strip() for x in str(ids_text).split(",") if x.strip()]
+                if not exact_ids or len(exact_ids) > 3:
+                    print("HOLD: 1 to 3 exact IDs are required.")
+                    continue
+                transport = GoogleDriveTransport(_resolve_token_path(argparse.Namespace(token_path=""), svc.config))
+                with svc.db(read_only=False) as db:
+                    res = execute_filename_plan(db, str(digest), transport=transport, confirm=True, exact_file_ids=exact_ids, max_files=3)
+                path = export_json(svc, res, "filename-pilot-execute", "filename-cleansing-pilot", f"exact-ids-{len(exact_ids)}")
+                print(json.dumps({
+                    "job_id": res["job_id"], "status": res["status"], "renamed": res.get("renamed", 0),
+                    "renamed_items": res.get("renamed_items") or [], "held": res.get("held", 0),
+                    "rollback_manifest_id": res.get("rollback_manifest_id"), "export_json": path,
                 }, indent=2))
             else:
                 print("Invalid selection.")
@@ -926,7 +1395,7 @@ def run_v3_command(args: argparse.Namespace) -> int:
         if diag:
             _print_json(diag)
         return 2
-    except (V3ServiceHold, V3ServiceError, OrganisationHold, OrganisationError, FilenameHold, SheetV2Error, MigrationHold, MigrationError) as exc:
+    except (V3ServiceHold, V3ServiceError, OrganisationHold, OrganisationError, FilenameHold, SheetV2Error, MigrationHold, MigrationError, RecoveryHold, RecoveryError, SheetControlHold, SheetControlError, DuplicateReviewError) as exc:
         print(f"HOLD: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:

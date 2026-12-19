@@ -1,11 +1,11 @@
 """
-Setup configuration for Music Vault Manager v3.0.2.
+Setup configuration for Music Vault Manager v3.0.3.
 """
 from setuptools import setup, find_packages
 
 setup(
     name="musicvault",
-    version="3.0.2",
+    version="3.0.3",
     description="MusicVault v3 clean-foundation library, metadata, Sheet V2 and organisation tool for Termux on Android (no acoustic analysis subsystem)",
     author="Jacob Tyler Meaker",
     author_email="jtmeaker@gmail.com",

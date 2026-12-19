@@ -1,5 +1,43 @@
 # Changelog
 
+## v3.0.3 Controlled Production Release (`release/v3.0.3`)
+
+Controlled advancement of `release/v3.0.2` (`ba7654770c1ed30fb5d7075e1436acebcbfc4fc3`) including the
+verified filename-cleansing candidate (`5027a962092af2ecb88841158bddccb5550cec59`). No published
+v3.0.2 tag/branch is rewritten and no main merge is performed.
+
+### Added
+
+- **Guarded metadata recovery**: `plan-recovery` / `execute-recovery` reuse the existing resolver and
+  source-permission contract, with deterministic whole-library preview, eligible digest, exact-ID
+  allowlist, typed confirmation, default 10/hard max 25 per run, per-ID journal, readback and
+  review-only before-state manifest. Manual locks, unresolved conflicts, duplicate-linked files and
+  verified-authority downgrades are held.
+- **Exact-row Sheet control**: `sheet-preview` / `sheet-exact-sync` and menu choices 15/16 preview
+  exact rows against the live V3 Sheet, hash the exact cell plan, refuse out-of-scope/pending
+  ambiguity, project only through the existing outbox/CAS/journal path, cap at 5 rows, verify
+  non-target cells unchanged and never retry automatically after an ambiguous ACK.
+- **Parent routing pilot controls**: `execute-organisation` gains explicit opt-in
+  `--allow-canary-folder-creation` for canonical destination folders under the Vault root and
+  `--max-canary-moves` up to a hard cap of 5 (default 3 remains fail-closed); rollback and journal
+  remain exact-ID. `plan-organisation` continues to cover source and Vault corrections.
+- **Duplicate review + subgenre preview**: `duplicate-review` builds a compact read-only review from
+  cached ISRC/duplicate evidence with no ingestion/survivor/deletion policy; `sheet-subgenre-preview`
+  shows owner-taxonomy dropdown options and current validation metadata without writing.
+- **Operating menu**: choices 13-20 expose recovery preview/execute, exact Sheet preview/execute,
+  subgenre preview, parent routing pilot, duplicate review export and filename pilot execution;
+  menu opening remains read-only and execution choices require exact IDs, reviewed digest and typed
+  confirmation. Existing choices 1-12 are preserved (choice 3 is labelled parent routing preview).
+- **Read-only token fallback**: isolated V3 config can use the existing owner token path without
+  copying secrets when its own token file is absent.
+
+### Verification
+
+- Isolated full v3 suite: **104 passed, 1 warning** (pre-existing Starlette/httpx deprecation);
+  targeted V3.0.3 control tests: **6 passed**. Schema 300 remains unchanged and compatible.
+- Package/CLI/menu report version **3.0.3**; no acoustic subsystem, no direct SQL policy bypass, and
+  no blanket mutation flags are enabled.
+
 ## v3.0.2 Operational Hotfix (`release/v3.0.2`)
 
 Hotfix on verified `release/v3.0.1` (`bdd378a998c37649f6f97bcf2fa713e26e43be4a`). No production DB,

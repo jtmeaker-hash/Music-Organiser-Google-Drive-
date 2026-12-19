@@ -21,6 +21,7 @@ from .util import canonical_json, norm, stable_fingerprint, utc_iso
 ORGANISER_VERSION = "v3_organisation_1"
 MAX_BATCH = 100
 MAX_CANARY_MOVES = 3
+MAX_PILOT_MOVES = 5
 
 
 class OrganisationError(RuntimeError):
@@ -443,18 +444,22 @@ def execute_organisation(
     batch_size: int = 50,
     job_id: Optional[str] = None,
     canary_file_ids: Optional[Sequence[str]] = None,
+    allow_canary_folder_creation: bool = False,
+    max_canary_moves: int = MAX_CANARY_MOVES,
 ) -> Dict[str, Any]:
     """Execute the exact canonical plan.  Requires explicit confirm=True.
 
-    ``canary_file_ids`` optionally restricts execution to an exact-ID subset (max 3),
-    refuses folder creation, and stops immediately on the first failed item while keeping
-    a rollback manifest for any item already moved.
+    ``canary_file_ids`` optionally restricts execution to an exact-ID subset (max 3 by
+    default, or up to 5 with max_canary_moves=5), refuses folder creation unless the
+    explicit ``allow_canary_folder_creation`` opt-in is set, and stops immediately on
+    the first failed item while keeping a rollback manifest for any item already moved.
     """
     if not confirm:
         raise OrganisationHold("execution_requires_explicit_confirmation")
     if not str(plan_digest or "").strip():
         raise OrganisationHold("missing_plan_digest")
     batch_size = max(1, min(int(batch_size or 50), MAX_BATCH))
+    canary_cap = max(1, min(int(max_canary_moves or MAX_CANARY_MOVES), MAX_PILOT_MOVES))
     canary_ids: List[str] = []
     if canary_file_ids is not None:
         raw_ids = [str(x).strip() for x in canary_file_ids]
@@ -462,8 +467,8 @@ def execute_organisation(
             raise OrganisationHold("canary_file_ids_empty")
         if len(set(raw_ids)) != len(raw_ids):
             raise OrganisationHold("canary_file_ids_duplicate")
-        if len(raw_ids) > MAX_CANARY_MOVES:
-            raise OrganisationHold(f"canary_cap_exceeded:max_{MAX_CANARY_MOVES}")
+        if len(raw_ids) > canary_cap:
+            raise OrganisationHold(f"canary_cap_exceeded:max_{canary_cap}")
         canary_ids = sorted(set(raw_ids))
 
     fresh_plan = plan_organisation(db, vault_root_id=vault_root_id, source_root_id=source_root_id, include_verified=True)
@@ -547,7 +552,7 @@ def execute_organisation(
                         target_folder_id, created = _resolve_or_create_folder(
                             conn, transport, vault_root_id, segments, job_id=job_id,
                             journal=journal_rows, folder_records=folder_records,
-                            allow_create=not bool(canary_ids),
+                            allow_create=(not bool(canary_ids)) or bool(allow_canary_folder_creation),
                         )
                         for j in journal_rows:
                             if not j.get("_persisted"):
@@ -574,7 +579,7 @@ def execute_organisation(
                             "operation": "move_file", "file_id": fid, "before_parent_id": current_parent,
                             "after_parent_id": target_folder_id, "before_path": item.get("observed_path") or "",
                             "after_path": item["desired_path"], "status": "in_flight",
-                            "detail": {"plan_digest": plan_digest, "target_folder_id": target_folder_id, "canary": bool(canary_ids)},
+                            "detail": {"plan_digest": plan_digest, "target_folder_id": target_folder_id, "canary": bool(canary_ids), "folder_creation_authorised": bool(allow_canary_folder_creation), "max_canary_moves": canary_cap},
                         })
                     # Idempotent move and fresh readback.
                     transport.move_file(fid, target_folder_id)
@@ -669,6 +674,8 @@ def execute_organisation(
             "folder_creations": folder_records,
             "rollback_manifest_id": manifest_id,
             "canary_file_ids": canary_ids,
+            "canary_cap": canary_cap,
+            "allow_canary_folder_creation": bool(allow_canary_folder_creation),
         }
     except Exception as exc:
         with db.writer() as conn:
@@ -680,6 +687,7 @@ def execute_organisation(
                     "manifest_id": stopped_manifest_id, "job_id": job_id, "organiser_version": ORGANISER_VERSION,
                     "plan_digest": plan_digest, "vault_root_id": vault_root_id, "actor": actor, "created_utc": utc_iso(),
                     "moved_files": moved_items, "folder_creations": folder_records, "canary_file_ids": canary_ids,
+                    "allow_canary_folder_creation": bool(allow_canary_folder_creation),
                     "note": "Canary stopped early; rollback manifest retained for already-moved exact IDs.",
                 }
                 conn.execute(
