@@ -80,11 +80,15 @@ class V3Service:
 
     def identity(self) -> Dict[str, Any]:
         if not self.db_available:
-            return {"db_path": str(self.db_path), "available": False, "schema_version": None, "schema_id": ""}
+            return {
+                "db_path": str(self.db_path), "db_source": getattr(self.config, "db_source", ""),
+                "available": False, "schema_version": None, "schema_id": "",
+            }
         with self.db(read_only=True) as db:
             integ = db.integrity_report()
         return {
-            "db_path": str(self.db_path), "available": True,
+            "db_path": str(self.db_path), "db_source": getattr(self.config, "db_source", ""),
+            "available": True,
             "schema_version": integ.get("user_version"), "schema_id": integ["identity"].get("schema_id"),
             "integrity_ok": integ.get("integrity_check") == ["ok"], "foreign_key_issues": len(integ.get("foreign_key_check") or []),
             "counts": integ.get("counts") or {},

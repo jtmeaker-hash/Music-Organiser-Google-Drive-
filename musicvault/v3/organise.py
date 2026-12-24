@@ -22,6 +22,11 @@ ORGANISER_VERSION = "v3_organisation_1"
 MAX_BATCH = 100
 MAX_CANARY_MOVES = 3
 MAX_PILOT_MOVES = 5
+FULL_RUN_CONFIRM_PHRASE = "EXECUTE FULL ORGANISATION RUN"
+FULL_RUN_APPROVAL_REQUIRED_MESSAGE = (
+    "Legacy full-run execute-organisation is labelled legacy and fails closed unless an explicit "
+    f"--allow-full-run --full-run-confirm {FULL_RUN_CONFIRM_PHRASE!r} approval is supplied; use the bounded production batch workflow instead."
+)
 
 
 class OrganisationError(RuntimeError):
@@ -446,6 +451,7 @@ def execute_organisation(
     canary_file_ids: Optional[Sequence[str]] = None,
     allow_canary_folder_creation: bool = False,
     max_canary_moves: int = MAX_CANARY_MOVES,
+    allow_full_run: bool = False,
 ) -> Dict[str, Any]:
     """Execute the exact canonical plan.  Requires explicit confirm=True.
 
@@ -470,6 +476,9 @@ def execute_organisation(
         if len(raw_ids) > canary_cap:
             raise OrganisationHold(f"canary_cap_exceeded:max_{canary_cap}")
         canary_ids = sorted(set(raw_ids))
+    elif not allow_full_run:
+        # Legacy full-run path: never run implicitly; require explicit full-run approval.
+        raise OrganisationHold("full_run_requires_explicit_full_run_approval")
 
     fresh_plan = plan_organisation(db, vault_root_id=vault_root_id, source_root_id=source_root_id, include_verified=True)
     if fresh_plan.get("plan_digest") != plan_digest:
@@ -676,6 +685,8 @@ def execute_organisation(
             "canary_file_ids": canary_ids,
             "canary_cap": canary_cap,
             "allow_canary_folder_creation": bool(allow_canary_folder_creation),
+            "execution_mode": "canary" if canary_ids else "legacy_full_run",
+            "legacy_full_run_approved": bool(allow_full_run and not canary_ids),
         }
     except Exception as exc:
         with db.writer() as conn:

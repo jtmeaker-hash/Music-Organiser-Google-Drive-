@@ -1,4 +1,4 @@
-"""Guarded exact-ID Sheet preview/sync and dropdown preview for MusicVault V3.0.3.1.
+"""Guarded exact-ID Sheet preview/sync and dropdown preview for MusicVault V3.0.3.2.
 
 Only rows explicitly approved by exact Drive file ID are considered.  The wrapper
 previews against the live V3 Sheet, hashes the exact plan, re-reads immediately
@@ -505,3 +505,348 @@ def preview_subgenre_dropdowns(
         "sync_supported": False,
         "note": "Preview only: existing Sheet setup owns validations/protected ranges; no dropdown or formatting write was attempted.",
     }
+
+
+# ---------------------------------------------------------------------------
+# Bounded production-batch Sheet workflow (V3.0.3.2)
+# ---------------------------------------------------------------------------
+
+MAX_SHEET_PRODUCTION_BATCH_ROWS = 50
+SHEET_PRODUCTION_CHUNK_ROWS = 5
+SHEET_PRODUCTION_PLAN_VERSION = "v3032_sheet_bounded_batch_1"
+
+
+def _normalise_production_sheet_ids(
+    exact_file_ids: Sequence[str], *, max_rows: int = MAX_SHEET_PRODUCTION_BATCH_ROWS,
+) -> List[str]:
+    if exact_file_ids is None:
+        raise SheetControlHold("exact_file_ids_required")
+    ids = [str(x).strip() for x in exact_file_ids]
+    if not ids or any(not x for x in ids):
+        raise SheetControlHold("exact_file_ids_empty")
+    if len(ids) != len(set(ids)):
+        raise SheetControlHold("exact_file_ids_duplicate")
+    cap = min(int(max_rows or MAX_SHEET_PRODUCTION_BATCH_ROWS), MAX_SHEET_PRODUCTION_BATCH_ROWS)
+    if len(ids) > cap:
+        raise SheetControlHold(f"exact_file_ids_exceed_production_batch_cap:max_{cap}")
+    return ids
+
+
+def _production_sheet_chunks(ids: Sequence[str], chunk_size: int = SHEET_PRODUCTION_CHUNK_ROWS) -> List[List[str]]:
+    size = max(1, min(int(chunk_size or SHEET_PRODUCTION_CHUNK_ROWS), SHEET_PRODUCTION_CHUNK_ROWS))
+    return [list(ids[start:start + size]) for start in range(0, len(ids), size)]
+
+
+def preview_sheet_production_batch(
+    db: V3Database,
+    transport: Any,
+    spreadsheet_id: str,
+    exact_file_ids: Sequence[str],
+    *,
+    legacy_sheet_id: str = LEGACY_SHEET_ID,
+    max_rows: int = MAX_SHEET_PRODUCTION_BATCH_ROWS,
+    chunk_size: int = SHEET_PRODUCTION_CHUNK_ROWS,
+) -> Dict[str, Any]:
+    """Read-only <=50-row Sheet preview as independently digest-bound <=5-row chunks."""
+    sid = str(spreadsheet_id or "").strip()
+    validate_target_sheet_id(sid, legacy_sheet_id=legacy_sheet_id)
+    ids = _normalise_production_sheet_ids(exact_file_ids, max_rows=max_rows)
+    chunks = _production_sheet_chunks(ids, chunk_size)
+    chunk_plans: List[Dict[str, Any]] = []
+    blocked_reasons: List[str] = []
+    for idx, chunk_ids in enumerate(chunks):
+        try:
+            pv = preview_sheet_exact(
+                db, transport, sid, chunk_ids, legacy_sheet_id=legacy_sheet_id,
+                max_rows=len(chunk_ids),
+            )
+            public = _public_preview(pv)
+            chunk_plans.append({
+                "chunk_index": idx,
+                "file_ids": list(chunk_ids),
+                "plan_digest": public["plan_digest"],
+                "preview": public,
+                "blocked": bool(public.get("blocked")),
+                "blocked_reasons": list(public.get("blocked_reasons") or []),
+            })
+            if public.get("blocked"):
+                blocked_reasons.append(f"chunk_{idx}:" + ";".join(public.get("blocked_reasons") or ["blocked"]))
+        except Exception as exc:
+            chunk_plans.append({
+                "chunk_index": idx,
+                "file_ids": list(chunk_ids),
+                "plan_digest": "",
+                "blocked": True,
+                "blocked_reasons": [str(exc)],
+                "error": str(exc),
+            })
+            blocked_reasons.append(f"chunk_{idx}:{exc}")
+    digest_input = {
+        "schema": SHEET_PRODUCTION_PLAN_VERSION,
+        "spreadsheet_id": sid,
+        "ordered_file_ids": list(ids),
+        "chunk_size": len(chunks[0]) if chunks else 0,
+        "chunks": [
+            {"chunk_index": c["chunk_index"], "file_ids": c["file_ids"], "plan_digest": c.get("plan_digest", "")}
+            for c in chunk_plans
+        ],
+    }
+    batch_digest = _digest(digest_input)
+    blocked = bool(blocked_reasons)
+    return {
+        "schema": SHEET_PRODUCTION_PLAN_VERSION,
+        "generated_utc": utc_iso(),
+        "mode": "read_only_preview_no_mutation",
+        "auto_action": "none_no_sheet_write",
+        "spreadsheet_id": sid,
+        "exact_file_ids": list(ids),
+        "ordered_file_ids": list(ids),
+        "max_rows": min(int(max_rows or MAX_SHEET_PRODUCTION_BATCH_ROWS), MAX_SHEET_PRODUCTION_BATCH_ROWS),
+        "chunk_size": len(chunks[0]) if chunks else 0,
+        "max_chunk_rows": SHEET_PRODUCTION_CHUNK_ROWS,
+        "chunk_count": len(chunks),
+        "chunks": chunk_plans,
+        "chunk_digests": [c.get("plan_digest", "") for c in chunk_plans],
+        "chunk_digest_map": {str(c["chunk_index"]): c.get("plan_digest", "") for c in chunk_plans},
+        "batch_digest": batch_digest,
+        "blocked": blocked,
+        "blocked_reasons": sorted(set(blocked_reasons)),
+        "rows_with_changes": sorted({
+            str(fid) for c in chunk_plans for fid in ((c.get("preview") or {}).get("rows_with_changes") or [])
+        }),
+        "cell_count": sum(int((c.get("preview") or {}).get("cell_count") or 0) for c in chunk_plans),
+        "note": "Each <=5-row chunk has an independent reviewed digest; no broad sync or appended rows are used.",
+    }
+
+
+def _resolve_reviewed_chunk_digests(chunk_digests: Any, chunks: Sequence[Sequence[str]]) -> List[str]:
+    out: List[str] = []
+    if isinstance(chunk_digests, Mapping):
+        used: set = set()
+        for idx, chunk in enumerate(chunks):
+            keys = [
+                str(idx), str(idx + 1), f"chunk_{idx}", f"chunk_{idx + 1}",
+                ",".join(chunk), "|".join(chunk),
+            ]
+            found = None
+            for key in keys:
+                if key in chunk_digests:
+                    found = key
+                    break
+            if found is None:
+                raise SheetControlHold(f"chunk_digest_missing:{idx}")
+            used.add(found)
+            val = chunk_digests[found]
+            if isinstance(val, Mapping):
+                ids_claim = [str(x) for x in (val.get("file_ids") or [])]
+                if ids_claim and ids_claim != list(chunk):
+                    raise SheetControlHold(f"chunk_digest_file_ids_mismatch:{idx}")
+                val = val.get("plan_digest") or ""
+            digest = str(val or "").strip()
+            if not digest:
+                raise SheetControlHold(f"chunk_digest_empty:{idx}")
+            out.append(digest)
+        extra = sorted(set(chunk_digests.keys()) - used)
+        if extra:
+            raise SheetControlHold("unexpected_chunk_digest_keys:" + ",".join(str(x) for x in extra[:10]))
+        return out
+    if isinstance(chunk_digests, (list, tuple)):
+        if len(chunk_digests) != len(chunks):
+            raise SheetControlHold(f"chunk_digest_count_mismatch:{len(chunk_digests)}!={len(chunks)}")
+        for idx, (chunk, item) in enumerate(zip(chunks, chunk_digests)):
+            if isinstance(item, Mapping):
+                ids_claim = [str(x) for x in (item.get("file_ids") or [])]
+                if ids_claim and ids_claim != list(chunk):
+                    raise SheetControlHold(f"chunk_digest_file_ids_mismatch:{idx}")
+                item = item.get("plan_digest") or ""
+            digest = str(item or "").strip()
+            if not digest:
+                raise SheetControlHold(f"chunk_digest_empty:{idx}")
+            out.append(digest)
+        return out
+    raise SheetControlHold("chunk_digests_required_as_list_or_object")
+
+
+def _verify_drive_db_verified(db: V3Database, ids: Sequence[str], drive_job_id: str = "") -> Dict[str, Any]:
+    with db.reader() as conn:
+        states = {
+            str(r["file_id"]): str(r["physical_status"] or "") for r in conn.execute(
+                "SELECT file_id, physical_status FROM organisation_state WHERE file_id IN (%s)" % ",".join("?" for _ in ids),
+                tuple(ids),
+            ).fetchall()
+        }
+        if drive_job_id:
+            journal = {
+                str(r["file_id"]): int(r["n"]) for r in conn.execute(
+                    "SELECT file_id, COUNT(*) n FROM operation_journal WHERE job_id=? AND operation='move_file' "
+                    "AND status='verified' AND file_id IN (%s) GROUP BY file_id" % ",".join("?" for _ in ids),
+                    (drive_job_id, *ids),
+                ).fetchall()
+            }
+        else:
+            journal = {
+                str(r["file_id"]): int(r["n"]) for r in conn.execute(
+                    "SELECT file_id, COUNT(*) n FROM operation_journal WHERE operation='move_file' "
+                    "AND status='verified' AND file_id IN (%s) GROUP BY file_id" % ",".join("?" for _ in ids),
+                    tuple(ids),
+                ).fetchall()
+            }
+    missing = [
+        fid for fid in ids
+        if states.get(fid) not in ("verified", "moved") or not journal.get(fid)
+    ]
+    return {
+        "ok": not missing,
+        "checked_file_ids": list(ids),
+        "missing_or_unverified_file_ids": missing,
+        "drive_job_id": drive_job_id,
+    }
+
+
+def sync_sheet_production_batch(
+    db: V3Database,
+    transport: Any,
+    spreadsheet_id: str,
+    chunk_digests: Any,
+    exact_file_ids: Sequence[str],
+    *,
+    confirm: bool = False,
+    legacy_sheet_id: str = LEGACY_SHEET_ID,
+    max_rows: int = MAX_SHEET_PRODUCTION_BATCH_ROWS,
+    chunk_size: int = SHEET_PRODUCTION_CHUNK_ROWS,
+    drive_job_id: str = "",
+    actor: str = "owner",
+) -> Dict[str, Any]:
+    """Apply reviewed <=5-row exact chunks fail-fast; close only when Drive+DB+Sheet verify."""
+    if not confirm:
+        raise SheetControlHold("sheet_sync_requires_explicit_confirmation")
+    sid = str(spreadsheet_id or "").strip()
+    validate_target_sheet_id(sid, legacy_sheet_id=legacy_sheet_id)
+    ids = _normalise_production_sheet_ids(exact_file_ids, max_rows=max_rows)
+    chunks = _production_sheet_chunks(ids, chunk_size)
+    digests = _resolve_reviewed_chunk_digests(chunk_digests, chunks)
+    drive_db = _verify_drive_db_verified(db, ids, drive_job_id=drive_job_id)
+    if not drive_db["ok"]:
+        raise SheetControlHold(
+            "sheet_batch_requires_drive_db_verified_ids:" + ",".join(drive_db["missing_or_unverified_file_ids"])
+        )
+    chunk_receipts: List[Dict[str, Any]] = []
+    sheet_verified_ids: List[str] = []
+    remaining: List[str] = []
+    ok_all = True
+    for idx, (chunk_ids, digest) in enumerate(zip(chunks, digests)):
+        try:
+            res = sync_sheet_exact(
+                db, transport, sid, digest, chunk_ids, confirm=True,
+                legacy_sheet_id=legacy_sheet_id, max_rows=len(chunk_ids), actor=actor,
+            )
+            chunk_ok = bool(res.get("ok"))
+            receipt = {
+                "chunk_index": idx,
+                "file_ids": list(chunk_ids),
+                "plan_digest": digest,
+                "status": res.get("status"),
+                "ok": chunk_ok,
+                "rows_changed": list(res.get("rows_changed") or []),
+                "applied_cells_count": int(res.get("applied_cells_count") or 0),
+                "readback_errors": list(res.get("readback_errors") or []),
+                "result": res,
+            }
+            chunk_receipts.append(receipt)
+            if chunk_ok:
+                sheet_verified_ids.extend(chunk_ids)
+            else:
+                ok_all = False
+                remaining = [fid for later in chunks[idx:] for fid in later]
+                break
+        except Exception as exc:
+            ok_all = False
+            chunk_receipts.append({
+                "chunk_index": idx,
+                "file_ids": list(chunk_ids),
+                "plan_digest": digest,
+                "status": "hold_or_error",
+                "ok": False,
+                "error": str(exc),
+                "rows_changed": [],
+                "applied_cells_count": 0,
+                "readback_errors": [str(exc)],
+            })
+            remaining = [fid for later in chunks[idx:] for fid in later]
+            break
+    if ok_all:
+        drive_recheck = _verify_drive_db_verified(db, ids, drive_job_id=drive_job_id)
+        with db.reader() as conn:
+            bad_outbox = sorted({
+                str(r["file_id"]) for r in conn.execute(
+                    "SELECT file_id FROM sync_outbox WHERE target_spreadsheet_id=? AND status<>'applied' "
+                    "AND file_id IN (%s)" % ",".join("?" for _ in ids),
+                    (sid, *ids),
+                ).fetchall()
+            })
+        if not drive_recheck["ok"] or bad_outbox:
+            ok_all = False
+            remaining = sorted(set(drive_recheck["missing_or_unverified_file_ids"]) | set(bad_outbox))
+        else:
+            drive_recheck["bad_outbox_file_ids"] = bad_outbox
+    else:
+        drive_recheck = {"ok": False, "note": "sheet chunk failed before final recheck"}
+    closed = bool(ok_all)
+    return {
+        "schema": SHEET_PRODUCTION_PLAN_VERSION,
+        "generated_utc": utc_iso(),
+        "status": "verified_batch_closed" if closed else "hold_or_partial",
+        "ok": closed,
+        "batch_closed": closed,
+        "spreadsheet_id": sid,
+        "exact_file_ids": list(ids),
+        "ordered_file_ids": list(ids),
+        "chunk_size": len(chunks[0]) if chunks else 0,
+        "chunk_count": len(chunks),
+        "chunk_digests": digests,
+        "chunks": chunk_receipts,
+        "applied_chunk_count": sum(1 for c in chunk_receipts if c.get("ok")),
+        "sheet_verified_file_ids": sorted(sheet_verified_ids),
+        "rows_changed": sorted({fid for c in chunk_receipts for fid in (c.get("rows_changed") or [])}),
+        "applied_cells_count": sum(int(c.get("applied_cells_count") or 0) for c in chunk_receipts),
+        "remaining_reconciliation_ids": [] if closed else sorted(set(remaining)),
+        "drive_db_receipt": drive_db,
+        "phase_receipts": {
+            "drive_db_before": drive_db,
+            "sheet_chunks": chunk_receipts,
+            "drive_db_after": drive_recheck,
+        },
+        "auto_action": "none_no_drive_or_metadata_write",
+        "note": "Batch is closed only when Drive, DB and all bounded Sheet chunks verify. No broad sync is called.",
+    }
+
+
+def production_sheet_preview_csv_rows(preview: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    for chunk in preview.get("chunks") or []:
+        pv = chunk.get("preview") or {}
+        cells = pv.get("cells") or []
+        if not cells:
+            rows.append({
+                "chunk_index": chunk.get("chunk_index", ""),
+                "chunk_plan_digest": chunk.get("plan_digest", ""),
+                "file_id": ",".join(chunk.get("file_ids") or []),
+                "row": "", "key": "", "cell_range": "",
+                "expected_before": "", "projected": "", "blocked": bool(chunk.get("blocked")),
+                "blocked_reasons": ";".join(chunk.get("blocked_reasons") or []),
+            })
+            continue
+        for cell in cells:
+            rows.append({
+                "chunk_index": chunk.get("chunk_index", ""),
+                "chunk_plan_digest": chunk.get("plan_digest", ""),
+                "file_id": cell.get("file_id", ""),
+                "row": cell.get("row", ""),
+                "key": cell.get("key", ""),
+                "cell_range": cell.get("cell_range", ""),
+                "expected_before": cell.get("expected_before", ""),
+                "projected": cell.get("projected", ""),
+                "blocked": bool(chunk.get("blocked")),
+                "blocked_reasons": ";".join(chunk.get("blocked_reasons") or []),
+            })
+    return rows

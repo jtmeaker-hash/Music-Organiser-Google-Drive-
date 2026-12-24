@@ -158,14 +158,14 @@ def test_planner_executor_parity_stale_plan_and_stale_parent_preconditions(tmp_p
     for fid in ("f1", "f2", "f3", "f4", "f6"):
         tr.add_file(fid, fid + ".flac", "src-parent")
     with pytest.raises(OrganisationHold, match="plan_digest_mismatch"):
-        execute_organisation(db, digest, transport=tr, vault_root_id="vault-root", source_root_id="src-root", confirm=True)
+        execute_organisation(db, digest, transport=tr, vault_root_id="vault-root", source_root_id="src-root", confirm=True, allow_full_run=True)
     # Fresh plan: move a planned file on the transport so its parent precondition is stale.
     fresh = plan_organisation(db, vault_root_id="vault-root", source_root_id="src-root")
     planned = [i for i in fresh["items"] if i["status"] == "planned"]
     assert planned
     tr.add_folder("elsewhere", "Elsewhere", "src-root")
     tr.files[planned[0]["file_id"]]["parent_id"] = "elsewhere"
-    res = execute_organisation(db, fresh["plan_digest"], transport=tr, vault_root_id="vault-root", source_root_id="src-root", confirm=True)
+    res = execute_organisation(db, fresh["plan_digest"], transport=tr, vault_root_id="vault-root", source_root_id="src-root", confirm=True, allow_full_run=True)
     assert res["status"] == "held" and res["held"] >= 1
     held_ids = {h["file_id"] for h in res["held_items"]}
     assert planned[0]["file_id"] in held_ids
@@ -188,7 +188,7 @@ def test_organisation_folder_duplicate_collision_holds_without_moves(tmp_path):
     tr.add_folder("dup-b", top, "vault-root")
     for fid in ("f1", "f2", "f3", "f4", "f6"):
         tr.add_file(fid, fid + ".flac", "src-parent")
-    res = execute_organisation(db, plan["plan_digest"], transport=tr, vault_root_id="vault-root", source_root_id="src-root", confirm=True)
+    res = execute_organisation(db, plan["plan_digest"], transport=tr, vault_root_id="vault-root", source_root_id="src-root", confirm=True, allow_full_run=True)
     assert res["status"] == "held" and res["moved"] == 0 and res["held"] >= 1
     assert not [c for c in tr.calls if c["op"] == "move_file"]
 

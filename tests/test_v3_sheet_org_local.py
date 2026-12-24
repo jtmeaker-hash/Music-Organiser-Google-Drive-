@@ -143,10 +143,10 @@ def test_organisation_plan_digest_execute_folder_scope_readback_and_rollback(tmp
     tr.add_file("f5", "Owner Lock.wav", "vault-top")
 
     with pytest.raises(OrganisationHold):
-        execute_organisation(db, plan["plan_digest"], transport=tr, vault_root_id="vault-root", source_root_id="src-root", confirm=False)
+        execute_organisation(db, plan["plan_digest"], transport=tr, vault_root_id="vault-root", source_root_id="src-root", confirm=False, allow_full_run=True)
     with pytest.raises(OrganisationHold):
-        execute_organisation(db, "0" * 64, transport=tr, vault_root_id="vault-root", source_root_id="src-root", confirm=True)
-    res = execute_organisation(db, plan["plan_digest"], transport=tr, vault_root_id="vault-root", source_root_id="src-root", confirm=True)
+        execute_organisation(db, "0" * 64, transport=tr, vault_root_id="vault-root", source_root_id="src-root", confirm=True, allow_full_run=True)
+    res = execute_organisation(db, plan["plan_digest"], transport=tr, vault_root_id="vault-root", source_root_id="src-root", confirm=True, allow_full_run=True)
     manifest_id = res.get("manifest_id") or res.get("rollback_manifest_id")
     assert manifest_id, res
     assert res.get("moved", res.get("moved_count", 0)) >= 1
@@ -269,9 +269,9 @@ def test_local_app_auth_origin_csrf_mutations_disabled_and_guarded_actions(tmp_p
 
 def test_local_server_help_and_cli_help():
     p = subprocess.run([sys.executable, "-m", "musicvault", "--version"], capture_output=True, text=True, timeout=30)
-    assert p.returncode == 0 and "3.0.3.1" in p.stdout
+    assert p.returncode == 0 and "3.0.3.2" in p.stdout
     h = subprocess.run([sys.executable, "-m", "musicvault", "v3", "--help"], capture_output=True, text=True, timeout=30)
-    low = h.stdout.lower()
+    low = " ".join(h.stdout.lower().split())
     assert h.returncode == 0 and "migrate" in low and "cutover" in low
     assert "non-acoustic" in low and "no acoustic subsystem exists" in low and "no acoustic fallback" in low
     lh = subprocess.run([sys.executable, "-m", "musicvault.v3.local_server", "--help"], capture_output=True, text=True, timeout=30)

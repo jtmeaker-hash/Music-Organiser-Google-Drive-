@@ -1,5 +1,37 @@
 # Changelog
 
+## v3.0.3.2 Bounded Production Batches
+
+Candidate on the v3.0.3.1 hotfix release. No main/ref rewrite, no live Drive/Sheet write, no
+config activation and no production install. See `docs/V3_0_3_2_BOUNDED_BATCHES.md`.
+
+### Added
+
+- **Bounded source-only production workflow**: `production-manifest`, `production-preview`,
+  `production-execute`, `production-reconcile` with 1–50 unique ordered exact IDs, subset/order/
+  parent/folder/plan-bound approval digest, live preflight, journals, rollback manifest, fail-fast
+  partial holds and readback-only reconciliation (never replays uncertain moves). Vault corrections
+  and held rows remain out of scope; 5-ID canary semantics preserved.
+- **Bounded production Sheet workflow**: `production-sheet-preview` / `production-sheet-sync`
+  for up to 50 verified moved IDs in independent <=5-row exact chunks; fail-fast, per-chunk
+  digests, rows >200, user values, revision/placeholder semantics, outbox/readback and batch
+  closed only after Drive+DB+Sheet verification. Legacy Sheet ID remains rejected.
+- **Suggested first batch** helper excludes duplicate-review flags, conflicts and manual-lock
+  route conflicts; prefers existing verified canonical target folders.
+- **Legacy full-run fail-closed** gate (`allow_full_run` plus typed CLI flags), operational config
+  `V3_DB_PATH` fallback with `db_source`, menu choices 21–26, and version `3.0.3.2`.
+- **Fail-closed authorization defaults**: cutover leaves `V3_LIVE_DRIVE_AUTHORISED=False`,
+  `DRY_RUN=True` and `V3_MUTATIONS_ENABLED=False`. Live production writes require explicit owner
+  opt-in plus cutover journal `PASS` bound to the selected operational DB, exact preview digest
+  and IDs, and typed confirmations. Missing, false, malformed or mismatched state fails closed.
+
+### Verification
+
+- Added offline regression coverage using a deterministic fictional production-shaped fixture and
+  fake transports, including authorization gate, dry-run/mutations-disabled and cutover-default
+  negative/positive tests. No live calls and no owner track metadata are included.
+- Release gate for live execution remains **HOLD** pending separate owner approval.
+
 ## v3.0.3 Controlled Production Release (`release/v3.0.3`)
 
 Controlled advancement of `release/v3.0.2` (`ba7654770c1ed30fb5d7075e1436acebcbfc4fc3`) including the

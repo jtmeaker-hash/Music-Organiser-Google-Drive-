@@ -17,6 +17,7 @@ from .export import (
     ExportError,
     compact_summary,
     recover_pending_exports,
+    resolve_results_dir,
     unique_output_path,
     verify_export_location,
     write_csv_unique,
@@ -42,7 +43,32 @@ from .migrate import (
     rollback_v3_config,
     validate_migration,
 )
-from .organise import OrganisationError, OrganisationHold, SimulatedDriveTransport, execute_organisation, plan_organisation, persist_plan, rollback_organisation
+from .organise import (
+    FULL_RUN_APPROVAL_REQUIRED_MESSAGE,
+    FULL_RUN_CONFIRM_PHRASE,
+    OrganisationError,
+    OrganisationHold,
+    SimulatedDriveTransport,
+    execute_organisation,
+    plan_organisation,
+    persist_plan,
+    rollback_organisation,
+)
+from .production_batch import (
+    DEFAULT_TRANSPORT_CHUNK_SIZE,
+    MAX_PRODUCTION_BATCH_IDS,
+    PRODUCTION_BATCH_CONFIRM_PHRASE,
+    PRODUCTION_SCOPE_SOURCE_ONLY,
+    ProductionBatchError,
+    ProductionBatchHold,
+    build_source_manifest,
+    execute_production_batch,
+    load_folder_index_from_capture,
+    manifest_csv_rows,
+    preview_csv_rows,
+    preview_production_batch,
+    reconcile_production_batch,
+)
 from .duplicate_control import DuplicateReviewError, build_duplicate_review, duplicate_review_csv_rows
 from .recovery_control import (
     EXECUTION_CONFIRM_PHRASE as RECOVERY_CONFIRM_PHRASE,
@@ -55,14 +81,19 @@ from .recovery_control import (
 from .resolver import resolve_file
 from .service import V3Service, V3ServiceError, V3ServiceHold
 from .sheet_control import (
+    MAX_SHEET_PRODUCTION_BATCH_ROWS,
     MAX_SHEET_ROWS_PER_RUN,
+    SHEET_PRODUCTION_CHUNK_ROWS,
     SHEET_SYNC_CONFIRM_PHRASE,
     SheetControlError,
     SheetControlHold,
     preview_sheet_exact,
+    preview_sheet_production_batch,
     preview_subgenre_dropdowns,
+    production_sheet_preview_csv_rows,
     _public_preview as _sheet_public_preview,
     sync_sheet_exact,
+    sync_sheet_production_batch,
 )
 from .sheet_v2 import FakeSheetTransport, GoogleSheetTransport, SheetV2Error, ensure_sheet_v2, sync_sheet_v2
 from .util import canonical_json, sha256_file, utc_iso, write_json
@@ -225,9 +256,9 @@ def _resolve_token_path(args: argparse.Namespace, config: V3Config) -> Path:
 def add_v3_parser(subparsers: Any) -> argparse.ArgumentParser:
     v3 = subparsers.add_parser(
         "v3",
-        help="MusicVault v3.0.3.1 controlled release: non-acoustic resolver, filename/metadata/Sheet/parent pilots, Sheet V2, exports",
+        help="MusicVault v3.0.3.2 controlled release: bounded production batches, non-acoustic resolver, Sheet V2, exports",
         description=(
-            "MusicVault v3.0.3.1 controlled production release. No acoustic subsystem exists in V3. Mutations remain "
+            "MusicVault v3.0.3.2 controlled production release. No acoustic subsystem exists in V3. Mutations remain "
             "scoped and disabled by default; owner cutover confirmation remains "
             f"--owner-confirm {CUTOVER_CONFIRMATION!r}."
         ),
@@ -301,11 +332,96 @@ def add_v3_parser(subparsers: Any) -> argparse.ArgumentParser:
     p.add_argument("--confirm-execute", action="store_true")
     p.add_argument("--owner-move-confirm", default="", help="Must equal 'EXECUTE ORGANISATION MOVES'")
     p.add_argument("--token-path", default="")
-    p.add_argument("--batch-size", type=int, default=50)
+    p.add_argument("--batch-size", type=int, default=50, help="Transport chunk size inside an explicit execution (never expands the subset; legacy full-run is still unbounded and requires explicit full-run approval)")
     p.add_argument("--canary-file-ids", default="", help="Optional comma-separated exact Drive IDs (max 3, or max 5 with --max-canary-moves 5) for a fail-closed, fail-fast canary subset")
     p.add_argument("--max-canary-moves", type=int, default=3, help="Exact-ID canary cap (default 3, hard max 5)")
     p.add_argument("--allow-canary-folder-creation", action="store_true", help="Opt in to creating missing canonical destination folders during the exact-ID canary (never arbitrary folders)")
+    p.add_argument("--allow-full-run", action="store_true", help="LEGACY FULL-RUN PATH: explicitly approve executing every runnable plan item (not bounded; prefer the production-manifest/production-preview/production-execute workflow)")
+    p.add_argument("--full-run-confirm", default="", help=f"Must equal {FULL_RUN_CONFIRM_PHRASE!r} with --allow-full-run for the labelled legacy full-run path")
     p.add_argument("--simulate", action="store_true", help="Offline simulated transport for tests/fixtures only (never live)")
+
+    p = sub.add_parser("production-manifest", help="Read-only full source-only production review manifest (never truncated; JSON+CSV export)")
+    _add_common(p)
+    p.add_argument("--vault-root-id", default="")
+    p.add_argument("--source-root-id", default="")
+    p.add_argument("--scope", default=PRODUCTION_SCOPE_SOURCE_ONLY, choices=(PRODUCTION_SCOPE_SOURCE_ONLY,), help="Explicit source-only scope (Vault corrections remain out of scope)")
+    p.add_argument("--drive-capture", default="", help="Optional read-only Drive folder capture JSON to verify canonical destination folders")
+    p.add_argument("--suggest-count", type=int, default=MAX_PRODUCTION_BATCH_IDS)
+    p.add_argument("--allow-folder-creation", action="store_true")
+    p.add_argument("--expected-db", default="", help="Optional exact operational DB path guard")
+    p.add_argument("--out-dir", default="", help="Explicit export root override")
+    p.add_argument("--run-stamp", default="")
+    p.add_argument("--export", action="store_true", help="Export full manifest JSON plus human-reviewable CSV")
+
+    p = sub.add_parser("production-preview", help="Read-only ordered 1..50 exact-ID production preview with subset-bound approval digest")
+    _add_common(p)
+    p.add_argument("--exact-file-ids", required=True, help="Ordered comma-separated exact Drive file IDs (1..50, never implicit)")
+    p.add_argument("--vault-root-id", default="")
+    p.add_argument("--source-root-id", default="")
+    p.add_argument("--scope", default=PRODUCTION_SCOPE_SOURCE_ONLY, choices=(PRODUCTION_SCOPE_SOURCE_ONLY,))
+    p.add_argument("--allow-folder-creation", action="store_true", help="Explicitly bind approval to canonical destination folder creation under Vault root")
+    p.add_argument("--drive-capture", default="", help="Optional read-only Drive folder capture JSON")
+    p.add_argument("--expected-db", default="")
+    p.add_argument("--out-dir", default="")
+    p.add_argument("--run-stamp", default="")
+    p.add_argument("--export", action="store_true", help="Export full preview JSON plus human-reviewable CSV")
+
+    p = sub.add_parser("production-execute", help="Execute an approved ordered 1..50 exact-ID source-only production batch (dry gate; live auth + confirm required)")
+    _add_common(p)
+    p.add_argument("--approval-digest", required=True, help="Reviewed production-preview approval_digest for the exact ordered ID subset")
+    p.add_argument("--exact-file-ids", required=True, help="Exact ordered comma-separated Drive file IDs bound to the approval digest (1..50)")
+    p.add_argument("--vault-root-id", default="")
+    p.add_argument("--source-root-id", default="")
+    p.add_argument("--scope", default=PRODUCTION_SCOPE_SOURCE_ONLY, choices=(PRODUCTION_SCOPE_SOURCE_ONLY,))
+    p.add_argument("--confirm-execute", action="store_true")
+    p.add_argument("--owner-batch-confirm", default="", help=f"Must equal {PRODUCTION_BATCH_CONFIRM_PHRASE!r}")
+    p.add_argument("--allow-folder-creation", action="store_true", help="Must match the reviewed preview; creates only missing canonical folders under Vault root")
+    p.add_argument("--drive-capture", default="", help="Optional read-only Drive folder capture JSON used for the preview digest")
+    p.add_argument("--transport-chunk-size", type=int, default=DEFAULT_TRANSPORT_CHUNK_SIZE, help="Journal/checkpoint chunk size only (1..50); never expands the selected subset or the 50-ID total cap")
+    p.add_argument("--token-path", default="")
+    p.add_argument("--expected-db", default="")
+    p.add_argument("--out-dir", default="")
+    p.add_argument("--run-stamp", default="")
+    p.add_argument("--export", action="store_true", help="Export execution receipt, per-phase receipts and remaining reconciliation IDs")
+
+    p = sub.add_parser("production-reconcile", help="Read back exact in-flight production IDs; never replays uncertain writes")
+    _add_common(p)
+    p.add_argument("--job-id", default="")
+    p.add_argument("--manifest-id", default="")
+    p.add_argument("--confirm-reconcile", action="store_true")
+    p.add_argument("--token-path", default="")
+    p.add_argument("--expected-db", default="")
+    p.add_argument("--out-dir", default="")
+    p.add_argument("--run-stamp", default="")
+    p.add_argument("--export", action="store_true")
+
+    p = sub.add_parser("production-sheet-preview", help="Read-only <=50-row Sheet preview as independently digest-bound <=5-row exact chunks")
+    _add_common(p)
+    p.add_argument("--sheet-id", default="")
+    p.add_argument("--exact-file-ids", required=True, help="Ordered comma-separated exact Drive file IDs (1..50; max 50 verified moved IDs)")
+    p.add_argument("--live", action="store_true")
+    p.add_argument("--chunk-size", type=int, default=SHEET_PRODUCTION_CHUNK_ROWS)
+    p.add_argument("--token-path", default="")
+    p.add_argument("--expected-db", default="")
+    p.add_argument("--out-dir", default="")
+    p.add_argument("--run-stamp", default="")
+    p.add_argument("--export", action="store_true")
+
+    p = sub.add_parser("production-sheet-sync", help="Apply reviewed <=5-row exact Sheet chunks fail-fast; closes only when Drive+DB+Sheet verify")
+    _add_common(p)
+    p.add_argument("--sheet-id", default="")
+    p.add_argument("--exact-file-ids", required=True, help="Ordered comma-separated exact Drive file IDs (1..50)")
+    p.add_argument("--chunk-digests", required=True, help="JSON list/object of independent reviewed chunk plan digests (from production-sheet-preview)")
+    p.add_argument("--confirm-sync", action="store_true")
+    p.add_argument("--owner-sheet-confirm", default="", help=f"Must equal {SHEET_SYNC_CONFIRM_PHRASE!r}")
+    p.add_argument("--live", action="store_true")
+    p.add_argument("--chunk-size", type=int, default=SHEET_PRODUCTION_CHUNK_ROWS)
+    p.add_argument("--drive-job-id", default="", help="Optional approved Drive execution job id to re-verify against DB journals")
+    p.add_argument("--token-path", default="")
+    p.add_argument("--expected-db", default="")
+    p.add_argument("--out-dir", default="")
+    p.add_argument("--run-stamp", default="")
+    p.add_argument("--export", action="store_true")
 
     p = sub.add_parser("rollback-organisation", help="Rollback an applied organisation manifest by exact IDs (owner gate only)")
     _add_common(p)
@@ -572,6 +688,163 @@ def _load_json_optional(path: str) -> Any:
     return json.loads(p.read_text(encoding="utf-8"))
 
 
+def _parse_id_list_arg(raw: Any) -> List[str]:
+    return [x.strip() for x in str(raw or "").split(",") if x.strip()]
+
+
+def _load_folder_index_arg(path_text: str, vault_root_id: str) -> Optional[Dict[str, Any]]:
+    raw = str(path_text or "").strip()
+    if not raw:
+        return None
+    p = Path(raw).expanduser()
+    if not p.exists():
+        raise ProductionBatchHold(f"drive_capture_not_found:{p}")
+    capture = json.loads(p.read_text(encoding="utf-8"))
+    vault_info = ((capture.get("roots") or {}).get("vault") or {}) if isinstance(capture, dict) else {}
+    capture_root = str(vault_info.get("root_id") or "")
+    if capture_root and capture_root != str(vault_root_id or ""):
+        raise ProductionBatchHold(f"drive_capture_vault_root_mismatch:{capture_root}!={vault_root_id}")
+    return load_folder_index_from_capture(capture, vault_root_id)
+
+
+def _validate_production_db(svc: V3Service, args: argparse.Namespace, *, require_operational: bool = True) -> None:
+    expected = str(getattr(args, "expected_db", "") or "").strip()
+    if expected:
+        exp = Path(expected).expanduser().resolve()
+        actual = Path(svc.db_path).expanduser().resolve()
+        if exp != actual:
+            raise ProductionBatchHold(f"operational_db_mismatch:selected={actual}:expected={exp}")
+    if require_operational:
+        if not svc.db_available:
+            raise ProductionBatchHold(f"operational_db_unavailable:{svc.db_path}:source={getattr(svc.config, 'db_source', '')}")
+        ident = svc.identity()
+        if str(ident.get("schema_id") or "") != "musicvault_v3_clean_foundation" or int(ident.get("schema_version") or 0) != 300:
+            raise ProductionBatchHold(
+                f"operational_db_identity_mismatch:schema={ident.get('schema_id')}:version={ident.get('schema_version')}"
+            )
+
+
+def _require_live_drive_gates(svc: V3Service) -> Dict[str, Any]:
+    disabled_raw = svc.config.get("V3_DISABLED")
+    if disabled_raw is not None and svc.config.get_bool_explicit("V3_DISABLED") is not False:
+        raise ProductionBatchHold("v3_config_disabled_or_ambiguous")
+    if svc.config.get_bool_explicit("V3_LIVE_DRIVE_AUTHORISED") is not True:
+        raise ProductionBatchHold("live_drive_not_authorised")
+    journal_path = svc.config.config_dir / "cutover_journal.json"
+    if not journal_path.exists():
+        raise ProductionBatchHold(f"cutover_gate_journal_missing:{journal_path}")
+    try:
+        journal = json.loads(journal_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ProductionBatchHold("cutover_gate_journal_invalid") from exc
+    if not isinstance(journal, dict):
+        raise ProductionBatchHold("cutover_gate_journal_invalid")
+    preflight = journal.get("preflight") or {}
+    if not isinstance(preflight, dict) or str(preflight.get("status") or "") != "PASS":
+        raise ProductionBatchHold("cutover_gate_not_pass")
+    journal_db = str(preflight.get("db_path") or "").strip()
+    if not journal_db:
+        raise ProductionBatchHold("cutover_gate_db_missing")
+    try:
+        journal_db_path = Path(journal_db).expanduser().resolve()
+        selected_db_path = Path(svc.db_path).expanduser().resolve()
+    except Exception as exc:
+        raise ProductionBatchHold("cutover_gate_db_invalid") from exc
+    if journal_db_path != selected_db_path:
+        raise ProductionBatchHold("cutover_gate_db_mismatch")
+    return {
+        "live_drive_authorised": True,
+        "cutover_journal": str(journal_path),
+        "cutover_preflight_status": "PASS",
+        "cutover_preflight_db_path": str(selected_db_path),
+        "mutations_enabled_flag": svc.config.mutations_enabled,
+        "dry_run_flag": svc.config.dry_run,
+    }
+
+
+def _require_live_production_gates(svc: V3Service) -> Dict[str, Any]:
+    gates = _require_live_drive_gates(svc)
+    if svc.config.get_bool_explicit("DRY_RUN") is not False:
+        raise ProductionBatchHold("dry_run_enabled_or_ambiguous")
+    if svc.config.get_bool_explicit("V3_MUTATIONS_ENABLED") is not True:
+        raise ProductionBatchHold("mutations_disabled_or_ambiguous")
+    gates["dry_run_flag"] = False
+    gates["mutations_enabled_flag"] = True
+    return gates
+
+
+def _export_visibility(svc: V3Service, results_dir: Path, out_dir_override: Optional[str] = None) -> Dict[str, Any]:
+    _resolved, diag = resolve_results_dir(svc.config, out_dir=out_dir_override)
+    return {
+        "results_dir": str(results_dir),
+        "selected_kind": diag.get("selected_kind"),
+        "shared_storage": bool(diag.get("selected_shared_storage")),
+        "device_file_manager_results_path": diag.get("device_file_manager_results_path", ""),
+        "warning": diag.get("warning", ""),
+        "recovery_action": diag.get("recovery_action", ""),
+    }
+
+
+def _export_production_manifest_artifacts(svc: V3Service, args: argparse.Namespace, manifest: Dict[str, Any]) -> Dict[str, Any]:
+    out_dir, _diag = resolve_results_dir(svc.config, out_dir=args.out_dir or None)
+    run_stamp = args.run_stamp or None
+    rows = manifest_csv_rows(manifest)
+    jp = write_json_unique(out_dir, "production-source-manifest", manifest, run_stamp=run_stamp, cohort="source-only-full")
+    cp = write_csv_unique(out_dir, "production-source-manifest", rows, run_stamp=run_stamp, cohort="source-only-full")
+    return {
+        "json": str(jp), "csv": str(cp), "rows": len(rows),
+        **_export_visibility(svc, out_dir, args.out_dir or None),
+    }
+
+
+def _export_production_preview_artifacts(svc: V3Service, args: argparse.Namespace, preview: Dict[str, Any]) -> Dict[str, Any]:
+    out_dir, _diag = resolve_results_dir(svc.config, out_dir=args.out_dir or None)
+    run_stamp = args.run_stamp or None
+    rows = preview_csv_rows(preview)
+    jp = write_json_unique(out_dir, "production-batch-preview", preview, run_stamp=run_stamp, cohort=f"ids-{len(preview.get('ordered_file_ids') or [])}")
+    cp = write_csv_unique(out_dir, "production-batch-preview", rows, run_stamp=run_stamp, cohort=f"ids-{len(preview.get('ordered_file_ids') or [])}")
+    return {
+        "json": str(jp), "csv": str(cp), "rows": len(rows),
+        **_export_visibility(svc, out_dir, args.out_dir or None),
+    }
+
+
+def _export_production_result(svc: V3Service, args: argparse.Namespace, result: Dict[str, Any], command: str, name: str, cohort: str) -> Dict[str, Any]:
+    out_dir, _diag = resolve_results_dir(svc.config, out_dir=args.out_dir or None)
+    run_stamp = args.run_stamp or None
+    files: Dict[str, str] = {}
+    jp = write_json_unique(out_dir, name, result, run_stamp=run_stamp, cohort=cohort)
+    files["json"] = str(jp)
+    for phase, payload in (result.get("phase_receipts") or {}).items():
+        pp = write_json_unique(
+            out_dir, f"{name}-phase-{str(phase).replace('_', '-')}", payload,
+            run_stamp=run_stamp, cohort=cohort,
+        )
+        files[f"phase_{phase}"] = str(pp)
+    remaining = list(result.get("remaining_reconciliation_ids") or [])
+    if remaining:
+        rp = write_csv_unique(
+            out_dir, f"{name}-remaining-reconciliation-ids",
+            [{"file_id": fid} for fid in remaining], run_stamp=run_stamp, cohort=cohort,
+        )
+        files["remaining_reconciliation_csv"] = str(rp)
+    return {"files": files, **_export_visibility(svc, out_dir, args.out_dir or None)}
+
+
+def _parse_chunk_digests_arg(raw: str) -> Any:
+    text = str(raw or "").strip()
+    if text.startswith("@"):
+        text = Path(text[1:]).expanduser().read_text(encoding="utf-8")
+    elif text and not text.startswith(("{", "[")):
+        p = Path(text).expanduser()
+        if p.exists():
+            text = p.read_text(encoding="utf-8")
+    try:
+        return json.loads(text)
+    except Exception as exc:
+        raise SheetControlHold(f"chunk_digests_invalid_json:{exc}") from exc
+
+
 def _run(args: argparse.Namespace) -> int:
     cmd = str(getattr(args, "v3_command", "") or "").strip()
     if not cmd:
@@ -670,6 +943,12 @@ def _run(args: argparse.Namespace) -> int:
         if not args.confirm_execute or args.owner_move_confirm != "EXECUTE ORGANISATION MOVES":
             print("HOLD: execution requires --confirm-execute --owner-move-confirm 'EXECUTE ORGANISATION MOVES' after the final owner cutover gate.")
             return 2
+        canary_ids = _parse_id_list_arg(getattr(args, "canary_file_ids", "")) or None
+        if canary_ids is None:
+            if not bool(getattr(args, "allow_full_run", False)) or str(getattr(args, "full_run_confirm", "") or "") != FULL_RUN_CONFIRM_PHRASE:
+                print("HOLD: " + FULL_RUN_APPROVAL_REQUIRED_MESSAGE)
+                return 2
+            print("WARNING: LEGACY FULL-RUN organisation path explicitly approved; this is unbounded and not the bounded production workflow.")
         with svc.db(read_only=False) as db:
             if args.simulate:
                 # Simulated execution is intentionally non-live and only usable with an in-memory transport.
@@ -681,16 +960,194 @@ def _run(args: argparse.Namespace) -> int:
                 return 2
             token_path = _resolve_token_path(args, svc.config)
             transport = GoogleDriveTransport(token_path)
-            canary_ids = [x.strip() for x in str(getattr(args, "canary_file_ids", "") or "").split(",") if x.strip()] or None
             res = execute_organisation(
                 db, args.plan_digest, transport=transport, vault_root_id=args.vault_root_id or svc.config.vault_folder_id,
                 source_root_id=args.source_root_id or svc.config.source_folder_id, confirm=True, batch_size=args.batch_size,
                 canary_file_ids=canary_ids,
                 allow_canary_folder_creation=bool(getattr(args, "allow_canary_folder_creation", False)),
                 max_canary_moves=int(getattr(args, "max_canary_moves", 3) or 3),
+                allow_full_run=bool(getattr(args, "allow_full_run", False)),
             )
         _print_json(res)
         return 0 if res.get("status") == "completed" else 2
+    if cmd == "production-manifest":
+        svc = _service(args)
+        _validate_production_db(svc, args, require_operational=True)
+        vault_root_id = args.vault_root_id or svc.config.vault_folder_id
+        source_root_id = args.source_root_id or svc.config.source_folder_id
+        folder_index = _load_folder_index_arg(getattr(args, "drive_capture", ""), vault_root_id)
+        with svc.db(read_only=True) as db:
+            manifest = build_source_manifest(
+                db, vault_root_id=vault_root_id, source_root_id=source_root_id,
+                scope=getattr(args, "scope", PRODUCTION_SCOPE_SOURCE_ONLY),
+                folder_index=folder_index,
+                suggested_count=int(getattr(args, "suggest_count", MAX_PRODUCTION_BATCH_IDS) or MAX_PRODUCTION_BATCH_IDS),
+                allow_folder_creation=bool(getattr(args, "allow_folder_creation", False)),
+            )
+        manifest["db_path"] = str(svc.db_path)
+        manifest["db_source"] = getattr(svc.config, "db_source", "")
+        manifest["db_identity"] = svc.identity()
+        exported = None
+        if getattr(args, "export", False):
+            exported = _export_production_manifest_artifacts(svc, args, manifest)
+        if args.json:
+            _print_json({**manifest, "export": exported} if not getattr(args, "export", False) else {**manifest, "export": exported})
+        else:
+            print(json.dumps({
+                "schema": manifest["schema"], "mode": manifest["mode"],
+                "db_path": manifest["db_path"], "db_source": manifest["db_source"],
+                "plan_digest": manifest["plan_digest"], "scope": manifest["scope"],
+                "counts": manifest["counts"],
+                "suggested_first_batch": manifest["suggested_first_batch"],
+                "export": exported, "auto_action": manifest["auto_action"],
+            }, indent=2))
+        return 0
+    if cmd == "production-preview":
+        svc = _service(args)
+        _validate_production_db(svc, args, require_operational=True)
+        vault_root_id = args.vault_root_id or svc.config.vault_folder_id
+        source_root_id = args.source_root_id or svc.config.source_folder_id
+        folder_index = _load_folder_index_arg(getattr(args, "drive_capture", ""), vault_root_id)
+        ids = _parse_id_list_arg(args.exact_file_ids)
+        with svc.db(read_only=True) as db:
+            preview = preview_production_batch(
+                db, ids, vault_root_id=vault_root_id, source_root_id=source_root_id,
+                scope=getattr(args, "scope", PRODUCTION_SCOPE_SOURCE_ONLY),
+                allow_folder_creation=bool(getattr(args, "allow_folder_creation", False)),
+                folder_index=folder_index,
+            )
+        preview["db_path"] = str(svc.db_path)
+        preview["db_source"] = getattr(svc.config, "db_source", "")
+        preview["db_identity"] = svc.identity()
+        exported = None
+        if getattr(args, "export", False):
+            exported = _export_production_preview_artifacts(svc, args, preview)
+        if args.json:
+            _print_json({**preview, "export": exported})
+        else:
+            print(json.dumps({
+                "approval_digest": preview["approval_digest"],
+                "plan_digest": preview["plan_digest"], "scope": preview["scope"],
+                "db_path": preview["db_path"], "db_source": preview["db_source"],
+                "ordered_file_ids": preview["ordered_file_ids"],
+                "counts": preview["counts"],
+                "folder_creation_actions": preview["folder_creation_actions"],
+                "blocked": preview["blocked"], "blocked_reasons": preview["blocked_reasons"],
+                "valid_for_execution": preview["valid_for_execution"],
+                "total_execution_cap": preview["total_execution_cap"],
+                "export": exported, "auto_action": preview["auto_action"],
+            }, indent=2))
+        return 0 if not preview.get("blocked") else 2
+    if cmd == "production-execute":
+        svc = _service(args)
+        _validate_production_db(svc, args, require_operational=True)
+        gates = _require_live_production_gates(svc)
+        if not args.confirm_execute or args.owner_batch_confirm != PRODUCTION_BATCH_CONFIRM_PHRASE:
+            print(f"HOLD: bounded production execution requires --confirm-execute --owner-batch-confirm {PRODUCTION_BATCH_CONFIRM_PHRASE!r} after review of the exact-ID preview.")
+            return 2
+        ids = _parse_id_list_arg(args.exact_file_ids)
+        vault_root_id = args.vault_root_id or svc.config.vault_folder_id
+        source_root_id = args.source_root_id or svc.config.source_folder_id
+        folder_index = _load_folder_index_arg(getattr(args, "drive_capture", ""), vault_root_id)
+        transport = GoogleDriveTransport(_resolve_token_path(args, svc.config))
+        with svc.db(read_only=False) as db:
+            res = execute_production_batch(
+                db, args.approval_digest, ids, transport=transport,
+                vault_root_id=vault_root_id, source_root_id=source_root_id, confirm=True,
+                allow_folder_creation=bool(getattr(args, "allow_folder_creation", False)),
+                folder_index=folder_index,
+                transport_chunk_size=int(getattr(args, "transport_chunk_size", DEFAULT_TRANSPORT_CHUNK_SIZE) or DEFAULT_TRANSPORT_CHUNK_SIZE),
+                scope=getattr(args, "scope", PRODUCTION_SCOPE_SOURCE_ONLY),
+            )
+        res["db_path"] = str(svc.db_path)
+        res["db_source"] = getattr(svc.config, "db_source", "")
+        res["gates"] = gates
+        exported = None
+        if getattr(args, "export", False):
+            exported = _export_production_result(svc, args, res, "production-execute", "production-batch-execute", f"ids-{len(ids)}")
+        _print_json({**res, "export": exported})
+        return 0 if res.get("ok") else 2
+    if cmd == "production-reconcile":
+        svc = _service(args)
+        _validate_production_db(svc, args, require_operational=True)
+        if not getattr(args, "confirm_reconcile", False):
+            print("HOLD: production-reconcile requires --confirm-reconcile (readback only; never replays moves).")
+            return 2
+        transport = GoogleDriveTransport(_resolve_token_path(args, svc.config))
+        with svc.db(read_only=False) as db:
+            res = reconcile_production_batch(
+                db, transport=transport, job_id=str(getattr(args, "job_id", "") or ""),
+                manifest_id=str(getattr(args, "manifest_id", "") or ""), confirm=True,
+            )
+        res["db_path"] = str(svc.db_path)
+        exported = None
+        if getattr(args, "export", False):
+            exported = _export_production_result(svc, args, res, "production-reconcile", "production-batch-reconcile", "readback")
+        _print_json({**res, "export": exported})
+        return 0 if res.get("status") == "reconciled_readback_only" else 2
+    if cmd == "production-sheet-preview":
+        svc = _service(args)
+        _validate_production_db(svc, args, require_operational=True)
+        if not getattr(args, "live", False):
+            print("HOLD: production-sheet-preview requires --live for read-only access to the real V3 Sheet.")
+            return 2
+        sid = _resolve_v3_sheet_id(args, svc)
+        ids = _parse_id_list_arg(args.exact_file_ids)
+        transport = GoogleSheetTransport(token_path=_resolve_token_path(args, svc.config), legacy_sheet_id=svc.config.legacy_sheet_id)
+        with svc.db(read_only=True) as db:
+            preview = preview_sheet_production_batch(
+                db, transport, sid, ids, legacy_sheet_id=svc.config.legacy_sheet_id,
+                chunk_size=int(getattr(args, "chunk_size", SHEET_PRODUCTION_CHUNK_ROWS) or SHEET_PRODUCTION_CHUNK_ROWS),
+            )
+        preview["db_path"] = str(svc.db_path)
+        exported = None
+        if getattr(args, "export", False):
+            out_dir, _diag = resolve_results_dir(svc.config, out_dir=args.out_dir or None)
+            run_stamp = args.run_stamp or None
+            rows = production_sheet_preview_csv_rows(preview)
+            jp = write_json_unique(out_dir, "production-sheet-preview", preview, run_stamp=run_stamp, cohort=f"ids-{len(ids)}")
+            cp = write_csv_unique(out_dir, "production-sheet-preview", rows, run_stamp=run_stamp, cohort=f"ids-{len(ids)}")
+            exported = {"json": str(jp), "csv": str(cp), "rows": len(rows), **_export_visibility(svc, out_dir, args.out_dir or None)}
+        if args.json:
+            _print_json({**preview, "export": exported})
+        else:
+            print(json.dumps({
+                "batch_digest": preview["batch_digest"], "spreadsheet_id": preview["spreadsheet_id"],
+                "ordered_file_ids": preview["ordered_file_ids"], "chunk_count": preview["chunk_count"],
+                "chunk_digests": preview["chunk_digests"],
+                "chunk_digest_map": preview["chunk_digest_map"],
+                "blocked": preview["blocked"], "blocked_reasons": preview["blocked_reasons"],
+                "rows_with_changes": preview["rows_with_changes"], "cell_count": preview["cell_count"],
+                "export": exported, "auto_action": preview["auto_action"],
+            }, indent=2))
+        return 0 if not preview.get("blocked") else 2
+    if cmd == "production-sheet-sync":
+        svc = _service(args)
+        _validate_production_db(svc, args, require_operational=True)
+        _require_live_production_gates(svc)
+        if not getattr(args, "live", False):
+            print("HOLD: production-sheet-sync requires --live for the real V3 Sheet.")
+            return 2
+        if not args.confirm_sync or args.owner_sheet_confirm != SHEET_SYNC_CONFIRM_PHRASE:
+            print(f"HOLD: bounded Sheet sync requires --confirm-sync --owner-sheet-confirm {SHEET_SYNC_CONFIRM_PHRASE!r} after review of each <=5-row chunk digest.")
+            return 2
+        sid = _resolve_v3_sheet_id(args, svc)
+        ids = _parse_id_list_arg(args.exact_file_ids)
+        chunk_digests = _parse_chunk_digests_arg(args.chunk_digests)
+        transport = GoogleSheetTransport(token_path=_resolve_token_path(args, svc.config), legacy_sheet_id=svc.config.legacy_sheet_id)
+        with svc.db(read_only=False) as db:
+            res = sync_sheet_production_batch(
+                db, transport, sid, chunk_digests, ids, confirm=True,
+                legacy_sheet_id=svc.config.legacy_sheet_id,
+                chunk_size=int(getattr(args, "chunk_size", SHEET_PRODUCTION_CHUNK_ROWS) or SHEET_PRODUCTION_CHUNK_ROWS),
+                drive_job_id=str(getattr(args, "drive_job_id", "") or ""),
+            )
+        res["db_path"] = str(svc.db_path)
+        exported = None
+        if getattr(args, "export", False):
+            exported = _export_production_result(svc, args, res, "production-sheet-sync", "production-sheet-batch-sync", f"ids-{len(ids)}")
+        _print_json({**res, "export": exported})
+        return 0 if res.get("batch_closed") else 2
     if cmd == "rollback-organisation":
         svc = _service(args)
         if not args.confirm_rollback:
@@ -1120,7 +1577,7 @@ def v3_menu(args: Optional[argparse.Namespace] = None) -> int:
         out_dir = svc.config.resolve_export_dir(command=command, cohort=cohort)
         return str(write_json_unique(out_dir, name, payload, cohort=cohort))
 
-    print("\nMusicVault V3.0.3.1 — Controlled Production Menu (non-acoustic)")
+    print("\nMusicVault V3.0.3.2 — Controlled Production Menu (non-acoustic)")
     while True:
         print("\n1. Dashboard / status")
         print("2. Field coverage summary")
@@ -1142,6 +1599,12 @@ def v3_menu(args: Optional[argparse.Namespace] = None) -> int:
         print("18. Execute parent routing pilot (exact IDs <=5 + digest + typed confirm)")
         print("19. Duplicate review compact export (read-only cached ISRC evidence)")
         print("20. Execute filename cleansing pilot (exact IDs <=3 + digest + typed confirm)")
+        print("21. Production manifest: full source-only review export (read-only JSON+CSV)")
+        print("22. Preview bounded production batch (exact IDs <=50 + subset digest; read-only)")
+        print("23. Execute bounded production batch (exact IDs <=50 + digest + typed confirm)")
+        print("24. Reconcile bounded production batch readback only (never replays moves)")
+        print("25. Preview bounded Sheet batch (exact IDs <=50; <=5-row exact chunk digests)")
+        print("26. Execute bounded Sheet batch (chunk digests + typed confirm; closes batch)")
         print("0. Exit")
         try:
             choice = input("Select: ").strip()
@@ -1380,6 +1843,92 @@ def v3_menu(args: Optional[argparse.Namespace] = None) -> int:
                     "renamed_items": res.get("renamed_items") or [], "held": res.get("held", 0),
                     "rollback_manifest_id": res.get("rollback_manifest_id"), "export_json": path,
                 }, indent=2))
+            elif choice == "21":
+                cap = ask("Optional Drive folder capture JSON path [blank]: ")
+                if cap is None:
+                    return 0
+                _run(argparse.Namespace(
+                    v3_command="production-manifest", config_dir=config_dir, db=db_arg, json=False,
+                    vault_root_id="", source_root_id="", scope=PRODUCTION_SCOPE_SOURCE_ONLY,
+                    drive_capture=str(cap or ""), suggest_count=MAX_PRODUCTION_BATCH_IDS,
+                    allow_folder_creation=False, expected_db="", out_dir="", run_stamp="", export=True,
+                ))
+            elif choice == "22":
+                ids_text = ask("Ordered exact Drive file IDs (comma-separated, 1..50): ")
+                if ids_text is None:
+                    return 0
+                allow_text = ask("Authorize canonical destination folder creation under Vault root? [y/N]: ")
+                cap = ask("Optional Drive folder capture JSON path [blank]: ")
+                if None in (allow_text, cap):
+                    return 0
+                _run(argparse.Namespace(
+                    v3_command="production-preview", config_dir=config_dir, db=db_arg, json=False,
+                    exact_file_ids=str(ids_text), vault_root_id="", source_root_id="",
+                    scope=PRODUCTION_SCOPE_SOURCE_ONLY,
+                    allow_folder_creation=str(allow_text or "").strip().lower() in ("y", "yes"),
+                    drive_capture=str(cap or ""), expected_db="", out_dir="", run_stamp="", export=True,
+                ))
+            elif choice == "23":
+                ids_text = ask("Ordered exact Drive file IDs (comma-separated, 1..50): ")
+                digest = ask("Reviewed production-preview approval_digest: ")
+                allow_text = ask("Authorize canonical destination folder creation under Vault root? [y/N]: ")
+                cap = ask("Optional Drive folder capture JSON path [blank]: ")
+                phrase = ask(f"Type {PRODUCTION_BATCH_CONFIRM_PHRASE!r} to confirm: ")
+                if None in (ids_text, digest, allow_text, cap, phrase):
+                    return 0
+                if phrase != PRODUCTION_BATCH_CONFIRM_PHRASE:
+                    print("HOLD: typed confirmation did not match.")
+                    continue
+                _run(argparse.Namespace(
+                    v3_command="production-execute", config_dir=config_dir, db=db_arg, json=False,
+                    approval_digest=str(digest), exact_file_ids=str(ids_text),
+                    vault_root_id="", source_root_id="", scope=PRODUCTION_SCOPE_SOURCE_ONLY,
+                    confirm_execute=True, owner_batch_confirm=str(phrase),
+                    allow_folder_creation=str(allow_text or "").strip().lower() in ("y", "yes"),
+                    drive_capture=str(cap or ""), transport_chunk_size=DEFAULT_TRANSPORT_CHUNK_SIZE,
+                    token_path="", expected_db="", out_dir="", run_stamp="", export=True,
+                ))
+            elif choice == "24":
+                job_text = ask("Production job_id [blank if using manifest]: ")
+                manifest_text = ask("Rollback manifest_id [blank if using job]: ")
+                phrase = ask("Type 'RECONCILE PRODUCTION BATCH' to confirm readback only: ")
+                if None in (job_text, manifest_text, phrase):
+                    return 0
+                if phrase != "RECONCILE PRODUCTION BATCH":
+                    print("HOLD: typed confirmation did not match.")
+                    continue
+                _run(argparse.Namespace(
+                    v3_command="production-reconcile", config_dir=config_dir, db=db_arg, json=False,
+                    job_id=str(job_text or ""), manifest_id=str(manifest_text or ""),
+                    confirm_reconcile=True, token_path="", expected_db="", out_dir="", run_stamp="", export=True,
+                ))
+            elif choice == "25":
+                ids_text = ask("Ordered exact Drive file IDs (comma-separated, 1..50): ")
+                if ids_text is None:
+                    return 0
+                _run(argparse.Namespace(
+                    v3_command="production-sheet-preview", config_dir=config_dir, db=db_arg, json=False,
+                    sheet_id="", exact_file_ids=str(ids_text), live=True,
+                    chunk_size=SHEET_PRODUCTION_CHUNK_ROWS, token_path="", expected_db="",
+                    out_dir="", run_stamp="", export=True,
+                ))
+            elif choice == "26":
+                ids_text = ask("Ordered exact Drive file IDs (comma-separated, 1..50): ")
+                digests_text = ask("Reviewed chunk digests JSON (from menu 25): ")
+                job_text = ask("Approved Drive job_id [blank if not binding]: ")
+                phrase = ask(f"Type {SHEET_SYNC_CONFIRM_PHRASE!r} to confirm: ")
+                if None in (ids_text, digests_text, job_text, phrase):
+                    return 0
+                if phrase != SHEET_SYNC_CONFIRM_PHRASE:
+                    print("HOLD: typed confirmation did not match.")
+                    continue
+                _run(argparse.Namespace(
+                    v3_command="production-sheet-sync", config_dir=config_dir, db=db_arg, json=False,
+                    sheet_id="", exact_file_ids=str(ids_text), chunk_digests=str(digests_text),
+                    confirm_sync=True, owner_sheet_confirm=str(phrase), live=True,
+                    chunk_size=SHEET_PRODUCTION_CHUNK_ROWS, drive_job_id=str(job_text or ""),
+                    token_path="", expected_db="", out_dir="", run_stamp="", export=True,
+                ))
             else:
                 print("Invalid selection.")
         except Exception as exc:
@@ -1395,7 +1944,7 @@ def run_v3_command(args: argparse.Namespace) -> int:
         if diag:
             _print_json(diag)
         return 2
-    except (V3ServiceHold, V3ServiceError, OrganisationHold, OrganisationError, FilenameHold, SheetV2Error, MigrationHold, MigrationError, RecoveryHold, RecoveryError, SheetControlHold, SheetControlError, DuplicateReviewError) as exc:
+    except (V3ServiceHold, V3ServiceError, OrganisationHold, OrganisationError, FilenameHold, SheetV2Error, MigrationHold, MigrationError, RecoveryHold, RecoveryError, SheetControlHold, SheetControlError, DuplicateReviewError, ProductionBatchHold, ProductionBatchError) as exc:
         print(f"HOLD: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:

@@ -51,9 +51,21 @@ class V3Config:
         self._data: Dict[str, str] = {}
         self._load()
         env_db = os.environ.get("MUSICVAULT_V3_DB", "").strip()
-        self.db_path = Path(db_path).expanduser() if db_path else (
-            Path(env_db).expanduser() if env_db else self.config_dir / "musicvault_v3.db"
-        )
+        config_db = (self.get("V3_DB_PATH") or "").strip()
+        if db_path:
+            self.db_path = Path(db_path).expanduser()
+            self.db_source = "explicit_db_path"
+        elif env_db:
+            self.db_path = Path(env_db).expanduser()
+            self.db_source = "env_MUSICVAULT_V3_DB"
+        elif config_db:
+            # Existing isolated V3 config may pin the operational DB path; selecting it
+            # does not modify config or credentials and never selects the legacy DB.
+            self.db_path = Path(config_db).expanduser()
+            self.db_source = "config_V3_DB_PATH"
+        else:
+            self.db_path = self.config_dir / "musicvault_v3.db"
+            self.db_source = "default_config_dir_db"
         self.token_path = self.config_dir / "token.json"
         self.client_secrets_path = Path(
             (self.get("GOOGLE_CLIENT_SECRETS_FILE") or str(self.config_dir / "client_secrets.json")).strip()
@@ -79,6 +91,18 @@ class V3Config:
         if val is None:
             return default
         return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+    def get_bool_explicit(self, key: str) -> Optional[bool]:
+        """Return an explicit boolean only; missing or ambiguous values return None."""
+        val = self.get(key)
+        if val is None:
+            return None
+        raw = str(val).strip().lower()
+        if raw in ("1", "true", "yes", "on"):
+            return True
+        if raw in ("0", "false", "no", "off"):
+            return False
+        return None
 
     def set(self, key: str, value: str, *, save: bool = True) -> None:
         self._data[str(key)] = str(value)

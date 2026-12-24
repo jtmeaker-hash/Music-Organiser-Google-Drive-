@@ -240,7 +240,7 @@ def validate_target_sheet_id(spreadsheet_id: str, *, legacy_sheet_id: str = LEGA
 
 
 MAX_CANARY_SHEET_IDS = 5
-SCRATCH_CANARY_TITLE_PREFIX = "MusicVault v3.0.3.1 SCRATCH CANARY"
+SCRATCH_CANARY_TITLE_PREFIX = "MusicVault v3.0.3.2 SCRATCH CANARY"
 PLACEHOLDER_VERSION_VALUES = {"", "embedded", "filename", "sheet", "folder", "tag", "local_tag", "unknown"}
 
 
