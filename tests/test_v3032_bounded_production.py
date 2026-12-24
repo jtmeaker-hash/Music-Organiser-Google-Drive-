@@ -102,8 +102,10 @@ def _make_production_shaped_fixture(tmp_path: Path):
     vault_planned: list[str] = []
     vault_verified: list[str] = []
     vault_held: list[str] = []
+    file_names: dict[str, str] = {}
 
     def add_file(fid, name, artist, title, role, parent_id, observed_path, md5="", size=1000):
+        file_names[fid] = name
         file_rows.append((
             fid, name, artist, title, "", "", md5, size, "active", role, parent_id, observed_path, NOW,
         ))
@@ -245,13 +247,14 @@ def _make_production_shaped_fixture(tmp_path: Path):
         parent = VAULT_ROOT if len(segments) == 1 else _folder_id("/".join(segments[:-1]))
         tr.add_folder(fid, segments[-1], parent)
     for fid in source_planned:
-        tr.add_file(fid, f"{fid}.flac", "src-parent")
+        tr.add_file(fid, file_names[fid], "src-parent")
     for fid in vault_planned:
-        tr.add_file(fid, f"{fid}.flac", "old-parent")
+        tr.add_file(fid, file_names[fid], "old-parent")
     return {
         "db": db, "db_path": target, "transport": tr, "folder_index": folder_index,
         "source_planned": source_planned, "source_held": source_held,
         "vault_planned": vault_planned, "vault_verified": vault_verified, "vault_held": vault_held,
+        "file_names": file_names,
     }
 
 
@@ -656,6 +659,63 @@ def _write_cutover_journal(cfg_dir: Path, *, status: str = "PASS", db_path: str 
     )
 
 
+@pytest.mark.parametrize("command, extra", [
+    ("execute-organisation", {
+        "plan_digest": "synthetic-plan-digest", "vault_root_id": VAULT_ROOT, "source_root_id": SOURCE_ROOT,
+        "confirm_execute": True, "owner_move_confirm": "EXECUTE ORGANISATION MOVES",
+        "batch_size": 3, "canary_file_ids": "synthetic-id-1", "max_canary_moves": 3,
+        "allow_canary_folder_creation": False, "allow_full_run": False, "full_run_confirm": "", "simulate": False,
+    }),
+    ("rollback-organisation", {
+        "manifest_id": "synthetic-manifest-id", "confirm_rollback": True, "simulate": False,
+    }),
+    ("execute-filenames", {
+        "plan_digest": "synthetic-plan-digest", "exact_file_ids": "synthetic-id-1",
+        "confirm_execute": True, "owner_filename_confirm": "EXECUTE FILENAME RENAMES", "max_files": 3,
+    }),
+    ("rollback-filenames", {"manifest_id": "synthetic-manifest-id", "confirm_rollback": True}),
+])
+def test_legacy_live_drive_cli_write_paths_require_strict_gates(tmp_path, monkeypatch, command, extra):
+    db_path = tmp_path / "synthetic_operational.db"
+    cfg_dir = tmp_path / f"cfg_{command.replace('-', '_')}"
+    _write_cutover_journal(cfg_dir, status="PASS", db_path=str(db_path))
+    transport_constructs = {"count": 0}
+
+    def forbidden_transport(*args, **kwargs):
+        transport_constructs["count"] += 1
+        raise AssertionError("transport_constructed_before_gates")
+
+    monkeypatch.setattr(v3_cli, "GoogleDriveTransport", forbidden_transport)
+    args = argparse.Namespace(
+        v3_command=command, config_dir=str(cfg_dir), db=str(db_path), json=True,
+        token_path=str(tmp_path / "missing-token.json"), **extra,
+    )
+
+    # Live authorization true is not enough while DRY_RUN/mutations flags still deny writes.
+    _write_auth_gate_config(cfg_dir, db_path, {
+        "V3_LIVE_DRIVE_AUTHORISED": "true", "DRY_RUN": "true", "V3_MUTATIONS_ENABLED": "false",
+    })
+    with pytest.raises(ProductionBatchHold, match="dry_run_enabled_or_ambiguous"):
+        v3_cli._run(args)
+    assert transport_constructs["count"] == 0
+
+    # Malformed live authorization fails closed.
+    _write_auth_gate_config(cfg_dir, db_path, {
+        "V3_LIVE_DRIVE_AUTHORISED": "maybe", "DRY_RUN": "false", "V3_MUTATIONS_ENABLED": "true",
+    })
+    with pytest.raises(ProductionBatchHold, match="live_drive_not_authorised"):
+        v3_cli._run(args)
+    assert transport_constructs["count"] == 0
+
+    # Mutations-disabled still denies even with live authorization and dry-run off.
+    _write_auth_gate_config(cfg_dir, db_path, {
+        "V3_LIVE_DRIVE_AUTHORISED": "true", "DRY_RUN": "false", "V3_MUTATIONS_ENABLED": "false",
+    })
+    with pytest.raises(ProductionBatchHold, match="mutations_disabled_or_ambiguous"):
+        v3_cli._run(args)
+    assert transport_constructs["count"] == 0
+
+
 def test_authorization_gates_fail_closed_and_require_explicit_flags(tmp_path):
     fx = _make_production_shaped_fixture(tmp_path)
     db_path = fx["db_path"]
@@ -730,7 +790,6 @@ def test_cli_production_execute_requires_all_gates_and_explicit_approved_path(tm
     ids = manifest["suggested_first_batch"]["ordered_file_ids"][:2]
     pv = preview_production_batch(
         fx["db"], ids, vault_root_id=VAULT_ROOT, source_root_id=SOURCE_ROOT,
-        folder_index=fx["folder_index"],
     )
     cfg_dir = tmp_path / "cfg_cli_gate"
     _write_cutover_journal(cfg_dir, status="PASS", db_path=str(fx["db_path"]))
@@ -779,14 +838,17 @@ def test_cli_production_execute_requires_all_gates_and_explicit_approved_path(tm
     assert rc == 2
     assert transport_constructed["count"] == 0
     # Wrong approval digest is rejected before any move write.
+    constructed_before = transport_constructed["count"]
     with pytest.raises(ProductionBatchHold, match="approval_digest_mismatch"):
         v3_cli._run(args_for(approval_digest="0" * 64))
+    assert transport_constructed["count"] == constructed_before + 1
     assert not [c for c in transport.calls[calls_before:] if c["op"] in ("move_file", "create_folder")]
 
     # Explicit approved path: gates + DB identity + exact digest/IDs + typed confirmation.
+    constructed_before = transport_constructed["count"]
     rc = v3_cli._run(args_for())
     assert rc == 0
-    assert transport_constructed["count"] == 1
+    assert transport_constructed["count"] == constructed_before + 1
     assert len([c for c in transport.calls if c["op"] == "move_file"]) == len(ids)
     with fx["db"].reader() as conn:
         job_count = conn.execute("SELECT COUNT(*) FROM jobs WHERE job_type='bounded_production_batch'").fetchone()[0]

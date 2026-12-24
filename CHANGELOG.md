@@ -1,5 +1,43 @@
 # Changelog
 
+## v3.0.3.3 Batch 01 Path-Reconciliation Hotfix
+
+Candidate on the v3.0.3.2 release. No main/ref rewrite, no live DB/Drive/Sheet write and no
+production install. See `docs/V3_0_3_3_PATH_RECONCILIATION_HOTFIX.md`.
+
+### Fixed
+
+- Verified move now persists the full relative path (`folder/actual_filename`) to
+  `organisation_state.observed_path`, journal receipt, rollback manifest and vault
+  `file_locations.path_json`; live readback verifies parent and actual filename, preflight
+  rejects unexpected live filenames, and reconciliation enforces the same full-path invariant.
+  Column K receives full path; column V stays folder-only. Drive+DB Sheet verification also
+  requires the full observed path before any bounded Sheet sync.
+
+### Added
+
+- Exact 50-ID path-repair workflow: read-only `production-repair-preview` and guarded atomic
+  `production-repair-apply` (caller-supplied reviewed job/manifest/approval/plan identifiers,
+  repair digest, live ID/parent/filename readback, verified SQLite online backup, guarded
+  exact-ID updates, separate `path_repair` journal rows, full re-read/integrity/FK checks,
+  idempotent no-op rerun, menu choices 27–28, version `3.0.3.3`). No production batch
+  identifiers or operational metadata are embedded in the source.
+- Stale source-membership diagnostic reported separately without changing those rows.
+- Fail-closed live authorization gates: read-only live repair preview requires explicit
+  `V3_LIVE_DRIVE_AUTHORISED=true` and a matching cutover journal `PASS`; repair apply also
+  requires `DRY_RUN=false`, `V3_MUTATIONS_ENABLED=true`, exact reviewed identity/digest/IDs and
+  typed confirmation. All live Drive write CLI/menu paths (legacy organisation execute/rollback,
+  parent-routing pilot, filename rename/rollback, bounded production execute and repair apply)
+  enforce this shared strict gate and operational DB identity check; cutover alone never grants
+  live Drive mutation permission.
+
+### Verification
+
+- Added offline path-repair and bounded-production regression coverage using a deterministic
+  synthetic fixture and fake transports; no live calls and no owner track metadata are included.
+- Release gate remains **HOLD** for DB repair apply, installation and live Sheet sync pending
+  separate owner approval.
+
 ## v3.0.3.2 Bounded Production Batches
 
 Candidate on the v3.0.3.1 hotfix release. No main/ref rewrite, no live Drive/Sheet write, no
@@ -21,7 +59,7 @@ config activation and no production install. See `docs/V3_0_3_2_BOUNDED_BATCHES.
 - **Legacy full-run fail-closed** gate (`allow_full_run` plus typed CLI flags), operational config
   `V3_DB_PATH` fallback with `db_source`, menu choices 21–26, and version `3.0.3.2`.
 - **Fail-closed authorization defaults**: cutover leaves `V3_LIVE_DRIVE_AUTHORISED=False`,
-  `DRY_RUN=True` and `V3_MUTATIONS_ENABLED=False`. Live production writes require explicit owner
+  `DRY_RUN=True` and `V3_MUTATIONS_ENABLED=False`. Live Drive writes require explicit owner
   opt-in plus cutover journal `PASS` bound to the selected operational DB, exact preview digest
   and IDs, and typed confirmations. Missing, false, malformed or mismatched state fails closed.
 

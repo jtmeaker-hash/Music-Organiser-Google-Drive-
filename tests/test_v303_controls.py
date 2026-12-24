@@ -326,7 +326,7 @@ def test_v303_cli_surface_menu_parity_and_no_mutation_when_menu_opened(tmp_path)
         [sys.executable, "-m", "musicvault", "v3", "status", "--config-dir", str(cfg_dir), "--db", str(tmp_path / "missing.db"), "--json"],
         cwd=repo, env=env, capture_output=True, text=True, timeout=30,
     )
-    assert status.returncode in (0, 1) and "3.0.3.2" in status.stdout
+    assert status.returncode in (0, 1) and "3.0.3.3" in status.stdout
     help_res = subprocess.run(
         [sys.executable, "-m", "musicvault", "v3", "--help"],
         cwd=repo, env=env, capture_output=True, text=True, timeout=30,
@@ -340,7 +340,7 @@ def test_v303_cli_surface_menu_parity_and_no_mutation_when_menu_opened(tmp_path)
         cwd=repo, env=env, input="0\n", capture_output=True, text=True, timeout=30,
     )
     assert menu.returncode == 0
-    assert "V3.0.3.2" in menu.stdout
+    assert "V3.0.3.3" in menu.stdout
     for option in ("13. Preview metadata recovery", "14. Execute metadata recovery", "18. Execute parent routing pilot",
                    "19. Duplicate review compact export", "20. Execute filename cleansing pilot"):
         assert option in menu.stdout

@@ -1,16 +1,21 @@
-"""Bounded production-batch workflow for MusicVault V3.0.3.2.
+"""Bounded production-batch workflow for MusicVault V3.0.3.3.
 
 This module adds an explicit, bounded production path separate from the existing
 3/5-ID canary.  It never implicitly selects items: a caller must supply the
 exact ordered file IDs (1..50), review a read-only preview and pass its approval
 digest to execution.  Source-only scope is explicit; existing Vault corrections
 remain out of scope for this workflow.
+
+V3.0.3.3 fixes the verified-move full-path invariant (organisation_state.observed_path
+must be the full relative folder+filename path, never folder-only) and adds an exact
+50-ID path-reconciliation preview/apply workflow for an already-moved 50-ID job.
 """
 from __future__ import annotations
 
 import json
 import sqlite3
 from collections import Counter
+from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .organise import DriveTransport, OrganisationHold, plan_organisation
@@ -26,6 +31,11 @@ MAX_PRODUCTION_BATCH_IDS = 50
 DEFAULT_TRANSPORT_CHUNK_SIZE = 10
 MAX_TRANSPORT_CHUNK_SIZE = 50
 SHEET_RECONCILIATION_PHASE = "bounded_exact_sheet_sync"
+PRODUCTION_PATH_REPAIR_VERSION = "v3033_path_repair_1"
+PATH_REPAIR_CONFIRM_PHRASE = "APPLY EXACT PATH RECONCILIATION REPAIR"
+# No production job IDs, manifest IDs, approval/plan digests or receipts are embedded here.
+# Callers must supply the reviewed exact identifiers explicitly.
+BATCH01_REPAIR_EXPECTED_COUNT = 50
 
 
 class ProductionBatchError(RuntimeError):
@@ -38,6 +48,47 @@ class ProductionBatchHold(ProductionBatchError):
 
 def _digest(obj: Any) -> str:
     return stable_fingerprint(PRODUCTION_PREVIEW_VERSION, canonical_json(obj))
+
+
+def _full_after_path(target_folder_path: str, file_name: str) -> str:
+    """Return canonical folder/file relative path; never folder-only and never title-derived."""
+    folder = "/".join(s for s in str(target_folder_path or "").strip("/").split("/") if s)
+    name = str(file_name or "").strip()
+    if not folder or not name:
+        return ""
+    return f"{folder}/{name}"
+
+
+def _path_is_full_after_path(after_path: str, target_folder_path: str, file_name: str) -> bool:
+    raw = str(after_path or "")
+    name = str(file_name or "")
+    folder = "/".join(s for s in str(target_folder_path or "").strip("/").split("/") if s)
+    if not raw or not name or not folder:
+        return False
+    if "/" in name or "\\" in name or raw.startswith("/") or raw.endswith("/"):
+        return False
+    return raw == f"{folder}/{name}"
+
+
+def _verify_move_readback(
+    readback: Optional[Mapping[str, Any]],
+    *,
+    file_id: str,
+    expected_parent_id: str,
+    expected_file_name: str,
+    expected_after_path: str,
+) -> None:
+    """Require live readback to prove ID, parent, actual filename and full relative path."""
+    if not readback or str(readback.get("id") or "") != str(file_id):
+        raise ProductionBatchHold("readback_file_missing_or_id_mismatch")
+    if str(readback.get("parent_id") or "") != str(expected_parent_id):
+        raise ProductionBatchHold("readback_parent_mismatch")
+    actual_name = str(readback.get("name") or "")
+    if not actual_name or actual_name != str(expected_file_name):
+        raise ProductionBatchHold(f"readback_filename_mismatch:{actual_name}!={expected_file_name}")
+    folder = expected_after_path.rsplit("/", 1)[0] if "/" in expected_after_path else ""
+    if not _path_is_full_after_path(expected_after_path, folder, expected_file_name):
+        raise ProductionBatchHold("missing_or_invalid_full_after_path")
 
 
 def _normalise_ids(exact_file_ids: Sequence[str], *, max_ids: int = MAX_PRODUCTION_BATCH_IDS) -> List[str]:
@@ -332,7 +383,7 @@ def _enrich_source_items(ctx: Mapping[str, Any]) -> List[Dict[str, Any]]:
         if folder.get("blockers"):
             exclusion.extend(folder["blockers"])
         desired_path = str(item.get("desired_path") or "")
-        file_name = str(item.get("file_name") or fr.get("file_name") or "")
+        file_name = str(fr.get("file_name") or item.get("file_name") or "")
         enriched = {
             "file_id": fid,
             "file_name": file_name,
@@ -346,7 +397,7 @@ def _enrich_source_items(ctx: Mapping[str, Any]) -> List[Dict[str, Any]]:
             "desired_path": desired_path,
             "before_path": str(item.get("observed_path") or ""),
             "target_folder_path": desired_path,
-            "after_path": f"{desired_path}/{file_name}" if desired_path and file_name else desired_path,
+            "after_path": _full_after_path(desired_path, file_name),
             "expected_observed_parent_id": str(item.get("observed_parent_id") or ""),
             "blockers": list(item.get("blockers") or []),
             "advisories": list(item.get("advisories") or []),
@@ -379,15 +430,21 @@ def _review_item_preview(enriched: Mapping[str, Any], *, allow_folder_creation: 
         blockers.extend(folder["blockers"])
     if folder_index is not None and folder.get("action") == "create_canonical_folders" and not allow_folder_creation:
         blockers.append("folder_creation_not_authorized:" + str(folder.get("path") or ""))
+    target_folder_path = str(enriched.get("target_folder_path") or "")
+    file_name = str(enriched.get("file_name") or "")
+    after_path = str(enriched.get("after_path") or "")
+    if not _path_is_full_after_path(after_path, target_folder_path, file_name):
+        blockers.append("missing_or_invalid_full_after_path")
+        after_path = _full_after_path(target_folder_path, file_name)
     return {
         "file_id": str(enriched.get("file_id") or ""),
-        "file_name": str(enriched.get("file_name") or ""),
+        "file_name": file_name,
         "artist": str(enriched.get("artist") or ""),
         "title": str(enriched.get("title") or ""),
         "version": str(enriched.get("version") or ""),
         "before_path": str(enriched.get("before_path") or ""),
-        "after_path": str(enriched.get("after_path") or ""),
-        "target_folder_path": str(enriched.get("target_folder_path") or ""),
+        "after_path": after_path,
+        "target_folder_path": target_folder_path,
         "expected_observed_parent_id": str(enriched.get("expected_observed_parent_id") or ""),
         "desired_parent": str(enriched.get("desired_parent") or ""),
         "desired_subgenre": str(enriched.get("desired_subgenre") or ""),
@@ -953,6 +1010,12 @@ def execute_production_batch(
         expected_parent = str(pitem.get("expected_observed_parent_id") or "")
         if current_parent != expected_parent:
             raise ProductionBatchHold(f"stale_parent_precondition:{fid}:{current_parent}!={expected_parent}")
+        file_name = str(pitem.get("file_name") or "")
+        if str(remote.get("name") or "") != file_name:
+            raise ProductionBatchHold(f"stale_filename_precondition:{fid}")
+        target_folder_path = str(pitem.get("target_folder_path") or "")
+        if not _path_is_full_after_path(str(pitem.get("after_path") or ""), target_folder_path, file_name):
+            raise ProductionBatchHold(f"missing_or_invalid_full_after_path:{fid}")
         preflight_items.append({**pitem, "live_parent_id": current_parent})
 
     # Live canonical destination folder validation (read-only); detect conflicts before any write.
@@ -1041,6 +1104,10 @@ def execute_production_batch(
                     if current_parent != expected_parent:
                         raise ProductionBatchHold(f"stale_parent_precondition:{current_parent}!={expected_parent}")
                     path = str(pitem.get("target_folder_path") or "")
+                    file_name = str(pitem.get("file_name") or "")
+                    after_path = _full_after_path(path, file_name)
+                    if not _path_is_full_after_path(after_path, path, file_name):
+                        raise ProductionBatchHold("missing_or_invalid_full_after_path")
                     target_folder_id = str((folder_by_path.get(path) or {}).get("folder_id") or "")
                     if not target_folder_id:
                         raise ProductionBatchHold(f"target_folder_unresolved:{path}")
@@ -1049,7 +1116,7 @@ def execute_production_batch(
                             "operation": "move_file", "file_id": fid,
                             "before_parent_id": current_parent, "after_parent_id": target_folder_id,
                             "before_path": pitem.get("before_path") or "",
-                            "after_path": pitem.get("after_path") or pitem.get("target_folder_path") or "",
+                            "after_path": after_path,
                             "status": "in_flight",
                             "detail": {
                                 "plan_digest": preview.get("plan_digest"),
@@ -1063,24 +1130,31 @@ def execute_production_batch(
                         })
                     transport.move_file(fid, target_folder_id)
                     readback = transport.get_file(fid)
-                    if not readback or str(readback.get("parent_id") or "") != target_folder_id:
-                        raise ProductionBatchHold("readback_parent_mismatch")
+                    _verify_move_readback(
+                        readback,
+                        file_id=fid, expected_parent_id=target_folder_id,
+                        expected_file_name=file_name, expected_after_path=after_path,
+                    )
                     moved = {
-                        "file_id": fid, "file_name": pitem.get("file_name") or "",
+                        "file_id": fid, "file_name": file_name,
                         "before_parent_id": current_parent, "after_parent_id": target_folder_id,
                         "before_path": pitem.get("before_path") or "",
-                        "after_path": pitem.get("after_path") or pitem.get("target_folder_path") or "",
-                        "desired_path": pitem.get("target_folder_path") or "",
+                        "after_path": after_path,
+                        "desired_path": path,
                         "readback_parent_id": str(readback.get("parent_id") or ""),
+                        "readback_file_name": str(readback.get("name") or ""),
+                        "observed_path": after_path,
                         "readback_verified": True,
                     }
                     moved_items.append(moved)
                     with db.writer() as conn:
-                        conn.execute(
+                        updated = conn.execute(
                             """UPDATE organisation_state SET observed_parent_id=?, observed_path=?, physical_status='verified',
                                revision=revision+1, updated_utc=? WHERE file_id=?""",
-                            (target_folder_id, pitem.get("target_folder_path") or "", utc_iso(), fid),
+                            (target_folder_id, after_path, utc_iso(), fid),
                         )
+                        if int(updated.rowcount or 0) != 1:
+                            raise ProductionBatchHold("organisation_state_update_missing_row")
                         conn.execute(
                             "DELETE FROM file_locations WHERE file_id=? AND lower(role) IN ('vault','destination')",
                             (fid,),
@@ -1090,10 +1164,7 @@ def execute_production_batch(
                                VALUES ('vault',?,?,?,?,0,0,?)""",
                             (
                                 vault_root_id, fid, target_folder_id,
-                                canonical_json(
-                                    [s for s in str(pitem.get("target_folder_path") or "").split("/") if s]
-                                    + [str(pitem.get("file_name") or fid)]
-                                ),
+                                canonical_json([s for s in after_path.split("/") if s]),
                                 utc_iso(),
                             ),
                         )
@@ -1105,6 +1176,8 @@ def execute_production_batch(
                                     "approval_digest": digest,
                                     "readback_verified": True,
                                     "target_folder_id": target_folder_id,
+                                    "observed_path": after_path,
+                                    "readback_filename_verified": True,
                                     "production_batch": True,
                                 }),
                                 utc_iso(), inflight_id,
@@ -1317,16 +1390,22 @@ def reconcile_production_batch(
             "SELECT * FROM operation_journal WHERE job_id=? AND operation='move_file' "
             "AND status IN ('in_flight','held') ORDER BY journal_id", (job_id,)
         ).fetchall()]
+    vault_root_id = str(manifest.get("vault_root_id") or "")
     targets: Dict[str, Dict[str, Any]] = {}
     for entry in manifest.get("moved_files") or []:
         fid = str(entry.get("file_id") or "")
         if fid:
+            after_path = str(entry.get("after_path") or "")
+            file_name = str(entry.get("file_name") or (after_path.rsplit("/", 1)[-1] if after_path else ""))
+            desired_path = str(entry.get("desired_path") or (after_path.rsplit("/", 1)[0] if "/" in after_path else ""))
             targets[fid] = {
                 "file_id": fid,
+                "file_name": file_name,
+                "desired_path": desired_path,
                 "before_parent_id": str(entry.get("before_parent_id") or ""),
                 "after_parent_id": str(entry.get("after_parent_id") or ""),
                 "before_path": str(entry.get("before_path") or ""),
-                "after_path": str(entry.get("after_path") or ""),
+                "after_path": after_path,
             }
     for row in journal_rows:
         fid = str(row.get("file_id") or "")
@@ -1337,12 +1416,17 @@ def reconcile_production_batch(
             detail = {}
         if not fid or (row.get("status") == "held" and not row.get("after_parent_id")):
             continue
+        after_path = str(row.get("after_path") or "")
+        file_name = after_path.rsplit("/", 1)[-1] if "/" in after_path else ""
+        desired_path = after_path.rsplit("/", 1)[0] if "/" in after_path else ""
         targets.setdefault(fid, {
             "file_id": fid,
+            "file_name": file_name,
+            "desired_path": desired_path,
             "before_parent_id": str(row.get("before_parent_id") or ""),
             "after_parent_id": str(row.get("after_parent_id") or detail.get("target_folder_id") or ""),
             "before_path": str(row.get("before_path") or ""),
-            "after_path": str(row.get("after_path") or ""),
+            "after_path": after_path,
         })
     reconciled: List[str] = []
     not_moved: List[str] = []
@@ -1352,24 +1436,47 @@ def reconcile_production_batch(
         if not after_parent:
             unresolved.append({"file_id": fid, "reason": "no_target_parent_in_journal_or_manifest"})
             continue
+        after_path = str(target.get("after_path") or "")
+        file_name = str(target.get("file_name") or "")
+        desired_path = str(target.get("desired_path") or "")
+        if not _path_is_full_after_path(after_path, desired_path, file_name):
+            unresolved.append({"file_id": fid, "reason": "missing_or_invalid_full_after_path"})
+            continue
         remote = transport.get_file(fid)
         if not remote:
             unresolved.append({"file_id": fid, "reason": "file_not_found_on_transport"})
             continue
         parent = str(remote.get("parent_id") or "")
         if parent == after_parent:
+            actual_name = str(remote.get("name") or "")
+            if not actual_name or actual_name != file_name:
+                unresolved.append({"file_id": fid, "reason": f"live_filename_mismatch:{actual_name}!={file_name}"})
+                continue
             now = utc_iso()
             with db.writer() as conn:
                 conn.execute(
                     "UPDATE operation_journal SET status='verified', detail_json=?, updated_utc=? "
                     "WHERE job_id=? AND file_id=? AND operation='move_file' AND status='in_flight'",
-                    (canonical_json({"reconciled_readback": True, "target_folder_id": after_parent}), now, job_id, fid),
+                    (canonical_json({
+                        "reconciled_readback": True, "target_folder_id": after_parent,
+                        "observed_path": after_path, "readback_filename_verified": True,
+                    }), now, job_id, fid),
                 )
                 conn.execute(
                     "UPDATE organisation_state SET observed_parent_id=?, observed_path=?, physical_status='verified', "
                     "revision=revision+1, updated_utc=? WHERE file_id=?",
-                    (after_parent, str(target.get("after_path") or ""), now, fid),
+                    (after_parent, after_path, now, fid),
                 )
+                if vault_root_id:
+                    conn.execute(
+                        "DELETE FROM file_locations WHERE file_id=? AND lower(role) IN ('vault','destination')",
+                        (fid,),
+                    )
+                    conn.execute(
+                        """INSERT OR REPLACE INTO file_locations(role, root_id, file_id, parent_id, path_json, scan_id, ambiguous, observed_utc)
+                           VALUES ('vault',?,?,?,?,0,0,?)""",
+                        (vault_root_id, fid, after_parent, canonical_json([s for s in after_path.split("/") if s]), now),
+                    )
             reconciled.append(fid)
         elif target.get("before_parent_id") and parent == target.get("before_parent_id"):
             not_moved.append(fid)
@@ -1383,5 +1490,823 @@ def reconcile_production_batch(
         "not_moved_requires_new_approval_file_ids": not_moved,
         "unresolved_file_ids": unresolved,
         "auto_action": "none_no_move_replay",
-        "note": "Only exact IDs verified at their recorded target parent were reconciled; no move was replayed.",
+        "note": "Only exact IDs verified at their recorded target parent and filename were reconciled; no move was replayed.",
+    }
+
+
+def _repair_db_identity(db_identity: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    ident = dict(db_identity or {})
+    out: Dict[str, Any] = {}
+    for key in ("db_path", "schema_id", "schema_version", "db_uuid"):
+        value = ident.get(key)
+        if value not in (None, ""):
+            out[key] = str(value)
+    return out
+
+
+def _create_online_repair_backup(db_path: Path | str, backup_path: Path | str) -> Dict[str, Any]:
+    src_path = Path(db_path).expanduser().resolve()
+    dst = Path(backup_path).expanduser()
+    if dst.exists():
+        raise ProductionBatchHold(f"backup_path_exists:{dst}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    src = sqlite3.connect(str(src_path), timeout=30.0)
+    dst_conn = sqlite3.connect(str(dst), timeout=30.0)
+    try:
+        src.backup(dst_conn)
+        dst_conn.commit()
+        integrity = [str(r[0]) for r in dst_conn.execute("PRAGMA integrity_check").fetchall()]
+        fk = dst_conn.execute("PRAGMA foreign_key_check").fetchall()
+        if integrity != ["ok"] or fk:
+            raise ProductionBatchHold(f"backup_integrity_failed:integrity={integrity}:fk={len(fk)}")
+    except BaseException:
+        for conn in (dst_conn, src):
+            try:
+                conn.close()
+            except Exception:
+                pass
+        try:
+            if dst.exists():
+                dst.unlink()
+        except OSError:
+            pass
+        raise
+    finally:
+        for conn in (dst_conn, src):
+            try:
+                conn.close()
+            except Exception:
+                pass
+    manifest = {
+        "backup_path": str(dst),
+        "db_path": str(src_path),
+        "size": dst.stat().st_size,
+        "sha256": sha256_file(dst),
+        "integrity_check": "ok",
+        "foreign_key_check": "ok",
+        "method": "sqlite3_online_backup",
+        "created_utc": utc_iso(),
+    }
+    try:
+        Path(str(dst) + ".manifest.json").write_text(
+            json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8"
+        )
+    except OSError:
+        pass
+    return manifest
+
+
+def preview_production_path_repair(
+    db: V3Database,
+    *,
+    job_id: str = "",
+    manifest_id: str = "",
+    approval_digest: str = "",
+    plan_digest: str = "",
+    transport: Optional[DriveTransport] = None,
+    db_identity: Optional[Mapping[str, Any]] = None,
+    expected_job_id: Optional[str] = None,
+    expected_manifest_id: Optional[str] = None,
+    expected_approval_digest: Optional[str] = None,
+    expected_plan_digest: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Read-only exact 50-ID path-reconciliation preview for a supplied reviewed job."""
+    blockers: List[str] = []
+    job_text = str(job_id or "").strip()
+    manifest_text = str(manifest_id or "").strip()
+    approval_text = str(approval_digest or "").strip()
+    plan_text = str(plan_digest or "").strip()
+    expected_job = job_text if expected_job_id is None else str(expected_job_id or "").strip()
+    expected_manifest = manifest_text if expected_manifest_id is None else str(expected_manifest_id or "").strip()
+    expected_approval = approval_text if expected_approval_digest is None else str(expected_approval_digest or "").strip()
+    expected_plan = plan_text if expected_plan_digest is None else str(expected_plan_digest or "").strip()
+    if not job_text:
+        blockers.append("job_id_missing")
+    if not manifest_text:
+        blockers.append("manifest_id_missing")
+    if not approval_text:
+        blockers.append("approval_digest_missing")
+    if not plan_text:
+        blockers.append("plan_digest_missing")
+    if job_text != expected_job:
+        blockers.append(f"wrong_job_id:{job_text}!={expected_job}")
+    if manifest_text != expected_manifest:
+        blockers.append(f"wrong_manifest_id:{manifest_text}!={expected_manifest}")
+    if approval_text != expected_approval:
+        blockers.append("wrong_approval_digest")
+    if plan_text != expected_plan:
+        blockers.append("wrong_plan_digest")
+    job_id = job_text
+    manifest_id = manifest_text
+    approval_digest = approval_text
+    plan_digest = plan_text
+
+    with db.reader() as conn:
+        job = conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        rm = conn.execute("SELECT * FROM rollback_manifests WHERE manifest_id=?", (manifest_id,)).fetchone()
+        job_items = [dict(r) for r in conn.execute(
+            "SELECT * FROM job_items WHERE job_id=? ORDER BY item_index", (job_id,)
+        ).fetchall()]
+        journal_rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM operation_journal WHERE job_id=? AND operation='move_file' ORDER BY journal_id", (job_id,)
+        ).fetchall()]
+        files_rows: Dict[str, Dict[str, Any]] = {}
+        org_rows: Dict[str, Dict[str, Any]] = {}
+        loc_rows: Dict[str, List[Dict[str, Any]]] = {}
+        ordered_ids: List[str] = []
+        manifest_doc: Dict[str, Any] = {}
+        if rm is not None:
+            try:
+                manifest_doc = json.loads(str(rm["manifest_json"] or "{}"))
+            except Exception:
+                manifest_doc = {}
+                blockers.append("rollback_manifest_invalid_json")
+            ordered_ids = [str(x) for x in (manifest_doc.get("ordered_file_ids") or [])]
+        for fid in ordered_ids:
+            fr = conn.execute(
+                "SELECT file_id, file_name, observed_parent_id, observed_path, observed_root_role, membership_status "
+                "FROM files WHERE file_id=?", (fid,)
+            ).fetchone()
+            if fr is not None:
+                files_rows[fid] = dict(fr)
+            org = conn.execute(
+                "SELECT file_id, desired_parent, desired_path, observed_parent_id, observed_path, physical_status, "
+                "revision, updated_utc FROM organisation_state WHERE file_id=?", (fid,)
+            ).fetchone()
+            if org is not None:
+                org_rows[fid] = dict(org)
+            loc_rows[fid] = [dict(r) for r in conn.execute(
+                "SELECT * FROM file_locations WHERE file_id=?", (fid,)
+            ).fetchall()]
+        other_move_rows: List[Dict[str, Any]] = []
+        if ordered_ids:
+            marks = ",".join("?" for _ in ordered_ids)
+            other_move_rows = [dict(r) for r in conn.execute(
+                f"SELECT journal_id, job_id, file_id, status FROM operation_journal WHERE operation='move_file' "
+                f"AND job_id<>? AND file_id IN ({marks})", (job_id, *ordered_ids),
+            ).fetchall()]
+
+    if job is None:
+        blockers.append(f"job_not_found:{job_id}")
+    else:
+        if str(job["job_type"] or "") != "bounded_production_batch":
+            blockers.append(f"job_type_mismatch:{job['job_type']}")
+        if str(job["status"] or "") != "completed":
+            blockers.append(f"job_status_mismatch:{job['status']}")
+        if str(job["stage"] or "") != "drive_verified_sheet_pending":
+            blockers.append(f"job_stage_mismatch:{job['stage']}")
+        if (int(job["total"] or 0), int(job["processed"] or 0), int(job["succeeded"] or 0),
+                int(job["failed"] or 0), int(job["held"] or 0)) != (BATCH01_REPAIR_EXPECTED_COUNT, BATCH01_REPAIR_EXPECTED_COUNT,
+                                                                       BATCH01_REPAIR_EXPECTED_COUNT, 0, 0):
+            blockers.append("job_counters_mismatch")
+
+    if rm is None:
+        blockers.append(f"rollback_manifest_not_found:{manifest_id}")
+    else:
+        if str(rm["job_id"] or "") != str(job_id):
+            blockers.append(f"manifest_job_mismatch:{rm['job_id']}!={job_id}")
+        if str(rm["status"] or "") != "applied":
+            blockers.append(f"manifest_status_mismatch:{rm['status']}")
+    if manifest_doc:
+        if str(manifest_doc.get("manifest_id") or "") not in ("", str(manifest_id)):
+            blockers.append("manifest_id_embedded_mismatch")
+        if str(manifest_doc.get("job_id") or "") != str(job_id):
+            blockers.append("manifest_embedded_job_mismatch")
+        if str(manifest_doc.get("batch_kind") or "") != "bounded_production_batch":
+            blockers.append("manifest_batch_kind_mismatch")
+        if str(manifest_doc.get("approval_digest") or "") != str(approval_digest):
+            blockers.append("manifest_approval_digest_mismatch")
+        if str(manifest_doc.get("plan_digest") or "") != str(plan_digest):
+            blockers.append("manifest_plan_digest_mismatch")
+    elif rm is not None:
+        blockers.append("manifest_missing_content")
+
+    if len(ordered_ids) != BATCH01_REPAIR_EXPECTED_COUNT:
+        blockers.append(f"manifest_id_count_mismatch:{len(ordered_ids)}")
+    if len(set(ordered_ids)) != len(ordered_ids):
+        blockers.append("manifest_duplicate_ids")
+    if any(not x for x in ordered_ids):
+        blockers.append("manifest_empty_id")
+
+    moved_by_id: Dict[str, Dict[str, Any]] = {}
+    moved_files = list(manifest_doc.get("moved_files") or [])
+    if len(moved_files) != len(ordered_ids):
+        blockers.append(f"manifest_moved_count_mismatch:{len(moved_files)}!={len(ordered_ids)}")
+    for entry in moved_files:
+        if not isinstance(entry, Mapping):
+            blockers.append("manifest_invalid_moved_entry")
+            continue
+        fid = str(entry.get("file_id") or "")
+        if not fid:
+            blockers.append("manifest_moved_missing_file_id")
+            continue
+        if fid in moved_by_id:
+            blockers.append(f"manifest_duplicate_moved_file_id:{fid}")
+            continue
+        moved_by_id[fid] = dict(entry)
+    if ordered_ids and set(moved_by_id) != set(ordered_ids):
+        blockers.append("manifest_moved_ids_mismatch")
+
+    if len(job_items) != len(ordered_ids):
+        blockers.append(f"job_items_count_mismatch:{len(job_items)}!={len(ordered_ids)}")
+    if [str(r["file_id"] or "") for r in job_items] != ordered_ids:
+        blockers.append("job_items_order_mismatch")
+    for r in job_items:
+        if str(r.get("status") or "") != "verified" or str(r.get("stage") or "") != "drive_moved":
+            blockers.append(f"job_item_not_verified:{r.get('file_id')}")
+
+    journal_by_id: Dict[str, Dict[str, Any]] = {}
+    for row in journal_rows:
+        fid = str(row.get("file_id") or "")
+        if fid in journal_by_id:
+            blockers.append(f"journal_duplicate_verified_move:{fid}")
+            continue
+        journal_by_id[fid] = row
+        if str(row.get("status") or "") != "verified":
+            blockers.append(f"journal_not_verified:{fid}:{row.get('status')}")
+    if len(journal_rows) != len(ordered_ids):
+        blockers.append(f"journal_count_mismatch:{len(journal_rows)}!={len(ordered_ids)}")
+    if ordered_ids and set(journal_by_id) != set(ordered_ids):
+        blockers.append("journal_ids_mismatch")
+    for row in other_move_rows:
+        blockers.append(f"conflicting_other_move_journal:{row.get('file_id')}:{row.get('job_id')}")
+
+    vault_root_id = str(manifest_doc.get("vault_root_id") or "")
+    source_root_id = str(manifest_doc.get("source_root_id") or "")
+    if not vault_root_id:
+        blockers.append("manifest_missing_vault_root_id")
+    for fid, moved in moved_by_id.items():
+        jrow = journal_by_id.get(fid)
+        if not jrow:
+            blockers.append(f"journal_missing_verified_move:{fid}")
+            continue
+        after_parent = str(moved.get("after_parent_id") or "")
+        after_path = str(moved.get("after_path") or "")
+        file_name = str(moved.get("file_name") or "")
+        desired_path = str(moved.get("desired_path") or "")
+        if not after_parent:
+            blockers.append(f"receipt_missing_after_parent:{fid}")
+        if not _path_is_full_after_path(after_path, desired_path, file_name):
+            blockers.append(f"receipt_invalid_full_after_path:{fid}")
+        if str(moved.get("readback_verified") or "").lower() not in ("true", "1"):
+            blockers.append(f"receipt_not_readback_verified:{fid}")
+        if str(jrow.get("after_parent_id") or "") != after_parent:
+            blockers.append(f"journal_after_parent_mismatch:{fid}")
+        if str(jrow.get("after_path") or "") != after_path:
+            blockers.append(f"journal_after_path_mismatch:{fid}")
+        if str(jrow.get("before_path") or "") != str(moved.get("before_path") or ""):
+            blockers.append(f"journal_before_path_mismatch:{fid}")
+        try:
+            jdetail = json.loads(str(jrow.get("detail_json") or "{}"))
+        except Exception:
+            jdetail = {}
+            blockers.append(f"journal_detail_invalid_json:{fid}")
+        if not jdetail.get("readback_verified"):
+            blockers.append(f"journal_readback_not_verified:{fid}")
+        if str(jdetail.get("approval_digest") or "") != str(approval_digest):
+            blockers.append(f"journal_approval_digest_mismatch:{fid}")
+
+    items: List[Dict[str, Any]] = []
+    stale_source_items: List[Dict[str, Any]] = []
+    for pos, fid in enumerate(ordered_ids):
+        moved = moved_by_id.get(fid) or {}
+        fr = files_rows.get(fid) or {}
+        org = org_rows.get(fid) or {}
+        locs = loc_rows.get(fid) or []
+        jrow = journal_by_id.get(fid) or {}
+        item_blockers: List[str] = []
+        expected_file_name = str(moved.get("file_name") or "")
+        desired_path = str(moved.get("desired_path") or "")
+        expected_after_path = str(moved.get("after_path") or "")
+        expected_parent = str(moved.get("after_parent_id") or "")
+        db_file_name = str(fr.get("file_name") or "")
+        filename_matches = bool(expected_file_name and db_file_name == expected_file_name)
+        if not fr:
+            item_blockers.append("file_row_missing")
+        elif not filename_matches:
+            item_blockers.append(f"filename_mismatch:db={db_file_name}:receipt={expected_file_name}")
+        if not _path_is_full_after_path(expected_after_path, desired_path, expected_file_name):
+            item_blockers.append("missing_or_invalid_full_after_path")
+        if not org:
+            item_blockers.append("organisation_state_missing")
+            current_path = ""
+            current_parent = ""
+            physical_status = ""
+            old_rev = 1
+        else:
+            current_path = str(org.get("observed_path") or "")
+            current_parent = str(org.get("observed_parent_id") or "")
+            physical_status = str(org.get("physical_status") or "")
+            old_rev = int(org.get("revision") or 1)
+            if current_parent != expected_parent:
+                item_blockers.append(f"observed_parent_mismatch:{current_parent}!={expected_parent}")
+            if physical_status != "verified":
+                item_blockers.append(f"physical_status_not_verified:{physical_status}")
+        old_buggy_path = desired_path
+        status = "blocked"
+        change_required = False
+        if not item_blockers:
+            if expected_after_path and current_path == expected_after_path:
+                status = "no_op"
+                change_required = False
+            elif old_buggy_path and current_path == old_buggy_path:
+                status = "repair_required"
+                change_required = True
+            else:
+                item_blockers.append(f"unexpected_observed_path:{current_path}")
+        vault_locs = [l for l in locs if str(l.get("role") or "").lower() in ("vault", "destination")]
+        source_locs = [l for l in locs if str(l.get("role") or "").lower() == "source"]
+        vault_info: Dict[str, Any] = {}
+        vault_match = False
+        if len(vault_locs) == 1:
+            vl = vault_locs[0]
+            try:
+                pj = json.loads(str(vl.get("path_json") or "[]"))
+            except Exception:
+                pj = []
+            full = "/".join(str(s) for s in pj) if isinstance(pj, list) else ""
+            vault_match = (
+                str(vl.get("root_id") or "") == vault_root_id
+                and str(vl.get("parent_id") or "") == expected_parent
+                and full == expected_after_path
+            )
+            vault_info = {
+                "root_id": str(vl.get("root_id") or ""),
+                "parent_id": str(vl.get("parent_id") or ""),
+                "path": full,
+                "path_json": str(vl.get("path_json") or ""),
+                "matches_expected": vault_match,
+            }
+        if not vault_match:
+            item_blockers.append(f"file_locations_vault_mismatch:count={len(vault_locs)}")
+        stale_source = bool(
+            source_locs
+            or (fr and (
+                str(fr.get("observed_parent_id") or "") != expected_parent
+                or str(fr.get("observed_root_role") or "") != "vault"
+                or str(fr.get("observed_path") or "") != expected_after_path
+            ))
+        )
+        if stale_source:
+            stale_source_items.append({
+                "file_id": fid,
+                "file_name": db_file_name,
+                "files_observed_parent_id": str(fr.get("observed_parent_id") or ""),
+                "files_observed_path": str(fr.get("observed_path") or ""),
+                "files_observed_root_role": str(fr.get("observed_root_role") or ""),
+                "files_membership_status": str(fr.get("membership_status") or ""),
+                "source_file_location_rows": len(source_locs),
+                "expected_parent_id": expected_parent,
+                "expected_path": expected_after_path,
+            })
+        if transport is not None:
+            try:
+                remote = transport.get_file(fid)
+            except Exception as exc:
+                live = {"performed": True, "verified": False, "error": f"{type(exc).__name__}: {exc}"[:200]}
+                item_blockers.append(f"live_lookup_error:{type(exc).__name__}")
+            else:
+                if not remote:
+                    live = {"performed": True, "verified": False, "reason": "file_not_found_on_transport"}
+                    item_blockers.append("live_file_not_found")
+                else:
+                    r_id = str(remote.get("id") or "")
+                    r_parent = str(remote.get("parent_id") or "")
+                    r_name = str(remote.get("name") or "")
+                    parent_ok = r_id == fid and r_parent == expected_parent
+                    name_ok = bool(r_name) and r_name == expected_file_name
+                    live = {
+                        "performed": True,
+                        "verified": bool(parent_ok and name_ok),
+                        "id": r_id,
+                        "parent_id": r_parent,
+                        "name": r_name,
+                        "parent_matches": bool(r_parent == expected_parent),
+                        "filename_matches": bool(name_ok),
+                    }
+                    if not parent_ok:
+                        item_blockers.append(f"live_parent_mismatch:{r_parent}!={expected_parent}")
+                    if not name_ok:
+                        item_blockers.append(f"live_filename_mismatch:{r_name}!={expected_file_name}")
+        else:
+            live = {"performed": False, "verified": False, "reason": "live_drive_lookup_not_performed"}
+        if item_blockers:
+            status = "blocked"
+            change_required = False
+            blockers.extend(f"{fid}:{b}" for b in item_blockers)
+        new_rev = old_rev + 1 if change_required else old_rev
+        try:
+            jdetail = json.loads(str(jrow.get("detail_json") or "{}")) if jrow else {}
+        except Exception:
+            jdetail = {}
+        items.append({
+            "position": pos,
+            "file_id": fid,
+            "file_name": expected_file_name,
+            "actual_db_file_name": db_file_name,
+            "filename_matches": filename_matches,
+            "desired_parent": desired_path,
+            "before_move_path": str(moved.get("before_path") or ""),
+            "receipt_after_path": expected_after_path,
+            "old_observed_path": current_path,
+            "old_buggy_folder_path": old_buggy_path,
+            "new_observed_path": expected_after_path,
+            "expected_after_path": expected_after_path,
+            "current_observed_parent_id": current_parent,
+            "expected_parent_id": expected_parent,
+            "physical_status": physical_status,
+            "status": status,
+            "change_required": change_required,
+            "current_revision": old_rev,
+            "revision": old_rev,
+            "new_revision": new_rev,
+            "journal": {
+                "job_id": str(jrow.get("job_id") or ""),
+                "journal_id": jrow.get("journal_id"),
+                "operation": str(jrow.get("operation") or ""),
+                "status": str(jrow.get("status") or ""),
+                "before_path": str(jrow.get("before_path") or ""),
+                "after_path": str(jrow.get("after_path") or ""),
+                "approval_digest": str(jdetail.get("approval_digest") or ""),
+            },
+            "rollback_manifest_id": str(manifest_id),
+            "file_locations": {
+                "vault": vault_info,
+                "vault_matches_expected": bool(vault_match),
+                "source_membership_rows": len(source_locs),
+                "source_stale_diagnostic": bool(stale_source),
+            },
+            "live": live,
+            "blockers": item_blockers,
+        })
+
+    repair_identity = _repair_db_identity(db_identity)
+    digest_input = {
+        "schema": PRODUCTION_PATH_REPAIR_VERSION,
+        "job_id": str(job_id),
+        "manifest_id": str(manifest_id),
+        "rollback_manifest_id": str(manifest_id),
+        "approval_digest": str(approval_digest),
+        "plan_digest": str(plan_digest),
+        "vault_root_id": vault_root_id,
+        "source_root_id": source_root_id,
+        "db_identity": repair_identity,
+        "ordered_file_ids": list(ordered_ids),
+        "items": [
+            {
+                "position": item["position"],
+                "file_id": item["file_id"],
+                "file_name": item["file_name"],
+                "old_buggy_folder_path": item["old_buggy_folder_path"],
+                "new_observed_path": item["new_observed_path"],
+                "expected_parent_id": item["expected_parent_id"],
+            }
+            for item in items
+        ],
+    }
+    repair_digest = stable_fingerprint(PRODUCTION_PATH_REPAIR_VERSION, canonical_json(digest_input))
+    repair_required_ids = [i["file_id"] for i in items if i["status"] == "repair_required"]
+    no_op_ids = [i["file_id"] for i in items if i["status"] == "no_op"]
+    blocked_flag = bool(blockers)
+    live_verified = bool(
+        transport is not None
+        and not blocked_flag
+        and len(items) == BATCH01_REPAIR_EXPECTED_COUNT
+        and items
+        and all(i["live"].get("verified") for i in items)
+    )
+    revision_effects = {
+        "rows_to_increment": repair_required_ids,
+        "rows_already_matching_no_op": no_op_ids,
+        "current_revisions": dict(sorted(Counter(str(i["current_revision"]) for i in items).items())),
+        "resulting_revisions": dict(sorted(Counter(str(i["new_revision"]) for i in items).items())),
+    }
+    metadata_effects = {
+        "organisation_state_rows_updated": len(repair_required_ids),
+        "organisation_state_fields_changed": ["observed_path", "revision", "updated_utc"],
+        "organisation_state_revision_increment_per_changed_row": 1,
+        "operation_journal_rows_inserted": len(repair_required_ids),
+        "operation_journal_insert_operation": "path_repair",
+        "drive_changes": 0,
+        "drive_moves_replayed": 0,
+        "sheet_changes": 0,
+        "sheet_preview_required_after_repair": True,
+        "field_decisions_changed": 0,
+        "manual_locks_changed": 0,
+        "files_table_changed": 0,
+        "file_locations_changed": 0,
+        "historical_journal_rows_modified": 0,
+        "job_rows_changed": 0,
+        "rollback_manifest_changed": 0,
+    }
+    return {
+        "schema": PRODUCTION_PATH_REPAIR_VERSION,
+        "generated_utc": utc_iso(),
+        "mode": "read_only_repair_preview_no_mutation",
+        "auto_action": "none_no_db_drive_or_sheet_write",
+        "job_id": str(job_id),
+        "manifest_id": str(manifest_id),
+        "rollback_manifest_id": str(manifest_id),
+        "approval_digest": str(approval_digest),
+        "plan_digest": str(plan_digest),
+        "vault_root_id": vault_root_id,
+        "source_root_id": source_root_id,
+        "db_identity": repair_identity,
+        "ordered_file_ids": list(ordered_ids),
+        "exact_file_ids": list(ordered_ids),
+        "required_exact_file_ids": list(ordered_ids),
+        "item_count": len(items),
+        "change_count": len(repair_required_ids),
+        "no_op_count": len(no_op_ids),
+        "no_op": bool(not blocked_flag and len(items) == BATCH01_REPAIR_EXPECTED_COUNT and not repair_required_ids),
+        "live_verified": live_verified,
+        "live_verification": {
+            "performed": transport is not None,
+            "verified": live_verified,
+            "required_before_apply": True,
+            "note": (
+                "Live read-only Drive parent/filename state verified for all 50 IDs."
+                if live_verified else (
+                    "LIVE DRIVE STATE HAS NOT BEEN VERIFIED in this preview. Apply requires a separate "
+                    "authorised live read-only lookup that confirms each exact ID, parent_id and filename."
+                )
+            ),
+        },
+        "apply_ready": bool(not blocked_flag and live_verified),
+        "blocked": blocked_flag,
+        "blockers": sorted(set(blockers)),
+        "blocked_reasons": sorted(set(blockers)),
+        "items": items,
+        "repair_digest": repair_digest,
+        "digest_input": digest_input,
+        "revision_effects": revision_effects,
+        "metadata_effects": metadata_effects,
+        "stale_source_membership_diagnostics": {
+            "count": len(stale_source_items),
+            "note": (
+                "files.observed_parent_id/observed_path/observed_root_role and source file_locations rows "
+                "still describe pre-move source membership. Reported separately only; not changed by this repair."
+            ),
+            "items": stale_source_items,
+        },
+        "untouched_guarantees": [
+            "no Drive move or rename", "no Sheet read or write", "no provider or acoustic call",
+            "no field_decisions change", "no manual_locks change", "no metadata_conflicts change",
+            "no files row change", "no file_locations change", "no historical operation_journal row change",
+            "no jobs/job_items/rollback_manifests change", "no unrelated row change",
+        ],
+        "backup_required_before_apply": True,
+        "apply_confirm_phrase": PATH_REPAIR_CONFIRM_PHRASE,
+        "note": (
+            "Read-only preview. No DB, Drive or Sheet write occurred. Apply only after separate owner approval "
+            "of repair_digest, with verified live file/parent state and a verified SQLite online backup."
+        ),
+    }
+
+
+def apply_production_path_repair(
+    db: V3Database,
+    repair_digest: str,
+    exact_file_ids: Sequence[str],
+    *,
+    transport: DriveTransport,
+    backup_path: Path | str,
+    confirm: bool = False,
+    owner_confirm: str = "",
+    actor: str = "owner",
+    job_id: str = "",
+    manifest_id: str = "",
+    approval_digest: str = "",
+    plan_digest: str = "",
+    db_identity: Optional[Mapping[str, Any]] = None,
+    expected_job_id: Optional[str] = None,
+    expected_manifest_id: Optional[str] = None,
+    expected_approval_digest: Optional[str] = None,
+    expected_plan_digest: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Apply the exact 50-ID observed_path repair atomically after approval, live readback and backup."""
+    if not confirm or str(owner_confirm or "") != PATH_REPAIR_CONFIRM_PHRASE:
+        raise ProductionBatchHold("repair_requires_explicit_confirmation")
+    digest = str(repair_digest or "").strip()
+    if not digest:
+        raise ProductionBatchHold("missing_repair_digest")
+    if transport is None or not hasattr(transport, "get_file"):
+        raise ProductionBatchHold("live_drive_transport_required")
+    ids = [str(x).strip() for x in (exact_file_ids or [])]
+    if not ids or any(not x for x in ids):
+        raise ProductionBatchHold("exact_file_ids_required")
+    if len(ids) != len(set(ids)):
+        raise ProductionBatchHold("exact_file_ids_duplicate")
+    if len(ids) != BATCH01_REPAIR_EXPECTED_COUNT:
+        raise ProductionBatchHold(f"repair_exact_50_ids_required:{len(ids)}")
+
+    preview = preview_production_path_repair(
+        db, job_id=job_id, manifest_id=manifest_id, approval_digest=approval_digest,
+        plan_digest=plan_digest, transport=transport, db_identity=db_identity,
+        expected_job_id=expected_job_id, expected_manifest_id=expected_manifest_id,
+        expected_approval_digest=expected_approval_digest, expected_plan_digest=expected_plan_digest,
+    )
+    if preview.get("blocked"):
+        raise ProductionBatchHold("repair_blocked:" + ";".join(preview.get("blockers") or ["unknown"])[:500])
+    if not preview.get("live_verified"):
+        raise ProductionBatchHold("live_drive_verification_incomplete")
+    if list(ids) != list(preview.get("ordered_file_ids") or []):
+        raise ProductionBatchHold("exact_file_ids_mismatch_manifest_order")
+    if str(preview.get("repair_digest") or "") != digest:
+        raise ProductionBatchHold("repair_digest_mismatch_or_stale_preview")
+
+    repair_identity = _repair_db_identity(db_identity)
+    if not preview.get("change_count"):
+        return {
+            "schema": PRODUCTION_PATH_REPAIR_VERSION,
+            "generated_utc": utc_iso(),
+            "status": "no_op_already_repaired",
+            "ok": True,
+            "no_op": True,
+            "changed": 0,
+            "job_id": str(job_id),
+            "manifest_id": str(manifest_id),
+            "rollback_manifest_id": str(manifest_id),
+            "approval_digest": str(approval_digest),
+            "plan_digest": str(plan_digest),
+            "repair_digest": digest,
+            "ordered_file_ids": list(ids),
+            "exact_file_ids": list(ids),
+            "db_identity": repair_identity,
+            "live_verified": True,
+            "backup": {"required": False, "created": False, "reason": "no_op_already_repaired"},
+            "journal_rows_inserted": 0,
+            "verified_after": {"checked": len(ids), "observed_path_matches": len(ids)},
+            "db_integrity": {"integrity_check": "ok", "foreign_key_check": "ok"},
+            "metadata_effects": {"organisation_state_rows_updated": 0, "drive_changes": 0, "sheet_changes": 0},
+            "stale_source_membership_diagnostics": preview.get("stale_source_membership_diagnostics") or {},
+            "auto_action": "none_no_drive_or_sheet_write",
+            "note": "All 50 observed_path values already equal the verified receipt after_path; nothing was written.",
+        }
+
+    raw_backup = str(backup_path or "").strip()
+    if not raw_backup:
+        raise ProductionBatchHold("backup_path_required")
+    backup = _create_online_repair_backup(db.db_path, raw_backup)
+    now = utc_iso()
+    inserted = 0
+    revision_changes: List[Dict[str, Any]] = []
+    with db.writer() as conn:
+        for item in preview["items"]:
+            fid = item["file_id"]
+            cur = conn.execute(
+                "SELECT observed_parent_id, observed_path, physical_status, revision FROM organisation_state WHERE file_id=?",
+                (fid,),
+            ).fetchone()
+            if cur is None:
+                raise ProductionBatchHold(f"stale_state_inside_transaction:{fid}:missing_organisation_state")
+            cur_rev = int(cur["revision"] or 1)
+            if (cur_rev != int(item["current_revision"])
+                    or str(cur["observed_parent_id"] or "") != item["expected_parent_id"]
+                    or str(cur["physical_status"] or "") != "verified"):
+                raise ProductionBatchHold(f"stale_state_inside_transaction:{fid}")
+            if item["status"] == "no_op":
+                if str(cur["observed_path"] or "") != item["new_observed_path"]:
+                    raise ProductionBatchHold(f"stale_state_inside_transaction:{fid}:observed_path")
+                continue
+            if str(cur["observed_path"] or "") != item["old_buggy_folder_path"]:
+                raise ProductionBatchHold(f"stale_state_inside_transaction:{fid}:observed_path")
+            updated = conn.execute(
+                "UPDATE organisation_state SET observed_path=?, revision=revision+1, updated_utc=? "
+                "WHERE file_id=? AND observed_parent_id=? AND observed_path=? "
+                "AND physical_status='verified' AND revision=?",
+                (
+                    item["new_observed_path"], now, fid, item["expected_parent_id"],
+                    item["old_buggy_folder_path"], cur_rev,
+                ),
+            )
+            if int(updated.rowcount or 0) != 1:
+                raise ProductionBatchHold(f"guarded_update_mismatch:{fid}")
+            conn.execute(
+                """INSERT INTO operation_journal(job_id, operation, file_id, before_parent_id, after_parent_id,
+                   before_path, after_path, status, detail_json, created_utc, updated_utc)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    str(job_id), "path_repair", fid, item["expected_parent_id"], item["expected_parent_id"],
+                    item["old_buggy_folder_path"], item["new_observed_path"], "verified",
+                    canonical_json({
+                        "repair_version": PRODUCTION_PATH_REPAIR_VERSION,
+                        "repair_digest": digest,
+                        "approval_digest": str(approval_digest),
+                        "plan_digest": str(plan_digest),
+                        "original_job_id": str(job_id),
+                        "rollback_manifest_id": str(manifest_id),
+                        "backup_path": backup["backup_path"],
+                        "backup_sha256": backup["sha256"],
+                        "old_observed_path": item["old_buggy_folder_path"],
+                        "new_observed_path": item["new_observed_path"],
+                        "old_revision": int(item["current_revision"]),
+                        "new_revision": int(item["new_revision"]),
+                        "live_readback_verified": True,
+                        "production_batch_path_repair": True,
+                        "actor": str(actor),
+                    }),
+                    now, now,
+                ),
+            )
+            inserted += 1
+            revision_changes.append({
+                "file_id": fid,
+                "old_observed_path": item["old_buggy_folder_path"],
+                "new_observed_path": item["new_observed_path"],
+                "old_revision": int(item["current_revision"]),
+                "new_revision": int(item["new_revision"]),
+            })
+        for item in preview["items"]:
+            row = conn.execute(
+                "SELECT observed_parent_id, observed_path, physical_status, revision FROM organisation_state WHERE file_id=?",
+                (item["file_id"],),
+            ).fetchone()
+            if (row is None
+                    or str(row["observed_path"] or "") != item["new_observed_path"]
+                    or str(row["observed_parent_id"] or "") != item["expected_parent_id"]
+                    or str(row["physical_status"] or "") != "verified"
+                    or int(row["revision"] or 1) != int(item["new_revision"])):
+                raise ProductionBatchHold(f"post_repair_readback_mismatch:{item['file_id']}")
+        integrity = [str(r[0]) for r in conn.execute("PRAGMA integrity_check").fetchall()]
+        fk = [dict(r) for r in conn.execute("PRAGMA foreign_key_check").fetchall()]
+        if integrity != ["ok"] or fk:
+            raise ProductionBatchHold("post_repair_integrity_or_fk_failed")
+
+    with db.reader() as conn:
+        matched = 0
+        for item in preview["items"]:
+            row = conn.execute(
+                "SELECT observed_path, observed_parent_id, physical_status, revision FROM organisation_state WHERE file_id=?",
+                (item["file_id"],),
+            ).fetchone()
+            if (row is not None
+                    and str(row["observed_path"] or "") == item["new_observed_path"]
+                    and str(row["observed_parent_id"] or "") == item["expected_parent_id"]
+                    and str(row["physical_status"] or "") == "verified"
+                    and int(row["revision"] or 1) == int(item["new_revision"])):
+                matched += 1
+        post_journal_count = int(conn.execute(
+            "SELECT COUNT(*) FROM operation_journal WHERE job_id=? AND operation='path_repair' AND status='verified'",
+            (str(job_id),),
+        ).fetchone()[0])
+        post_integrity = [str(r[0]) for r in conn.execute("PRAGMA integrity_check").fetchall()]
+        post_fk = [dict(r) for r in conn.execute("PRAGMA foreign_key_check").fetchall()]
+        if matched != len(preview["items"]) or post_integrity != ["ok"] or post_fk:
+            raise ProductionBatchHold("post_commit_readback_or_integrity_failed")
+    return {
+        "schema": PRODUCTION_PATH_REPAIR_VERSION,
+        "generated_utc": utc_iso(),
+        "status": "completed_path_repair",
+        "ok": True,
+        "no_op": False,
+        "changed": inserted,
+        "job_id": str(job_id),
+        "manifest_id": str(manifest_id),
+        "rollback_manifest_id": str(manifest_id),
+        "approval_digest": str(approval_digest),
+        "plan_digest": str(plan_digest),
+        "repair_digest": digest,
+        "ordered_file_ids": list(ids),
+        "exact_file_ids": list(ids),
+        "db_identity": repair_identity,
+        "live_verified": True,
+        "backup": backup,
+        "journal_rows_inserted": inserted,
+        "journal_operation": "path_repair",
+        "revision_changes": revision_changes,
+        "verified_after": {
+            "checked": len(ids),
+            "observed_path_matches": matched,
+            "path_repair_journal_rows": post_journal_count,
+        },
+        "db_integrity": {"integrity_check": "ok", "foreign_key_check": "ok"},
+        "metadata_effects": {
+            "organisation_state_rows_updated": inserted,
+            "organisation_state_fields_changed": ["observed_path", "revision", "updated_utc"],
+            "operation_journal_rows_inserted": inserted,
+            "operation_journal_insert_operation": "path_repair",
+            "drive_changes": 0,
+            "sheet_changes": 0,
+            "field_decisions_changed": 0,
+            "manual_locks_changed": 0,
+            "files_table_changed": 0,
+            "file_locations_changed": 0,
+            "historical_journal_rows_modified": 0,
+            "job_rows_changed": 0,
+            "rollback_manifest_changed": 0,
+        },
+        "stale_source_membership_diagnostics": preview.get("stale_source_membership_diagnostics") or {},
+        "untouched_guarantees": [
+            "no Drive move or rename", "no Sheet read or write", "no provider or acoustic call",
+            "no field_decisions change", "no manual_locks change", "no files row change",
+            "no file_locations change", "no historical operation_journal row change",
+            "no jobs/job_items/rollback_manifests change", "no unrelated row change",
+        ],
+        "auto_action": "db_observed_path_only_no_drive_or_sheet_write",
+        "note": (
+            "Exact 50 IDs repaired in one atomic guarded transaction from the recorded folder-only bug value "
+            "to the verified receipt full after_path; Drive was read only and Sheet was not touched. "
+            "Regenerate a fresh bounded Sheet preview only after this repair and owner approval."
+        ),
     }

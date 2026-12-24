@@ -57,16 +57,19 @@ from .organise import (
 from .production_batch import (
     DEFAULT_TRANSPORT_CHUNK_SIZE,
     MAX_PRODUCTION_BATCH_IDS,
+    PATH_REPAIR_CONFIRM_PHRASE,
     PRODUCTION_BATCH_CONFIRM_PHRASE,
     PRODUCTION_SCOPE_SOURCE_ONLY,
     ProductionBatchError,
     ProductionBatchHold,
+    apply_production_path_repair,
     build_source_manifest,
     execute_production_batch,
     load_folder_index_from_capture,
     manifest_csv_rows,
     preview_csv_rows,
     preview_production_batch,
+    preview_production_path_repair,
     reconcile_production_batch,
 )
 from .duplicate_control import DuplicateReviewError, build_duplicate_review, duplicate_review_csv_rows
@@ -256,9 +259,9 @@ def _resolve_token_path(args: argparse.Namespace, config: V3Config) -> Path:
 def add_v3_parser(subparsers: Any) -> argparse.ArgumentParser:
     v3 = subparsers.add_parser(
         "v3",
-        help="MusicVault v3.0.3.2 controlled release: bounded production batches, non-acoustic resolver, Sheet V2, exports",
+        help="MusicVault v3.0.3.3 controlled release: bounded production batches, non-acoustic resolver, Sheet V2, exports",
         description=(
-            "MusicVault v3.0.3.2 controlled production release. No acoustic subsystem exists in V3. Mutations remain "
+            "MusicVault v3.0.3.3 controlled production release. No acoustic subsystem exists in V3. Mutations remain "
             "scoped and disabled by default; owner cutover confirmation remains "
             f"--owner-confirm {CUTOVER_CONFIRMATION!r}."
         ),
@@ -417,6 +420,37 @@ def add_v3_parser(subparsers: Any) -> argparse.ArgumentParser:
     p.add_argument("--live", action="store_true")
     p.add_argument("--chunk-size", type=int, default=SHEET_PRODUCTION_CHUNK_ROWS)
     p.add_argument("--drive-job-id", default="", help="Optional approved Drive execution job id to re-verify against DB journals")
+    p.add_argument("--token-path", default="")
+    p.add_argument("--expected-db", default="")
+    p.add_argument("--out-dir", default="")
+    p.add_argument("--run-stamp", default="")
+    p.add_argument("--export", action="store_true")
+
+    p = sub.add_parser("production-repair-preview", help="Read-only exact 50-ID observed_path repair preview (no DB/Drive/Sheet writes)")
+    _add_common(p)
+    p.add_argument("--job-id", required=True, help="Reviewed exact production job ID (no default is embedded)")
+    p.add_argument("--manifest-id", required=True, help="Reviewed exact rollback manifest ID (no default is embedded)")
+    p.add_argument("--approval-digest", required=True, help="Reviewed approval digest for the exact job (no default is embedded)")
+    p.add_argument("--plan-digest", required=True, help="Reviewed plan digest for the exact job (no default is embedded)")
+    p.add_argument("--live", action="store_true", help="Read-only live Drive ID/parent/filename lookup (never writes)")
+    p.add_argument("--token-path", default="")
+    p.add_argument("--expected-db", default="")
+    p.add_argument("--out", default="", help="Optional exact output JSON path for the preview")
+    p.add_argument("--out-dir", default="", help="Explicit export root override")
+    p.add_argument("--run-stamp", default="")
+    p.add_argument("--export", action="store_true", help="Export versioned preview JSON to the results directory")
+
+    p = sub.add_parser("production-repair-apply", help="Apply approved exact 50-ID observed_path repair atomically (backup + live readback + guarded transaction)")
+    _add_common(p)
+    p.add_argument("--repair-digest", required=True, help="Reviewed repair_digest from production-repair-preview")
+    p.add_argument("--exact-file-ids", required=True, help="Exact ordered 50 Drive file IDs from the reviewed preview")
+    p.add_argument("--job-id", required=True, help="Reviewed exact production job ID (no default is embedded)")
+    p.add_argument("--manifest-id", required=True, help="Reviewed exact rollback manifest ID (no default is embedded)")
+    p.add_argument("--approval-digest", required=True, help="Reviewed approval digest for the exact job (no default is embedded)")
+    p.add_argument("--plan-digest", required=True, help="Reviewed plan digest for the exact job (no default is embedded)")
+    p.add_argument("--backup-path", required=True, help="Explicit path for the verified SQLite online backup (must not exist)")
+    p.add_argument("--confirm-apply", action="store_true")
+    p.add_argument("--owner-repair-confirm", default="", help=f"Must equal {PATH_REPAIR_CONFIRM_PHRASE!r}")
     p.add_argument("--token-path", default="")
     p.add_argument("--expected-db", default="")
     p.add_argument("--out-dir", default="")
@@ -949,15 +983,14 @@ def _run(args: argparse.Namespace) -> int:
                 print("HOLD: " + FULL_RUN_APPROVAL_REQUIRED_MESSAGE)
                 return 2
             print("WARNING: LEGACY FULL-RUN organisation path explicitly approved; this is unbounded and not the bounded production workflow.")
+        if args.simulate:
+            # Simulated execution is intentionally non-live and only usable with an in-memory transport.
+            # Requires the DB inventory to be mirrored; used by tests via service functions, not production.
+            print("HOLD: --simulate requires an explicit in-process SimulatedDriveTransport fixture; cannot invent live parent IDs from CLI.")
+            return 2
+        _require_live_production_gates(svc)
+        _validate_production_db(svc, args, require_operational=True)
         with svc.db(read_only=False) as db:
-            if args.simulate:
-                # Simulated execution is intentionally non-live and only usable with an in-memory transport.
-                # Requires the DB inventory to be mirrored; used by tests via service functions, not production.
-                print("HOLD: --simulate requires an explicit in-process SimulatedDriveTransport fixture; cannot invent live parent IDs from CLI.")
-                return 2
-            if not svc.config.live_drive_authorised:
-                print("HOLD: V3_LIVE_DRIVE_AUTHORISED is False. Physical moves stay disabled until owner cutover.")
-                return 2
             token_path = _resolve_token_path(args, svc.config)
             transport = GoogleDriveTransport(token_path)
             res = execute_organisation(
@@ -1148,15 +1181,120 @@ def _run(args: argparse.Namespace) -> int:
             exported = _export_production_result(svc, args, res, "production-sheet-sync", "production-sheet-batch-sync", f"ids-{len(ids)}")
         _print_json({**res, "export": exported})
         return 0 if res.get("batch_closed") else 2
+    if cmd == "production-repair-preview":
+        svc = _service(args)
+        _validate_production_db(svc, args, require_operational=True)
+        repair_job_id = str(getattr(args, "job_id", "") or "").strip()
+        repair_manifest_id = str(getattr(args, "manifest_id", "") or "").strip()
+        repair_approval_digest = str(getattr(args, "approval_digest", "") or "").strip()
+        repair_plan_digest = str(getattr(args, "plan_digest", "") or "").strip()
+        if not all((repair_job_id, repair_manifest_id, repair_approval_digest, repair_plan_digest)):
+            raise ProductionBatchHold("repair_identity_required:job_id,manifest_id,approval_digest,plan_digest")
+        if getattr(args, "live", False):
+            _require_live_drive_gates(svc)
+            transport = GoogleDriveTransport(_resolve_token_path(args, svc.config))
+        else:
+            transport = None
+        full_identity = svc.identity()
+        identity = dict(full_identity)
+        identity["db_path"] = str(svc.db_path)
+        with svc.db(read_only=True) as db:
+            preview = preview_production_path_repair(
+                db, job_id=repair_job_id, manifest_id=repair_manifest_id,
+                approval_digest=repair_approval_digest, plan_digest=repair_plan_digest,
+                transport=transport, db_identity=identity,
+                expected_job_id=repair_job_id, expected_manifest_id=repair_manifest_id,
+                expected_approval_digest=repair_approval_digest,
+                expected_plan_digest=repair_plan_digest,
+            )
+        preview["db_path"] = str(svc.db_path)
+        preview["db_source"] = getattr(svc.config, "db_source", "")
+        preview["db_identity_full"] = full_identity
+        out_written = None
+        out_file = str(getattr(args, "out", "") or "").strip()
+        if out_file:
+            op = Path(out_file).expanduser()
+            op.parent.mkdir(parents=True, exist_ok=True)
+            tmp = op.with_name(op.name + f".tmp-{os.getpid()}")
+            tmp.write_text(json.dumps(preview, indent=2, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, op)
+            raw = op.read_text(encoding="utf-8")
+            parsed = json.loads(raw)
+            out_written = {
+                "path": str(op), "bytes": op.stat().st_size,
+                "sha256": sha256_file(op), "valid_json": isinstance(parsed, dict),
+            }
+        exported = None
+        if getattr(args, "export", False):
+            out_dir, _diag = resolve_results_dir(svc.config, out_dir=args.out_dir or None)
+            run_stamp = args.run_stamp or None
+            jp = write_json_unique(out_dir, "production-path-repair-preview", preview, run_stamp=run_stamp, cohort="path-repair-ids-50")
+            exported = {"json": str(jp), **_export_visibility(svc, out_dir, args.out_dir or None)}
+        if args.json:
+            _print_json({**preview, "export": exported, "out_file": out_written})
+        else:
+            print(json.dumps({
+                "schema": preview["schema"], "mode": preview["mode"],
+                "job_id": preview["job_id"], "manifest_id": preview["manifest_id"],
+                "repair_digest": preview["repair_digest"],
+                "item_count": preview["item_count"], "change_count": preview["change_count"],
+                "no_op": preview["no_op"], "live_verified": preview["live_verified"],
+                "live_verification": preview["live_verification"],
+                "blocked": preview["blocked"], "blockers": preview["blockers"],
+                "revision_effects": preview["revision_effects"],
+                "metadata_effects": preview["metadata_effects"],
+                "stale_source_membership_count": preview["stale_source_membership_diagnostics"]["count"],
+                "db_path": preview["db_path"], "db_source": preview["db_source"],
+                "out_file": out_written, "export": exported,
+                "apply_confirm_phrase": preview["apply_confirm_phrase"],
+                "note": preview["note"],
+            }, indent=2))
+        return 0 if not preview.get("blocked") else 2
+    if cmd == "production-repair-apply":
+        svc = _service(args)
+        _validate_production_db(svc, args, require_operational=True)
+        gates = _require_live_production_gates(svc)
+        if not getattr(args, "confirm_apply", False) or str(getattr(args, "owner_repair_confirm", "") or "") != PATH_REPAIR_CONFIRM_PHRASE:
+            print(f"HOLD: path repair apply requires --confirm-apply --owner-repair-confirm {PATH_REPAIR_CONFIRM_PHRASE!r} after review of the exact repair preview digest.")
+            return 2
+        repair_job_id = str(getattr(args, "job_id", "") or "").strip()
+        repair_manifest_id = str(getattr(args, "manifest_id", "") or "").strip()
+        repair_approval_digest = str(getattr(args, "approval_digest", "") or "").strip()
+        repair_plan_digest = str(getattr(args, "plan_digest", "") or "").strip()
+        if not all((repair_job_id, repair_manifest_id, repair_approval_digest, repair_plan_digest)):
+            raise ProductionBatchHold("repair_identity_required:job_id,manifest_id,approval_digest,plan_digest")
+        ids = _parse_id_list_arg(args.exact_file_ids)
+        transport = GoogleDriveTransport(_resolve_token_path(args, svc.config))
+        full_identity = svc.identity()
+        identity = dict(full_identity)
+        identity["db_path"] = str(svc.db_path)
+        with svc.db(read_only=False) as db:
+            res = apply_production_path_repair(
+                db, args.repair_digest, ids, transport=transport, backup_path=args.backup_path,
+                confirm=True, owner_confirm=str(getattr(args, "owner_repair_confirm", "")),
+                job_id=repair_job_id, manifest_id=repair_manifest_id,
+                approval_digest=repair_approval_digest, plan_digest=repair_plan_digest,
+                db_identity=identity,
+                expected_job_id=repair_job_id, expected_manifest_id=repair_manifest_id,
+                expected_approval_digest=repair_approval_digest,
+                expected_plan_digest=repair_plan_digest,
+            )
+        res["db_path"] = str(svc.db_path)
+        res["db_source"] = getattr(svc.config, "db_source", "")
+        res["gates"] = gates
+        exported = None
+        if getattr(args, "export", False):
+            exported = _export_production_result(svc, args, res, "production-repair-apply", "production-path-repair-apply", "path-repair-ids-50")
+        _print_json({**res, "export": exported})
+        return 0 if res.get("ok") else 2
     if cmd == "rollback-organisation":
         svc = _service(args)
         if not args.confirm_rollback:
             print("HOLD: rollback requires --confirm-rollback")
             return 2
+        _require_live_production_gates(svc)
+        _validate_production_db(svc, args, require_operational=True)
         with svc.db(read_only=False) as db:
-            if not svc.config.live_drive_authorised:
-                print("HOLD: V3_LIVE_DRIVE_AUTHORISED is False.")
-                return 2
             transport = GoogleDriveTransport(_resolve_token_path(args, svc.config))
             res = rollback_organisation(db, args.manifest_id, transport=transport, confirm=True)
         _print_json(res)
@@ -1189,10 +1327,9 @@ def _run(args: argparse.Namespace) -> int:
             print(f"HOLD: execution requires --confirm-execute --owner-filename-confirm {EXECUTION_CONFIRM_PHRASE!r} after review of an exact-ID preview.")
             return 2
         exact_ids = [x.strip() for x in str(args.exact_file_ids or "").split(",") if x.strip()]
+        _require_live_production_gates(svc)
+        _validate_production_db(svc, args, require_operational=True)
         with svc.db(read_only=False) as db:
-            if not svc.config.live_drive_authorised:
-                print("HOLD: V3_LIVE_DRIVE_AUTHORISED is False. Filename renames stay disabled until owner authorisation.")
-                return 2
             transport = GoogleDriveTransport(_resolve_token_path(args, svc.config))
             res = execute_filename_plan(
                 db, args.plan_digest, transport=transport, confirm=True, exact_file_ids=exact_ids,
@@ -1205,10 +1342,9 @@ def _run(args: argparse.Namespace) -> int:
         if not args.confirm_rollback:
             print("HOLD: rollback requires --confirm-rollback")
             return 2
+        _require_live_production_gates(svc)
+        _validate_production_db(svc, args, require_operational=True)
         with svc.db(read_only=False) as db:
-            if not svc.config.live_drive_authorised:
-                print("HOLD: V3_LIVE_DRIVE_AUTHORISED is False.")
-                return 2
             transport = GoogleDriveTransport(_resolve_token_path(args, svc.config))
             res = rollback_filename_renames(db, args.manifest_id, transport=transport, confirm=True)
         _print_json(res)
@@ -1573,11 +1709,29 @@ def v3_menu(args: Optional[argparse.Namespace] = None) -> int:
     def cfg() -> V3Config:
         return V3Config(config_dir=config_dir or None, db_path=db_arg or None)
 
+    def ask_repair_identity() -> Optional[Dict[str, str]]:
+        job_id = ask("Reviewed production job_id: ")
+        manifest_id = ask("Reviewed rollback manifest_id: ")
+        approval_digest = ask("Reviewed approval_digest: ")
+        plan_digest = ask("Reviewed plan_digest: ")
+        if None in (job_id, manifest_id, approval_digest, plan_digest):
+            return None
+        identity = {
+            "job_id": str(job_id or "").strip(),
+            "manifest_id": str(manifest_id or "").strip(),
+            "approval_digest": str(approval_digest or "").strip(),
+            "plan_digest": str(plan_digest or "").strip(),
+        }
+        if not all(identity.values()):
+            print("HOLD: all reviewed repair identifiers are required.")
+            return {}
+        return identity
+
     def export_json(svc: V3Service, payload: Any, command: str, name: str, cohort: str) -> str:
         out_dir = svc.config.resolve_export_dir(command=command, cohort=cohort)
         return str(write_json_unique(out_dir, name, payload, cohort=cohort))
 
-    print("\nMusicVault V3.0.3.2 — Controlled Production Menu (non-acoustic)")
+    print("\nMusicVault V3.0.3.3 — Controlled Production Menu (non-acoustic)")
     while True:
         print("\n1. Dashboard / status")
         print("2. Field coverage summary")
@@ -1605,6 +1759,8 @@ def v3_menu(args: Optional[argparse.Namespace] = None) -> int:
         print("24. Reconcile bounded production batch readback only (never replays moves)")
         print("25. Preview bounded Sheet batch (exact IDs <=50; <=5-row exact chunk digests)")
         print("26. Execute bounded Sheet batch (chunk digests + typed confirm; closes batch)")
+        print("27. Preview exact 50-ID path-reconciliation repair (read-only)")
+        print("28. Apply approved exact 50-ID path-reconciliation repair (backup + live readback + typed confirm)")
         print("0. Exit")
         try:
             choice = input("Select: ").strip()
@@ -1773,8 +1929,11 @@ def v3_menu(args: Optional[argparse.Namespace] = None) -> int:
                 }, indent=2))
             elif choice == "18":
                 svc = V3Service(cfg())
-                if not svc.config.live_drive_authorised:
-                    print("HOLD: V3_LIVE_DRIVE_AUTHORISED is False. Parent moves stay disabled until owner authorisation.")
+                try:
+                    _require_live_production_gates(svc)
+                    _validate_production_db(svc, argparse.Namespace(expected_db=""), require_operational=True)
+                except ProductionBatchHold as exc:
+                    print(f"HOLD: {exc}")
                     continue
                 ids_text = ask("Exact Drive file IDs (comma-separated, max 5): ")
                 digest = ask("Reviewed parent routing plan digest: ")
@@ -1819,8 +1978,11 @@ def v3_menu(args: Optional[argparse.Namespace] = None) -> int:
                 }, indent=2))
             elif choice == "20":
                 svc = V3Service(cfg())
-                if not svc.config.live_drive_authorised:
-                    print("HOLD: V3_LIVE_DRIVE_AUTHORISED is False. Filename renames stay disabled until owner authorisation.")
+                try:
+                    _require_live_production_gates(svc)
+                    _validate_production_db(svc, argparse.Namespace(expected_db=""), require_operational=True)
+                except ProductionBatchHold as exc:
+                    print(f"HOLD: {exc}")
                     continue
                 ids_text = ask("Exact Drive file IDs (comma-separated, max 3): ")
                 digest = ask("Reviewed filename preview active_plan_digest: ")
@@ -1927,6 +2089,58 @@ def v3_menu(args: Optional[argparse.Namespace] = None) -> int:
                     sheet_id="", exact_file_ids=str(ids_text), chunk_digests=str(digests_text),
                     confirm_sync=True, owner_sheet_confirm=str(phrase), live=True,
                     chunk_size=SHEET_PRODUCTION_CHUNK_ROWS, drive_job_id=str(job_text or ""),
+                    token_path="", expected_db="", out_dir="", run_stamp="", export=True,
+                ))
+            elif choice == "27":
+                live_text = ask("Perform read-only live Drive lookup too? [y/N]: ")
+                if live_text is None:
+                    return 0
+                repair_identity = ask_repair_identity()
+                if repair_identity is None:
+                    return 0
+                if not repair_identity:
+                    continue
+                _run(argparse.Namespace(
+                    v3_command="production-repair-preview", config_dir=config_dir, db=db_arg, json=False,
+                    **repair_identity,
+                    live=str(live_text or "").strip().lower() in ("y", "yes"), token_path="",
+                    expected_db="", out="", out_dir="", run_stamp="", export=True,
+                ))
+            elif choice == "28":
+                digest = ask("Reviewed production-repair-preview repair_digest: ")
+                backup = ask("Explicit SQLite online backup path (must not exist): ")
+                phrase = ask(f"Type {PATH_REPAIR_CONFIRM_PHRASE!r} to confirm: ")
+                if None in (digest, backup, phrase):
+                    return 0
+                if phrase != PATH_REPAIR_CONFIRM_PHRASE:
+                    print("HOLD: typed confirmation did not match.")
+                    continue
+                repair_identity = ask_repair_identity()
+                if repair_identity is None:
+                    return 0
+                if not repair_identity:
+                    continue
+                svc = V3Service(cfg())
+                full_identity = svc.identity()
+                identity = dict(full_identity)
+                identity["db_path"] = str(svc.db_path)
+                with svc.db(read_only=True) as db:
+                    pv = preview_production_path_repair(
+                        db, db_identity=identity, **repair_identity,
+                        expected_job_id=repair_identity["job_id"],
+                        expected_manifest_id=repair_identity["manifest_id"],
+                        expected_approval_digest=repair_identity["approval_digest"],
+                        expected_plan_digest=repair_identity["plan_digest"],
+                    )
+                if pv.get("blocked"):
+                    print("HOLD: repair preview blocked: " + ";".join(pv.get("blockers") or ["unknown"]))
+                    continue
+                ids_text = ",".join(pv.get("ordered_file_ids") or [])
+                _run(argparse.Namespace(
+                    v3_command="production-repair-apply", config_dir=config_dir, db=db_arg, json=False,
+                    repair_digest=str(digest), exact_file_ids=ids_text,
+                    **repair_identity,
+                    backup_path=str(backup or ""), confirm_apply=True, owner_repair_confirm=str(phrase),
                     token_path="", expected_db="", out_dir="", run_stamp="", export=True,
                 ))
             else:

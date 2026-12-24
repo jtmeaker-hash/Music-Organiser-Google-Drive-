@@ -269,7 +269,7 @@ def test_local_app_auth_origin_csrf_mutations_disabled_and_guarded_actions(tmp_p
 
 def test_local_server_help_and_cli_help():
     p = subprocess.run([sys.executable, "-m", "musicvault", "--version"], capture_output=True, text=True, timeout=30)
-    assert p.returncode == 0 and "3.0.3.2" in p.stdout
+    assert p.returncode == 0 and "3.0.3.3" in p.stdout
     h = subprocess.run([sys.executable, "-m", "musicvault", "v3", "--help"], capture_output=True, text=True, timeout=30)
     low = " ".join(h.stdout.lower().split())
     assert h.returncode == 0 and "migrate" in low and "cutover" in low

@@ -55,6 +55,9 @@ execution: **HOLD** until separate owner approval.
     the documented live-mutation opt-in after separate approval, and per-action safeguards still
     apply.
   - Missing, false, malformed or mismatched authorization/gate state fails closed.
+  - The shared strict write gate also covers legacy live Drive organisation/rollback,
+    parent-routing pilot, and filename rename/rollback CLI/menu paths, so no path permits a
+    write while `DRY_RUN` is enabled or `V3_MUTATIONS_ENABLED` is disabled.
 - Version bumped to `3.0.3.2` across package, CLI, setup, Sheet metadata and help.
 
 ## Changed files

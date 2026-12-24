@@ -1,4 +1,4 @@
-"""Guarded exact-ID Sheet preview/sync and dropdown preview for MusicVault V3.0.3.2.
+"""Guarded exact-ID Sheet preview/sync and dropdown preview for MusicVault V3.0.3.3.
 
 Only rows explicitly approved by exact Drive file ID are considered.  The wrapper
 previews against the live V3 Sheet, hashes the exact plan, re-reads immediately
@@ -508,7 +508,7 @@ def preview_subgenre_dropdowns(
 
 
 # ---------------------------------------------------------------------------
-# Bounded production-batch Sheet workflow (V3.0.3.2)
+# Bounded production-batch Sheet workflow (V3.0.3.3)
 # ---------------------------------------------------------------------------
 
 MAX_SHEET_PRODUCTION_BATCH_ROWS = 50
@@ -669,9 +669,10 @@ def _resolve_reviewed_chunk_digests(chunk_digests: Any, chunks: Sequence[Sequenc
 
 def _verify_drive_db_verified(db: V3Database, ids: Sequence[str], drive_job_id: str = "") -> Dict[str, Any]:
     with db.reader() as conn:
-        states = {
-            str(r["file_id"]): str(r["physical_status"] or "") for r in conn.execute(
-                "SELECT file_id, physical_status FROM organisation_state WHERE file_id IN (%s)" % ",".join("?" for _ in ids),
+        org_rows = {
+            str(r["file_id"]): dict(r) for r in conn.execute(
+                "SELECT o.file_id, o.physical_status, o.observed_path, o.desired_path, f.file_name, f.observed_path AS files_observed_path "
+                "FROM organisation_state o LEFT JOIN files f USING(file_id) WHERE o.file_id IN (%s)" % ",".join("?" for _ in ids),
                 tuple(ids),
             ).fetchall()
         }
@@ -691,14 +692,28 @@ def _verify_drive_db_verified(db: V3Database, ids: Sequence[str], drive_job_id: 
                     tuple(ids),
                 ).fetchall()
             }
-    missing = [
-        fid for fid in ids
-        if states.get(fid) not in ("verified", "moved") or not journal.get(fid)
-    ]
+    missing: List[str] = []
+    path_mismatch: List[str] = []
+    for fid in ids:
+        row = org_rows.get(fid) or {}
+        observed = str(row.get("observed_path") or "")
+        desired = str(row.get("desired_path") or "")
+        file_name = str(row.get("file_name") or "")
+        if desired and file_name:
+            path_ok = bool(observed) and observed == f"{desired}/{file_name}"
+        elif file_name:
+            path_ok = observed.endswith("/" + file_name) and "/" in observed
+        else:
+            path_ok = bool(observed) and "/" in observed
+        if not path_ok:
+            path_mismatch.append(fid)
+        if str(row.get("physical_status") or "") not in ("verified", "moved") or not journal.get(fid) or not path_ok:
+            missing.append(fid)
     return {
         "ok": not missing,
         "checked_file_ids": list(ids),
         "missing_or_unverified_file_ids": missing,
+        "full_path_mismatch_file_ids": path_mismatch,
         "drive_job_id": drive_job_id,
     }
 
