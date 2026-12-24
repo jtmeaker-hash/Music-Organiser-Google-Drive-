@@ -1,4 +1,4 @@
-"""Guarded exact-ID Sheet preview/sync and dropdown preview for MusicVault V3.0.3.
+"""Guarded exact-ID Sheet preview/sync and dropdown preview for MusicVault V3.0.3.1.
 
 Only rows explicitly approved by exact Drive file ID are considered.  The wrapper
 previews against the live V3 Sheet, hashes the exact plan, re-reads immediately
@@ -494,7 +494,7 @@ def preview_subgenre_dropdowns(
         "spreadsheet_id": sid,
         "generated_utc": utc_iso(),
         "user_defined_optional_not_a_gate": True,
-        "taxonomy_version": "v3_owner_taxonomy_v1",
+        "taxonomy_version": "v3_owner_taxonomy_v2",
         "desired_parent_count": len(desired),
         "desired_subgenre_option_count": sum(len(v) for v in desired.values()),
         "desired_by_parent": desired,

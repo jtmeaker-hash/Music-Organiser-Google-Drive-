@@ -82,7 +82,7 @@ def test_historical_cached_sonovault_resolves_while_fresh_sonovault_is_blocked(t
     with db.writer() as conn:
         add_evidence(conn, file_id="save_light", field_name="bpm", value=171, source_kind="embedded_tag", provider="embedded", source_family="embedded_tag", source_reference="emb", confidence="MEDIUM", identity_scope="recording_exact", verification="embedded tag")
         add_evidence(conn, file_id="save_light", field_name="key", value="12A", source_kind="embedded_tag", provider="embedded", source_family="embedded_tag", source_reference="emb", confidence="MEDIUM", identity_scope="recording_exact", verification="embedded tag")
-        for field, value in (("bpm", 170), ("key", "9A"), ("genre", "Hardcore"), ("subgenre", "HappyHardcore")):
+        for field, value in (("bpm", 170), ("key", "9A"), ("genre", "Hardstyle"), ("subgenre", "HappyHardcore")):
             add_evidence(conn, file_id="save_light", field_name=field, value=value, source_kind="catalogue", provider="SonoVault", source_family="sonovault", source_reference=f"sono-{field}", source_url="https://example.invalid/sono", confidence="HIGH", identity_scope="recording_exact", verification="ISRC supported")
     perms = SourcePermissions.from_policy(terms_cleared=False, cleared_families=(), disabled_families=("sonovault",))
     with db.writer() as conn:
@@ -90,7 +90,7 @@ def test_historical_cached_sonovault_resolves_while_fresh_sonovault_is_blocked(t
         fields = {str(r["field_name"]): dict(r) for r in conn.execute("SELECT * FROM field_decisions WHERE file_id='save_light'").fetchall()}
     assert fields["bpm"]["value"] == "170" and fields["bpm"]["state"] in ("verified", "accepted")
     assert fields["key"]["state"] == "conflict" and fields["key"]["value"] == ""
-    assert fields["genre"]["value"] == "Hardcore" and fields["genre"]["state"] in ("verified", "accepted")
+    assert fields["genre"]["value"] == "Hardstyle" and fields["genre"]["state"] in ("verified", "accepted")
     assert fields["subgenre"]["value"] == "HappyHardcore"
     assert res["fields"]["bpm"]["value"] == "170"
 

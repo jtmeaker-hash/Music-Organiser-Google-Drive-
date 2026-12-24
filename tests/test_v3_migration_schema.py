@@ -18,6 +18,7 @@ from musicvault.v3.migrate import (
     rollback_v3_config,
     validate_migration,
 )
+from musicvault.v3.config import V3Config
 from musicvault.v3.schema import V3Database, V3DatabaseError
 from v3_helpers import make_legacy_db, make_v3_config
 
@@ -132,8 +133,29 @@ def test_cutover_requires_exact_confirmation_and_rolls_back_config(tmp_path):
     assert Path(res["v3_backup"]["backup_path"]).exists()
     assert "cutover-rollback" in res["rollback_command"]
     assert res["target_sheet_id"] == "NEW-V3-SHEET-ID"
+    assert res["preflight"]["status"] == "PASS"
+    # Cutover alone must not grant live Drive mutation permission.
+    assert cfg.live_drive_authorised is False
+    assert cfg.mutations_enabled is False
+    assert cfg.dry_run is True
     rollback = rollback_v3_config(cfg)
     assert rollback["status"] == "v3_config_disabled"
+
+
+def test_v3_live_drive_authorization_defaults_fail_closed_and_explicit_opt_in(tmp_path):
+    cfg = V3Config(tmp_path / "cfg_auth")
+    assert cfg.live_drive_authorised is False
+    assert cfg.mutations_enabled is False
+    assert cfg.dry_run is True
+    cfg.set("V3_LIVE_DRIVE_AUTHORISED", "false", save=True)
+    assert cfg.live_drive_authorised is False
+    cfg.set("V3_LIVE_DRIVE_AUTHORISED", "maybe", save=True)
+    assert cfg.live_drive_authorised is False
+    cfg.set("V3_LIVE_DRIVE_AUTHORISED", "true", save=True)
+    assert cfg.live_drive_authorised is True
+    # Explicit live authorization does not silently enable mutations or disable dry-run.
+    assert cfg.mutations_enabled is False
+    assert cfg.dry_run is True
 
 
 def test_service_rejects_unknown_or_acoustic_runtime_no_such_command():

@@ -6,7 +6,7 @@ The active V3 runtime has no acoustic analysis subsystem.
 """
 from __future__ import annotations
 
-V3_PACKAGE_VERSION = "3.0.3"
+V3_PACKAGE_VERSION = "3.0.3.1"
 V3_SCHEMA_VERSION = 300
 V3_SCHEMA_ID = "musicvault_v3_clean_foundation"
 V3_SHEET_TITLE = "Music Vault - Master Library V2"

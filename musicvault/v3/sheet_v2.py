@@ -240,7 +240,7 @@ def validate_target_sheet_id(spreadsheet_id: str, *, legacy_sheet_id: str = LEGA
 
 
 MAX_CANARY_SHEET_IDS = 5
-SCRATCH_CANARY_TITLE_PREFIX = "MusicVault v3.0.3 SCRATCH CANARY"
+SCRATCH_CANARY_TITLE_PREFIX = "MusicVault v3.0.3.1 SCRATCH CANARY"
 PLACEHOLDER_VERSION_VALUES = {"", "embedded", "filename", "sheet", "folder", "tag", "local_tag", "unknown"}
 
 
@@ -824,7 +824,7 @@ def build_staging_workbook(
         ("source_db_reference", source_db),
         ("generated_utc", utc_iso()),
         ("total_exact_ids", len(rows)),
-        ("taxonomy_version", "v3_owner_taxonomy_v1"),
+        ("taxonomy_version", "v3_owner_taxonomy_v2"),
         ("owner_taxonomy", canonical_json({k: list(v) for k, v in OWNER_TAXONOMY.items() if k in ("Hardstyle", "Hardcore")})),
         ("note", "Local staging template. Writing to legacy Sheet is forbidden. Accepted/verified/manual values only in Tracks metadata columns."),
     ]
@@ -1867,7 +1867,7 @@ def _build_system_data_grid(db: V3Database, config: Any, spreadsheet_id: str, to
         ("generated_utc", utc_iso()),
         ("last_updated_utc", utc_iso()),
         ("total_exact_ids", total_ids),
-        ("taxonomy_version", "v3_owner_taxonomy_v1"),
+        ("taxonomy_version", "v3_owner_taxonomy_v2"),
         ("owner_taxonomy", canonical_json({k: list(v) for k, v in OWNER_TAXONOMY.items() if k in ("Hardstyle", "Hardcore")})),
         ("note", "V3 authority is the fresh V3 SQLite DB. Sheet edits are user commands with revision/lock semantics."),
     ]

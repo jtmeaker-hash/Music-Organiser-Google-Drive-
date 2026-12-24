@@ -15,13 +15,13 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from .util import norm
 
-TAXONOMY_VERSION = "v3_owner_taxonomy_v1"
+TAXONOMY_VERSION = "v3_owner_taxonomy_v2"
 
 # Canonical parent -> canonical subgenre options.  Order is stable and used by Sheet dropdowns.
 OWNER_TAXONOMY: Dict[str, Tuple[str, ...]] = {
-    "Hardstyle": ("Euphoric", "Mainstream", "Rawstyle", "Party Hardstyle"),
+    "Hardstyle": ("Euphoric", "Mainstream", "Rawstyle", "Party Hardstyle", "HappyHardcore"),
     "Hardcore": (
-        "HappyHardcore", "Slowtempo", "Frenchcore", "Uptempo", "Gabber",
+        "Slowtempo", "Frenchcore", "Uptempo", "Gabber",
         "Mainstream Hardcore", "Frenchtempo / Hybrid", "Doomcore", "Speedcore", "J-Core",
     ),
     "Techno": ("Hypertechno", "Hard Techno", "Industrial Techno", "Acid Techno", "Peak Time Techno"),
@@ -134,12 +134,12 @@ def _add_sub_aliases() -> None:
         "rawstylemodern": ("Hardstyle", "Rawstyle"),
         "partuhardstyle": ("Hardstyle", "Party Hardstyle"),
         "partyhardstyle": ("Hardstyle", "Party Hardstyle"),
-        "happyhardcore": ("Hardcore", "HappyHardcore"),
-        "ukhardcore": ("Hardcore", "HappyHardcore"),
-        "uk hardcore": ("Hardcore", "HappyHardcore"),
+        "happyhardcore": ("Hardstyle", "HappyHardcore"),
+        "ukhardcore": ("Hardstyle", "HappyHardcore"),
+        "uk hardcore": ("Hardstyle", "HappyHardcore"),
         "slowtempo": ("Hardcore", "Slowtempo"),
         "slow tempo": ("Hardcore", "Slowtempo"),
-        "deephappyhardcore": ("Hardcore", "HappyHardcore"),
+        "deephappyhardcore": ("Hardstyle", "HappyHardcore"),
         "frenchcore": ("Hardcore", "Frenchcore"),
         "uptempo": ("Hardcore", "Uptempo"),
         "uptempohardcore": ("Hardcore", "Uptempo"),
@@ -273,10 +273,12 @@ def all_parent_genres() -> List[str]:
 def validate_taxonomy_contract() -> Dict[str, Any]:
     """Assert owner's exact simplified Hardstyle/Hardcore labels and ambiguous hybrid review."""
     errors: List[str] = []
-    if OWNER_TAXONOMY.get("Hardstyle") != ("Euphoric", "Mainstream", "Rawstyle", "Party Hardstyle"):
+    if OWNER_TAXONOMY.get("Hardstyle") != ("Euphoric", "Mainstream", "Rawstyle", "Party Hardstyle", "HappyHardcore"):
         errors.append("hardstyle_labels_mismatch")
-    if OWNER_TAXONOMY.get("Hardcore", ())[:2] != ("HappyHardcore", "Slowtempo"):
+    if OWNER_TAXONOMY.get("Hardcore", ())[:1] != ("Slowtempo",):
         errors.append("hardcore_labels_mismatch")
+    if SUBGENRE_PARENT.get("HappyHardcore") != "Hardstyle":
+        errors.append("happyhardcore_not_under_hardstyle")
     if SUBGENRE_PARENT.get("Slowtempo") != "Hardcore":
         errors.append("slowtempo_not_under_hardcore")
     for extra in ("Frenchcore", "Uptempo"):
@@ -328,10 +330,20 @@ def classify(parent_label: Any = "", subgenre_label: Any = "", *, explicit_polic
     sub = s_res.get("canonical") or ""
     # If parent is an alias whose exact label is Happy Hardcore / UK Hardcore, derive owner subgenre.
     if raw_parent and norm(raw_parent) in ("happyhardcore", "ukhardcore"):
-        parent = "Hardcore"
+        parent = "Hardstyle"
         if not sub:
             sub = "HappyHardcore"
-            s_res = {"canonical": sub, "parent": "Hardcore", "status": "aliased", "raw": raw_parent, "reason": "happy_hardcore_parent_label_maps_to_hardcore_subgenre"}
+            s_res = {"canonical": sub, "parent": "Hardstyle", "status": "aliased", "raw": raw_parent, "reason": "happy_hardcore_parent_label_maps_to_hardstyle_subgenre"}
+    # Migrate the legacy owner pair Hardcore/HappyHardcore to its corrected parent.
+    # This keeps existing persisted decisions routable without rewriting evidence history.
+    if parent == "Hardcore" and sub == "HappyHardcore":
+        parent = "Hardstyle"
+        p_res = {
+            "canonical": "Hardstyle",
+            "status": "aliased",
+            "raw": raw_parent,
+            "reason": "legacy_happyhardcore_parent_migrated_to_hardstyle",
+        }
     # If only a subgenre was provided, use its canonical parent.
     if not parent and sub:
         parent = SUBGENRE_PARENT.get(sub, "")

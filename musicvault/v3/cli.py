@@ -225,9 +225,9 @@ def _resolve_token_path(args: argparse.Namespace, config: V3Config) -> Path:
 def add_v3_parser(subparsers: Any) -> argparse.ArgumentParser:
     v3 = subparsers.add_parser(
         "v3",
-        help="MusicVault v3.0.3 controlled release: non-acoustic resolver, filename/metadata/Sheet/parent pilots, Sheet V2, exports",
+        help="MusicVault v3.0.3.1 controlled release: non-acoustic resolver, filename/metadata/Sheet/parent pilots, Sheet V2, exports",
         description=(
-            "MusicVault v3.0.3 controlled production release. No acoustic subsystem exists in V3. Mutations remain "
+            "MusicVault v3.0.3.1 controlled production release. No acoustic subsystem exists in V3. Mutations remain "
             "scoped and disabled by default; owner cutover confirmation remains "
             f"--owner-confirm {CUTOVER_CONFIRMATION!r}."
         ),
@@ -1120,7 +1120,7 @@ def v3_menu(args: Optional[argparse.Namespace] = None) -> int:
         out_dir = svc.config.resolve_export_dir(command=command, cohort=cohort)
         return str(write_json_unique(out_dir, name, payload, cohort=cohort))
 
-    print("\nMusicVault V3.0.3 — Controlled Production Menu (non-acoustic)")
+    print("\nMusicVault V3.0.3.1 — Controlled Production Menu (non-acoustic)")
     while True:
         print("\n1. Dashboard / status")
         print("2. Field coverage summary")

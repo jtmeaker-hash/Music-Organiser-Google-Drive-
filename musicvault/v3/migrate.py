@@ -1409,6 +1409,8 @@ def execute_cutover(
         backup_env = config.config_dir / f".env.pre_cutover_{utc_iso().replace(':', '').replace('-', '')}"
         shutil.copy2(config.env_file, backup_env)
         os.chmod(backup_env, stat.S_IRUSR | stat.S_IWUSR)
+    # Cutover activates the isolated V3 configuration only. It must never grant live Drive
+    # mutation permission by itself; the owner must explicitly opt in separately after approval.
     values = {
         "V3_DB_PATH": str(Path(config.db_path).expanduser()),
         "V3_SHEET_ID": (target_sheet_id or config.sheet_id_v2).strip(),

@@ -25,11 +25,16 @@ from v3_helpers import make_legacy_db
 def test_owner_taxonomy_contract_and_ambiguous_review():
     assert validate_taxonomy()["valid"] is True
     assert validate_taxonomy_contract()["ok"] is True
-    for sub in ("Euphoric", "Mainstream", "Rawstyle", "Party Hardstyle"):
+    for sub in ("Euphoric", "Mainstream", "Rawstyle", "Party Hardstyle", "HappyHardcore"):
         assert resolve_subgenre(sub)["canonical"] == sub
         assert resolve_subgenre(sub)["parent"] == "Hardstyle"
-    for sub in ("HappyHardcore", "Slowtempo", "Frenchcore", "Uptempo"):
+    for sub in ("Slowtempo", "Frenchcore", "Uptempo"):
         assert resolve_subgenre(sub)["parent"] == "Hardcore"
+    assert classify("Happy Hardcore", "")["folder_path"] == "Hardstyle/HappyHardcore"
+    assert classify("UK Hardcore", "")["folder_path"] == "Hardstyle/HappyHardcore"
+    legacy = classify("Hardcore", "HappyHardcore")
+    assert legacy["folder_path"] == "Hardstyle/HappyHardcore"
+    assert legacy["requires_review"] is False
     assert resolve_subgenre("Slowtempo")["canonical"] == "Slowtempo"
     assert resolve_subgenre("Frenchcore")["canonical"] == "Frenchcore"
     assert resolve_subgenre("Uptempo")["canonical"] == "Uptempo"
